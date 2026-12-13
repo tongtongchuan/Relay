@@ -567,7 +567,10 @@ exec "$RELAY_TEST_GIT" "$@"
             const auto arguments = created.takeFirst();
             QCOMPARE(arguments.last().toString(), project);
             const QString target = arguments.first().toString();
-            QCOMPARE(QFileInfo(target).dir().absolutePath(), QFileInfo(project).dir().absolutePath());
+            // The worktree is placed beside the canonical Git root. Compare canonical
+            // parents because the temporary directory may be reached through a symlink.
+            QCOMPARE(QFileInfo(QFileInfo(target).absolutePath()).canonicalFilePath(),
+                     QFileInfo(QFileInfo(project).absolutePath()).canonicalFilePath());
             QVERIFY(QFileInfo::exists(target + "/src/item.txt"));
             QCOMPARE(git({"-C", target, "branch", "--show-current"}).trimmed(), branch.toUtf8());
         }

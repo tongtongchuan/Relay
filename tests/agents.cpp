@@ -40,6 +40,11 @@ private slots:
         QVERIFY(QFileInfo::exists(fixture));
         root = home.filePath("test project");
         QVERIFY(QDir().mkpath(root));
+        // The workbench opens projects by canonical path, and agents report paths
+        // under their resolved working directory. Match that here: the macOS
+        // temporary directory sits behind the /var -> /private/var symlink.
+        root = QFileInfo(root).canonicalFilePath();
+        QVERIFY(!root.isEmpty());
         qputenv("HOME", QFile::encodeName(root));
         qputenv("USERPROFILE", QFile::encodeName(root));
     }
