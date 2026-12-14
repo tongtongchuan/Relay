@@ -1,6 +1,6 @@
 #include "agents/codex/codex.h"
 #include "rendering/diff/review.h"
-#include "app/ui.h"
+#include "workbenchwindow.h"
 
 #include <QClipboard>
 #include <QElapsedTimer>
@@ -47,23 +47,18 @@ static QString field(Messages *messages, int row, const QByteArray &name) {
     return messages->index(row).data(messages->roleNames().key(name)).toString();
 }
 
-struct WorkbenchWindow {
-    QQmlApplicationEngine engine;
-    QSignalSpy warnings{&engine, &QQmlEngine::warnings};
-
-    QQuickWindow *open(Workbench &desk, Language &language, QSize size = {}) {
-        loadUi(engine, desk, language);
-        const auto roots = engine.rootObjects();
-        auto *win = roots.size() == 1 ? qobject_cast<QQuickWindow *>(roots.first()) : nullptr;
-        if (!win)
-            return nullptr;
-        if (size.isValid())
-            win->resize(size);
-        return QTest::qWaitForWindowExposed(win) ? win : nullptr;
-    }
+struct ExpectedShortcuts {
+    bool multipleTabs = false;
+    QString closeAction;
+    bool busy = false;
+    bool escape = false;
 };
 
-static void checkShortcuts(QQuickWindow *win, bool multipleTabs, const QString &closeAction = {}, bool busy = false) {
+static void checkShortcuts(QQuickWindow *win, const ExpectedShortcuts &expected = {}) {
+    // A window can be exposed before it receives keyboard focus.
+    if (!win->isActive())
+        win->requestActivate();
+    QTRY_VERIFY(win->isActive());
     auto *root = win->contentItem();
     QTest::keyClick(win, Qt::Key_Slash, Qt::ControlModifier);
     QTRY_VERIFY(findItem(root, "shortcutList"));
@@ -73,20 +68,22 @@ static void checkShortcuts(QQuickWindow *win, bool multipleTabs, const QString &
         QCOMPARE(findItem(root, "shortcutList")->property("count").toInt(), 3);
     QCOMPARE(bool(findItem(root, "shortcut_Ctrl+N")), workspace);
     QCOMPARE(bool(findItem(root, "shortcut_Ctrl+K")), workspace);
-    QCOMPARE(bool(findItem(root, "shortcut_Ctrl+Tab")), multipleTabs);
-    QCOMPARE(bool(findItem(root, "shortcut_Ctrl+Shift+Tab")), multipleTabs);
+    QCOMPARE(bool(findItem(root, "shortcut_Ctrl+Tab")), expected.multipleTabs);
+    QCOMPARE(bool(findItem(root, "shortcut_Ctrl+Shift+Tab")), expected.multipleTabs);
     auto *close = findItem(root, "shortcut_Ctrl+W");
-    QCOMPARE(close ? close->property("text").toString() : QString(), closeAction);
+    QCOMPARE(close ? close->property("text").toString() : QString(), expected.closeAction);
     const auto page = win->property("page").toString();
     const bool chat = workspace && page == "chat";
     const bool send = findItem(root, "shortcut_Enter");
     const bool newline = findItem(root, "shortcut_Shift+Enter");
+    const bool escape = findItem(root, "shortcut_Escape");
     auto *command = findItem(root, "shortcut_Ctrl+`");
     const auto commandLabel = command ? command->property("text").toString() : QString();
     QTest::keyClick(win, Qt::Key_Escape);
     QTRY_VERIFY(!findItem(root, "shortcutList"));
-    QCOMPARE(send, chat && !busy);
-    QCOMPARE(newline, chat && busy);
+    QCOMPARE(send, chat && !expected.busy);
+    QCOMPARE(newline, chat && expected.busy);
+    QCOMPARE(escape, expected.escape);
     QCOMPARE(!commandLabel.isEmpty(), workspace && page != "command");
     if (!commandLabel.isEmpty())
         QVERIFY(commandLabel == "Open command panel" || commandLabel == "打开命令面板");
@@ -600,12 +597,9 @@ private slots:
         for (int i = 0; i < 140; ++i)
             store.addMessage(tab, "user", QString::number(i));
         Workbench desk(path);
-        QQmlApplicationEngine engine;
-        loadUi(engine, desk, language);
-        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
+        WorkbenchWindow ui;
+        auto *window = ui.open(desk, language, {1400, 900});
         QVERIFY(window);
-        window->resize(1400, 900);
-        QVERIFY(QTest::qWaitForWindowExposed(window));
         desk.select(tab, hit);
         auto *view = findItem(window->contentItem(), "conversation");
         QVERIFY(view);
@@ -640,11 +634,9 @@ private slots:
             Workbench desk(path);
             desk.openProject(QUrl::fromLocalFile(workspace.path()));
             id = desk.current().value("id").toLongLong();
-            QQmlApplicationEngine engine;
-            loadUi(engine, desk, language);
-            auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
+            WorkbenchWindow ui;
+            auto *window = ui.open(desk, language);
             QVERIFY(window);
-            QVERIFY(QTest::qWaitForWindowExposed(window));
             auto other = QSqlDatabase::addDatabase("QSQLITE", "draft-lock");
             other.setDatabaseName(path);
             QVERIFY(other.open());
@@ -674,11 +666,9 @@ private slots:
             desk.openProject(QUrl::fromLocalFile(workspace.path()));
             desk.profiles()->save("Codex", fixture);
             id = desk.current().value("id").toLongLong();
-            QQmlApplicationEngine engine;
-            loadUi(engine, desk, language);
-            auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
+            WorkbenchWindow ui;
+            auto *window = ui.open(desk, language);
             QVERIFY(window);
-            QVERIFY(QTest::qWaitForWindowExposed(window));
             auto other = QSqlDatabase::addDatabase("QSQLITE", "quit-lock");
             other.setDatabaseName(path);
             QVERIFY(other.open());
@@ -814,11 +804,9 @@ private slots:
         Language language(false, "en");
         const auto path = workspace.filePath("acp-location-" + input + ".sqlite");
         Workbench desk(path);
-        QQmlApplicationEngine engine;
-        loadUi(engine, desk, language);
-        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
+        WorkbenchWindow ui;
+        auto *window = ui.open(desk, language);
         QVERIFY(window);
-        QVERIFY(QTest::qWaitForWindowExposed(window));
         desk.openProject(QUrl::fromLocalFile(workspace.path()));
         desk.addTab("ACP");
         desk.configure("", true);
@@ -861,12 +849,9 @@ private slots:
             desk.configure("", true);
         }
         desk.profiles()->save(agent, fixture);
-        QQmlApplicationEngine engine;
-        loadUi(engine, desk, language);
-        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
+        WorkbenchWindow ui;
+        auto *window = ui.open(desk, language, {1400, 900});
         QVERIFY(window);
-        window->resize(1400, 900);
-        QVERIFY(QTest::qWaitForWindowExposed(window));
         QVERIFY(desk.send(button));
         const auto detail = [&] { return desk.current()["approval"].toMap()["detail"].toString(); };
         QTRY_COMPARE(detail(), "Same action");
@@ -1027,11 +1012,9 @@ private slots:
         const auto tab = seed.openProject(workspace.path(), "Streaming");
         auto row = seed.addMessage(tab, "assistant", body, {}, "running");
         desk.select(tab);
-        QQmlApplicationEngine engine;
-        loadUi(engine, desk, language);
-        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
+        WorkbenchWindow ui;
+        auto *window = ui.open(desk, language);
         QVERIFY(window);
-        QVERIFY(QTest::qWaitForWindowExposed(window));
         auto *root = window->contentItem();
         QTRY_VERIFY(findItem(root, "messagePages"));
         QCOMPARE(findItem(root, "messagePages")->property("page").toInt(), 2);
@@ -1067,13 +1050,9 @@ private slots:
         Language language(false, "zh_CN");
         Workbench desk(db);
         desk.select(tab);
-        QQmlApplicationEngine engine;
-        QSignalSpy warnings(&engine, &QQmlEngine::warnings);
-        loadUi(engine, desk, language);
-        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
+        WorkbenchWindow ui;
+        auto *window = ui.open(desk, language, {1400, 900});
         QVERIFY(window);
-        window->resize(1400, 900);
-        QVERIFY(QTest::qWaitForWindowExposed(window));
         auto *root = window->contentItem();
         QTRY_VERIFY(findItem(root, "messagePages"));
         auto *output = findItem(root, "messagePages");
@@ -1103,7 +1082,7 @@ private slots:
             QCOMPARE(output->property("page").toInt(), page);
             QVERIFY(output->property("pageText").toString().contains(term));
         }
-        QCOMPARE(warnings.size(), 0);
+        QCOMPARE(ui.warnings.size(), 0);
     }
 
     void welcome() {
@@ -1119,7 +1098,7 @@ private slots:
         QVERIFY(!findItem(root, "editor"));
         QVERIFY(findItem(root, "openProject"));
         QCOMPARE(findItem(root, "openProject")->property("text").toString(), "Open project");
-        checkShortcuts(win, false);
+        checkShortcuts(win);
         QVERIFY(click(win, "settings"));
         QVERIFY(click(win, "language_zh_CN"));
         QVERIFY(click(win, "saveSettings"));
@@ -1151,19 +1130,21 @@ private slots:
         QVERIFY(desk.send("wait"));
         QTRY_COMPARE(desk.messages()->rowCount(), 2);
         QVERIFY(!desk.current()["waiting"].toBool());
-        checkShortcuts(win, false, {}, true);
+        checkShortcuts(win, {.busy = true, .escape = true});
+        auto *submit = findItem(win->contentItem(), "submit");
+        QVERIFY(submit && submit->isEnabled());
         QVERIFY(click(win, "editor"));
         QTest::keyClick(win, Qt::Key_A);
         QTest::keyClick(win, Qt::Key_Return);
         QCOMPARE(desk.current()["draft"].toString(), "a");
         QTest::keyClick(win, Qt::Key_Return, Qt::ShiftModifier);
         QCOMPARE(desk.current()["draft"].toString(), "a\n");
-        desk.stop();
+        QTest::keyClick(win, Qt::Key_Escape);
         QTRY_VERIFY(!desk.anyRunning());
-        checkShortcuts(win, false);
+        checkShortcuts(win);
         QTest::keyClick(win, Qt::Key_QuoteLeft, Qt::ControlModifier);
         QTRY_VERIFY(findItem(win->contentItem(), "commandLine"));
-        checkShortcuts(win, false, "Close command panel");
+        checkShortcuts(win, {.closeAction = "Close command panel", .escape = true});
         auto *openCommand = findItem(win->contentItem(), "runCommand");
         QVERIFY(openCommand && !openCommand->isEnabled());
         QTest::keyClick(win, Qt::Key_W, Qt::ControlModifier);
@@ -1173,6 +1154,50 @@ private slots:
         QTRY_COMPARE(desk.tabs().size(), 2);
         QTest::keyClick(win, Qt::Key_W, Qt::ControlModifier);
         QTRY_COMPARE(desk.tabs().size(), 1);
+        QCOMPARE(ui.warnings.size(), 0);
+    }
+
+    void shortcutsWhileSaving() {
+        const auto path = workspace.filePath("shortcuts.sqlite");
+        Language language(false, "en");
+        Workbench desk(path);
+        desk.openProject(QUrl::fromLocalFile(workspace.path()));
+        desk.profiles()->save("Codex", fixture);
+        WorkbenchWindow ui;
+        auto *win = ui.open(desk, language, {800, 600});
+        QVERIFY(win);
+        const auto cleanup = qScopeGuard([] { QSqlDatabase::removeDatabase("shortcut-lock"); });
+        auto other = QSqlDatabase::addDatabase("QSQLITE", "shortcut-lock");
+        other.setDatabaseName(path);
+        QVERIFY(other.open());
+        QSqlQuery lock(other);
+        QVERIFY(desk.send("hello"));
+        QVERIFY(lock.exec("BEGIN IMMEDIATE"));
+        QTRY_VERIFY(desk.current()["saving"].toBool());
+        QVERIFY(desk.current()["busy"].toBool());
+        QVERIFY(desk.current()["stopping"].toBool());
+        auto *submit = findItem(win->contentItem(), "submit");
+        QVERIFY(submit && !submit->isEnabled());
+        checkShortcuts(win, {.busy = true});
+
+        // Escape can still dismiss an overlay or panel while the save is pending.
+        QTest::keyClick(win, Qt::Key_B, Qt::ControlModifier);
+        QTRY_VERIFY(win->property("overlayOpen").toBool());
+        checkShortcuts(win, {.busy = true, .escape = true});
+        QTest::keyClick(win, Qt::Key_Escape);
+        QTRY_VERIFY(!win->property("overlayOpen").toBool());
+        QTest::keyClick(win, Qt::Key_QuoteLeft, Qt::ControlModifier);
+        QTRY_COMPARE(win->property("page").toString(), "command");
+        checkShortcuts(win, {.closeAction = "Close command panel", .busy = true, .escape = true});
+        QTest::keyClick(win, Qt::Key_Escape);
+        QTRY_COMPARE(win->property("page").toString(), "chat");
+        QVERIFY(desk.current()["saving"].toBool());
+        checkShortcuts(win, {.busy = true});
+
+        QVERIFY(lock.exec("ROLLBACK"));
+        QTRY_VERIFY(!desk.anyRunning());
+        checkShortcuts(win);
+        QCOMPARE(field(desk.messages(), 1, "body"), "Hello!");
         QCOMPARE(ui.warnings.size(), 0);
     }
 
@@ -1186,7 +1211,7 @@ private slots:
         QVERIFY(win);
         QVERIFY(desk.send("switch-language"));
         QTRY_VERIFY(desk.current()["waiting"].toBool());
-        checkShortcuts(win, false, {}, true);
+        checkShortcuts(win, {.busy = true, .escape = true});
         QCOMPARE(field(desk.messages(), 1, "body"), "答");
         QCOMPARE(field(desk.messages(), 1, "statusText"), "running");
         QVERIFY(click(win, "settings"));
@@ -1229,7 +1254,7 @@ private slots:
         QCOMPARE(findItem(root, "sidebar")->width(), 272.0);
         QCOMPARE(win->grabWindow().size(), win->size() * win->devicePixelRatio());
         QCOMPARE(content->mapToScene(QPointF()).x(), 300.0);
-        checkShortcuts(win, false);
+        checkShortcuts(win);
         QSignalSpy notices(&desk, &Workbench::notice);
         QTest::keyClick(win, Qt::Key_W, Qt::ControlModifier);
         QCOMPARE(notices.size(), 0);
@@ -1247,7 +1272,7 @@ private slots:
         QVERIFY(sourceLine->property("text").toString().contains("  <font"));
         QVERIFY(click(win, "raw"));
         QTRY_VERIFY(!findItem(root, "inspectorLines"));
-        checkShortcuts(win, false, "关闭预览");
+        checkShortcuts(win, {.closeAction = "关闭预览", .escape = true});
         QVERIFY(click(win, "closePreview"));
         QCOMPARE(win->property("page").toString(), "chat");
         QVERIFY(click(win, "file_src/count.ts"));
@@ -1298,7 +1323,7 @@ private slots:
         QVERIFY(click(win, "option_Pi"));
         QTRY_COMPARE(desk.messages()->rowCount(), 0);
         QCOMPARE(desk.current()["agent"].toString(), "Pi");
-        checkShortcuts(win, true, "关闭标签");
+        checkShortcuts(win, {.multipleTabs = true, .closeAction = "关闭标签"});
         QTest::keyClick(win, Qt::Key_Tab, Qt::ControlModifier);
         QTRY_COMPARE(desk.current()["agent"].toString(), "Codex");
         QTest::keyClick(win, Qt::Key_Tab, Qt::ControlModifier | Qt::ShiftModifier);
@@ -1351,7 +1376,7 @@ private slots:
         QVERIFY(desk.current()["writable"].toBool());
         QVERIFY(click(win, "runCommand"));
         QTRY_VERIFY(findItem(root, "commandLine"));
-        checkShortcuts(win, true, "关闭命令面板");
+        checkShortcuts(win, {.multipleTabs = true, .closeAction = "关闭命令面板", .escape = true});
         QTest::keyClick(win, Qt::Key_W, Qt::ControlModifier);
         QTRY_VERIFY(!findItem(root, "commandLine"));
         win->resize(800, 600);

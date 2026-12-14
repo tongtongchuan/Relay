@@ -1,4 +1,4 @@
-#include "app/ui.h"
+#include "workbenchwindow.h"
 
 #include <QDir>
 #include <QFile>
@@ -79,7 +79,8 @@ QQuickItem *visibleItem(QQuickItem *root, const QString &name) {
     return nullptr;
 }
 
-struct Window {
+struct Window : WorkbenchWindow {
+    Window(Workbench &desk, Language &language) : view(open(desk, language, {1400, 900})) {}
     QQuickWindow *view;
 
     QQuickItem *item(const QString &name) const { return visibleItem(view->contentItem(), name); }
@@ -124,12 +125,8 @@ private slots:
         QVERIFY(project.isValid());
         Language language(false, "en");
         Workbench desk(":memory:");
-        QQmlApplicationEngine engine;
-        loadUi(engine, desk, language);
-        Window ui{qobject_cast<QQuickWindow *>(engine.rootObjects().value(0))};
+        Window ui(desk, language);
         QVERIFY(ui.view);
-        ui.view->resize(1400, 900);
-        QVERIFY(QTest::qWaitForWindowExposed(ui.view));
         auto *repo = desk.repository();
         {
             const auto oldPath = qgetenv("PATH");
@@ -169,12 +166,8 @@ private slots:
         Workbench desk(":memory:");
         desk.openProject(QUrl::fromLocalFile(project));
         auto *repo = desk.repository();
-        QQmlApplicationEngine engine;
-        loadUi(engine, desk, language);
-        Window ui{qobject_cast<QQuickWindow *>(engine.rootObjects().value(0))};
+        Window ui(desk, language);
         QVERIFY(ui.view);
-        ui.view->resize(1400, 900);
-        QVERIFY(QTest::qWaitForWindowExposed(ui.view));
         QTRY_VERIFY(!repo->busy());
         QSignalSpy notices(&desk, &Workbench::notice);
         QVERIFY(ui.click("worktree"));
@@ -274,13 +267,8 @@ private slots:
         Language language(false, "en");
         Workbench desk(workspace.filePath("relay.sqlite"));
         auto *repo = desk.repository();
-        QQmlApplicationEngine engine;
-        QSignalSpy warnings(&engine, &QQmlEngine::warnings);
-        loadUi(engine, desk, language);
-        Window ui{qobject_cast<QQuickWindow *>(engine.rootObjects().value(0))};
+        Window ui(desk, language);
         QVERIFY(ui.view);
-        ui.view->resize(1400, 900);
-        QVERIFY(QTest::qWaitForWindowExposed(ui.view));
         desk.openProject(QUrl::fromLocalFile(project));
         desk.addTab("ACP");
         const auto source = desk.current().value("id");
@@ -336,7 +324,7 @@ private slots:
             QTRY_COMPARE(registered(), 1);
             QCOMPARE(created.size(), 1);
             QCOMPARE(desk.current().value("id"), selected);
-            QCOMPARE(warnings.size(), 0);
+            QCOMPARE(ui.warnings.size(), 0);
             return;
         }
         QTest::keyClick(ui.view, Qt::Key_Escape);
@@ -356,7 +344,7 @@ private slots:
         QTRY_VERIFY(!repo->busy());
         QCOMPARE(desk.current().value("agent").toString(), "Codex");
         QVERIFY(!desk.current().value("writable").toBool());
-        QCOMPARE(warnings.size(), 0);
+        QCOMPARE(ui.warnings.size(), 0);
     }
 
     void stagedDeletionBadge() {
@@ -369,12 +357,8 @@ private slots:
         Language language(false, "en");
         Workbench desk(":memory:");
         auto *repo = desk.repository();
-        QQmlApplicationEngine engine;
-        loadUi(engine, desk, language);
-        Window ui{qobject_cast<QQuickWindow *>(engine.rootObjects().value(0))};
+        Window ui(desk, language);
         QVERIFY(ui.view);
-        ui.view->resize(1400, 900);
-        QVERIFY(QTest::qWaitForWindowExposed(ui.view));
         desk.openProject(QUrl::fromLocalFile(project.path()));
         QTRY_VERIFY(!repo->busy());
         QVERIFY(ui.click("commit"));
@@ -431,14 +415,8 @@ private slots:
         Language language(false, locale);
         Workbench desk(workspace.filePath("relay.sqlite"));
         auto *repo = desk.repository();
-        QQmlApplicationEngine engine;
-        QSignalSpy warnings(&engine, &QQmlEngine::warnings);
-        loadUi(engine, desk, language);
-        QCOMPARE(engine.rootObjects().size(), 1);
-        Window ui{qobject_cast<QQuickWindow *>(engine.rootObjects().first())};
+        Window ui(desk, language);
         QVERIFY(ui.view);
-        ui.view->resize(1400, 900);
-        QVERIFY(QTest::qWaitForWindowExposed(ui.view));
 
         // Use the actual picker and its accepted handler. Its folder list is
         // platform-dependent, so set the selection through the dialog property.
@@ -608,7 +586,7 @@ private slots:
         QTest::keyClick(ui.view, Qt::Key_Escape);
         QTRY_VERIFY(repo->directory() == project && !repo->busy());
         QCOMPARE(repo->branch(), "main");
-        QCOMPARE(warnings.size(), 0);
+        QCOMPARE(ui.warnings.size(), 0);
     }
 };
 

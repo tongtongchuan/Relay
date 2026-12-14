@@ -18,6 +18,7 @@ ApplicationWindow {
     readonly property var current: desk.current
     readonly property var repo: desk.repository
     readonly property bool hasWorkspace: !!current.id
+    readonly property bool canStopGeneration: hasWorkspace && current.busy && !current.stopping
     readonly property bool hasGit: repo.isGit
     readonly property var changes: hasGit ? repo.changes : desk.changes
     property string page: "chat"
@@ -144,7 +145,7 @@ ApplicationWindow {
             closeOverlays()
         else if (page !== "chat")
             page = "chat"
-        else if (current.busy)
+        else if (canStopGeneration)
             desk.stop()
     }
     function finish() {
@@ -264,7 +265,7 @@ ApplicationWindow {
         CommandShortcut {
             sequence: "Escape"
             label: qsTr("Dismiss panel or stop generation")
-            available: root.hasWorkspace && (root.overlayOpen || root.page !== "chat" || root.current.busy)
+            available: root.hasWorkspace && (root.overlayOpen || root.page !== "chat" || root.canStopGeneration)
             onActivated: root.dismissOrStop()
         }
     ]
