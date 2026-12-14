@@ -90,7 +90,7 @@ bundle="$stage/$name"
         -DQt6_DIR="$lib/cmake/Qt6" -DCMAKE_PREFIX_PATH="$prefix" \
         -DRELAY_USE_CMARK=ON -DRELAY_USE_KSYNTAX=ON \
         -DCMAKE_INSTALL_BINDIR=bin -DCMAKE_INSTALL_DATADIR=share \
-        -DCMAKE_INSTALL_RPATH='$ORIGIN/../lib' -DCMAKE_EXE_LINKER_FLAGS=-Wl,--disable-new-dtags
+        -DCMAKE_INSTALL_RPATH="\$ORIGIN/../lib" -DCMAKE_EXE_LINKER_FLAGS=-Wl,--disable-new-dtags
     for feature in CMARK KSYNTAX; do
         grep -q "RELAY_HAS_$feature" "$build/build.ninja" ||
             fail "Missing $feature dependencies. See docs/packaging.md."
