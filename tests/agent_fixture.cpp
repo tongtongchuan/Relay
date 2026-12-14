@@ -97,9 +97,9 @@ static void pi(const QString &mode, const QStringList &args) {
     }
     if (mode == "pi-translate") {
         writeMessage({{"type", "extension_ui_request"}, {"id", "first"}, {"method", "confirm"},
-                      {"title", "确认"}, {"message", "允许一次"}});
+                      {"title", "Confirm"}, {"message", "Allow once"}});
         writeMessage({{"type", "extension_ui_request"}, {"id", "second"}, {"method", "confirm"},
-                      {"message", "请求运行命令"}});
+                      {"message", "Allow command?"}});
         writeMessage({{"type", "message_update"},
                       {"assistantMessageEvent", Object{{"type", "text_delta"}, {"delta", "queued"}}}});
         const auto first = readMessage();
@@ -204,15 +204,15 @@ static void acp(const QString &mode, const QStringList &args) {
         chunk("replayed old message");
     }
     Object model{{"id", "selector"}, {"type", "select"}, {"category", "model"}, {"currentValue", "default"},
-                 {"options", Array{Object{{"group", "fixture"}, {"options", Array{Object{{"value", "demo"}}}}}}}};
+                 {"options", Array{Object{{"group", "fixture"}, {"options", Array{Object{{"value", "fixture-model"}}}}}}}};
     Object session{{"configOptions", Array{model}}};
     if (!history)
         session["sessionId"] = "acp-thread";
     reply(open, session);
     if (mode == "acp-load") {
         const auto select = rpc("session/set_config_option");
-        EXPECT(select["params"]["configId"] == "selector" && select["params"]["value"] == "demo");
-        model["currentValue"] = "demo";
+        EXPECT(select["params"]["configId"] == "selector" && select["params"]["value"] == "fixture-model");
+        model["currentValue"] = "fixture-model";
         reply(select, {{"configOptions", Array{model}}});
     }
     const auto prompt = rpc("session/prompt");
@@ -255,7 +255,7 @@ static void acp(const QString &mode, const QStringList &args) {
     decision(51);
     permission(52, "acp-thread", true);
     if (mode == "acp-translate") {
-        permission(53, "acp-thread", false, {{"toolCallId", "second"}, {"rawInput", "  确认\n"}});
+        permission(53, "acp-thread", false, {{"toolCallId", "second"}, {"rawInput", "  Confirm\n"}});
         chunk("queued");
     } else {
         permission(53, "acp-thread", false);
@@ -306,13 +306,13 @@ static void codex(const QString &mode) {
     event("item/started", {{"item", Object{{"type", "commandExecution"}, {"id", "cmd"}, {"command", "test"}}}});
     event("item/commandExecution/outputDelta", {{"delta", "output"}});
     event("item/completed", {{"item", Object{{"type", "commandExecution"}, {"id", "cmd"}, {"status", "completed"}}}});
-    fields.insert("reason", "允许一次");
+    fields.insert("reason", "Allow once");
     fields.insert("permissions", Object{{"network", Object{{"enabled", true}}}});
     writeMessage({{"id", "access"}, {"method", "item/permissions/requestApproval"}, {"params", fields}});
     if (mode == "codex-translate") {
         Object second = fields;
         second.insert("cwd", "fixture cwd");
-        second.insert("reason", "请求运行命令");
+        second.insert("reason", "Allow command?");
         writeMessage({{"id", "edit"}, {"method", "item/fileChange/requestApproval"}, {"params", second}});
         event("item/agentMessage/delta", {{"delta", "queued"}});
     }

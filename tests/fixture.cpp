@@ -109,7 +109,10 @@ int main(int argc, char **argv) {
     auto turn = Object{{"id", "r1"}, {"status", "inProgress"}};
     sendMessage({{"id", start["id"]}, {"result", Object{{"turn", turn}}}});
     event("turn/started", {{"turn", turn}});
-    if (prompt == "wait") {
+    if (prompt == "hello") {
+        event("item/completed", {{"item", Object{{"id", "m1"}, {"type", "agentMessage"}, {"text", "Hello!"}}}});
+        turn["status"] = "completed";
+    } else if (prompt == "wait") {
         event("item/started", {{"item", Object{{"id", "cmd"}, {"type", "commandExecution"}, {"command", "wait"}}}});
         if (receive()["method"] != "turn/interrupt")
             return 9;

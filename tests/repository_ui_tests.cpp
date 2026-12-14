@@ -133,6 +133,7 @@ private slots:
         auto *repo = desk.repository();
         desk.openProject(QUrl::fromLocalFile(old));
         const auto obsolete = desk.current().value("id").toLongLong();
+        const auto otherProject = desk.current().value("project").toLongLong();
         desk.openProject(QUrl::fromLocalFile(atlas));
         const auto project = desk.current().value("project");
         desk.select(obsolete);
@@ -146,7 +147,7 @@ private slots:
             repo->createWorktree(branch);
             // Switch away before the result arrives. The next worktree must
             // belong to Atlas even though the old archived path also matches.
-            desk.newWorkspace(1, "Pi");
+            desk.newWorkspace(otherProject, "Pi");
             QVERIFY(desk.current().value("project") != project);
             QTRY_VERIFY(!repo->busy());
             QCOMPARE(finished.size(), 1);
@@ -224,7 +225,7 @@ private slots:
             QVERIFY(notices.last().first().toString().contains(QDir::toNativeSeparators(sibling)));
             QVERIFY(!ui.view->close());
             QVERIFY(lock.exec("ROLLBACK"));
-            desk.newWorkspace(1, "Pi");
+            desk.openProject(QUrl::fromLocalFile(workspace.path()));
             const auto selected = desk.current().value("id");
             QVERIFY(selected != source);
             const auto registered = [&] {

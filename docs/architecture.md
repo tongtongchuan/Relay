@@ -19,12 +19,11 @@ src/
 │   ├── editpatches.*      Pi 与 ACP 工具变更的逐文件归并
 │   ├── codex/             Codex App Server
 │   ├── pi/                Pi RPC
-│   ├── acp/               Agent Client Protocol
-│   └── demo/              演示事件
+│   └── acp/               Agent Client Protocol
 ├── transport/             JSONL 帧、进程组和退出清理
 ├── models/                消息窗口、文件树列表
 ├── viewmodels/            工作台选择与页面状态、会话差异
-├── storage/               SQLite、迁移、示例记录和历史搜索
+├── storage/               SQLite、工作区状态和历史搜索
 ├── rendering/
 │   ├── markdown/          Markdown 到 Qt 富文本
 │   ├── highlight/         代码着色
@@ -34,7 +33,7 @@ src/
     ├── components/        按钮、文本、选择菜单、分页输出
     ├── shell/             侧栏、工作区标题和标签栏
     ├── dialogs/           工作区、Git 表单、权限与退出确认
-    ├── pages/             命令、历史、设置
+    ├── pages/             欢迎页、命令、历史、设置
     │   ├── chat/          对话、工具事件、审批和输入框
     │   └── review/        文件树、变更与代码预览
     └── themes/            颜色、字号、快捷键和图标映射
@@ -42,7 +41,7 @@ src/
 
 ## 一次发送经过哪些模块
 
-1. `Composer` 把提示词交给 `Workbench::send`。后者检查项目目录与授权状态，组装 `Turn`，从智能体注册表或离线演示获取适配器。
+1. `Composer` 把提示词交给 `Workbench::send`。后者检查项目目录与授权状态，组装 `Turn`，从智能体注册表获取适配器。
 2. `Conversations` 先通过 `Store::beginTurn` 在同一事务内保存用户消息、清空草稿并更新会话。如果事务失败，不会启动 CLI。
 3. `Agent` 的各个适配器向工作台发布相同的会话 ID、正文增量、工具活动、审批、差异与结束事件。Codex 和 ACP 共用 JSON-RPC 请求关联，Pi 直接处理自身的 RPC 事件。审批按钮在按下时记录会话和请求版本，松开时再次核对。请求超时或被替换后，即使下一条请求的文字完全相同，也需要重新点击。
 4. `StdioTransport` 负责进程启动、分段 UTF-8、JSONL 和收尾。单条消息最多 32 MiB。`TaskProcess` 在 Unix 上创建独立进程组，在 Windows 上使用 Job Object。主动停止先由适配器发送协议中断，超时后清理仍在组内的进程。
@@ -74,5 +73,5 @@ src/
 | 适配新 CLI | [Agent](../src/agents/agent.h)、[注册表](../src/core/agentregistry.cpp)、[设置页](../src/ui/pages/SettingsPage.qml) | `agents`、`taskprocess`、`workbench` |
 | 修改 Git 预览或写入 | [Git 模块](../src/core/git)、[审查页](../src/ui/pages/review) | `repository`、`repository_ui`、`filetree` |
 | 修改状态保存和搜索 | [Store](../src/storage/store.h)、[消息模型](../src/models/messages.cpp) | `workbench`、`instance` |
-| 修改样式、语言或布局 | [主题](../src/ui/themes/T.qml)、[启动与语言](../src/app)、[翻译表](../i18n/relay_en.ts) | `translations`、`scaling_*`、`snapshot_*` |
+| 修改样式、语言或布局 | [主题](../src/ui/themes/T.qml)、[启动与语言](../src/app)、[翻译表](../i18n/relay_zh_CN.ts) | `translations`、`scaling_*`、`snapshot_*` |
 | 调整 Markdown 或高亮 | [渲染模块](../src/rendering) | 两个构建预设的 `transcript` |

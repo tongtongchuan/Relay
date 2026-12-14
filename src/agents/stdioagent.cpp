@@ -14,7 +14,7 @@ StdioAgent::StdioAgent(QString name, QString executable, QObject *parent)
         if (state == Stopping)
             finish();
         else if (state == Starting)
-            finish(tr("等待 %1 响应超时，请检查 CLI 登录和项目配置。").arg(this->name));
+            finish(tr("%1 timed out. Check the CLI sign-in and project configuration.").arg(this->name));
     });
     connect(&transport, &StdioTransport::started, this, &StdioAgent::connected);
     connect(&transport, &StdioTransport::received, this, &StdioAgent::receive);
@@ -29,17 +29,17 @@ void StdioAgent::transportFailed(StdioTransport::Failure failure, const QString 
     using Failure = StdioTransport::Failure;
     switch (failure) {
     case Failure::Launch:
-        return finish(tr("无法启动 %1。\n%2").arg(name, detail));
+        return finish(tr("Could not start %1.\n%2").arg(name, detail));
     case Failure::Communication:
-        return finish(tr("无法与 %1 通信。\n%2").arg(name, detail));
+        return finish(tr("Could not communicate with %1.\n%2").arg(name, detail));
     case Failure::Write:
-        return finish(tr("无法向 %1 发送请求。").arg(name));
+        return finish(tr("Could not send a request to %1.").arg(name));
     case Failure::FrameTooLarge:
-        return finish(tr("%1 返回的单条消息过大。").arg(name));
+        return finish(tr("A message from %1 was too large.").arg(name));
     case Failure::InvalidFrame:
-        return finish(tr("%1 返回了无效的 JSONL 数据。").arg(name));
+        return finish(tr("%1 returned invalid JSONL data.").arg(name));
     case Failure::UnexpectedExit:
-        return finish(tr("%1 意外退出（%2）。请检查启动参数、登录状态和会话配置。").arg(name, detail));
+        return finish(tr("%1 exited unexpectedly (%2). Check the launch arguments, sign-in status, and session settings.").arg(name, detail));
     }
 }
 
@@ -48,7 +48,7 @@ void StdioAgent::launch(const Turn &input, const QStringList &arguments) {
         return;
     turn = input;
     if (!QDir::isAbsolutePath(turn.directory) || !QDir(turn.directory).exists()) {
-        finish(tr("找不到项目目录，请重新打开项目。"));
+        finish(tr("The project directory could not be found. Reopen the project."));
         return;
     }
     const auto program = AgentProgram::resolve(name, executable);
@@ -140,7 +140,7 @@ void StdioAgent::publishEdits() {
         emit diff(edits.snapshot());
     if (edits.limited() && !reportedLimit) {
         reportedLimit = true;
-        emit activity({}, "info", tr("本轮变更过大，部分文件未包含在会话变更中。"), {}, "completed");
+        emit activity({}, "info", tr("Changes in this turn exceeded the limit. Some files are missing from session changes."), {}, "completed");
     }
 }
 

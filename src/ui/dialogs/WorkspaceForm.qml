@@ -18,34 +18,34 @@ ColumnLayout {
         dialog.close()
         desk.newWorkspace(project, agent, title.text, reuse.checked)
     }
-    LabelText { text: qsTr("项目"); size: 13; color: T.muted }
+    LabelText { text: qsTr("Projects"); size: 13; color: T.muted }
     RowLayout {
         Layout.fillWidth: true
         ActionButton {
             Layout.fillWidth: true
             variant: "outline"
             implicitHeight: 35
-            glyph: form.selected.demo ? "flask-conical" : "folder"
+            glyph: "folder"
             arrow: true
             text: form.selected.name?.length > 31 ? form.selected.name.slice(0, 30) + "…" : form.selected.name || ""
             onClicked: {
                 const items = form.desk.projects.map(p => ({
-                    key: p.id, label: p.name, icon: p.demo ? "flask-conical" : "folder",
-                    hint: p.demo ? qsTr("离线演示") : p.path, checked: p.id === form.project
+                    key: p.id, label: p.name, icon: "folder",
+                    hint: p.path, checked: p.id === form.project
                 }))
                 form.dialog.shell.choices(this, items, key => form.project = key, 340)
             }
         }
         ActionButton {
             glyph: "folder-plus"
-            text: qsTr("添加项目")
+            text: qsTr("Add project")
             onClicked: { form.dialog.close(); form.dialog.shell.openFolder() }
         }
     }
     CheckBox {
         id: reuse
         visible: form.project === form.desk.current.project && !!form.desk.current.directory
-        text: qsTr("使用当前 Git 工作树")
+        text: qsTr("Use current Git worktree")
         checked: visible
         font.family: T.sans
         font.pixelSize: 13
@@ -58,7 +58,7 @@ ColumnLayout {
         size: 12
         text: reuse.visible && reuse.checked ? form.desk.current.path : form.selected.path || ""
     }
-    LabelText { text: qsTr("智能体"); size: 13; color: T.muted }
+    LabelText { text: qsTr("Agent"); size: 13; color: T.muted }
     RowLayout {
         Layout.fillWidth: true
         Repeater {
@@ -73,13 +73,13 @@ ColumnLayout {
             }
         }
     }
-    LabelText { text: qsTr("工作区名称"); size: 13; color: T.muted }
+    LabelText { text: qsTr("Workspace name"); size: 13; color: T.muted }
     Field {
         id: title
         objectName: "workspaceName"
         Layout.fillWidth: true
         maximumLength: 96
-        placeholderText: qsTr("留空时使用第一条消息")
+        placeholderText: qsTr("Leave blank to use your first message")
         onAccepted: form.create()
     }
     RowLayout {
@@ -88,16 +88,16 @@ ColumnLayout {
         ActionButton {
             visible: form.project === form.desk.current.project && form.dialog.shell.hasGit
             glyph: "git-branch-plus"
-            text: qsTr("新建 Git 工作树")
+            text: qsTr("New Git worktree")
             onClicked: form.dialog.show("worktree")
         }
         Item { Layout.fillWidth: true }
-        ActionButton { text: qsTr("取消"); onClicked: form.dialog.close() }
+        ActionButton { text: qsTr("Cancel"); onClicked: form.dialog.close() }
         ActionButton {
             objectName: "createWorkspace"
             variant: "primary"
             implicitHeight: 34
-            text: qsTr("创建")
+            text: qsTr("Create")
             onClicked: form.create()
         }
     }

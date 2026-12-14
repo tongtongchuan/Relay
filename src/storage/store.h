@@ -39,9 +39,9 @@ public:
 
     QVariantList projects() const;
     QVariantList sessions() const;
-    void search(const QString &term, bool demo);
+    void search(const QString &term);
     QVariantMap session(qint64 id) const;
-    qint64 initialSession(qint64 legacySelection) const;
+    qint64 initialSession() const;
     qint64 openProject(const QString &path, const QString &name);
     qint64 createWorkspace(qint64 project, const QString &agent, const QString &title = {},
                            const QString &directory = {});
@@ -57,14 +57,12 @@ public:
     bool saveDraft(qint64 session, const QString &text);
     void configure(qint64 session, const QString &model, const QString &effort, bool writable);
     QString patch(qint64 session) const;
-    void resolveExample(qint64 session);
     Message beginTurn(qint64 session, const QString &prompt);
     bool saveTurn(qint64 session, TurnChanges &changes, bool retry);
     Message addMessage(qint64 session, const QString &kind, const QString &body,
                        const QString &details = {}, const QString &state = {}, qint64 time = 0);
     QList<Message> history(qint64 session, qint64 edge, int count, bool after = false,
                            bool *ok = nullptr) const;
-    static QString demoPatch();
 
 signals:
     void failure(const QString &reason) const;
@@ -75,12 +73,10 @@ private:
     QVariantList rows(const QString &sql, const QVariantList &values = {}) const;
     bool transaction(const std::function<void()> &operation, bool reportFailure = true);
     void setPatch(qint64 session, const QString &patch);
-    void migrate();
-    qint64 addProject(const QString &name, const QString &path, bool demo);
+    void initialize();
     qint64 insertWorkspace(qint64 project, const QString &title, const QString &agent,
                            const QString &directory, qint64 time);
     qint64 insertTab(qint64 workspace, const QString &agent, qint64 time);
-    void examples();
     void close();
     QSqlDatabase db;
     bool ready = false;

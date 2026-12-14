@@ -93,7 +93,7 @@ bool Project::changes(Snapshot &view, const QString &prefix) const {
             continue;
         const bool renamed = record[0] == '2';
         if (!record.isValidUtf8() || (renamed && (i + 1 >= records.size() || !records[i + 1].isValidUtf8())))
-            throw Failure{QCoreApplication::translate("Repository", "Git 文件名不是有效的 UTF-8，无法读取变更。")};
+            throw Failure{QCoreApplication::translate("Repository", "A Git filename is not valid UTF-8. Changes cannot be read.")};
         const bool untracked = record[0] == '?';
         const bool conflict = record[0] == 'u';
         const auto rawPath = field(record, untracked ? 1 : conflict ? 10 : renamed ? 9 : 8);
@@ -105,7 +105,7 @@ bool Project::changes(Snapshot &view, const QString &prefix) const {
         const bool staged = !untracked && !conflict && xy[0] != '.';
         auto &file = byPath[path];
         if (byPath.size() > maxFiles)
-            throw Failure{QCoreApplication::translate("Repository", "变更文件超过 %1 个，请缩小项目范围。").arg(maxFiles)};
+            throw Failure{QCoreApplication::translate("Repository", "More than %1 files changed. Open a smaller project.").arg(maxFiles)};
         file["path"] = path;
         file["name"] = QFileInfo(path).fileName();
         // A cached deletion and an untracked replacement produce two
@@ -188,7 +188,7 @@ bool Project::changes(Snapshot &view, const QString &prefix) const {
         const auto label = view.target.ref.isEmpty() ? head.left(8)
             : gitName(QByteArrayView(view.target.ref).sliced(QByteArrayLiteral("refs/heads/").size()));
         if (view.target.oid != oid || view.branch != label)
-            throw Failure{QCoreApplication::translate("Repository", "分支或 HEAD 已更改，请刷新并重新确认提交目标。")};
+            throw Failure{QCoreApplication::translate("Repository", "The branch or HEAD has changed. Refresh and review the commit target again.")};
         if (hasStaged)
             view.index = index;
     }
@@ -221,15 +221,15 @@ void Project::scan(Snapshot &view) {
             view.changes.clear();
             if (!changes(view, prefix)) {
                 view.changes.clear();
-                throw Failure{QCoreApplication::translate("Repository", "暂存区为空或已更改，请刷新并确认后再提交。")};
+                throw Failure{QCoreApplication::translate("Repository", "The index is empty or has changed. Refresh and review the staged files before committing.")};
             }
         }
         commits(view);
     } else if (program.isEmpty()) {
-        throw Failure{QCoreApplication::translate("Repository", "未找到 Git，请检查 PATH。")};
+        throw Failure{QCoreApplication::translate("Repository", "Git not found. Check PATH.")};
     }
     if (view.files.size() >= maxFiles)
-        throw Failure{QCoreApplication::translate("Repository", "文件列表最多显示 %1 个文件，优先保留变更文件。").arg(maxFiles)};
+        throw Failure{QCoreApplication::translate("Repository", "The file list shows up to %1 files, giving priority to changed files.").arg(maxFiles)};
 }
 
 } // namespace Git

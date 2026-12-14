@@ -124,7 +124,7 @@ private slots:
             QTRY_COMPARE_WITH_TIMEOUT(done.size(), 1, 25000);
             const auto error = done.first().first().toString();
             // Kimi 2.8.1 requires an interactive account login even with a local endpoint.
-            if (acpProgram == "kimi" && error.contains("终端登录")) {
+            if (acpProgram == "kimi" && error.contains("requires authentication")) {
                 QCOMPARE(started.size(), 0);
                 QCOMPARE(model.bodies.size(), before);
                 qInfo("Kimi ACP requested sign-in before session creation.");

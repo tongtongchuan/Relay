@@ -31,15 +31,15 @@ ctest --test-dir build -C Release --output-on-failure
 
 | 平台 | 工具链 | desktop 预设的启动命令 |
 | --- | --- | --- |
-| Linux | GCC 或 Clang | `./build-desktop/relay --demo` |
-| Windows | 在相应的 MSVC 开发终端或 MinGW 环境里使用匹配的 Qt SDK | `.\build-desktop\relay.exe --demo` |
-| macOS | Apple Clang 与 Qt macOS SDK | `./build-desktop/relay.app/Contents/MacOS/relay --demo` |
+| Linux | GCC 或 Clang | `./build-desktop/relay` |
+| Windows | 在相应的 MSVC 开发终端或 MinGW 环境里使用匹配的 Qt SDK | `.\build-desktop\relay.exe` |
+| macOS | Apple Clang 与 Qt macOS SDK | `./build-desktop/relay.app/Contents/MacOS/relay` |
 
 Windows 及 macOS 的命令用于说明构建路径。本次实机验证只覆盖 Linux。
 
 ## 测试范围
 
-默认套件使用临时目录、本地 Git 仓库和合成的 JSONL 消息。交互测试在 Qt offscreen 平台和软件渲染器下运行，包含 100%、125% 和 200% 缩放。截图位于 `build-desktop/tests/relay-*.png`，覆盖 1400×900、1280×800、1152×720 和 800×600。需要定位问题时，可按名称单独执行。
+默认套件使用临时目录、本地 Git 仓库和合成的 JSONL 消息。交互测试在 Qt offscreen 平台和软件渲染器下运行，包含 100%、125% 和 200% 缩放。欢迎页截图位于 `build-desktop/tests/relay-*.png`，覆盖 1400×900、1280×800、1152×720 和 800×600。需要定位问题时，可按名称单独执行。
 
 ```sh
 ctest --preset desktop -R '^(agents|taskprocess|instance)$'
@@ -59,7 +59,7 @@ Linux 验证使用 Codex 0.177.3、Pi 1.10.0 和 OpenCode 1.19.6。每个程序�
 
 ## 翻译维护
 
-中文是源语言。C++ 可见文本使用 `tr()`，固定翻译上下文可用 `QCoreApplication::translate()`。QML 使用 `qsTr()`。动态内容通过 `%1` 等占位符插入。修改文案后运行以下命令，并用 Qt Linguist 补全 [relay_en.ts](../i18n/relay_en.ts)。
+源代码中的界面文案使用英文。C++ 可见文本使用 `tr()`，固定翻译上下文可用 `QCoreApplication::translate()`。QML 使用 `qsTr()`。动态内容通过 `%1` 等占位符插入。修改文案后运行以下命令，并用 Qt Linguist 补全 [relay_zh_CN.ts](../i18n/relay_zh_CN.ts) 中的简体中文翻译。
 
 ```sh
 cmake --build build-desktop --target update_translations
@@ -67,7 +67,7 @@ cmake --build --preset desktop
 ctest --preset desktop -R '^translations$'
 ```
 
-发布时只编译已完成的条目。测试重新扫描整个 `src/`，从可执行文件内的资源逐条查找英文译文并比对占位符。新增语言时，在顶层 CMake 翻译目标中加入相应 TS，并更新 `src/app/language.cpp`、设置页的语言选项、启动帮助及翻译测试。
+发布时只编译已完成的条目。测试重新扫描整个 `src/`，从可执行文件内的资源逐条查找简体中文译文并比对占位符。新增语言时，在顶层 CMake 翻译目标中加入相应 TS，并更新 `src/app/language.cpp`、设置页的语言选项、启动帮助及翻译测试。
 
 ## 部署
 

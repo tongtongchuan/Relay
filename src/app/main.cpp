@@ -6,14 +6,20 @@
 #include <QTimer>
 
 namespace {
+// Supply the --help-all wording missing from the Qt 6.10 Chinese catalog.
+[[maybe_unused]] constexpr auto helpAll =
+    QT_TRANSLATE_NOOP("QCommandLineParser", "Displays help, including generic Qt options.");
+
 void options(QCommandLineParser &parser) {
     parser.addHelpOption();
     parser.addVersionOption();
-    parser.addOption({"demo", QCoreApplication::translate("Relay", "使用独立的内存演示工作区。")});
-    parser.addOption({"snapshot", QCoreApplication::translate("Relay", "保存演示窗口为 PNG 图片后退出。"), "file"});
-    parser.addOption({"size", QCoreApplication::translate("Relay", "窗口逻辑像素尺寸，例如 1280x800。"), "widthxheight"});
-    parser.addOption({{"l", "language"}, QCoreApplication::translate("Relay", "指定界面语言（system、zh_CN 或 en）。"), "locale"});
-    parser.addPositionalArgument("folder", QCoreApplication::translate("Relay", "打开本地项目。"), "[folder]");
+    parser.addOption({"snapshot", QCoreApplication::translate("Relay", "Save the welcome screen as a PNG and exit."),
+                      "file"});
+    parser.addOption({"size", QCoreApplication::translate("Relay", "Set the window size in logical pixels, for example 1280x800."),
+                      "widthxheight"});
+    parser.addOption({{"l", "language"}, QCoreApplication::translate("Relay", "Override the UI language (system, zh_CN or en)."),
+                      "locale"});
+    parser.addPositionalArgument("folder", QCoreApplication::translate("Relay", "Open a local project."), "[folder]");
 }
 }
 
@@ -34,7 +40,7 @@ int main(int argc, char **argv) {
     QCommandLineParser probe;
     options(probe);
     probe.parse(app.arguments());
-    const bool persistent = !probe.isSet("demo") && !probe.isSet("snapshot");
+    const bool persistent = !probe.isSet("snapshot");
     Language language(persistent, probe.value("language"));
     QCommandLineParser parser;
     options(parser);
@@ -50,7 +56,7 @@ int main(int argc, char **argv) {
     if (!args.isEmpty() && !parser.isSet("snapshot")) {
         const QFileInfo project(args.first());
         if (!project.isDir() || !project.isReadable()) {
-            qCritical().noquote() << QCoreApplication::translate("Relay", "无法打开项目文件夹。") << args.first();
+            qCritical().noquote() << QCoreApplication::translate("Relay", "Could not open the project folder.") << args.first();
             return 2;
         }
         folder = project.absoluteFilePath();
@@ -60,7 +66,7 @@ int main(int argc, char **argv) {
     if (persistent) {
         QDir data(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation));
         if (!data.mkpath(".")) {
-            qCritical().noquote() << QCoreApplication::translate("Relay", "无法创建数据目录。") << data.absolutePath();
+            qCritical().noquote() << QCoreApplication::translate("Relay", "Cannot create the data directory.") << data.absolutePath();
             return 1;
         }
         database = QDir(data.canonicalPath()).filePath("workspace.sqlite");
@@ -69,7 +75,7 @@ int main(int argc, char **argv) {
         case Instance::Start::Primary: break;
         case Instance::Start::Forwarded: return 0;
         case Instance::Start::Unavailable:
-            qCritical().noquote() << QCoreApplication::translate("Relay", "无法访问工作区，请检查目录权限或已打开的 Relay 窗口。");
+            qCritical().noquote() << QCoreApplication::translate("Relay", "Cannot open the workspace. Check directory permissions or the existing Relay window.");
             return 1;
         }
     }

@@ -17,7 +17,7 @@ Command::Command(const QString &directory, QObject *parent) : QObject(parent), d
     });
     connect(&process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
         if (error == QProcess::FailedToStart)
-            fail(tr("无法启动命令。%1").arg(process.errorString()));
+            fail(tr("Could not start the command. %1").arg(process.errorString()));
     });
     connect(&process, &QProcess::finished, this, [this](int code, QProcess::ExitStatus exit) {
         drain();
@@ -57,17 +57,17 @@ void Command::run(const QString &text) {
         return;
     line = text.trimmed();
     if (directory.isEmpty() || !QDir(directory).exists())
-        return fail(tr("请先打开本地项目。"));
+        return fail(tr("Open a local project first."));
     auto args = QProcess::splitCommand(line);
     if (args.isEmpty() || line.contains(QChar::Null) || line.contains('\n') || QString(line).remove("\"\"\"").count('"') % 2)
-        return fail(tr("请检查命令中的双引号和换行。"));
+        return fail(tr("Check the command for unmatched quotes or line breaks."));
     QString program = QDir::fromNativeSeparators(args.takeFirst());
     if (QDir::isRelativePath(program)) {
         program = program.contains('/') ? QDir(directory).absoluteFilePath(program)
                                         : QStandardPaths::findExecutable(program);
     }
     if (program.isEmpty())
-        return fail(tr("找不到程序，请检查名称或输入完整路径。"));
+        return fail(tr("Could not find the program. Check the name or enter its full path."));
     decoder.resetState();
     buffer.clear();
     result = 0;

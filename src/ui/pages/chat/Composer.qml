@@ -13,22 +13,22 @@ Rectangle {
     readonly property bool compact: width < 520
     readonly property bool narrow: width < 410
     readonly property bool shortWindow: shell.height < 720
-    readonly property string writableLabel: current.agent === "Codex" ? qsTr("项目可写")
-                                          : current.agent === "Pi" ? qsTr("允许写入") : qsTr("由 ACP 管理")
-    readonly property string permission: shell.demo ? qsTr("模拟审批") : current.writable ? writableLabel
-                                       : current.agent === "ACP" ? qsTr("尚未授权") : qsTr("只读")
+    readonly property string writableLabel: current.agent === "Codex" ? qsTr("Workspace write")
+                                          : current.agent === "Pi" ? qsTr("Allow writes") : qsTr("Managed by ACP")
+    readonly property string permission: current.writable ? writableLabel
+                                       : current.agent === "ACP" ? qsTr("Access off") : qsTr("Read only")
     readonly property var reasoning: [
-        {key: "", label: qsTr("自动")},
-        {key: "low", label: qsTr("低")},
-        {key: "medium", label: qsTr("中")},
-        {key: "high", label: qsTr("高")}
+        {key: "", label: qsTr("Auto")},
+        {key: "low", label: qsTr("Low")},
+        {key: "medium", label: qsTr("Medium")},
+        {key: "high", label: qsTr("High")}
     ]
     readonly property var shortcuts: [
-        {key: "new", label: qsTr("新建工作区"), icon: "plus"},
-        {key: "history", label: qsTr("历史记录"), icon: "history"},
-        {key: "files", label: qsTr("查看文件和变更"), icon: "files"},
-        {key: "model", label: qsTr("设置模型"), icon: "brain"},
-        {key: "settings", label: qsTr("打开设置"), icon: "settings"}
+        {key: "new", label: qsTr("New workspace"), icon: "plus"},
+        {key: "history", label: qsTr("History"), icon: "history"},
+        {key: "files", label: qsTr("Files and changes"), icon: "files"},
+        {key: "model", label: qsTr("Set model"), icon: "brain"},
+        {key: "settings", label: qsTr("Open settings"), icon: "settings"}
     ]
     property bool restoring: false
     property string hiddenToken: ""
@@ -44,7 +44,7 @@ Rectangle {
         const q = token.slice(1).toLowerCase()
         if (token[0] === "/")
             return shortcuts.filter(option => option.key.startsWith(q))
-        const files = shell.demo ? shell.changes.map(file => file.path) : shell.repo.files
+        const files = shell.repo.files
         const result = []
         for (const path of files) {
             if (path.toLowerCase().includes(q))
@@ -73,7 +73,7 @@ Rectangle {
         if (editor.inputMethodComposing || !editor.text.trim() || current.busy)
             return
         if (current.waiting) {
-            shell.toast(qsTr("请先处理审批请求。"))
+            shell.toast(qsTr("Respond to the approval request first."))
             return
         }
         if (desk.send(editor.text)) {
@@ -81,15 +81,6 @@ Rectangle {
             submitted()
         }
         focusEditor()
-    }
-    function suggestTest() {
-        if (editor.text.trim()) {
-            editor.insert(editor.cursorPosition, " " + qsTr("运行测试"))
-            focusEditor()
-        } else {
-            editor.text = qsTr("运行测试")
-            submit()
-        }
     }
     function insertReference(path) {
         const space = editor.cursorPosition === 0 || /\s$/.test(editor.text.slice(0, editor.cursorPosition)) ? "" : " "
@@ -114,13 +105,9 @@ Rectangle {
             shell.dialog(choice.key)
     }
     function permissionPicker(anchor) {
-        if (shell.demo) {
-            suggestTest()
-            return
-        }
         const acp = current.agent === "ACP"
         const options = [
-            {key: "read", label: acp ? qsTr("停用 ACP") : qsTr("只读"), icon: "lock", checked: !current.writable},
+            {key: "read", label: acp ? qsTr("Disable ACP") : qsTr("Read only"), icon: "lock", checked: !current.writable},
             {key: "write", label: writableLabel, icon: "shield-alert", checked: !!current.writable}
         ]
         shell.choices(anchor, options, key => {
@@ -132,17 +119,13 @@ Rectangle {
     }
     function plus(anchor) {
         const choices = [
-            {key: "file", label: qsTr("引用文件"), icon: "at-sign"},
-            {key: "commands", label: qsTr("快捷命令"), icon: "square-terminal"},
-            {key: "agent", label: qsTr("添加智能体"), icon: "bot"}
+            {key: "file", label: qsTr("Reference a file"), icon: "at-sign"},
+            {key: "commands", label: qsTr("Quick commands"), icon: "square-terminal"},
+            {key: "agent", label: qsTr("Add agent"), icon: "bot"}
         ]
-        if (shell.demo)
-            choices.push({key: "project", label: qsTr("添加本地项目"), icon: "folder-plus"})
         shell.choices(anchor, choices, key => {
             if (key === "agent")
                 shell.selectAgent(anchor)
-            else if (key === "project")
-                shell.openFolder()
             else if (key === "commands") {
                 shell.choices(anchor, shortcuts, choice => {
                     if (choice === "files") {
@@ -198,10 +181,10 @@ Rectangle {
                 textFormat: TextEdit.PlainText
                 selectionColor: T.selection
                 selectedTextColor: T.ink
-                placeholderText: composer.compact ? qsTr("发送消息给 %1…").arg(composer.current.agent)
-                    : qsTr("发送消息给 %1，用 @ 引用文件或 / 使用快捷命令").arg(composer.current.agent)
+                placeholderText: composer.compact ? qsTr("Message %1…").arg(composer.current.agent)
+                    : qsTr("Message %1, tag @files, or use /commands").arg(composer.current.agent)
                 placeholderTextColor: "#a3a3aa"
-                Accessible.name: qsTr("输入消息")
+                Accessible.name: qsTr("Message")
                 background: null
                 onTextChanged: if (!composer.restoring) composer.desk.saveDraft(text)
                 Keys.onShortcutOverride: event => {
@@ -242,18 +225,18 @@ Rectangle {
                 implicitHeight: 28
                 glyph: "plus"
                 iconSize: 17
-                tip: qsTr("添加上下文")
+                tip: qsTr("Add context")
                 onClicked: composer.plus(this)
             }
             Selector {
                 objectName: "model"
                 glyph: T.agentIcon(composer.current.agent)
                 text: {
-                    const name = composer.current.model || (composer.shell.demo ? qsTr("演示模型") : qsTr("默认模型"))
+                    const name = composer.current.model || qsTr("Default model")
                     const limit = composer.compact ? 10 : 19
                     return composer.narrow ? "" : name.length > limit ? name.slice(0, limit - 1) + "…" : name
                 }
-                tip: composer.current.model || qsTr("设置模型")
+                tip: composer.current.model || qsTr("Set model")
                 onClicked: composer.shell.dialog("model")
             }
             Selector {
@@ -261,7 +244,7 @@ Rectangle {
                 visible: composer.current.agent !== "ACP"
                 glyph: "brain"
                 text: composer.compact ? "" : (composer.reasoning.find(row => row.key === (composer.current.effort || ""))?.label || "")
-                tip: qsTr("推理强度")
+                tip: qsTr("Reasoning effort")
                 onClicked: composer.shell.choices(this, composer.reasoning.map(row => ({
                     key: row.key, label: row.label, checked: (composer.current.effort || "") === row.key
                 })), key => composer.desk.configure(composer.current.model || "", !!composer.current.writable, key), 156)
@@ -271,7 +254,7 @@ Rectangle {
                 glyph: composer.current.writable ? "shield-alert" : "shield-check"
                 iconColor: composer.current.writable ? T.amber : T.muted
                 text: composer.narrow ? "" : composer.permission
-                tip: composer.shell.demo ? qsTr("体验测试审批") : composer.permission
+                tip: composer.permission
                 enabled: !composer.current.busy && !composer.current.waiting
                 onClicked: composer.permissionPicker(this)
             }
@@ -280,7 +263,7 @@ Rectangle {
                 visible: !composer.compact
                 glyph: "list-checks"
                 implicitHeight: 28
-                tip: qsTr("查看文件和变更")
+                tip: qsTr("Files and changes")
                 onClicked: composer.shell.toggleReview()
             }
             ActionButton {
@@ -292,7 +275,7 @@ Rectangle {
                 variant: "primary"
                 radius: 15
                 opacity: enabled ? 1 : 0.29
-                tip: composer.current.busy ? qsTr("停止生成") + "  Esc" : qsTr("发送") + "  Enter"
+                tip: composer.current.busy ? qsTr("Stop generating") + "  Esc" : qsTr("Send") + "  Enter"
                 enabled: composer.current.busy ? !composer.current.stopping : !!editor.text.trim() && !composer.current.waiting
                 onClicked: composer.current.busy ? composer.desk.stop() : composer.submit()
             }

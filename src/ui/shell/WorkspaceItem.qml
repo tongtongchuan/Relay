@@ -75,7 +75,7 @@ AbstractButton {
             }
             LabelText {
                 size: 11
-                text: button.row.count > 1 ? qsTr("%1 个智能体").arg(button.row.count) : button.row.agent
+                text: button.row.count > 1 ? qsTr("%1 agents").arg(button.row.count) : button.row.agent
                 color: button.stateColor
                 Layout.fillWidth: true
                 elide: Text.ElideRight

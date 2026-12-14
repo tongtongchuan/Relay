@@ -16,13 +16,12 @@ add_library(relay_agents STATIC
     agents/codex/codex.cpp agents/codex/codex.h
     agents/pi/pi.cpp agents/pi/pi.h
     agents/acp/acp.cpp agents/acp/acp.h
-    agents/demo/demo.cpp agents/demo/demo.h
 )
 target_link_libraries(relay_agents PUBLIC relay_transport)
 
 add_library(relay_storage STATIC
     storage/store.cpp storage/store.h
-    storage/history.cpp storage/examples.cpp
+    storage/history.cpp
 )
 target_link_libraries(relay_storage PUBLIC Qt6::Sql PRIVATE Qt6::Concurrent)
 

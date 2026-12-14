@@ -1,5 +1,4 @@
 #include "workbench.h"
-#include "agents/demo/demo.h"
 #include "rendering/diff/review.h"
 #include "rendering/markdown/transcript.h"
 #include <QClipboard>
@@ -11,7 +10,7 @@
 Workbench::Workbench(const QString &database, QObject *parent)
     : QObject(parent), store(database), conversations(store), agents(database != ":memory:") {
     connect(&store, &Store::failure, this, [this](const QString &reason) {
-        emit notice(tr("无法访问本地历史记录。%1").arg(reason));
+        emit notice(tr("Could not access local history. %1").arg(reason));
     }, Qt::QueuedConnection);
     connect(&store, &Store::historyReady, this, [this](const QVariantList &rows) {
         QVariantList results;
@@ -43,10 +42,12 @@ Workbench::Workbench(const QString &database, QObject *parent)
         if (!directory().isEmpty() && store.session(id).value("path") == directory())
             repo.refresh();
     });
-    const auto previous = database == ":memory:" ? 0 : QSettings().value("active").toLongLong();
-    auto first = store.initialSession(previous);
-    if (!first)
-        first = store.createWorkspace(store.projects().value(0).toMap().value("id").toLongLong(), "Codex");
+    auto first = store.initialSession();
+    if (!first) {
+        const auto projects = store.projects();
+        if (!projects.isEmpty())
+            first = store.createWorkspace(projects.first().toMap().value("id").toLongLong(), "Codex");
+    }
     select(first);
 }
 
@@ -58,19 +59,19 @@ Workbench::~Workbench() {
 QString Workbench::relativeTime(qint64 stamp) const {
     const auto minutes = (QDateTime::currentMSecsSinceEpoch() - stamp) / 60000;
     if (minutes < 1)
-        return tr("刚刚");
+        return tr("now");
     if (minutes < 60)
-        return tr("%1 分钟").arg(minutes);
+        return tr("%1m").arg(minutes);
     if (minutes < 1440)
-        return tr("%1 小时").arg(minutes / 60);
+        return tr("%1h").arg(minutes / 60);
     if (minutes < 2880)
-        return tr("昨天");
+        return tr("Yesterday");
     return QDateTime::fromMSecsSinceEpoch(stamp).toString("MM/dd");
 }
 
 QVariantMap Workbench::describe(QVariantMap row) const {
     const auto id = row.value("id").toLongLong();
-    const auto approval = row.value("examplePending").toBool() ? Demo::testRequest() : conversations.approval(id);
+    const auto approval = conversations.approval(id);
     row["waiting"] = !approval.isEmpty();
     row["approval"] = approval;
     row["busy"] = conversations.busy(id);
@@ -78,11 +79,13 @@ QVariantMap Workbench::describe(QVariantMap row) const {
     row["saving"] = conversations.saving(id);
     row["updated"] = relativeTime(row.value("updated").toLongLong());
     if (row.value("title").toString().isEmpty())
-        row["title"] = tr("新工作区");
+        row["title"] = tr("New workspace");
     return row;
 }
 
 QVariantMap Workbench::current() const {
+    if (!active)
+        return {};
     auto result = describe(record);
     result["draft"] = draft;
     result["approvalRevision"] = conversations.approvalRevision(active);
@@ -90,7 +93,7 @@ QVariantMap Workbench::current() const {
 }
 
 QString Workbench::directory() const {
-    return record.value("demo").toBool() ? QString() : record.value("path").toString();
+    return record.value("path").toString();
 }
 
 bool Workbench::anyRunning() const {
@@ -227,18 +230,18 @@ void Workbench::newWorkspace(qint64 project, const QString &agent, const QString
 }
 
 void Workbench::addTab(const QString &agent) {
-    if (Profiles::supports(agent))
+    if (workspace && Profiles::supports(agent))
         select(store.addTab(workspace, agent));
 }
 
 void Workbench::closeTab(qint64 session) {
-    if (conversations.busy(session) || store.session(session).value("examplePending").toBool()) {
-        emit notice(tr("请先结束这个会话的任务或处理审批。"));
+    if (conversations.busy(session)) {
+        emit notice(tr("Finish the task or respond to the pending approval first."));
         return;
     }
     const auto replacement = store.closeTab(session);
     if (!replacement)
-        emit notice(tr("每个工作区至少要保留一个智能体标签。"));
+        emit notice(tr("Keep at least one agent tab open in each workspace."));
     else if (session == active)
         select(replacement);
     else
@@ -248,7 +251,7 @@ void Workbench::closeTab(qint64 session) {
 void Workbench::openProject(const QUrl &folder) {
     const QFileInfo info(folder.toLocalFile());
     if (!folder.isLocalFile() || !info.isDir() || !info.isReadable()) {
-        emit notice(tr("请选择一个可用的本地文件夹。"));
+        emit notice(tr("Select an accessible local folder."));
         return;
     }
     const auto path = info.canonicalFilePath();
@@ -274,11 +277,11 @@ void Workbench::worktreeCreated(const QString &path) {
     refreshNavigation();
     emit worktreeFinished(tab);
     if (active != tab)
-        emit notice(tr("已添加工作树 %1").arg(QDir::toNativeSeparators(path)));
+        emit notice(tr("Added worktree %1").arg(QDir::toNativeSeparators(path)));
 }
 
 void Workbench::reportPendingWorktree(const QString &path) {
-    emit notice(tr("工作树已创建在 %1。正在重试保存工作区，请稍后再关闭窗口。").arg(QDir::toNativeSeparators(path)));
+    emit notice(tr("Worktree created at %1. Relay is retrying the workspace save. Keep this window open until it finishes.").arg(QDir::toNativeSeparators(path)));
 }
 
 void Workbench::retryWorktrees() {
@@ -290,7 +293,7 @@ void Workbench::retryWorktrees() {
             return;
         pendingWorktrees.remove(path);
         refreshNavigation();
-        emit notice(tr("已添加工作树 %1").arg(QDir::toNativeSeparators(path)));
+        emit notice(tr("Added worktree %1").arg(QDir::toNativeSeparators(path)));
     }
     worktreeTimer.stop();
 }
@@ -298,7 +301,7 @@ void Workbench::retryWorktrees() {
 void Workbench::showFolder() {
     if (directory().isEmpty() || !QDir(directory()).exists() ||
         !QDesktopServices::openUrl(QUrl::fromLocalFile(directory())))
-        emit notice(tr("无法打开项目文件夹。"));
+        emit notice(tr("Could not open the project folder."));
 }
 
 void Workbench::rename(const QString &title) {
@@ -322,7 +325,7 @@ void Workbench::archive() {
     for (const auto &tab : tabList) {
         const auto data = tab.toMap();
         if (data.value("busy").toBool() || data.value("waiting").toBool() || command()->busy()) {
-            emit notice(tr("工作区里还有任务或待处理的审批。"));
+            emit notice(tr("This workspace still has running tasks or pending approvals."));
             return;
         }
     }
@@ -332,7 +335,7 @@ void Workbench::archive() {
     qint64 next = 0;
     for (const auto &item : std::as_const(workspaceList)) {
         const auto row = item.toMap();
-        if (row.value("workspace") != record.value("workspace") && row.value("demo") == record.value("demo")) {
+        if (row.value("workspace") != record.value("workspace")) {
             next = row.value("selected").toLongLong();
             break;
         }
@@ -342,7 +345,7 @@ void Workbench::archive() {
     select(next);
     if (old != workspace)
         commands.take(old)->deleteLater();
-    emit notice(tr("工作区已归档，可从历史记录重新打开。"));
+    emit notice(tr("Workspace archived. Reopen it from History."));
 }
 
 void Workbench::saveDraft(const QString &text) {
@@ -376,14 +379,13 @@ bool Workbench::send(const QString &text) {
     if (prompt.isEmpty() || !active || conversations.busy(active) || info.value("waiting").toBool())
         return false;
     const auto name = info.value("agent").toString();
-    const bool demo = info.value("demo").toBool();
     const bool writable = info.value("writable").toBool();
-    if (!demo && !QDir(directory()).exists()) {
-        emit notice(tr("项目文件夹不存在。请检查路径或重新添加项目。"));
+    if (directory().isEmpty() || !QDir(directory()).exists()) {
+        emit notice(tr("The project folder is missing. Check the path or add the project again."));
         return false;
     }
-    if (!demo && name == "ACP" && !writable) {
-        emit notice(tr("请在权限菜单中确认将权限交给 ACP 程序管理。"));
+    if (name == "ACP" && !writable) {
+        emit notice(tr("Open the permissions menu and confirm that the ACP program may manage access."));
         return false;
     }
     const Turn turn{info.value("path").toString(), info.value("thread").toString(), prompt,
@@ -392,7 +394,7 @@ bool Workbench::send(const QString &text) {
     draftTimer.stop();
     draftDirty = false;
     draft.clear();
-    if (!conversations.start(demo ? new Demo(name, Store::demoPatch()) : agents.create(name), turn)) {
+    if (!conversations.start(agents.create(name), turn)) {
         saveDraft(previousDraft);
         return false;
     }
@@ -401,7 +403,7 @@ bool Workbench::send(const QString &text) {
 
 void Workbench::copy(const QString &text) {
     QGuiApplication::clipboard()->setText(text);
-    emit notice(tr("已复制到剪贴板"));
+    emit notice(tr("Copied to clipboard"));
 }
 
 QString Workbench::highlight(const QString &line, const QString &path) const {

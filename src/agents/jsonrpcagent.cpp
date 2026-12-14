@@ -46,9 +46,9 @@ void JsonRpcAgent::receive(const Object &message) {
     if (message.contains("error")) {
         const auto error = message["error"].toObject();
         if (acp && error["code"].toInt() == -32000)
-            finish(tr("ACP 程序需要认证。请在终端登录该程序后重试。"));
+            finish(tr("This ACP program requires authentication. Sign in to the program in your terminal and retry."));
         else
-            finish(operation + " · " + error["message"].toString(tr("请求失败")));
+            finish(operation + " · " + error["message"].toString(tr("Request failed")));
     } else {
         result(operation, message["result"].toObject());
     }
@@ -56,5 +56,5 @@ void JsonRpcAgent::receive(const Object &message) {
 
 void JsonRpcAgent::serverRequest(const QString &method, const QJsonValue &id, const Object &) {
     post({{"id", id}, {"error", Object{{"code", -32601}, {"message", "Method not found"}}}});
-    emit activity({}, "info", tr("未支持的请求"), method, "declined");
+    emit activity({}, "info", tr("Unsupported request"), method, "declined");
 }

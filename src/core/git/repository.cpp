@@ -73,12 +73,12 @@ struct Repository::State {
                 owner.refresh();
                 if (current.action == Action::Commit) {
                     emit owner.committed();
-                    emit owner.notice(Repository::tr("已签名并提交暂存的变更。"));
+                    emit owner.notice(Repository::tr("Signed and committed the staged changes."));
                 }
             }
         } else if (!current.readOnly() && result.worktree.isEmpty()) {
             const auto message = result.error.isEmpty()
-                ? Repository::tr("已完成原项目的 Git 操作。") : result.error;
+                ? Repository::tr("Git operation completed in the original project.") : result.error;
             emit owner.notice(message);
         }
         if (!result.worktree.isEmpty())
@@ -88,8 +88,8 @@ struct Repository::State {
 
     void write(Action action, const QString &argument) {
         if (active || view.root.isEmpty()) {
-            emit owner.notice(active ? Repository::tr("请等待当前 Git 操作完成。")
-                                     : Repository::tr("当前目录不是 Git 工作树。"));
+            emit owner.notice(active ? Repository::tr("Wait for the current Git operation to finish.")
+                                     : Repository::tr("This directory is not a Git worktree."));
             return;
         }
         start({action, argument});
@@ -165,7 +165,7 @@ void Repository::setStaged(const QString &path, bool staged) {
 
 void Repository::commit(const QString &message, quint64 reviewedRevision) {
     if (reviewedRevision != commitRevision()) {
-        emit notice(tr("暂存内容或提交目标已更改。请关闭窗口并重新确认。"));
+        emit notice(tr("Staged changes or the commit target changed. Close this dialog and review again."));
         return;
     }
     state->write(Action::Commit, message);

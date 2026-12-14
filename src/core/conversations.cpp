@@ -1,10 +1,9 @@
 #include "conversations.h"
-#include "agents/demo/demo.h"
 #include <QDateTime>
 #include <utility>
 
 Conversations::Conversations(Store &store) : store(store), timeline(store) {
-    // A reset, page load or retranslation can replace live rows with older
+    // A reset or page load can replace live rows with older
     // SQLite values. Only the tail may acquire rows not yet assigned a DB ID.
     connect(&timeline, &Messages::windowChanged, this, [this] {
         const auto it = runs.constFind(active);
@@ -52,11 +51,7 @@ void Conversations::select(qint64 session, qint64 match, int offset) {
 
 QVariantMap Conversations::approval(qint64 id) const {
     const auto it = runs.constFind(id);
-    if (it == runs.cend() || it->approval.isEmpty())
-        return {};
-    if (qobject_cast<Demo *>(it->adapter))
-        return Demo::testRequest();
-    return it->approval;
+    return it == runs.cend() ? QVariantMap{} : it->approval;
 }
 
 quint64 Conversations::approvalRevision(qint64 session) const {
@@ -234,7 +229,7 @@ void Conversations::complete(qint64 session, const QString &error, bool stopped)
     if (!error.isEmpty())
         update(session, {}, "error", error, {}, {});
     else if (stopped)
-        update(session, {}, "info", tr("已停止生成"), {}, {});
+        update(session, {}, "info", tr("Generation stopped"), {}, {});
     run.writes.success = error.isEmpty() && !stopped;
     // Keep this turn reserved until its final reply and resume ID are durable.
     persist(session, true);
@@ -243,20 +238,11 @@ void Conversations::complete(qint64 session, const QString &error, bool stopped)
 }
 
 void Conversations::decide(bool accepted) {
-    auto request = approval(active);
-    if (!busy(active)) {
-        // Older Relay releases stored the tutorial's unanswered prompt in SQLite.
-        const auto record = store.session(active);
-        if (!record.value("demo").toBool() || !record.value("examplePending").toBool())
-            return;
-        store.resolveExample(active);
-        request = Demo::testRequest();
-        attach(new Demo(record.value("agent").toString()));
-    }
+    const auto request = approval(active);
     if (request.isEmpty() || stopping(active) || (accepted && !request.value("canAccept", true).toBool()))
         return;
     runs[active].approval.clear();
-    update(active, {}, "approval", accepted ? tr("已允许请求") : tr("已拒绝请求"),
+    update(active, {}, "approval", accepted ? tr("Request approved") : tr("Request denied"),
            request.value("detail").toString(), accepted ? "completed" : "declined");
     emit changed(active);
     runs[active].adapter->decide(accepted);
@@ -266,8 +252,6 @@ void Conversations::retranslate() {
     for (const auto &run : std::as_const(runs))
         if (run.adapter)
             run.adapter->retranslate();
-    flush();
-    timeline.retranslate();
 }
 
 void Conversations::stop() {

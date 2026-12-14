@@ -16,7 +16,7 @@ void setupUi() {
     for (const auto font : {"Inter-Regular", "Inter-SemiBold", "JetBrainsMono-Regular",
                             "NotoSansSC-Regular", "NotoSansSC-SemiBold", "lucide"}) {
         if (QFontDatabase::addApplicationFont(QStringLiteral(":/assets/fonts/%1.ttf").arg(font)) < 0)
-            qWarning() << "Unable to load font" << font;
+            qWarning().noquote() << QCoreApplication::translate("Relay", "Could not load font %1.").arg(font);
     }
     for (auto script : {QChar::Script_Han, QChar::Script_Common})
         QFontDatabase::setApplicationFallbackFontFamilies(script, {"Noto Sans SC"});

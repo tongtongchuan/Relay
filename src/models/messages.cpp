@@ -89,22 +89,6 @@ void Messages::retryLatest() {
         latest();
 }
 
-void Messages::retranslate() {
-    auto stored = rows.size();
-    while (stored && rows.at(stored - 1).id < 0)
-        --stored;
-    if (!stored)
-        return;
-    const auto refreshed = store.history(selected, rows.at(stored - 1).id + 1, stored);
-    for (int i = 0; i < refreshed.size() && i < rows.size(); ++i) {
-        if (rows[i].id == refreshed[i].id && rows[i].body != refreshed[i].body) {
-            rows[i].body = refreshed[i].body;
-            emit dataChanged(index(i), index(i), {Body});
-        }
-    }
-    emit windowChanged();
-}
-
 int Messages::earlier() {
     if (!before || rows.isEmpty())
         return 0;

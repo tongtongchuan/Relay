@@ -17,7 +17,7 @@ class MarkerTranslator final : public QTranslator {
 public:
     bool isEmpty() const override { return false; }
     QString translate(const char *, const char *source, const char *, int) const override {
-        return "en/" + QString::fromUtf8(source);
+        return "translated/" + QString::fromUtf8(source);
     }
 };
 
@@ -297,7 +297,7 @@ private slots:
         QSignalSpy tools(agent.get(), &Agent::activity);
         QSignalSpy approvals(agent.get(), &Agent::approval);
         QSignalSpy ready(agent.get(), &Agent::threadReady);
-        agent->start({root, mode == "acp-new" ? "" : "acp-thread", "hello\n世界", mode == "acp-load" ? "demo" : "", true});
+        agent->start({root, mode == "acp-new" ? "" : "acp-thread", "hello\n世界", mode == "acp-load" ? "fixture-model" : "", true});
         QTRY_COMPARE(approvals.size(), 1);
         const auto first = approvals.first().first().toMap();
         QVERIFY(first["canAccept"].toBool());
@@ -338,7 +338,7 @@ private slots:
         QSignalSpy approvals(agent.get(), &Agent::approval);
         agent->start({root, "c", "hello\n世界", {}, false, "medium"});
         QTRY_COMPARE(approvals.size(), 1);
-        QCOMPARE(approvals.first().first().toMap()["scope"].toString(), "本轮允许");
+        QCOMPARE(approvals.first().first().toMap()["scope"].toString(), "Allow for this turn");
         agent->decide(true);
         QTRY_COMPARE(done.size(), 1);
         QCOMPARE(done.first().first().toString(), "");
@@ -372,14 +372,14 @@ private slots:
         QCOMPARE(approvals.size(), 1);
         auto expected = current();
         QVERIFY(expected["canAccept"].toBool());
-        expected["scope"] = "en/" + expected["scope"].toString();
+        expected["scope"] = "translated/" + expected["scope"].toString();
         if (name == "Codex") {
-            QCOMPARE(expected["reason"].toString(), "允许一次");
-            expected["title"] = "en/请求本轮额外权限";
+            QCOMPARE(expected["reason"].toString(), "Allow once");
+            expected["title"] = "translated/Grant additional permissions for this turn?";
         } else if (name == "Pi") {
-            QCOMPARE(expected["title"].toString(), "确认");
-            QCOMPARE(expected["detail"].toString(), "允许一次");
-            expected["reason"] = "en/" + expected["reason"].toString();
+            QCOMPARE(expected["title"].toString(), "Confirm");
+            QCOMPARE(expected["detail"].toString(), "Allow once");
+            expected["reason"] = "translated/" + expected["reason"].toString();
         }
         MarkerTranslator translator;
         QVERIFY(QCoreApplication::installTranslator(&translator));
@@ -389,21 +389,23 @@ private slots:
         agent->decide(true);
         QCOMPARE(approvals.size(), 3);
         const auto second = current();
-        const QString title = name == "Pi" ? "Pi 扩展请求确认" : name == "Codex" ? "请求修改文件" : "请求调用工具";
-        QCOMPARE(second["title"].toString(), "en/" + title);
+        const QString title = name == "Pi" ? "Confirm Pi extension request"
+            : name == "Codex" ? "Allow file changes?" : "Allow tool call?";
+        QCOMPARE(second["title"].toString(), "translated/" + title);
         QCOMPARE(second["canAccept"].toBool(), name == "Pi");
         if (name == "Codex") {
-            QCOMPARE(second["reason"].toString(), "请求运行命令");
-            QCOMPARE(second["detail"].toString(), "en/缺少操作详情，无法批准此请求。\nfixture cwd");
+            QCOMPARE(second["reason"].toString(), "Allow command?");
+            QCOMPARE(second["detail"].toString(),
+                     "translated/This request cannot be approved because the operation details are missing.\nfixture cwd");
         } else {
-            QCOMPARE(second["detail"].toString(), name == "Pi" ? "请求运行命令" : "  确认\n");
-            QVERIFY(second["reason"].toString().startsWith("en/"));
+            QCOMPARE(second["detail"].toString(), name == "Pi" ? "Allow command?" : "  Confirm\n");
+            QVERIFY(second["reason"].toString().startsWith("translated/"));
         }
         QVERIFY(QCoreApplication::removeTranslator(&translator));
         agent->retranslate();
         QCOMPARE(approvals.size(), 4);
         QCOMPARE(current()["title"].toString(), title);
-        QCOMPARE(current()["scope"].toString(), name == "Pi" ? "确认" : "允许一次");
+        QCOMPARE(current()["scope"].toString(), name == "Pi" ? "Confirm" : "Allow once");
         if (name != "Codex")
             QCOMPARE(current()["detail"], second["detail"]);
         QCOMPARE(done.size(), 0);
@@ -420,19 +422,19 @@ private slots:
         QTest::addColumn<QByteArray>("mode");
         QTest::addColumn<QString>("thread");
         QTest::addColumn<QString>("expected");
-        QTest::newRow("sandbox override") << "Codex" << QByteArray("codex-unsafe") << "c" << "沙箱";
+        QTest::newRow("sandbox override") << "Codex" << QByteArray("codex-unsafe") << "c" << "sandbox";
         QTest::newRow("invalid Pi ID") << "Pi" << QByteArray("unused") << "../other" << "ID";
         QTest::newRow("mismatched Pi ID") << "Pi" << QByteArray("pi-mismatch") << "pi-thread" << "ID";
-        QTest::newRow("no model") << "Pi" << QByteArray("pi-no-model") << "" << "模型";
+        QTest::newRow("no model") << "Pi" << QByteArray("pi-no-model") << "" << "model";
         QTest::newRow("Pi rejection") << "Pi" << QByteArray("pi-failed") << "" << "test rejection";
         QTest::newRow("Pi final failure") << "Pi" << QByteArray("pi-error") << "" << "retry later";
-        QTest::newRow("read-only ACP") << "ACP" << QByteArray("unused") << "" << "权限";
-        QTest::newRow("ACP login required") << "ACP" << QByteArray("acp-auth") << "" << "终端登录";
+        QTest::newRow("read-only ACP") << "ACP" << QByteArray("unused") << "" << "file access";
+        QTest::newRow("ACP login required") << "ACP" << QByteArray("acp-auth") << "" << "requires authentication";
         QTest::newRow("unsupported ACP model") << "ACP" << QByteArray("acp-model") << "" << "missing";
-        QTest::newRow("unsupported ACP version") << "ACP" << QByteArray("acp-version") << "" << "版本";
-        QTest::newRow("unsupported ACP history") << "ACP" << QByteArray("acp-unavailable") << "thread" << "恢复";
+        QTest::newRow("unsupported ACP version") << "ACP" << QByteArray("acp-version") << "" << "protocol version";
+        QTest::newRow("unsupported ACP history") << "ACP" << QByteArray("acp-unavailable") << "thread" << "resume";
         QTest::newRow("no stderr leak") << "Pi" << QByteArray("crash") << "" << "37";
-        QTest::newRow("oversized frame") << "Pi" << QByteArray("oversized") << "" << "过大";
+        QTest::newRow("oversized frame") << "Pi" << QByteArray("oversized") << "" << "too large";
     }
 
     void failures() {

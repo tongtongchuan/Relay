@@ -46,15 +46,14 @@ void Language::apply(const QString &language) {
                 break;
         }
     }
-    if (selected == "en") {
-        if (!app.load(":/i18n/relay_en.qm"))
-            qFatal("Missing Relay English translations");
-        QCoreApplication::installTranslator(&app);
-    } else {
+    if (selected == "zh_CN") {
         const auto path = QLibraryInfo::path(QLibraryInfo::TranslationsPath);
         if (qtBase.load("qtbase_zh_CN", path))
             QCoreApplication::installTranslator(&qtBase);
         if (qtQuick.load("qtdeclarative_zh_CN", path))
             QCoreApplication::installTranslator(&qtQuick);
+        if (!app.load(":/i18n/relay_zh_CN.qm"))
+            qFatal("Missing Relay Simplified Chinese translations");
+        QCoreApplication::installTranslator(&app);
     }
 }

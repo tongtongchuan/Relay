@@ -24,12 +24,12 @@ Pi::Pi(const QString &program, QObject *parent) : StdioAgent("Pi", program, pare
 
 void Pi::start(const Turn &input) {
     if (!input.thread.isEmpty() && !sessionId(input.thread)) {
-        finish(tr("Pi 会话 ID 无效，请新建会话。"));
+        finish(tr("Invalid Pi session ID. Start a new session."));
         return;
     }
     if (input.model.startsWith('-') || input.model.startsWith('@') || input.model.contains(QChar::Null)
         || input.effort.startsWith('-') || input.effort.startsWith('@') || input.effort.contains(QChar::Null)) {
-        finish(tr("请检查 Pi 的模型和推理强度设置。"));
+        finish(tr("Check the Pi model and reasoning effort."));
         return;
     }
     QStringList args{"--mode", "rpc"};
@@ -63,17 +63,17 @@ void Pi::response(const Object &message) {
     if (running() || ((id != "state" || command != "get_state") && (id != "prompt" || command != "prompt")))
         return;
     if (!message["success"].toBool()) {
-        finish(message["error"].toString(tr("Pi 请求失败。")));
+        finish(message["error"].toString(tr("Pi request failed.")));
         return;
     }
     if (id == "state" && !promptSent) {
         const auto thread = data["sessionId"].toString();
         if (!sessionId(thread) || (!turn.thread.isEmpty() && thread != turn.thread)) {
-            finish(tr("Pi 未返回匹配的会话 ID。"));
+            finish(tr("Pi returned a different session ID."));
             return;
         }
         if (data["model"].toObject()["id"] == "unknown") {
-            finish(tr("Pi 未找到可用模型。请先在 Pi CLI 中登录并配置模型。"));
+            finish(tr("Pi could not find an available model. Sign in and configure a model in the Pi CLI."));
             return;
         }
         turn.thread = thread;
@@ -128,16 +128,16 @@ void Pi::receive(const Object &message) {
         aborted = reason == "aborted";
         runError.clear();
         if (reason == "error")
-            runError = answer["errorMessage"].toString(tr("Pi 请求失败。"));
+            runError = answer["errorMessage"].toString(tr("Pi request failed."));
         else if (reason == "length")
-            runError = tr("Pi 回复已达到长度上限。");
+            runError = tr("The Pi reply reached the length limit.");
     } else if (type == "auto_retry_start") {
-        emit activity("pi-retry", "info", tr("Pi 正在重试"), message["errorMessage"].toString(), "running");
+        emit activity("pi-retry", "info", tr("Pi is retrying"), message["errorMessage"].toString(), "running");
     } else if (type == "auto_retry_end") {
         const auto success = message["success"].toBool();
         if (!success)
-            runError = message["finalError"].toString(tr("Pi 重试失败。"));
-        emit activity("pi-retry", "info", tr("Pi 已重试"), runError, success ? "completed" : "failed");
+            runError = message["finalError"].toString(tr("Pi could not complete the retry."));
+        emit activity("pi-retry", "info", tr("Pi retried"), runError, success ? "completed" : "failed");
     } else if (type.startsWith("tool_execution_")) {
         tool(message);
     }
@@ -176,7 +176,7 @@ void Pi::extensionUi(const Object &message) {
     const auto method = message["method"].toString();
     const auto id = message["id"].toString();
     if (method == "notify") {
-        emit activity({}, "info", tr("Pi 扩展通知"), message["message"].toString(), "completed");
+        emit activity({}, "info", tr("Pi extension notification"), message["message"].toString(), "completed");
         return;
     }
     if (method != "confirm" && method != "select" && method != "input" && method != "editor")
@@ -184,14 +184,14 @@ void Pi::extensionUi(const Object &message) {
     const auto text = message["message"].toString();
     if (method != "confirm" || !turn.writable || stopping() || id.isEmpty() || text.trimmed().isEmpty()) {
         reply(id, {{"cancelled", true}});
-        emit activity({}, "info", tr("已取消 Pi 扩展请求"), message["title"].toString(), "declined");
+        emit activity({}, "info", tr("Pi extension request cancelled"), message["title"].toString(), "declined");
         return;
     }
     if (const int timeout = message["timeout"].toInt(); timeout > 0)
         QTimer::singleShot(timeout, this, [this, id] { resolved(id); });
     const auto card = [title = message["title"], text] {
-        return QVariantMap{{"title", title.toString(tr("Pi 扩展请求确认"))}, {"detail", text},
-                           {"reason", tr("由 Pi 扩展发起，确认后的行为由该扩展决定。")}, {"scope", tr("确认")}};
+        return QVariantMap{{"title", title.toString(tr("Confirm Pi extension request"))}, {"detail", text},
+                           {"reason", tr("A Pi extension sent this request and controls what happens if you confirm.")}, {"scope", tr("Confirm")}};
     };
     ask(id, card, {{"confirmed", true}}, {{"confirmed", false}}, {{"cancelled", true}});
 }

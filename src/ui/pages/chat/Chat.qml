@@ -14,7 +14,6 @@ Item {
     readonly property bool compact: shell.height < 720
     function focusEditor() { composer.focusEditor() }
     function insertReference(path) { composer.insertReference(path) }
-    function suggestTest() { composer.suggestTest() }
     function queueEnd() {
         if (thread.follow && visible)
             Qt.callLater(thread.end)
@@ -81,7 +80,7 @@ Item {
                     ActionButton {
                         anchors.centerIn: parent
                         visible: chat.desk.messages.hasEarlier
-                        text: qsTr("加载更早的消息")
+                        text: qsTr("Load earlier messages")
                         iconSize: 14
                         glyph: "history"
                         onClicked: {
@@ -102,7 +101,7 @@ Item {
                     ActionButton {
                         visible: chat.desk.messages.hasLater
                         anchors.centerIn: parent
-                        text: qsTr("加载后续消息")
+                        text: qsTr("Load newer messages")
                         glyph: "chevron-down"
                         onClicked: chat.desk.messages.later()
                     }
@@ -119,8 +118,8 @@ Item {
                         LabelText {
                             size: 13
                             color: T.muted
-                            text: chat.current.saving ? qsTr("等待保存会话…") : chat.current.stopping
-                                ? qsTr("正在停止…") : qsTr("%1 正在工作…").arg(chat.current.agent)
+                            text: chat.current.saving ? qsTr("Waiting to save the conversation…") : chat.current.stopping
+                                ? qsTr("Stopping…") : qsTr("%1 is working…").arg(chat.current.agent)
                         }
                     }
                 }
@@ -132,27 +131,18 @@ Item {
                 spacing: 12
                 Glyph { name: T.agentIcon(chat.current.agent); size: 28; anchors.horizontalCenter: parent.horizontalCenter }
                 LabelText {
-                    text: qsTr("与 %1 开始对话").arg(chat.current.agent)
+                    text: qsTr("Start a conversation with %1").arg(chat.current.agent)
                     size: 19
                     strong: true
                     anchors.horizontalCenter: parent.horizontalCenter
                 }
                 LabelText {
                     width: parent.width
-                    text: chat.shell.demo ? qsTr("发送「运行测试」体验审批，或添加本地项目开始工作。")
-                                          : chat.current.path
+                    text: chat.current.path
                     color: T.muted
                     size: 13
                     horizontalAlignment: Text.AlignHCenter
                     elide: Text.ElideMiddle
-                }
-                ActionButton {
-                    visible: chat.shell.demo
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    text: qsTr("添加项目")
-                    glyph: "folder-plus"
-                    variant: "outline"
-                    onClicked: chat.shell.openFolder()
                 }
             }
             ActionButton {
@@ -165,7 +155,7 @@ Item {
                 variant: "outline"
                 glyph: "arrow-down"
                 radius: 16
-                tip: qsTr("回到最新消息")
+                tip: qsTr("Jump to latest")
                 onClicked: {
                     if (chat.desk.messages.hasLater)
                         chat.desk.messages.latest()
@@ -190,7 +180,7 @@ Item {
             objectName: "agentList"
             Layout.leftMargin: chat.gutter
             Layout.bottomMargin: 11
-            text: qsTr("%1 个智能体").arg(chat.desk.tabs.length)
+            text: qsTr("%1 agents").arg(chat.desk.tabs.length)
             glyph: "circle-dot"
             iconColor: T.blue
             iconSize: 13
@@ -203,7 +193,7 @@ Item {
             onClicked: {
                 const items = chat.desk.tabs.map((tab, index) => ({
                     key: tab.id, icon: T.agentIcon(tab.agent), label: tab.agent + " · " + (index + 1),
-                    hint: tab.waiting ? qsTr("等待审批") : tab.busy ? qsTr("运行中") : tab.updated,
+                    hint: tab.waiting ? qsTr("Needs approval") : tab.busy ? qsTr("Running") : tab.updated,
                     checked: tab.id === chat.current.id
                 }))
                 chat.shell.choices(this, items, id => chat.desk.select(id))
