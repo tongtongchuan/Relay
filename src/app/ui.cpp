@@ -35,6 +35,11 @@ void loadUi(QQmlApplicationEngine &engine, Workbench &desk, Language &language) 
     engine.load(QUrl("qrc:/ui/Main.qml"));
 }
 
+void loadStartupError(QQmlApplicationEngine &engine, const QString &message) {
+    engine.setInitialProperties({{"message", message}});
+    engine.load(QUrl("qrc:/ui/StartupError.qml"));
+}
+
 // Persist logical dimensions only. The window manager chooses a visible position
 // on the current screen, including after a monitor or scale factor changes.
 void restoreLayout(QQuickWindow &window) {

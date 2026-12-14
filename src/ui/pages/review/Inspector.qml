@@ -38,7 +38,7 @@ Item {
     function fileMenu(anchor) {
         const entries = files.map((file, i) => ({
             key: i, label: file.path, checked: i === fileIndex, icon: "file-diff",
-            hint: file.binary ? qsTr("Binary file") : "+" + file.added + "  −" + file.removed
+            hint: file.binary ? qsTr("Binary file") : qsTr("+%1  −%2").arg(file.added).arg(file.removed)
         }))
         shell.choices(anchor, entries, i => fileIndex = i, Math.min(width - 24, 450))
     }
@@ -63,7 +63,7 @@ Item {
             }
             ActionButton {
                 visible: panel.files.length > 1 && !panel.raw
-                text: (panel.fileIndex + 1) + " / " + panel.files.length
+                text: qsTr("%1 / %2").arg(panel.fileIndex + 1).arg(panel.files.length)
                 arrow: true
                 size: 12
                 tip: qsTr("Select a file in this commit")

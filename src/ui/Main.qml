@@ -46,7 +46,7 @@ ApplicationWindow {
     }
     onRequestedProjectChanged: Qt.callLater(applyRequest)
     onModalOpenChanged: if (!modalOpen) Qt.callLater(applyRequest)
-    title: hasWorkspace ? current.title + " — Relay" : "Relay"
+    title: hasWorkspace ? qsTr("%1 — Relay").arg(current.title) : "Relay"
     color: "white"
     width: Math.max(minimumWidth, Math.min(1400, Screen.desktopAvailableWidth - 64))
     height: Math.max(minimumHeight, Math.min(900, Screen.desktopAvailableHeight - 84))
@@ -215,9 +215,47 @@ ApplicationWindow {
         options: FolderDialog.DontUseNativeDialog
         onAccepted: root.desk.openProject(selectedFolder)
     }
-    Shortcut { enabled: !root.modalOpen; sequence: "Ctrl+O"; onActivated: root.openFolder() }
-    Shortcut { enabled: !root.modalOpen; sequence: "Ctrl+,"; onActivated: root.settings() }
-    Shortcut { enabled: !root.modalOpen; sequence: "Ctrl+/"; onActivated: root.dialog("shortcuts") }
+    // Opening the help dialog disables activation, but keeps its list of available keys.
+    component CommandShortcut: Shortcut {
+        required property string label
+        property bool available: root.hasWorkspace
+        enabled: available && !root.modalOpen
+    }
+    readonly property bool multipleTabs: hasWorkspace && desk.tabs.length > 1
+    readonly property list<CommandShortcut> shortcuts: [
+        CommandShortcut { sequence: "Ctrl+O"; label: qsTr("Add project"); available: true; onActivated: root.openFolder() },
+        CommandShortcut { sequence: "Ctrl+,"; label: qsTr("Settings"); available: true; onActivated: root.settings() },
+        CommandShortcut { sequence: "Ctrl+/"; label: qsTr("Keyboard shortcuts"); available: true; onActivated: root.dialog("shortcuts") },
+        CommandShortcut { sequence: "Ctrl+N"; label: qsTr("New workspace"); onActivated: root.dialog("workspace") },
+        CommandShortcut { sequence: "Ctrl+K"; label: qsTr("History"); onActivated: root.dialog("history") },
+        CommandShortcut { sequence: "Ctrl+T"; label: qsTr("New tab with the same agent"); onActivated: root.desk.addTab(root.current.agent) },
+        CommandShortcut { sequence: "Ctrl+Tab"; label: qsTr("Next tab"); available: root.multipleTabs; onActivated: root.switchTab(1) },
+        CommandShortcut { sequence: "Ctrl+Shift+Tab"; label: qsTr("Previous tab"); available: root.multipleTabs; onActivated: root.switchTab(-1) },
+        CommandShortcut {
+            sequence: "Ctrl+W"
+            label: root.page === "preview" ? qsTr("Close preview") : root.page === "command" ? qsTr("Close command panel") : qsTr("Close tab")
+            available: root.hasWorkspace && (root.page !== "chat" || root.multipleTabs && !root.current.busy)
+            onActivated: {
+                if (root.page === "preview")
+                    root.closePreview()
+                else if (root.page === "command")
+                    root.page = "chat"
+                else
+                    root.desk.closeTab(root.current.id)
+            }
+        },
+        CommandShortcut { sequence: "Ctrl+B"; label: qsTr("Toggle sidebar"); onActivated: root.toggleSide() },
+        CommandShortcut { sequence: "Ctrl+Shift+D"; label: qsTr("Toggle file panel"); onActivated: root.toggleReview() },
+        CommandShortcut { sequence: "Ctrl+L"; label: qsTr("Focus message box"); onActivated: root.focusEditor() },
+        CommandShortcut { sequence: "Ctrl+`"; label: qsTr("Run command"); onActivated: root.page = "command" },
+        CommandShortcut { sequence: "F5"; label: qsTr("Refresh files and changes"); onActivated: root.repo.refresh() },
+        CommandShortcut {
+            sequence: "Escape"
+            label: qsTr("Dismiss panel or stop generation")
+            available: root.hasWorkspace && (root.overlayOpen || root.page !== "chat" || root.current.busy)
+            onActivated: root.dismissOrStop()
+        }
+    ]
 
     Loader {
         anchors.fill: parent
@@ -228,30 +266,6 @@ ApplicationWindow {
     Component {
         id: workspace
         Item {
-            Shortcut { enabled: !root.modalOpen; sequence: "F5"; onActivated: root.repo.refresh() }
-            Shortcut { enabled: !root.modalOpen; sequence: "Ctrl+K"; onActivated: root.dialog("history") }
-            Shortcut { enabled: !root.modalOpen; sequence: "Ctrl+N"; onActivated: root.dialog("workspace") }
-            Shortcut { enabled: !root.modalOpen; sequence: "Ctrl+T"; onActivated: root.desk.addTab(root.current.agent) }
-            Shortcut { enabled: !root.modalOpen; sequence: "Ctrl+B"; onActivated: root.toggleSide() }
-            Shortcut { enabled: !root.modalOpen; sequence: "Ctrl+Shift+D"; onActivated: root.toggleReview() }
-            Shortcut { enabled: !root.modalOpen; sequence: "Ctrl+L"; onActivated: root.focusEditor() }
-            Shortcut { enabled: !root.modalOpen; sequence: "Ctrl+Tab"; onActivated: root.switchTab(1) }
-            Shortcut { enabled: !root.modalOpen; sequence: "Ctrl+Shift+Tab"; onActivated: root.switchTab(-1) }
-            Shortcut { enabled: !root.modalOpen; sequence: "Ctrl+`"; onActivated: root.page = "command" }
-            Shortcut { enabled: !root.modalOpen; sequence: "Escape"; onActivated: root.dismissOrStop() }
-            Shortcut {
-                enabled: !root.modalOpen
-                sequence: "Ctrl+W"
-                onActivated: {
-                    if (root.page === "preview")
-                        root.closePreview()
-                    else if (root.page === "command")
-                        root.page = "chat"
-                    else
-                        root.desk.closeTab(root.current.id)
-                }
-            }
-
             ColumnLayout {
                 anchors.fill: parent
                 anchors.leftMargin: root.sideOpen && !root.narrow ? side.width : 0

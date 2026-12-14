@@ -62,7 +62,7 @@ Rectangle {
         }
         LabelText {
             visible: panel.count > 1
-            text: (panel.page + 1) + " / " + panel.count
+            text: qsTr("%1 / %2").arg(panel.page + 1).arg(panel.count)
             size: 11
             color: T.muted
         }

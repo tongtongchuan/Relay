@@ -114,7 +114,17 @@ int main(int argc, char **argv) {
         }
         return app.exec();
     } catch (const std::exception &e) {
-        qCritical() << e.what();
+        const auto message = QString::fromUtf8(e.what());
+        qCritical().noquote() << message;
+        // There is no workbench to handle launches while the error window is open.
+        instance.reset();
+        const auto platform = QGuiApplication::platformName();
+        if (persistent && platform != "offscreen" && platform != "minimal") {
+            QQmlApplicationEngine engine;
+            loadStartupError(engine, message);
+            if (!engine.rootObjects().isEmpty())
+                app.exec();
+        }
         return 1;
     }
 }

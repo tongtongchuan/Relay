@@ -175,6 +175,7 @@ void Workbench::refresh(qint64 session) {
 }
 
 void Workbench::retranslate() {
+    repo.retranslate();
     conversations.retranslate();
     refresh(active);
 }

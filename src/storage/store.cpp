@@ -118,7 +118,9 @@ void Store::initialize() {
         query("CREATE TABLE state (name TEXT PRIMARY KEY, value INTEGER)");
         query("PRAGMA user_version=2");
     } else if (schema != 2) {
-        throw std::runtime_error(tr("Incompatible workspace database at “%1”. Back up the database and move it aside before restarting Relay.")
+        throw std::runtime_error(tr("Incompatible workspace database.\n\n%1\n\n"
+                                    "Quit Relay and back up its data folder. Move the database and any companion files "
+                                    "to another folder, then restart Relay.")
                                      .arg(db.databaseName()).toStdString());
     }
     query("UPDATE messages SET state='interrupted' WHERE state='running'");

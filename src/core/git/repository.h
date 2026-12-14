@@ -16,7 +16,7 @@ class Repository final : public QObject {
     Q_PROPERTY(QStringList files READ files NOTIFY updated)
     Q_PROPERTY(QVariantList changes READ changes NOTIFY updated)
     Q_PROPERTY(QVariantList commits READ commits NOTIFY updated)
-    Q_PROPERTY(QString error READ error NOTIFY updated)
+    Q_PROPERTY(QString error READ error NOTIFY errorChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
     Q_PROPERTY(QVariantMap preview READ preview NOTIFY previewChanged)
 
@@ -39,6 +39,7 @@ public:
 
     // Empty directory detaches. No read from the previous project is published.
     void open(const QString &directory);
+    void retranslate();
     Q_INVOKABLE void refresh();
     // mode: file, diff, staged, unstaged or commit (path = full hash).
     Q_INVOKABLE void inspect(const QString &path, const QString &mode);
@@ -51,6 +52,7 @@ public:
 
 signals:
     void updated();
+    void errorChanged();
     void previewChanged();
     void busyChanged();
     void notice(const QString &message);

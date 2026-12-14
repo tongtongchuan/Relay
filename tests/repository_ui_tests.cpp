@@ -119,6 +119,44 @@ struct Window {
 class RepositoryUiTests : public QObject {
     Q_OBJECT
 private slots:
+    void translateCachedErrors() {
+        QTemporaryDir project;
+        QVERIFY(project.isValid());
+        Language language(false, "en");
+        Workbench desk(":memory:");
+        QQmlApplicationEngine engine;
+        loadUi(engine, desk, language);
+        Window ui{qobject_cast<QQuickWindow *>(engine.rootObjects().value(0))};
+        QVERIFY(ui.view);
+        ui.view->resize(1400, 900);
+        QVERIFY(QTest::qWaitForWindowExposed(ui.view));
+        auto *repo = desk.repository();
+        {
+            const auto oldPath = qgetenv("PATH");
+            const auto restore = qScopeGuard([&] { qputenv("PATH", oldPath); });
+            qputenv("PATH", QFile::encodeName(project.path()));
+            desk.openProject(QUrl::fromLocalFile(project.path()));
+            QTRY_VERIFY(!repo->busy());
+        }
+        QTRY_VERIFY(ui.item("repositoryError"));
+        auto *error = ui.item("repositoryError");
+        QCOMPARE(error->property("text").toString(), "Git not found. Check PATH.");
+        repo->inspect("../outside", "file");
+        QTRY_VERIFY(!repo->busy());
+        QCOMPARE(repo->preview()["error"].toString(), "Cannot preview this path or commit.");
+        QSignalSpy operations(repo, &Repository::busyChanged);
+        QSignalSpy scans(repo, &Repository::updated);
+        QSignalSpy previews(repo, &Repository::previewChanged);
+        language.setChoice("zh_CN");
+        QCOMPARE(error->property("text").toString(), "未找到 Git，请检查 PATH。");
+        QCOMPARE(repo->preview()["error"].toString(), "无法预览此路径或提交。");
+        language.setChoice("en");
+        QCOMPARE(error->property("text").toString(), "Git not found. Check PATH.");
+        QCOMPARE(previews.size(), 2);
+        QCOMPARE(scans.size(), 0);
+        QCOMPARE(operations.size(), 0);
+    }
+
     void reusedWorktreePath() {
         if (QStandardPaths::findExecutable("git").isEmpty())
             QSKIP("Git is not installed");

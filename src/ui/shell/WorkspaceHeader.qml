@@ -38,7 +38,7 @@ Item {
     }
     function tabList(anchor) {
         const items = desk.tabs.map((tab, i) => ({
-            key: tab.id, icon: T.agentIcon(tab.agent), label: tab.agent + "  ·  " + (i + 1),
+            key: tab.id, icon: T.agentIcon(tab.agent), label: qsTr("%1  ·  %2").arg(tab.agent).arg(i + 1),
             hint: tab.waiting ? qsTr("Needs approval") : tab.busy ? qsTr("Running") : tab.model || qsTr("Default model"),
             checked: shell.page === "chat" && tab.id === current.id
         }))
@@ -219,7 +219,7 @@ Item {
                         glyph: T.agentIcon(modelData.agent)
                         text: {
                             const same = bar.desk.tabs.slice(0, index + 1).filter(t => t.agent === modelData.agent).length
-                            return modelData.agent + (same > 1 ? " " + same : "")
+                            return same > 1 ? qsTr("%1 %2").arg(modelData.agent).arg(same) : modelData.agent
                         }
                         active: bar.shell.page === "chat" && modelData.id === bar.current.id
                         busy: modelData.busy

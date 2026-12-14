@@ -166,28 +166,27 @@ Popup {
             Repeater {
                 objectName: "shortcutList"
                 model: {
-                    const common = [
-                        [qsTr("Add project"), T.ctrl + "+O"],
-                        [qsTr("Settings"), T.ctrl + "+,"],
-                        [qsTr("Keyboard shortcuts"), T.ctrl + "+/"]
-                    ]
-                    if (!dialog.shell.hasWorkspace)
-                        return common
-                    return common.concat([
-                        [qsTr("New workspace"), T.ctrl + "+N"], [qsTr("History"), T.ctrl + "+K"],
-                        [qsTr("New tab with the same agent"), T.ctrl + "+T"], [qsTr("Switch agent"), T.ctrl + "+Tab"],
-                        [qsTr("Close tab"), T.ctrl + "+W"], [qsTr("Toggle sidebar"), T.ctrl + "+B"],
-                        [qsTr("Toggle file panel"), T.ctrl + "+Shift+D"], [qsTr("Focus message box"), T.ctrl + "+L"],
-                        [qsTr("Run command"), T.ctrl + "+`"], [qsTr("Send / New line"), "Enter / Shift+Enter"],
-                        [qsTr("Refresh files and changes"), "F5"], [qsTr("Dismiss panel or stop generation"), "Esc"]
-                    ])
+                    const entries = []
+                    for (const binding of dialog.shell.shortcuts) {
+                        if (binding.available)
+                            entries.push(binding)
+                    }
+                    // Enter is handled by the message editor, not a window shortcut.
+                    if (dialog.shell.hasWorkspace && dialog.shell.page === "chat")
+                        entries.push({label: qsTr("Send / New line"), sequence: "Enter", nativeText: "Enter / Shift+Enter"})
+                    return entries
                 }
                 delegate: RowLayout {
                     id: shortcut
                     required property var modelData
                     Layout.fillWidth: true
-                    LabelText { text: shortcut.modelData[0]; size: 13; Layout.fillWidth: true }
-                    LabelText { text: shortcut.modelData[1]; color: T.muted; size: 12; font.family: T.mono }
+                    LabelText {
+                        objectName: "shortcut_" + shortcut.modelData.sequence
+                        text: shortcut.modelData.label
+                        size: 13
+                        Layout.fillWidth: true
+                    }
+                    LabelText { text: shortcut.modelData.nativeText; color: T.muted; size: 12; font.family: T.mono }
                 }
             }
         }

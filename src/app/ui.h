@@ -8,5 +8,6 @@
 
 void setupUi();
 void loadUi(QQmlApplicationEngine &engine, Workbench &desk, Language &language);
+void loadStartupError(QQmlApplicationEngine &engine, const QString &message);
 void restoreLayout(QQuickWindow &window);
 void saveLayout(const QQuickWindow &window);

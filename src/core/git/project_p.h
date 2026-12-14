@@ -38,10 +38,19 @@ struct Request {
     bool readOnly() const { return action == Action::Scan || action == Action::Inspect; }
 };
 
+// Keep Relay's source strings until display. External diagnostics have no source
+// and are shown verbatim, even if they happen to match a translated message.
+struct Failure {
+    const char *source = nullptr;
+    QString detail;
+    bool isEmpty() const { return !source && detail.isEmpty(); }
+    QString message() const;
+};
+
 struct Result {
     Snapshot snapshot;
     QVariantMap preview;
-    QString error;
+    Failure error;
     QString worktree;
 };
 
@@ -62,7 +71,6 @@ private:
     static constexpr qsizetype maxOutput = 16 * 1024 * 1024;
     static const QStringList diffFlags;
 
-    struct Failure { QString message; };
     struct Output {
         QByteArray bytes;
         int code = 0;

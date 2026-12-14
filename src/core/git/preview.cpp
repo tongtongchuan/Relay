@@ -15,10 +15,10 @@ QByteArray Project::readFile(const QString &path, qsizetype limit) const {
     const QFileInfo info(dir.absolutePath() + '/' + path);
     if (!localPath(path) || !info.isFile() || info.isSymLink()
         || !localPath(dir.relativeFilePath(info.canonicalFilePath())))
-        throw Failure{QCoreApplication::translate("Repository", "Only regular files within the project can be previewed.")};
+        throw Failure{QT_TRANSLATE_NOOP("Repository", "Only regular files within the project can be previewed.")};
     QFile file(info.filePath());
     if (!file.open(QIODevice::ReadOnly))
-        throw Failure{file.errorString()};
+        throw Failure{nullptr, file.errorString()};
     return file.read(limit);
 }
 
@@ -54,7 +54,7 @@ QVariantMap Project::inspect(const Request &request, const QVariantMap &change) 
     const bool commit = mode == "commit";
     static const QRegularExpression hash("^(?:[a-f0-9]{40}|[a-f0-9]{64})$");
     if (commit ? !hash.match(path).hasMatch() : !localPath(path))
-        throw Failure{QCoreApplication::translate("Repository", "Cannot preview this path or commit.")};
+        throw Failure{QT_TRANSLATE_NOOP("Repository", "Cannot preview this path or commit.")};
 
     QString text;
     bool binary = false;
@@ -83,7 +83,7 @@ QVariantMap Project::inspect(const Request &request, const QVariantMap &change) 
                 args << (git({"rev-parse", "--verify", "--quiet", "HEAD"}, {.allowFailure = true}).code
                              ? emptyTree() : "HEAD");
             else if (mode != "unstaged")
-                throw Failure{QCoreApplication::translate("Repository", "Unsupported preview mode.")};
+                throw Failure{QT_TRANSLATE_NOOP("Repository", "Unsupported preview mode.")};
             args << "--" << path;
             const auto oldPath = change.value("oldPath").toString();
             if (!oldPath.isEmpty())

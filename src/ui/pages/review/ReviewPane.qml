@@ -265,6 +265,7 @@ Rectangle {
             }
         }
         LabelText {
+            objectName: "repositoryError"
             Layout.fillWidth: true
             Layout.leftMargin: 15
             Layout.rightMargin: 12

@@ -47,6 +47,24 @@ static QString field(Messages *messages, int row, const QByteArray &name) {
     return messages->index(row).data(messages->roleNames().key(name)).toString();
 }
 
+static void checkShortcuts(QQuickWindow *win, bool multipleTabs, const QString &closeAction = {}) {
+    auto *root = win->contentItem();
+    QTest::keyClick(win, Qt::Key_Slash, Qt::ControlModifier);
+    QTRY_VERIFY(findItem(root, "shortcutList"));
+    QVERIFY(findItem(root, "shortcut_Ctrl+O"));
+    const bool workspace = win->property("hasWorkspace").toBool();
+    if (!workspace)
+        QCOMPARE(findItem(root, "shortcutList")->property("count").toInt(), 3);
+    QCOMPARE(bool(findItem(root, "shortcut_Ctrl+N")), workspace);
+    QCOMPARE(bool(findItem(root, "shortcut_Ctrl+K")), workspace);
+    QCOMPARE(bool(findItem(root, "shortcut_Ctrl+Tab")), multipleTabs);
+    QCOMPARE(bool(findItem(root, "shortcut_Ctrl+Shift+Tab")), multipleTabs);
+    auto *close = findItem(root, "shortcut_Ctrl+W");
+    QCOMPARE(close ? close->property("text").toString() : QString(), closeAction);
+    QTest::keyClick(win, Qt::Key_Escape);
+    QTRY_VERIFY(!findItem(root, "shortcutList"));
+}
+
 static const QString patchFixture = R"(--- a/src/count.ts
 +++ b/src/count.ts
 @@ -8,6 +8,7 @@
@@ -217,16 +235,33 @@ private slots:
         const auto before = file.readAll();
         QVERIFY(!before.isEmpty());
         file.close();
+        QString message;
         try {
             Store store(path);
             QFAIL("Relay opened an incompatible workspace database");
         } catch (const std::runtime_error &error) {
-            const auto message = QString::fromUtf8(error.what());
-            QVERIFY2(message.contains(expected), error.what());
-            QVERIFY2(message.contains(path), error.what());
+            message = QString::fromUtf8(error.what());
         }
+        QVERIFY2(message.contains(expected), qPrintable(message));
+        QVERIFY2(message.contains(path), qPrintable(message));
+        QVERIFY(message.contains(locale == "en" ? "back up" : "备份"));
+        QVERIFY(message.contains(locale == "en" ? "Move" : "移到"));
         QVERIFY(file.open(QFile::ReadOnly));
         QCOMPARE(file.readAll(), before);
+
+        QQmlApplicationEngine engine;
+        QSignalSpy warnings(&engine, &QQmlEngine::warnings);
+        loadStartupError(engine, message);
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        QCOMPARE(window->title(), locale == "en" ? "Relay could not start" : "Relay 无法启动");
+        auto *details = findItem(window->contentItem(), "startupError");
+        QVERIFY(details);
+        QCOMPARE(details->property("text").toString(), message);
+        QVERIFY(click(window, "dismissStartupError"));
+        QTRY_VERIFY(!window->isVisible());
+        QCOMPARE(warnings.size(), 0);
     }
 
     void searchAroundMessage() {
@@ -270,7 +305,9 @@ private slots:
             language.setChoice(locale);
             desk.searchHistory("黄色");
             QTRY_COMPARE(results.size(), 1);
-            QCOMPARE(results.takeFirst().first().toList().first().toMap()["excerpt"].toString(), "needle 黄色 Ω");
+            const auto hits = results.takeFirst().first().toList();
+            QCOMPARE(hits.size(), 1);
+            QCOMPARE(hits.first().toMap()["excerpt"].toString(), "needle 黄色 Ω");
         }
     }
 
@@ -1046,11 +1083,7 @@ private slots:
         QVERIFY(!findItem(root, "editor"));
         QVERIFY(findItem(root, "openProject"));
         QCOMPARE(findItem(root, "openProject")->property("text").toString(), "Open project");
-        QTest::keyClick(win, Qt::Key_Slash, Qt::ControlModifier);
-        QTRY_VERIFY(findItem(root, "shortcutList"));
-        QCOMPARE(findItem(root, "shortcutList")->property("count").toInt(), 3);
-        QTest::keyClick(win, Qt::Key_Escape);
-        QTRY_VERIFY(!findItem(root, "shortcutList"));
+        checkShortcuts(win, false);
         QVERIFY(click(win, "settings"));
         QVERIFY(click(win, "language_zh_CN"));
         QVERIFY(click(win, "saveSettings"));
@@ -1068,6 +1101,35 @@ private slots:
         QCOMPARE(desk.messages()->rowCount(), 0);
         language.setChoice("en");
         QCOMPARE(desk.current()["title"].toString(), "New workspace");
+        QCOMPARE(warnings.size(), 0);
+    }
+
+    void languageDuringStream() {
+        Language language(false, "zh_CN");
+        Workbench desk(":memory:");
+        desk.openProject(QUrl::fromLocalFile(workspace.path()));
+        desk.profiles()->save("Codex", fixture);
+        QQmlApplicationEngine engine;
+        QSignalSpy warnings(&engine, &QQmlEngine::warnings);
+        loadUi(engine, desk, language);
+        auto *win = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
+        QVERIFY(win);
+        win->resize(1400, 900);
+        QVERIFY(QTest::qWaitForWindowExposed(win));
+        QVERIFY(desk.send("switch-language"));
+        QTRY_VERIFY(desk.current()["waiting"].toBool());
+        QCOMPARE(field(desk.messages(), 1, "body"), "答");
+        QCOMPARE(field(desk.messages(), 1, "statusText"), "running");
+        QVERIFY(click(win, "settings"));
+        QVERIFY(click(win, "language_en"));
+        QTRY_COMPARE(language.locale(), "en");
+        QCOMPARE(field(desk.messages(), 1, "body"), "答");
+        QCOMPARE(field(desk.messages(), 1, "statusText"), "running");
+        QVERIFY(click(win, "saveSettings"));
+        QVERIFY(click(win, "decline"));
+        QTRY_VERIFY(!desk.anyRunning());
+        QCOMPARE(field(desk.messages(), 1, "body"), "答复");
+        QCOMPARE(field(desk.messages(), 1, "statusText"), "completed");
         QCOMPARE(warnings.size(), 0);
     }
 
@@ -1103,11 +1165,10 @@ private slots:
         QCOMPARE(findItem(root, "sidebar")->width(), 272.0);
         QCOMPARE(win->grabWindow().size(), win->size() * win->devicePixelRatio());
         QCOMPARE(content->mapToScene(QPointF()).x(), 300.0);
-        QTest::keyClick(win, Qt::Key_Slash, Qt::ControlModifier);
-        QTRY_VERIFY(findItem(root, "shortcutList"));
-        QVERIFY(findItem(root, "shortcutList")->property("count").toInt() > 3);
-        QTest::keyClick(win, Qt::Key_Escape);
-        QTRY_VERIFY(!findItem(root, "shortcutList"));
+        checkShortcuts(win, false);
+        QSignalSpy notices(&desk, &Workbench::notice);
+        QTest::keyClick(win, Qt::Key_W, Qt::ControlModifier);
+        QCOMPARE(notices.size(), 0);
         QTest::keyClick(win, Qt::Key_L, Qt::ControlModifier);
         QTRY_VERIFY(findItem(root, "editor") && findItem(root, "editor")->hasActiveFocus());
         QVERIFY(click(win, "file_src/count.ts"));
@@ -1122,6 +1183,7 @@ private slots:
         QVERIFY(sourceLine->property("text").toString().contains("  <font"));
         QVERIFY(click(win, "raw"));
         QTRY_VERIFY(!findItem(root, "inspectorLines"));
+        checkShortcuts(win, false, "关闭预览");
         QVERIFY(click(win, "closePreview"));
         QCOMPARE(win->property("page").toString(), "chat");
         QVERIFY(click(win, "file_src/count.ts"));
@@ -1168,6 +1230,11 @@ private slots:
         QVERIFY(click(win, "option_Pi"));
         QTRY_COMPARE(desk.messages()->rowCount(), 0);
         QCOMPARE(desk.current()["agent"].toString(), "Pi");
+        checkShortcuts(win, true, "关闭标签");
+        QTest::keyClick(win, Qt::Key_Tab, Qt::ControlModifier);
+        QTRY_COMPARE(desk.current()["agent"].toString(), "Codex");
+        QTest::keyClick(win, Qt::Key_Tab, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_COMPARE(desk.current()["agent"].toString(), "Pi");
         desk.configure("", true);
         QVERIFY(click(win, "editor"));
         QTest::keyClick(win, Qt::Key_Slash);
@@ -1216,7 +1283,8 @@ private slots:
         QVERIFY(desk.current()["writable"].toBool());
         QVERIFY(click(win, "runCommand"));
         QTRY_VERIFY(findItem(root, "commandLine"));
-        QTest::keyClick(win, Qt::Key_Escape);
+        checkShortcuts(win, true, "关闭命令面板");
+        QTest::keyClick(win, Qt::Key_W, Qt::ControlModifier);
         QTRY_VERIFY(!findItem(root, "commandLine"));
         win->resize(800, 600);
         QTRY_VERIFY(!findItem(root, "sidebar"));

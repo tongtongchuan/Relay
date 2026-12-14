@@ -137,7 +137,7 @@ ColumnLayout {
         Layout.fillWidth: true
         LabelText {
             size: 12
-            text: "Relay  " + Qt.application.version
+            text: qsTr("Relay  %1").arg(Qt.application.version)
             color: T.muted
         }
         Item { Layout.fillWidth: true }

@@ -48,7 +48,7 @@ void JsonRpcAgent::receive(const Object &message) {
         if (acp && error["code"].toInt() == -32000)
             finish(tr("This ACP program requires authentication. Sign in to the program in your terminal and retry."));
         else
-            finish(operation + " · " + error["message"].toString(tr("Request failed")));
+            finish(tr("%1 · %2").arg(operation, error["message"].toString(tr("Request failed"))));
     } else {
         result(operation, message["result"].toObject());
     }

@@ -157,6 +157,10 @@
         <translation>%1 个智能体</translation>
     </message>
     <message>
+        <source>%1 · %2</source>
+        <translation>%1 · %2</translation>
+    </message>
+    <message>
         <source>Needs approval</source>
         <translation>等待审批</translation>
     </message>
@@ -529,6 +533,14 @@
         <translation>二进制文件</translation>
     </message>
     <message>
+        <source>+%1  −%2</source>
+        <translation>+%1  −%2</translation>
+    </message>
+    <message>
+        <source>%1 / %2</source>
+        <translation>%1 / %2</translation>
+    </message>
+    <message>
         <source>Select a file in this commit</source>
         <translation>选择提交中的文件</translation>
     </message>
@@ -584,12 +596,20 @@
         <translation>请求失败</translation>
     </message>
     <message>
+        <source>%1 · %2</source>
+        <translation>%1 · %2</translation>
+    </message>
+    <message>
         <source>Unsupported request</source>
         <translation>未支持的请求</translation>
     </message>
 </context>
 <context>
     <name>Main</name>
+    <message>
+        <source>%1 — Relay</source>
+        <translation>%1 — Relay</translation>
+    </message>
     <message>
         <source>Local program found</source>
         <translation>已找到本地程序</translation>
@@ -613,6 +633,70 @@
     <message>
         <source>Add local project</source>
         <translation>添加本地项目</translation>
+    </message>
+    <message>
+        <source>Add project</source>
+        <translation>添加项目</translation>
+    </message>
+    <message>
+        <source>Settings</source>
+        <translation>设置</translation>
+    </message>
+    <message>
+        <source>Keyboard shortcuts</source>
+        <translation>键盘快捷键</translation>
+    </message>
+    <message>
+        <source>New workspace</source>
+        <translation>新建工作区</translation>
+    </message>
+    <message>
+        <source>History</source>
+        <translation>历史记录</translation>
+    </message>
+    <message>
+        <source>New tab with the same agent</source>
+        <translation>新建同类智能体标签</translation>
+    </message>
+    <message>
+        <source>Next tab</source>
+        <translation>下一个标签</translation>
+    </message>
+    <message>
+        <source>Previous tab</source>
+        <translation>上一个标签</translation>
+    </message>
+    <message>
+        <source>Close preview</source>
+        <translation>关闭预览</translation>
+    </message>
+    <message>
+        <source>Close command panel</source>
+        <translation>关闭命令面板</translation>
+    </message>
+    <message>
+        <source>Close tab</source>
+        <translation>关闭标签</translation>
+    </message>
+    <message>
+        <source>Toggle sidebar</source>
+        <translation>切换侧栏</translation>
+    </message>
+    <message>
+        <source>Toggle file panel</source>
+        <translation>切换文件面板</translation>
+    </message>
+    <message>
+        <source>Focus message box</source>
+        <translation>聚焦输入框</translation>
+    </message>
+    <message>
+        <source>Refresh files and changes</source>
+        <translation>刷新文件和变更</translation>
+    </message>
+    <message>
+        <source>Dismiss panel or stop generation</source>
+        <translation>关闭面板或停止生成</translation>
     </message>
 </context>
 <context>
@@ -651,6 +735,10 @@
     <message>
         <source>Previous page</source>
         <translation>上一页</translation>
+    </message>
+    <message>
+        <source>%1 / %2</source>
+        <translation>%1 / %2</translation>
     </message>
     <message>
         <source>Next page</source>
@@ -1015,6 +1103,10 @@
         <translation>仅检查本地程序。请在终端完成登录，保存的路径会从下一轮对话开始使用。</translation>
     </message>
     <message>
+        <source>Relay  %1</source>
+        <translation>Relay  %1</translation>
+    </message>
+    <message>
         <source>Close</source>
         <translation>关闭</translation>
     </message>
@@ -1107,6 +1199,17 @@
     </message>
 </context>
 <context>
+    <name>StartupError</name>
+    <message>
+        <source>Relay could not start</source>
+        <translation>Relay 无法启动</translation>
+    </message>
+    <message>
+        <source>Close</source>
+        <translation>关闭</translation>
+    </message>
+</context>
+<context>
     <name>StdioAgent</name>
     <message>
         <source>%1 timed out. Check the CLI sign-in and project configuration.</source>
@@ -1152,8 +1255,16 @@
 <context>
     <name>Store</name>
     <message>
-        <source>Incompatible workspace database at “%1”. Back up the database and move it aside before restarting Relay.</source>
-        <translation>工作区数据库“%1”的版本不兼容。请先备份并移走该数据库，再重新启动 Relay。</translation>
+        <source>Incompatible workspace database.
+
+%1
+
+Quit Relay and back up its data folder. Move the database and any companion files to another folder, then restart Relay.</source>
+        <translation>工作区数据库版本不兼容。
+
+%1
+
+请退出 Relay，备份整个数据目录，再把数据库及其配套文件一起移到其他目录，然后重新启动 Relay。</translation>
     </message>
 </context>
 <context>
@@ -1344,48 +1455,8 @@
         <translation>允许此会话</translation>
     </message>
     <message>
-        <source>Add project</source>
-        <translation>添加项目</translation>
-    </message>
-    <message>
-        <source>New tab with the same agent</source>
-        <translation>新建同类智能体标签</translation>
-    </message>
-    <message>
-        <source>Switch agent</source>
-        <translation>切换智能体</translation>
-    </message>
-    <message>
-        <source>Close tab</source>
-        <translation>关闭标签</translation>
-    </message>
-    <message>
-        <source>Toggle sidebar</source>
-        <translation>切换侧栏</translation>
-    </message>
-    <message>
-        <source>Toggle file panel</source>
-        <translation>切换文件面板</translation>
-    </message>
-    <message>
-        <source>Focus message box</source>
-        <translation>聚焦输入框</translation>
-    </message>
-    <message>
-        <source>Run command</source>
-        <translation>运行命令</translation>
-    </message>
-    <message>
         <source>Send / New line</source>
         <translation>发送 / 换行</translation>
-    </message>
-    <message>
-        <source>Dismiss panel or stop generation</source>
-        <translation>关闭面板或停止生成</translation>
-    </message>
-    <message>
-        <source>Refresh files and changes</source>
-        <translation>刷新文件和变更</translation>
     </message>
 </context>
 <context>
@@ -1462,6 +1533,10 @@
         <translation>归档工作区</translation>
     </message>
     <message>
+        <source>%1  ·  %2</source>
+        <translation>%1  ·  %2</translation>
+    </message>
+    <message>
         <source>Needs approval</source>
         <translation>等待审批</translation>
     </message>
@@ -1508,6 +1583,10 @@
     <message>
         <source>Close tab</source>
         <translation>关闭标签</translation>
+    </message>
+    <message>
+        <source>%1 %2</source>
+        <translation>%1 %2</translation>
     </message>
     <message>
         <source>Command</source>

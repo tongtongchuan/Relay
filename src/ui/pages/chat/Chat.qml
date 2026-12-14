@@ -190,7 +190,7 @@ Item {
             radius: 14
             onClicked: {
                 const items = chat.desk.tabs.map((tab, index) => ({
-                    key: tab.id, icon: T.agentIcon(tab.agent), label: tab.agent + " · " + (index + 1),
+                    key: tab.id, icon: T.agentIcon(tab.agent), label: qsTr("%1 · %2").arg(tab.agent).arg(index + 1),
                     hint: tab.waiting ? qsTr("Needs approval") : tab.busy ? qsTr("Running") : tab.updated,
                     checked: tab.id === chat.current.id
                 }))
