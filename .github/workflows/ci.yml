@@ -14,11 +14,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
-    name: ${{ matrix.name }}
+  build:
+    name: Build ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
-    strategy:
+    strategy: &platforms
       fail-fast: false
       matrix:
         include:
@@ -34,36 +34,27 @@ jobs:
           - name: Windows
             os: windows-2025
             preset: qt-only
-          - name: ASan + UBSan
-            os: ubuntu-26.04
-            preset: desktop
-            sanitize: true
     env:
       PRESET: ${{ matrix.preset }}
     defaults:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-qt
+      - &setup
+        uses: ./.github/actions/setup-qt
         with:
-          preset: ${{ matrix.preset }}
-      - name: Configure
-        env:
-          SANITIZE: ${{ matrix.sanitize }}
+          preset: ${{ env.PRESET }}
+      - &configure
+        name: Configure
         run: |
-          if [[ "$SANITIZE" == true ]]; then
-            sudo apt-get install -y --no-install-recommends libclang-rt-21-dev
-            # Use a minimal fontconfig configuration without disabling leak detection.
-            echo "FONTCONFIG_FILE=$GITHUB_WORKSPACE/.github/fontconfig.conf" >> "$GITHUB_ENV"
-            export CXX=clang++-21
-            export CXXFLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -gline-tables-only"
-          elif [[ "$RUNNER_OS" == Linux && "$PRESET" == qt-only ]]; then
+          if [[ "$RUNNER_OS" == Linux && "$PRESET" == qt-only ]]; then
             export CXX=clang++
           fi
-          cmake --preset "$PRESET"
+          cmake --preset "$PRESET" -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$GITHUB_WORKSPACE/build-$PRESET/bin"
           if [[ "$PRESET" == desktop ]]; then
             for feature in CMARK KSYNTAX; do
               grep -q "RELAY_HAS_$feature" build-desktop/build.ninja || {
@@ -74,18 +65,78 @@ jobs:
           fi
       - name: Build
         run: cmake --build --preset "$PRESET" --parallel 3
-      - name: Test
+
+      # A failed handoff belongs to the test check. Preserve Unix executable bits.
+      - name: Collect test binaries
+        continue-on-error: true
+        run: tar -cf tests.tar -C "build-$PRESET" bin
+      - name: Upload test binaries
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binaries-${{ matrix.name }}
+          path: tests.tar
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  test:
+    name: Test ${{ matrix.name }}
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy: *platforms
+    env:
+      PRESET: ${{ matrix.preset }}
+      TEST_NAME: ${{ matrix.name }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - *checkout
+      - *setup
+      # Regenerate CTest's absolute paths on the test runner without recompiling.
+      - *configure
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binaries-${{ matrix.name }}
+      - name: Restore test binaries
+        run: tar -xf tests.tar -C "build-$PRESET"
+      - &ctest
+        name: Test
         run: ctest --preset "$PRESET" --no-tests=error
-      - name: Save UI snapshots and CTest diagnostics
+      - &diagnostics
+        name: Save UI snapshots and CTest diagnostics
         if: always() && !cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: test-${{ matrix.name }}
+          name: test-${{ env.TEST_NAME }}
           path: |
-            build-${{ matrix.preset }}/tests/relay-*.png
-            build-${{ matrix.preset }}/Testing/Temporary/LastTest.log
+            build-${{ env.PRESET }}/tests/relay-*.png
+            build-${{ env.PRESET }}/Testing/Temporary/LastTest.log
           retention-days: 7
           if-no-files-found: ignore
+
+  sanitizers:
+    name: ASan + UBSan
+    runs-on: ubuntu-26.04
+    timeout-minutes: 35
+    env:
+      PRESET: desktop
+      TEST_NAME: ASan + UBSan
+    steps:
+      - *checkout
+      - *setup
+      - name: Configure and build with sanitizers
+        run: |
+          sudo apt-get install -y --no-install-recommends libclang-rt-21-dev
+          echo "FONTCONFIG_FILE=$GITHUB_WORKSPACE/.github/fontconfig.conf" >> "$GITHUB_ENV"
+          export CXX=clang++-21
+          export CXXFLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -gline-tables-only"
+          cmake --preset "$PRESET"
+          cmake --build --preset "$PRESET" --parallel 3
+      - *ctest
+      - *diagnostics
 
   quality:
     name: Quality
@@ -114,17 +165,3 @@ jobs:
           git ls-files -z 'src/*.cpp' | xargs -0 -n 1 -P 3 clang-tidy-21 \
             -p build-desktop --quiet --warnings-as-errors='*' \
             --checks='-*,clang-analyzer-core.*,bugprone-dangling-handle,bugprone-use-after-move,bugprone-infinite-loop,bugprone-incorrect-roundings,bugprone-sizeof-expression,bugprone-suspicious-memset-usage'
-
-  required:
-    name: Required checks
-    needs: [test, quality]
-    if: always()
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions: {}
-    steps:
-      - name: Require every platform, sanitizer and quality check
-        env:
-          TEST: ${{ needs.test.result }}
-          QUALITY: ${{ needs.quality.result }}
-        run: test "$TEST" = success && test "$QUALITY" = success
