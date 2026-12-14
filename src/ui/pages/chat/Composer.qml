@@ -143,6 +143,11 @@ Rectangle {
 
     Component.onCompleted: restore()
     Connections {
+        target: composer.shell
+        function onEditorFocusRequested() { Qt.callLater(composer.focusEditor) }
+        function onReferenceRequested(path) { composer.insertReference(path) }
+    }
+    Connections {
         target: composer.desk
         function onSelected() { composer.restore() }
     }
@@ -275,7 +280,7 @@ Rectangle {
                 variant: "primary"
                 radius: 15
                 opacity: enabled ? 1 : 0.29
-                tip: composer.current.busy ? qsTr("Stop generating") + "  Esc" : qsTr("Send") + "  Enter"
+                tip: composer.current.busy ? qsTr("Stop generating  %1").arg("Esc") : qsTr("Send  %1").arg("Enter")
                 enabled: composer.current.busy ? !composer.current.stopping : !!editor.text.trim() && !composer.current.waiting
                 onClicked: composer.current.busy ? composer.desk.stop() : composer.submit()
             }

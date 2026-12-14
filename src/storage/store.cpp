@@ -102,7 +102,8 @@ void Store::initialize() {
     version.next();
     const int schema = version.value(0).toInt();
     version.finish();
-    if (schema == 0) {
+    // Early releases created tables without setting user_version.
+    if (schema == 0 && !query("SELECT 1 FROM sqlite_master LIMIT 1").next()) {
         query("CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT, path TEXT UNIQUE)");
         query("CREATE TABLE workspaces (id INTEGER PRIMARY KEY, project INTEGER NOT NULL REFERENCES projects(id),"
               " title TEXT, directory TEXT, selected INTEGER REFERENCES sessions(id), pinned INTEGER DEFAULT 0,"
@@ -117,7 +118,8 @@ void Store::initialize() {
         query("CREATE TABLE state (name TEXT PRIMARY KEY, value INTEGER)");
         query("PRAGMA user_version=2");
     } else if (schema != 2) {
-        throw std::runtime_error(tr("This version of Relay cannot open the workspace database.").toStdString());
+        throw std::runtime_error(tr("Incompatible workspace database at “%1”. Back up the database and move it aside before restarting Relay.")
+                                     .arg(db.databaseName()).toStdString());
     }
     query("UPDATE messages SET state='interrupted' WHERE state='running'");
 }

@@ -12,8 +12,6 @@ Item {
     readonly property var current: shell.current
     readonly property int gutter: Math.max(width > 620 ? 28 : 20, Math.floor((width - 940) / 2))
     readonly property bool compact: shell.height < 720
-    function focusEditor() { composer.focusEditor() }
-    function insertReference(path) { composer.insertReference(path) }
     function queueEnd() {
         if (thread.follow && visible)
             Qt.callLater(thread.end)
@@ -200,7 +198,6 @@ Item {
             }
         }
         Composer {
-            id: composer
             shell: chat.shell
             Layout.fillWidth: true
             Layout.leftMargin: chat.gutter

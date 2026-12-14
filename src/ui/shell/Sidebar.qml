@@ -93,7 +93,7 @@ Rectangle {
             ActionButton {
                 objectName: "toggleSide"
                 glyph: "panel-left"
-                tip: qsTr("Hide sidebar") + "  " + T.ctrl + "+B"
+                tip: qsTr("Hide sidebar  %1").arg(T.ctrl + "+B")
                 onClicked: bar.shell.toggleSide()
             }
         }

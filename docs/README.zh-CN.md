@@ -60,9 +60,13 @@ macOS 使用 Command 对应表中的 Ctrl。
 
 ## 数据和权限
 
-Relay 把项目路径、历史、草稿、工具输出和最近的会话差异明文保存在 Qt 本地应用数据目录的 `workspace.sqlite`。Linux 默认路径为 `~/.local/share/Relay/Relay/workspace.sqlite`。窗口布局、语言和 CLI 路径由 QSettings 保存。备份前先退出 Relay，另行保留各 CLI 的会话目录。
+Relay 把项目路径、历史、草稿、工具输出和最近的会话差异明文保存在 Qt 本地应用数据目录的 `workspace.sqlite`。Linux 默认路径为 `~/.local/share/Relay/Relay/workspace.sqlite`。窗口布局、语言和 CLI 路径由 QSettings 保存。请另行保留各 CLI 的会话目录，以便恢复上下文。
 
 智能体由本地程序启动，所选程序可能把提示词、项目内容或工具结果发送给配置的模型服务。Codex 默认请求只读沙箱与人工审批。Pi 的只读选项限制可用工具，仍可访问项目以外的数据。ACP 由外部程序管理权限，需要明确授权。详细行为见[智能体配置](agents.md)。
+
+### 从旧版升级
+
+如果发现不兼容的旧数据库，Relay 会在启动时退出，保留原有数据，不会自动迁移。请退出所有 Relay 实例，备份整个 Relay 数据目录，再把 `workspace.sqlite` 和同目录下的配套文件（如 `workspace.sqlite-wal`、`workspace.sqlite-shm`、`workspace.sqlite-journal`）一起移到其他目录。重新启动 Relay 后会创建空数据库。如需查看历史记录，请在独立的用户环境中用旧版 Relay 打开备份的副本。
 
 ## 从源码运行
 

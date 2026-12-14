@@ -56,7 +56,8 @@ int main(int argc, char **argv) {
     if (!args.isEmpty() && !parser.isSet("snapshot")) {
         const QFileInfo project(args.first());
         if (!project.isDir() || !project.isReadable()) {
-            qCritical().noquote() << QCoreApplication::translate("Relay", "Could not open the project folder.") << args.first();
+            qCritical().noquote() << QCoreApplication::translate("Relay", "Could not open the project folder “%1”.")
+                                         .arg(args.first());
             return 2;
         }
         folder = project.absoluteFilePath();
@@ -66,7 +67,8 @@ int main(int argc, char **argv) {
     if (persistent) {
         QDir data(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation));
         if (!data.mkpath(".")) {
-            qCritical().noquote() << QCoreApplication::translate("Relay", "Cannot create the data directory.") << data.absolutePath();
+            qCritical().noquote() << QCoreApplication::translate("Relay", "Cannot create the data directory “%1”.")
+                                         .arg(data.absolutePath());
             return 1;
         }
         database = QDir(data.canonicalPath()).filePath("workspace.sqlite");

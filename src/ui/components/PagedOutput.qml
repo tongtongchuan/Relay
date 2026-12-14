@@ -45,7 +45,7 @@ Rectangle {
         anchors.rightMargin: 4
         spacing: 5
         LabelText {
-            text: panel.count > 1 ? qsTr("Plain text") + "  ·  " + panel.stamp : panel.stamp
+            text: panel.count > 1 ? qsTr("Plain text  ·  %1").arg(panel.stamp) : panel.stamp
             size: 11
             color: T.muted
             elide: Text.ElideRight

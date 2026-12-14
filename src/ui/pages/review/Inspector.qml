@@ -70,6 +70,7 @@ Item {
                 onClicked: panel.fileMenu(this)
             }
             ActionButton {
+                objectName: "referenceFile"
                 visible: !panel.commit
                 glyph: "at-sign"
                 tip: qsTr("Reference in message")

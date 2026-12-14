@@ -99,7 +99,7 @@ Item {
             implicitWidth: Math.min(card.margin - 1, 22)
             implicitHeight: 23
             iconSize: 13
-            tip: qsTr("Copy message") + " · " + card.stamp
+            tip: qsTr("Copy message · %1").arg(card.stamp)
             onClicked: card.shell.desk.copy(card.body)
         }
         Column {

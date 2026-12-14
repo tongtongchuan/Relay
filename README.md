@@ -26,7 +26,11 @@ Relay starts Codex with a read-only sandbox by default. Pi limits tools in read-
 
 Relay follows the system language by default. Choose **Settings → Language** to switch between English, Simplified Chinese and the system preference. User messages and agent output keep their original language. The command line accepts `--language en`, `--language zh_CN` and `--language system`.
 
-The SQLite file contains project paths, transcripts, drafts, tool output and the latest session patch in plain text. On Linux its default location is `~/.local/share/Relay/Relay/workspace.sqlite`. QSettings stores layout, language and CLI preferences. Quit the app before making a backup and retain each CLI's own session data for context recovery. A second launch forwards the selected folder to the existing window.
+The SQLite file contains project paths, transcripts, drafts, tool output and the latest session patch in plain text. On Linux its default location is `~/.local/share/Relay/Relay/workspace.sqlite`. QSettings stores layout, language and CLI preferences. Keep each CLI's own session data for context recovery. A second launch forwards the selected folder to the existing window.
+
+### Upgrading from an earlier database format
+
+Relay stops at startup if it finds an incompatible database. It leaves the data in place and does not migrate it. Quit all copies of Relay and back up the entire Relay data directory. Move `workspace.sqlite` and any companion files such as `workspace.sqlite-wal`, `workspace.sqlite-shm` or `workspace.sqlite-journal` together to another directory. Restart Relay to create an empty database. To read your history, use the earlier version of Relay with a copy of the backup in a separate user profile.
 
 ## Build from source
 

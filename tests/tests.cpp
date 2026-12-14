@@ -4,6 +4,7 @@
 
 #include <QClipboard>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QScreen>
 #include <QScopeGuard>
 #include <QQuickItem>
@@ -11,6 +12,7 @@
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
+#include <stdexcept>
 
 static QQuickItem *findItem(QQuickItem *parent, const QString &name) {
     if (parent->objectName() == name && parent->isVisible())
@@ -184,6 +186,47 @@ private slots:
         QVERIFY(!desk.current()["waiting"].toBool());
         QCOMPARE(field(desk.messages(), 0, "body"), "partial reply");
         QCOMPARE(field(desk.messages(), 0, "statusText"), "interrupted");
+    }
+
+    void incompatibleDatabase_data() {
+        QTest::addColumn<int>("version");
+        QTest::addColumn<QString>("locale");
+        QTest::addColumn<QString>("expected");
+        QTest::newRow("unversioned") << 0 << QString("zh_CN") << QString("版本不兼容");
+        QTest::newRow("version 1") << 1 << QString("en") << QString("Incompatible workspace database");
+    }
+
+    void incompatibleDatabase() {
+        QFETCH(int, version);
+        QFETCH(QString, locale);
+        QFETCH(QString, expected);
+        Language language(false, locale);
+        const auto path = workspace.filePath(QString("legacy-%1.sqlite").arg(version));
+        {
+            const auto cleanup = qScopeGuard([] { QSqlDatabase::removeDatabase("legacy"); });
+            auto db = QSqlDatabase::addDatabase("QSQLITE", "legacy");
+            db.setDatabaseName(path);
+            QVERIFY(db.open());
+            QSqlQuery query(db);
+            QVERIFY(query.exec("CREATE TABLE projects (name TEXT)"));
+            QVERIFY(query.exec("INSERT INTO projects VALUES ('preserve me')"));
+            QVERIFY(query.exec(QString("PRAGMA user_version=%1").arg(version)));
+        }
+        QFile file(path);
+        QVERIFY(file.open(QFile::ReadOnly));
+        const auto before = file.readAll();
+        QVERIFY(!before.isEmpty());
+        file.close();
+        try {
+            Store store(path);
+            QFAIL("Relay opened an incompatible workspace database");
+        } catch (const std::runtime_error &error) {
+            const auto message = QString::fromUtf8(error.what());
+            QVERIFY2(message.contains(expected), error.what());
+            QVERIFY2(message.contains(path), error.what());
+        }
+        QVERIFY(file.open(QFile::ReadOnly));
+        QCOMPARE(file.readAll(), before);
     }
 
     void searchAroundMessage() {
@@ -1003,6 +1046,11 @@ private slots:
         QVERIFY(!findItem(root, "editor"));
         QVERIFY(findItem(root, "openProject"));
         QCOMPARE(findItem(root, "openProject")->property("text").toString(), "Open project");
+        QTest::keyClick(win, Qt::Key_Slash, Qt::ControlModifier);
+        QTRY_VERIFY(findItem(root, "shortcutList"));
+        QCOMPARE(findItem(root, "shortcutList")->property("count").toInt(), 3);
+        QTest::keyClick(win, Qt::Key_Escape);
+        QTRY_VERIFY(!findItem(root, "shortcutList"));
         QVERIFY(click(win, "settings"));
         QVERIFY(click(win, "language_zh_CN"));
         QVERIFY(click(win, "saveSettings"));
@@ -1055,6 +1103,13 @@ private slots:
         QCOMPARE(findItem(root, "sidebar")->width(), 272.0);
         QCOMPARE(win->grabWindow().size(), win->size() * win->devicePixelRatio());
         QCOMPARE(content->mapToScene(QPointF()).x(), 300.0);
+        QTest::keyClick(win, Qt::Key_Slash, Qt::ControlModifier);
+        QTRY_VERIFY(findItem(root, "shortcutList"));
+        QVERIFY(findItem(root, "shortcutList")->property("count").toInt() > 3);
+        QTest::keyClick(win, Qt::Key_Escape);
+        QTRY_VERIFY(!findItem(root, "shortcutList"));
+        QTest::keyClick(win, Qt::Key_L, Qt::ControlModifier);
+        QTRY_VERIFY(findItem(root, "editor") && findItem(root, "editor")->hasActiveFocus());
         QVERIFY(click(win, "file_src/count.ts"));
         QTRY_COMPARE(win->property("previewPath").toString(), "src/count.ts");
         QTRY_VERIFY(findItem(root, "inspectorLines"));
@@ -1069,6 +1124,11 @@ private slots:
         QTRY_VERIFY(!findItem(root, "inspectorLines"));
         QVERIFY(click(win, "closePreview"));
         QCOMPARE(win->property("page").toString(), "chat");
+        QVERIFY(click(win, "file_src/count.ts"));
+        QVERIFY(click(win, "referenceFile"));
+        QTRY_VERIFY(findItem(root, "editor") && findItem(root, "editor")->hasActiveFocus());
+        QCOMPARE(desk.current()["draft"].toString(), "@src/count.ts ");
+        findItem(root, "editor")->setProperty("text", "");
         QVERIFY(click(win, "tool_terminal"));
         QVERIFY(click(win, "tool_terminal"));
         QVERIFY(desk.send("stream"));
@@ -1082,6 +1142,8 @@ private slots:
         QVERIFY(desk.current()["waiting"].toBool());
         QVERIFY(click(win, "settings"));
         QTRY_VERIFY(findItem(root, "codexPath"));
+        // The approval can arrive before the next batch of streamed text is published.
+        QTRY_COMPARE(field(desk.messages(), 3, "body"), "答复");
         QVERIFY(click(win, "language_en"));
         QTRY_COMPARE(language.locale(), "en");
         QCOMPARE(desk.current()["title"].toString(), "stream");

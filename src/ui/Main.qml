@@ -109,14 +109,16 @@ ApplicationWindow {
             desk.select(tabs[(pos + direction + tabs.length) % tabs.length].id)
         page = "chat"
     }
+    signal editorFocusRequested()
+    signal referenceRequested(string path)
     function focusEditor() {
         closeOverlays()
         page = "chat"
-        Qt.callLater(view.item.chat.focusEditor)
+        editorFocusRequested()
     }
     function attach(path) {
         focusEditor()
-        view.item.chat.insertReference(path)
+        referenceRequested(path)
     }
     function selectAgent(anchor) {
         const items = ["Codex", "Pi", "ACP"].map(name => ({
@@ -218,7 +220,6 @@ ApplicationWindow {
     Shortcut { enabled: !root.modalOpen; sequence: "Ctrl+/"; onActivated: root.dialog("shortcuts") }
 
     Loader {
-        id: view
         anchors.fill: parent
         focus: true
         sourceComponent: root.hasWorkspace ? workspace : welcome
@@ -227,7 +228,6 @@ ApplicationWindow {
     Component {
         id: workspace
         Item {
-            readonly property alias chat: chat
             Shortcut { enabled: !root.modalOpen; sequence: "F5"; onActivated: root.repo.refresh() }
             Shortcut { enabled: !root.modalOpen; sequence: "Ctrl+K"; onActivated: root.dialog("history") }
             Shortcut { enabled: !root.modalOpen; sequence: "Ctrl+N"; onActivated: root.dialog("workspace") }
@@ -262,7 +262,7 @@ ApplicationWindow {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     currentIndex: root.page === "chat" ? 0 : root.page === "preview" ? 1 : 2
-                    Chat { id: chat; shell: root }
+                    Chat { shell: root }
                     Inspector { shell: root }
                     CommandPane { shell: root }
                 }

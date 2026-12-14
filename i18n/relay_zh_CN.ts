@@ -417,12 +417,12 @@
         <translation>推理强度</translation>
     </message>
     <message>
-        <source>Stop generating</source>
-        <translation>停止生成</translation>
+        <source>Stop generating  %1</source>
+        <translation>停止生成  %1</translation>
     </message>
     <message>
-        <source>Send</source>
-        <translation>发送</translation>
+        <source>Send  %1</source>
+        <translation>发送  %1</translation>
     </message>
 </context>
 <context>
@@ -618,8 +618,8 @@
 <context>
     <name>MessageItem</name>
     <message>
-        <source>Copy message</source>
-        <translation>复制消息</translation>
+        <source>Copy message · %1</source>
+        <translation>复制消息 · %1</translation>
     </message>
     <message>
         <source>Edit</source>
@@ -645,8 +645,8 @@
 <context>
     <name>PagedOutput</name>
     <message>
-        <source>Plain text</source>
-        <translation>原文</translation>
+        <source>Plain text  ·  %1</source>
+        <translation>纯文本  ·  %1</translation>
     </message>
     <message>
         <source>Previous page</source>
@@ -746,12 +746,12 @@
         <translation>打开本地项目。</translation>
     </message>
     <message>
-        <source>Could not open the project folder.</source>
-        <translation>无法打开项目文件夹。</translation>
+        <source>Could not open the project folder “%1”.</source>
+        <translation>无法打开项目文件夹“%1”。</translation>
     </message>
     <message>
-        <source>Cannot create the data directory.</source>
-        <translation>无法创建数据目录。</translation>
+        <source>Cannot create the data directory “%1”.</source>
+        <translation>无法创建数据目录“%1”。</translation>
     </message>
     <message>
         <source>Cannot open the workspace. Check directory permissions or the existing Relay window.</source>
@@ -1058,8 +1058,8 @@
         <translation>没有匹配的工作区</translation>
     </message>
     <message>
-        <source>Hide sidebar</source>
-        <translation>收起侧栏</translation>
+        <source>Hide sidebar  %1</source>
+        <translation>收起侧栏  %1</translation>
     </message>
     <message>
         <source>New workspace</source>
@@ -1152,8 +1152,8 @@
 <context>
     <name>Store</name>
     <message>
-        <source>This version of Relay cannot open the workspace database.</source>
-        <translation>当前版本的 Relay 无法打开此工作区数据库。</translation>
+        <source>Incompatible workspace database at “%1”. Back up the database and move it aside before restarting Relay.</source>
+        <translation>工作区数据库“%1”的版本不兼容。请先备份并移走该数据库，再重新启动 Relay。</translation>
     </message>
 </context>
 <context>

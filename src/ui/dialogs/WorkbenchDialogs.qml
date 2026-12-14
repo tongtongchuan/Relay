@@ -164,15 +164,24 @@ Popup {
         ColumnLayout {
             spacing: 10
             Repeater {
-                model: [
-                    [qsTr("New workspace"), T.ctrl + "+N"], [qsTr("Add project"), T.ctrl + "+O"],
-                    [qsTr("History"), T.ctrl + "+K"], [qsTr("New tab with the same agent"), T.ctrl + "+T"],
-                    [qsTr("Switch agent"), T.ctrl + "+Tab"], [qsTr("Close tab"), T.ctrl + "+W"],
-                    [qsTr("Toggle sidebar"), T.ctrl + "+B"], [qsTr("Toggle file panel"), T.ctrl + "+Shift+D"],
-                    [qsTr("Focus message box"), T.ctrl + "+L"], [qsTr("Run command"), T.ctrl + "+`"],
-                    [qsTr("Settings"), T.ctrl + "+,"], [qsTr("Send / New line"), "Enter / Shift+Enter"],
-                    [qsTr("Refresh files and changes"), "F5"], [qsTr("Dismiss panel or stop generation"), "Esc"]
-                ]
+                objectName: "shortcutList"
+                model: {
+                    const common = [
+                        [qsTr("Add project"), T.ctrl + "+O"],
+                        [qsTr("Settings"), T.ctrl + "+,"],
+                        [qsTr("Keyboard shortcuts"), T.ctrl + "+/"]
+                    ]
+                    if (!dialog.shell.hasWorkspace)
+                        return common
+                    return common.concat([
+                        [qsTr("New workspace"), T.ctrl + "+N"], [qsTr("History"), T.ctrl + "+K"],
+                        [qsTr("New tab with the same agent"), T.ctrl + "+T"], [qsTr("Switch agent"), T.ctrl + "+Tab"],
+                        [qsTr("Close tab"), T.ctrl + "+W"], [qsTr("Toggle sidebar"), T.ctrl + "+B"],
+                        [qsTr("Toggle file panel"), T.ctrl + "+Shift+D"], [qsTr("Focus message box"), T.ctrl + "+L"],
+                        [qsTr("Run command"), T.ctrl + "+`"], [qsTr("Send / New line"), "Enter / Shift+Enter"],
+                        [qsTr("Refresh files and changes"), "F5"], [qsTr("Dismiss panel or stop generation"), "Esc"]
+                    ])
+                }
                 delegate: RowLayout {
                     id: shortcut
                     required property var modelData
