@@ -36,3 +36,10 @@ runs:
       if: runner.os == 'Linux'
       shell: bash
       run: echo "XDG_RUNTIME_DIR=$(mktemp -d)" >> "$GITHUB_ENV"
+    - name: Configure Windows offscreen fonts and capture Qt diagnostics
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        # Qt's offscreen plugin on Windows uses FreeType and needs a directory of fonts.
+        "QT_QPA_FONTDIR=$env:GITHUB_WORKSPACE/assets/fonts" >> $env:GITHUB_ENV
+        "QT_FORCE_STDERR_LOGGING=1" >> $env:GITHUB_ENV
