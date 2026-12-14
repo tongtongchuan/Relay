@@ -352,6 +352,10 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (mode == "crash") {
+        // Pi sends a request on startup. Read it before exiting so a broken pipe
+        // cannot mask the exit code. The bare transport test sends no request.
+        if (!args.isEmpty())
+            EXPECT(readMessage()["type"] == "get_state");
         std::cerr << "private stderr content" << std::endl;
         return 37;
     }

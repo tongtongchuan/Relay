@@ -90,7 +90,7 @@ bundle="$stage/$name"
         -DQt6_DIR="$lib/cmake/Qt6" -DCMAKE_PREFIX_PATH="$prefix" \
         -DRELAY_USE_CMARK=ON -DRELAY_USE_KSYNTAX=ON \
         -DCMAKE_INSTALL_BINDIR=bin -DCMAKE_INSTALL_DATADIR=share \
-        -DCMAKE_INSTALL_RPATH='$ORIGIN/../lib' -DCMAKE_EXE_LINKER_FLAGS=-Wl,--disable-new-dtags
+        -DCMAKE_INSTALL_RPATH="\$ORIGIN/../lib" -DCMAKE_EXE_LINKER_FLAGS=-Wl,--disable-new-dtags
     for feature in CMARK KSYNTAX; do
         grep -q "RELAY_HAS_$feature" "$build/build.ninja" ||
             fail "Missing $feature dependencies. See docs/packaging.md."
@@ -192,6 +192,7 @@ copy_first "$licenses/qtwayland.txt" {"$prefix",/usr}/share/doc/qt6-wayland/copy
 copy_first "$licenses/qttranslations.txt" {"$prefix",/usr}/share/doc/qt6-translations-l10n/copyright
 copy_first "$licenses/cmark-gfm.txt" {"$prefix",/usr}/share/doc/libcmark-gfm{0*,-dev}/copyright
 copy_first "$licenses/ksyntaxhighlighting.txt" {"$prefix",/usr}/share/doc/libkf6syntaxhighlighting6/copyright
+cp "$src/LICENSE" "$licenses/Relay.txt"
 cp -L "$src/assets/relay.svg" "$bundle/share/relay/"
 cp "$src/docs/packaging.md" "$src/docs/agents.md" "$bundle/share/relay/"
 
