@@ -74,3 +74,23 @@ ctest --preset desktop -R '^translations$'
 Linux 的 `cmake --install build-desktop --prefix /path/to/prefix` 会安装程序、字体许可、桌面入口和 SVG 图标，需要主机已安装 Qt 运行时，且 `bin` 位于 PATH 中。需要可移动目录时，请使用 [Linux 离线包脚本](packaging.md)。
 
 Windows 可用对应 Qt SDK 的 `windeployqt --qmldir src/ui build-desktop/relay.exe`。macOS 可用 `macdeployqt build-desktop/relay.app -qmldir=src/ui`。分发前请在目标机核对 SQLite、SVG、翻译、输入法、可选渲染库、插件依赖与许可，并完成所需的签名流程。
+
+## 持续集成
+
+目标为 `main` 的 PR 和合入 `main` 的提交都会运行以下检查。更新同一 PR 会取消上一轮未完成的检查。
+
+- Linux 使用 GCC 验证 `desktop` 确实启用了 cmark-gfm 和 KF6 Syntax Highlighting，另用 Clang 和 Qt 6.8.3 验证 `qt-only`。macOS 使用 Apple Clang，Windows 使用 MSVC，两者也运行 `qt-only`。
+- Linux 上另用 Clang 同时启用 AddressSanitizer 和 UndefinedBehaviorSanitizer。该任务使用独立的 Fontconfig 配置，避免系统配置引入与程序无关的进程退出泄漏。泄漏检查保持开启。
+- 每组构建运行默认 CTest 套件。工作流保留截图和测试日志 7 天，外部 CLI 集成测试仍需在本地手动运行。
+- `Quality` 检查补丁空白、ShellCheck、qmllint 和 clang-tidy。`Required checks` 汇总构建、测试和质量检查。
+- CodeQL 单独分析 C++，每周一 03:23 UTC 额外运行一次。
+
+## 发布
+
+只在推送新的 `v*` 版本标签时运行 `Release`。请先确认要发布的提交已通过上述检查。工作流使用 [Linux 离线包脚本](packaging.md)、`macdeployqt` 和 `windeployqt` 生成以下文件。
+
+- `Relay-Linux-x86_64.tar.gz`
+- `Relay-macOS-arm64.zip`
+- `Relay-Windows-x86_64.zip`
+
+三个平台都要用打包后的程序生成离屏截图。全部成功后，发布任务为每个包生成同名的 `.sha256` 文件，并在 GitHub 上创建 Release。仅此任务可写仓库内容。macOS 使用临时签名，未进行 Apple 公证。Windows 包未使用发布者证书签名。

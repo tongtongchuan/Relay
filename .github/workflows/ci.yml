@@ -56,6 +56,8 @@ jobs:
         run: |
           if [[ "$SANITIZE" == true ]]; then
             sudo apt-get install -y --no-install-recommends libclang-rt-21-dev
+            # Use a minimal fontconfig configuration without disabling leak detection.
+            echo "FONTCONFIG_FILE=$GITHUB_WORKSPACE/.github/fontconfig.conf" >> "$GITHUB_ENV"
             export CXX=clang++-21
             export CXXFLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -gline-tables-only"
           elif [[ "$RUNNER_OS" == Linux && "$PRESET" == qt-only ]]; then

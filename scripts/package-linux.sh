@@ -192,6 +192,7 @@ copy_first "$licenses/qtwayland.txt" {"$prefix",/usr}/share/doc/qt6-wayland/copy
 copy_first "$licenses/qttranslations.txt" {"$prefix",/usr}/share/doc/qt6-translations-l10n/copyright
 copy_first "$licenses/cmark-gfm.txt" {"$prefix",/usr}/share/doc/libcmark-gfm{0*,-dev}/copyright
 copy_first "$licenses/ksyntaxhighlighting.txt" {"$prefix",/usr}/share/doc/libkf6syntaxhighlighting6/copyright
+cp "$src/LICENSE" "$licenses/Relay.txt"
 cp -L "$src/assets/relay.svg" "$bundle/share/relay/"
 cp "$src/docs/packaging.md" "$src/docs/agents.md" "$bundle/share/relay/"
 
