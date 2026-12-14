@@ -81,9 +81,11 @@ Windows 可用对应 Qt SDK 的 `windeployqt --qmldir src/ui build-desktop/relay
 
 - Linux 使用 GCC 验证 `desktop` 确实启用了 cmark-gfm 和 KF6 Syntax Highlighting，另用 Clang 和 Qt 6.8.3 验证 `qt-only`。macOS 使用 Apple Clang，Windows 使用 MSVC，两者也运行 `qt-only`。
 - Linux 上另用 Clang 同时启用 AddressSanitizer 和 UndefinedBehaviorSanitizer。该任务使用独立的 Fontconfig 配置，避免系统配置引入与程序无关的进程退出泄漏。泄漏检查保持开启。
-- 每组构建运行默认 CTest 套件。工作流保留截图和测试日志 7 天，外部 CLI 集成测试仍需在本地手动运行。
-- `Quality` 检查补丁空白、ShellCheck、qmllint 和 clang-tidy。`Required checks` 汇总构建、测试和质量检查。
+- 四组常规构建将可执行文件传给独立的测试任务，保留 1 天。测试任务运行默认 CTest 套件，截图和测试日志保留 7 天。外部 CLI 集成测试仍需在本地手动运行。
+- `Quality` 检查补丁空白、ShellCheck、qmllint 和 clang-tidy。
 - CodeQL 单独分析 C++，每周一 03:23 UTC 额外运行一次。
+
+`main` 只要求四个 `Build` 任务和 `Quality` 通过。`Test`、`ASan + UBSan` 和 CodeQL 单独报告结果，运行中或失败都不会阻止合并。
 
 ## 发布
 
