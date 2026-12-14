@@ -21,6 +21,7 @@ ApplicationWindow {
     readonly property bool hasGit: repo.isGit
     readonly property var changes: hasGit ? repo.changes : desk.changes
     property string page: "chat"
+    readonly property bool canOpenCommand: hasWorkspace && page !== "command"
     property string previewPath: ""
     property string previewMode: ""
     property var sessionDiff: ({})
@@ -125,7 +126,8 @@ ApplicationWindow {
             key: name, icon: T.agentIcon(name), label: name,
             hint: desk.profiles.get(name).available ? qsTr("Local program found") : qsTr("Configure in Settings")
         }))
-        items.push({divider: true}, {key: "command", icon: "square-terminal", label: qsTr("Run command")})
+        if (canOpenCommand)
+            items.push({divider: true}, {key: "command", icon: "square-terminal", label: qsTr("Open command panel")})
         choices(anchor, items, key => {
             if (key === "command")
                 page = "command"
@@ -133,8 +135,8 @@ ApplicationWindow {
                 desk.addTab(key)
         })
     }
-    function toast(text) {
-        toastLabel.text = text
+    function toast(message) {
+        toastLabel.text = Qt.binding(message)
         toastTimer.restart()
     }
     function dismissOrStop() {
@@ -154,11 +156,11 @@ ApplicationWindow {
     onClosing: close => {
         if (repo.writing()) {
             close.accepted = false
-            root.toast(qsTr("Wait for the current Git operation to finish."))
+            root.toast(() => qsTr("Wait for the current Git operation to finish."))
         } else if (desk.anyRunning) {
             close.accepted = false
             if (quitting)
-                root.toast(qsTr("Relay will quit when tasks have stopped and conversations are saved."))
+                root.toast(() => qsTr("Relay will quit when tasks have stopped and conversations are saved."))
             else if (dialogs.page !== "quit")
                 dialog("quit")
         } else if (!desk.prepareClose()) {
@@ -198,7 +200,7 @@ ApplicationWindow {
                     root.closePreview()
             }
         }
-        function onNotice(text) { root.toast(text) }
+        function onNotice() { root.toast(() => root.desk.noticeText) }
         function onNavigationChanged() {
             if (root.quitting && !root.desk.anyRunning)
                 Qt.callLater(root.close)
@@ -232,22 +234,32 @@ ApplicationWindow {
         CommandShortcut { sequence: "Ctrl+Tab"; label: qsTr("Next tab"); available: root.multipleTabs; onActivated: root.switchTab(1) },
         CommandShortcut { sequence: "Ctrl+Shift+Tab"; label: qsTr("Previous tab"); available: root.multipleTabs; onActivated: root.switchTab(-1) },
         CommandShortcut {
+            id: closeShortcut
             sequence: "Ctrl+W"
-            label: root.page === "preview" ? qsTr("Close preview") : root.page === "command" ? qsTr("Close command panel") : qsTr("Close tab")
-            available: root.hasWorkspace && (root.page !== "chat" || root.multipleTabs && !root.current.busy)
-            onActivated: {
+            readonly property var action: {
+                if (!root.hasWorkspace)
+                    return null
                 if (root.page === "preview")
-                    root.closePreview()
-                else if (root.page === "command")
-                    root.page = "chat"
-                else
-                    root.desk.closeTab(root.current.id)
+                    return {label: qsTr("Close preview"), run: root.closePreview}
+                if (root.page === "command")
+                    return {label: qsTr("Close command panel"), run: () => { root.page = "chat" }}
+                if (root.multipleTabs && !root.current.busy)
+                    return {label: qsTr("Close tab"), run: () => root.desk.closeTab(root.current.id)}
+                return null
             }
+            label: action ? action.label : ""
+            available: !!action
+            onActivated: closeShortcut.action.run()
         },
         CommandShortcut { sequence: "Ctrl+B"; label: qsTr("Toggle sidebar"); onActivated: root.toggleSide() },
         CommandShortcut { sequence: "Ctrl+Shift+D"; label: qsTr("Toggle file panel"); onActivated: root.toggleReview() },
         CommandShortcut { sequence: "Ctrl+L"; label: qsTr("Focus message box"); onActivated: root.focusEditor() },
-        CommandShortcut { sequence: "Ctrl+`"; label: qsTr("Run command"); onActivated: root.page = "command" },
+        CommandShortcut {
+            sequence: "Ctrl+`"
+            label: qsTr("Open command panel")
+            available: root.canOpenCommand
+            onActivated: root.page = "command"
+        },
         CommandShortcut { sequence: "F5"; label: qsTr("Refresh files and changes"); onActivated: root.repo.refresh() },
         CommandShortcut {
             sequence: "Escape"
@@ -344,6 +356,7 @@ ApplicationWindow {
         radius: 9
         LabelText {
             id: toastLabel
+            objectName: "toastLabel"
             anchors.centerIn: parent
             width: parent.width - 32
             height: parent.height - 12

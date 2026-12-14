@@ -73,7 +73,7 @@ Rectangle {
         if (editor.inputMethodComposing || !editor.text.trim() || current.busy)
             return
         if (current.waiting) {
-            shell.toast(qsTr("Respond to the approval request first."))
+            shell.toast(() => qsTr("Respond to the approval request first."))
             return
         }
         if (desk.send(editor.text)) {

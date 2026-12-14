@@ -68,18 +68,19 @@ struct Repository::State {
             } else if (!result.error.isEmpty()) {
                 error = result.error;
                 emit owner.updated();
-                emit owner.notice(error.message());
+                emit owner.notice(result.error);
             } else {
                 owner.refresh();
                 if (current.action == Action::Commit) {
                     emit owner.committed();
-                    emit owner.notice(Repository::tr("Signed and committed the staged changes."));
+                    owner.showNotice(QT_TRANSLATE_NOOP("Repository", "Signed and committed the staged changes."));
                 }
             }
         } else if (!current.readOnly() && result.worktree.isEmpty()) {
-            const auto message = result.error.isEmpty()
-                ? Repository::tr("Git operation completed in the original project.") : result.error.message();
-            emit owner.notice(message);
+            if (result.error.isEmpty())
+                owner.showNotice(QT_TRANSLATE_NOOP("Repository", "Git operation completed in the original project."));
+            else
+                emit owner.notice(result.error);
         }
         if (!result.worktree.isEmpty())
             emit owner.worktreeCreated(result.worktree, sourceDirectory);
@@ -88,8 +89,8 @@ struct Repository::State {
 
     void write(Action action, const QString &argument) {
         if (active || view.root.isEmpty()) {
-            emit owner.notice(active ? Repository::tr("Wait for the current Git operation to finish.")
-                                     : Repository::tr("This directory is not a Git worktree."));
+            owner.showNotice(active ? QT_TRANSLATE_NOOP("Repository", "Wait for the current Git operation to finish.")
+                                    : QT_TRANSLATE_NOOP("Repository", "This directory is not a Git worktree."));
             return;
         }
         start({action, argument});
@@ -181,7 +182,7 @@ void Repository::setStaged(const QString &path, bool staged) {
 
 void Repository::commit(const QString &message, quint64 reviewedRevision) {
     if (reviewedRevision != commitRevision()) {
-        emit notice(tr("Staged changes or the commit target changed. Close this dialog and review again."));
+        showNotice(QT_TR_NOOP("Staged changes or the commit target changed. Close this dialog and review again."));
         return;
     }
     state->write(Action::Commit, message);

@@ -8,13 +8,6 @@
 
 namespace Git {
 
-QString Failure::message() const {
-    if (!source)
-        return detail;
-    const auto text = QCoreApplication::translate("Repository", source);
-    return detail.isNull() ? text : text.arg(detail);
-}
-
 const QStringList Project::diffFlags{"--no-ext-diff", "--no-textconv", "--no-color", "--relative",
                                     "--ignore-submodules=none", "--submodule=short", "--find-renames",
                                     "--src-prefix=a/", "--dst-prefix=b/"};

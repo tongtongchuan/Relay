@@ -10,7 +10,7 @@
 Workbench::Workbench(const QString &database, QObject *parent)
     : QObject(parent), store(database), conversations(store), agents(database != ":memory:") {
     connect(&store, &Store::failure, this, [this](const QString &reason) {
-        emit notice(tr("Could not access local history. %1").arg(reason));
+        showNotice(QT_TR_NOOP("Could not access local history. %1"), reason);
     }, Qt::QueuedConnection);
     connect(&store, &Store::historyReady, this, [this](const QVariantList &rows) {
         QVariantList results;
@@ -23,7 +23,7 @@ Workbench::Workbench(const QString &database, QObject *parent)
     connect(&draftTimer, &QTimer::timeout, this, &Workbench::persistDraft);
     connect(&dateTimer, &QTimer::timeout, this, &Workbench::refreshNavigation);
     dateTimer.start(60000);
-    connect(&repo, &Repository::notice, this, &Workbench::notice);
+    connect(&repo, &Repository::notice, this, &Workbench::publishNotice);
     // Git serializes writes. Capture ownership here, before the user can
     // switch projects and without inferring it from a possibly reused path.
     connect(&repo, &Repository::worktreeStarted, this, [this] {
@@ -174,7 +174,15 @@ void Workbench::refresh(qint64 session) {
     refreshNavigation();
 }
 
+void Workbench::publishNotice(const UiText &text) {
+    lastNotice = text;
+    emit noticeTextChanged();
+    emit notice(noticeText());
+}
+
 void Workbench::retranslate() {
+    if (lastNotice.source)
+        emit noticeTextChanged();
     repo.retranslate();
     conversations.retranslate();
     refresh(active);
@@ -237,12 +245,12 @@ void Workbench::addTab(const QString &agent) {
 
 void Workbench::closeTab(qint64 session) {
     if (conversations.busy(session)) {
-        emit notice(tr("Finish the task or respond to the pending approval first."));
+        showNotice(QT_TR_NOOP("Finish the task or respond to the pending approval first."));
         return;
     }
     const auto replacement = store.closeTab(session);
     if (!replacement)
-        emit notice(tr("Keep at least one agent tab open in each workspace."));
+        showNotice(QT_TR_NOOP("Keep at least one agent tab open in each workspace."));
     else if (session == active)
         select(replacement);
     else
@@ -252,7 +260,7 @@ void Workbench::closeTab(qint64 session) {
 void Workbench::openProject(const QUrl &folder) {
     const QFileInfo info(folder.toLocalFile());
     if (!folder.isLocalFile() || !info.isDir() || !info.isReadable()) {
-        emit notice(tr("Select an accessible local folder."));
+        showNotice(QT_TR_NOOP("Select an accessible local folder."));
         return;
     }
     const auto path = info.canonicalFilePath();
@@ -278,11 +286,12 @@ void Workbench::worktreeCreated(const QString &path) {
     refreshNavigation();
     emit worktreeFinished(tab);
     if (active != tab)
-        emit notice(tr("Added worktree %1").arg(QDir::toNativeSeparators(path)));
+        showNotice(QT_TR_NOOP("Added worktree %1"), QDir::toNativeSeparators(path));
 }
 
 void Workbench::reportPendingWorktree(const QString &path) {
-    emit notice(tr("Worktree created at %1. Relay is retrying the workspace save. Keep this window open until it finishes.").arg(QDir::toNativeSeparators(path)));
+    showNotice(QT_TR_NOOP("Worktree created at %1. Relay is retrying the workspace save. Keep this window open until it finishes."),
+               QDir::toNativeSeparators(path));
 }
 
 void Workbench::retryWorktrees() {
@@ -294,7 +303,7 @@ void Workbench::retryWorktrees() {
             return;
         pendingWorktrees.remove(path);
         refreshNavigation();
-        emit notice(tr("Added worktree %1").arg(QDir::toNativeSeparators(path)));
+        showNotice(QT_TR_NOOP("Added worktree %1"), QDir::toNativeSeparators(path));
     }
     worktreeTimer.stop();
 }
@@ -302,7 +311,7 @@ void Workbench::retryWorktrees() {
 void Workbench::showFolder() {
     if (directory().isEmpty() || !QDir(directory()).exists() ||
         !QDesktopServices::openUrl(QUrl::fromLocalFile(directory())))
-        emit notice(tr("Could not open the project folder."));
+        showNotice(QT_TR_NOOP("Could not open the project folder."));
 }
 
 void Workbench::rename(const QString &title) {
@@ -326,7 +335,7 @@ void Workbench::archive() {
     for (const auto &tab : tabList) {
         const auto data = tab.toMap();
         if (data.value("busy").toBool() || data.value("waiting").toBool() || command()->busy()) {
-            emit notice(tr("This workspace still has running tasks or pending approvals."));
+            showNotice(QT_TR_NOOP("This workspace still has running tasks or pending approvals."));
             return;
         }
     }
@@ -346,7 +355,7 @@ void Workbench::archive() {
     select(next);
     if (old != workspace)
         commands.take(old)->deleteLater();
-    emit notice(tr("Workspace archived. Reopen it from History."));
+    showNotice(QT_TR_NOOP("Workspace archived. Reopen it from History."));
 }
 
 void Workbench::saveDraft(const QString &text) {
@@ -382,11 +391,11 @@ bool Workbench::send(const QString &text) {
     const auto name = info.value("agent").toString();
     const bool writable = info.value("writable").toBool();
     if (directory().isEmpty() || !QDir(directory()).exists()) {
-        emit notice(tr("The project folder is missing. Check the path or add the project again."));
+        showNotice(QT_TR_NOOP("The project folder is missing. Check the path or add the project again."));
         return false;
     }
     if (name == "ACP" && !writable) {
-        emit notice(tr("Open the permissions menu and confirm that the ACP program may manage access."));
+        showNotice(QT_TR_NOOP("Open the permissions menu and confirm that the ACP program may manage access."));
         return false;
     }
     const Turn turn{info.value("path").toString(), info.value("thread").toString(), prompt,
@@ -404,7 +413,7 @@ bool Workbench::send(const QString &text) {
 
 void Workbench::copy(const QString &text) {
     QGuiApplication::clipboard()->setText(text);
-    emit notice(tr("Copied to clipboard"));
+    showNotice(QT_TR_NOOP("Copied to clipboard"));
 }
 
 QString Workbench::highlight(const QString &line, const QString &path) const {

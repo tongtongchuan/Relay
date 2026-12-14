@@ -91,12 +91,13 @@ Item {
         Item { Layout.fillWidth: true }
         ActionButton {
             objectName: "runCommand"
+            enabled: bar.shell.canOpenCommand
             variant: "outline"
             glyph: bar.desk.command.busy ? "square-terminal" : "play"
             arrow: bar.wide
             iconSize: 13
             implicitWidth: arrow ? 49 : 34
-            tip: qsTr("Run command")
+            tip: qsTr("Open command panel")
             onClicked: bar.shell.page = "command"
         }
         ActionButton {

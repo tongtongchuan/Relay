@@ -47,7 +47,23 @@ static QString field(Messages *messages, int row, const QByteArray &name) {
     return messages->index(row).data(messages->roleNames().key(name)).toString();
 }
 
-static void checkShortcuts(QQuickWindow *win, bool multipleTabs, const QString &closeAction = {}) {
+struct WorkbenchWindow {
+    QQmlApplicationEngine engine;
+    QSignalSpy warnings{&engine, &QQmlEngine::warnings};
+
+    QQuickWindow *open(Workbench &desk, Language &language, QSize size = {}) {
+        loadUi(engine, desk, language);
+        const auto roots = engine.rootObjects();
+        auto *win = roots.size() == 1 ? qobject_cast<QQuickWindow *>(roots.first()) : nullptr;
+        if (!win)
+            return nullptr;
+        if (size.isValid())
+            win->resize(size);
+        return QTest::qWaitForWindowExposed(win) ? win : nullptr;
+    }
+};
+
+static void checkShortcuts(QQuickWindow *win, bool multipleTabs, const QString &closeAction = {}, bool busy = false) {
     auto *root = win->contentItem();
     QTest::keyClick(win, Qt::Key_Slash, Qt::ControlModifier);
     QTRY_VERIFY(findItem(root, "shortcutList"));
@@ -61,8 +77,19 @@ static void checkShortcuts(QQuickWindow *win, bool multipleTabs, const QString &
     QCOMPARE(bool(findItem(root, "shortcut_Ctrl+Shift+Tab")), multipleTabs);
     auto *close = findItem(root, "shortcut_Ctrl+W");
     QCOMPARE(close ? close->property("text").toString() : QString(), closeAction);
+    const auto page = win->property("page").toString();
+    const bool chat = workspace && page == "chat";
+    const bool send = findItem(root, "shortcut_Enter");
+    const bool newline = findItem(root, "shortcut_Shift+Enter");
+    auto *command = findItem(root, "shortcut_Ctrl+`");
+    const auto commandLabel = command ? command->property("text").toString() : QString();
     QTest::keyClick(win, Qt::Key_Escape);
     QTRY_VERIFY(!findItem(root, "shortcutList"));
+    QCOMPARE(send, chat && !busy);
+    QCOMPARE(newline, chat && busy);
+    QCOMPARE(!commandLabel.isEmpty(), workspace && page != "command");
+    if (!commandLabel.isEmpty())
+        QVERIFY(commandLabel == "Open command panel" || commandLabel == "打开命令面板");
 }
 
 static const QString patchFixture = R"(--- a/src/count.ts
@@ -102,6 +129,11 @@ private slots:
         QSettings::setDefaultFormat(QSettings::IniFormat);
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, workspace.path());
         setupUi();
+    }
+
+    void cleanup() {
+        // Let Qt finish stopping this window's animations before the next test opens one.
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
     }
 
     void diff() {
@@ -209,15 +241,22 @@ private slots:
     void incompatibleDatabase_data() {
         QTest::addColumn<int>("version");
         QTest::addColumn<QString>("locale");
-        QTest::addColumn<QString>("expected");
-        QTest::newRow("unversioned") << 0 << QString("zh_CN") << QString("版本不兼容");
-        QTest::newRow("version 1") << 1 << QString("en") << QString("Incompatible workspace database");
+        QTest::addColumn<QString>("title");
+        QTest::addColumn<QString>("reason");
+        QTest::addColumn<QString>("backup");
+        QTest::addColumn<QString>("move");
+        QTest::newRow("unversioned") << 0 << "zh_CN" << "Relay 无法启动" << "版本不兼容" << "备份" << "移到";
+        QTest::newRow("version 1") << 1 << "en" << "Relay could not start" << "Incompatible workspace database"
+                                 << "back up" << "Move";
     }
 
     void incompatibleDatabase() {
         QFETCH(int, version);
         QFETCH(QString, locale);
-        QFETCH(QString, expected);
+        QFETCH(QString, title);
+        QFETCH(QString, reason);
+        QFETCH(QString, backup);
+        QFETCH(QString, move);
         Language language(false, locale);
         const auto path = workspace.filePath(QString("legacy-%1.sqlite").arg(version));
         {
@@ -242,10 +281,10 @@ private slots:
         } catch (const std::runtime_error &error) {
             message = QString::fromUtf8(error.what());
         }
-        QVERIFY2(message.contains(expected), qPrintable(message));
+        QVERIFY2(message.contains(reason), qPrintable(message));
         QVERIFY2(message.contains(path), qPrintable(message));
-        QVERIFY(message.contains(locale == "en" ? "back up" : "备份"));
-        QVERIFY(message.contains(locale == "en" ? "Move" : "移到"));
+        QVERIFY(message.contains(backup));
+        QVERIFY(message.contains(move));
         QVERIFY(file.open(QFile::ReadOnly));
         QCOMPARE(file.readAll(), before);
 
@@ -255,7 +294,7 @@ private slots:
         auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
         QVERIFY(window);
         QVERIFY(QTest::qWaitForWindowExposed(window));
-        QCOMPARE(window->title(), locale == "en" ? "Relay could not start" : "Relay 无法启动");
+        QCOMPARE(window->title(), title);
         auto *details = findItem(window->contentItem(), "startupError");
         QVERIFY(details);
         QCOMPARE(details->property("text").toString(), message);
@@ -1073,12 +1112,9 @@ private slots:
         QVERIFY(desk.current().isEmpty());
         QVERIFY(desk.workspaces().isEmpty());
         QVERIFY(!desk.send("hello"));
-        QQmlApplicationEngine engine;
-        QSignalSpy warnings(&engine, &QQmlEngine::warnings);
-        loadUi(engine, desk, language);
-        auto *win = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
+        WorkbenchWindow ui;
+        auto *win = ui.open(desk, language);
         QVERIFY(win);
-        QVERIFY(QTest::qWaitForWindowExposed(win));
         auto *root = win->contentItem();
         QVERIFY(!findItem(root, "editor"));
         QVERIFY(findItem(root, "openProject"));
@@ -1101,7 +1137,43 @@ private slots:
         QCOMPARE(desk.messages()->rowCount(), 0);
         language.setChoice("en");
         QCOMPARE(desk.current()["title"].toString(), "New workspace");
-        QCOMPARE(warnings.size(), 0);
+        QCOMPARE(ui.warnings.size(), 0);
+    }
+
+    void shortcutsDuringGeneration() {
+        Language language(false, "en");
+        Workbench desk(":memory:");
+        desk.openProject(QUrl::fromLocalFile(workspace.path()));
+        desk.profiles()->save("Codex", fixture);
+        WorkbenchWindow ui;
+        auto *win = ui.open(desk, language, {1400, 900});
+        QVERIFY(win);
+        QVERIFY(desk.send("wait"));
+        QTRY_COMPARE(desk.messages()->rowCount(), 2);
+        QVERIFY(!desk.current()["waiting"].toBool());
+        checkShortcuts(win, false, {}, true);
+        QVERIFY(click(win, "editor"));
+        QTest::keyClick(win, Qt::Key_A);
+        QTest::keyClick(win, Qt::Key_Return);
+        QCOMPARE(desk.current()["draft"].toString(), "a");
+        QTest::keyClick(win, Qt::Key_Return, Qt::ShiftModifier);
+        QCOMPARE(desk.current()["draft"].toString(), "a\n");
+        desk.stop();
+        QTRY_VERIFY(!desk.anyRunning());
+        checkShortcuts(win, false);
+        QTest::keyClick(win, Qt::Key_QuoteLeft, Qt::ControlModifier);
+        QTRY_VERIFY(findItem(win->contentItem(), "commandLine"));
+        checkShortcuts(win, false, "Close command panel");
+        auto *openCommand = findItem(win->contentItem(), "runCommand");
+        QVERIFY(openCommand && !openCommand->isEnabled());
+        QTest::keyClick(win, Qt::Key_W, Qt::ControlModifier);
+        QTRY_COMPARE(win->property("page").toString(), "chat");
+        QVERIFY(openCommand->isEnabled());
+        QTest::keyClick(win, Qt::Key_T, Qt::ControlModifier);
+        QTRY_COMPARE(desk.tabs().size(), 2);
+        QTest::keyClick(win, Qt::Key_W, Qt::ControlModifier);
+        QTRY_COMPARE(desk.tabs().size(), 1);
+        QCOMPARE(ui.warnings.size(), 0);
     }
 
     void languageDuringStream() {
@@ -1109,15 +1181,12 @@ private slots:
         Workbench desk(":memory:");
         desk.openProject(QUrl::fromLocalFile(workspace.path()));
         desk.profiles()->save("Codex", fixture);
-        QQmlApplicationEngine engine;
-        QSignalSpy warnings(&engine, &QQmlEngine::warnings);
-        loadUi(engine, desk, language);
-        auto *win = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
+        WorkbenchWindow ui;
+        auto *win = ui.open(desk, language, {1400, 900});
         QVERIFY(win);
-        win->resize(1400, 900);
-        QVERIFY(QTest::qWaitForWindowExposed(win));
         QVERIFY(desk.send("switch-language"));
         QTRY_VERIFY(desk.current()["waiting"].toBool());
+        checkShortcuts(win, false, {}, true);
         QCOMPARE(field(desk.messages(), 1, "body"), "答");
         QCOMPARE(field(desk.messages(), 1, "statusText"), "running");
         QVERIFY(click(win, "settings"));
@@ -1130,7 +1199,7 @@ private slots:
         QTRY_VERIFY(!desk.anyRunning());
         QCOMPARE(field(desk.messages(), 1, "body"), "答复");
         QCOMPARE(field(desk.messages(), 1, "statusText"), "completed");
-        QCOMPARE(warnings.size(), 0);
+        QCOMPARE(ui.warnings.size(), 0);
     }
 
     void interface() {
@@ -1148,14 +1217,9 @@ private slots:
         Workbench desk(db);
         desk.profiles()->save("Codex", fixture);
         desk.profiles()->save("Pi", fixture);
-        QQmlApplicationEngine engine;
-        QSignalSpy warnings(&engine, &QQmlEngine::warnings);
-        loadUi(engine, desk, language);
-        QCOMPARE(engine.rootObjects().size(), 1);
-        auto *win = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        WorkbenchWindow ui;
+        auto *win = ui.open(desk, language, {1400, 900});
         QVERIFY(win);
-        win->resize(1400, 900);
-        QVERIFY(QTest::qWaitForWindowExposed(win));
         QTest::qWait(80);
         auto *root = win->contentItem();
         auto *review = findItem(root, "reviewPane");
@@ -1186,6 +1250,10 @@ private slots:
         checkShortcuts(win, false, "关闭预览");
         QVERIFY(click(win, "closePreview"));
         QCOMPARE(win->property("page").toString(), "chat");
+        QVERIFY(click(win, "file_src/count.ts"));
+        QTest::keyClick(win, Qt::Key_W, Qt::ControlModifier);
+        QTRY_COMPARE(win->property("page").toString(), "chat");
+        QCOMPARE(win->property("previewPath").toString(), QString());
         QVERIFY(click(win, "file_src/count.ts"));
         QVERIFY(click(win, "referenceFile"));
         QTRY_VERIFY(findItem(root, "editor") && findItem(root, "editor")->hasActiveFocus());
@@ -1293,7 +1361,7 @@ private slots:
         QTRY_VERIFY(findItem(root, "reviewPane"));
         QTest::keyClick(win, Qt::Key_Escape);
         QTRY_VERIFY(!findItem(root, "reviewPane"));
-        QCOMPARE(warnings.size(), 0);
+        QCOMPARE(ui.warnings.size(), 0);
     }
 };
 

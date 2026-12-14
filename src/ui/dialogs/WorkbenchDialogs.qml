@@ -172,8 +172,12 @@ Popup {
                             entries.push(binding)
                     }
                     // Enter is handled by the message editor, not a window shortcut.
-                    if (dialog.shell.hasWorkspace && dialog.shell.page === "chat")
-                        entries.push({label: qsTr("Send / New line"), sequence: "Enter", nativeText: "Enter / Shift+Enter"})
+                    if (dialog.shell.hasWorkspace && dialog.shell.page === "chat") {
+                        if (dialog.current.busy || dialog.current.waiting)
+                            entries.push({label: qsTr("New line"), sequence: "Shift+Enter", nativeText: "Shift+Enter"})
+                        else
+                            entries.push({label: qsTr("Send / New line"), sequence: "Enter", nativeText: "Enter / Shift+Enter"})
+                    }
                     return entries
                 }
                 delegate: RowLayout {

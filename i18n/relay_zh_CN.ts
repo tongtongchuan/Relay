@@ -619,8 +619,8 @@
         <translation>需在设置中配置</translation>
     </message>
     <message>
-        <source>Run command</source>
-        <translation>运行命令</translation>
+        <source>Open command panel</source>
+        <translation>打开命令面板</translation>
     </message>
     <message>
         <source>Wait for the current Git operation to finish.</source>
@@ -1455,6 +1455,10 @@ Quit Relay and back up its data folder. Move the database and any companion file
         <translation>允许此会话</translation>
     </message>
     <message>
+        <source>New line</source>
+        <translation>换行</translation>
+    </message>
+    <message>
         <source>Send / New line</source>
         <translation>发送 / 换行</translation>
     </message>
@@ -1561,8 +1565,8 @@ Quit Relay and back up its data folder. Move the database and any companion file
         <translation>工作区选项</translation>
     </message>
     <message>
-        <source>Run command</source>
-        <translation>运行命令</translation>
+        <source>Open command panel</source>
+        <translation>打开命令面板</translation>
     </message>
     <message>
         <source>Open workspace folder</source>

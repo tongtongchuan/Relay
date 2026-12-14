@@ -10,6 +10,8 @@
 #include <algorithm>
 
 namespace {
+constexpr int schemaVersion = 2;
+
 qint64 now() { return QDateTime::currentMSecsSinceEpoch(); }
 
 const QString sessionColumns =
@@ -116,8 +118,8 @@ void Store::initialize() {
               " kind TEXT, body TEXT, details TEXT, state TEXT, time INTEGER)");
         query("CREATE INDEX timeline ON messages(session, id)");
         query("CREATE TABLE state (name TEXT PRIMARY KEY, value INTEGER)");
-        query("PRAGMA user_version=2");
-    } else if (schema != 2) {
+        query(QStringLiteral("PRAGMA user_version=%1").arg(schemaVersion));
+    } else if (schema != schemaVersion) {
         throw std::runtime_error(tr("Incompatible workspace database.\n\n%1\n\n"
                                     "Quit Relay and back up its data folder. Move the database and any companion files "
                                     "to another folder, then restart Relay.")

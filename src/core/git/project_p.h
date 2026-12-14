@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/uitext.h"
 #include <QDir>
 #include <QVariant>
 #include <atomic>
@@ -38,13 +39,9 @@ struct Request {
     bool readOnly() const { return action == Action::Scan || action == Action::Inspect; }
 };
 
-// Keep Relay's source strings until display. External diagnostics have no source
-// and are shown verbatim, even if they happen to match a translated message.
-struct Failure {
-    const char *source = nullptr;
-    QString detail;
-    bool isEmpty() const { return !source && detail.isEmpty(); }
-    QString message() const;
+struct Failure : UiText {
+    Failure(const char *source = nullptr, const QString &detail = {})
+        : UiText{"Repository", source, detail} {}
 };
 
 struct Result {

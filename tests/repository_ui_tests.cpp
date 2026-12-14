@@ -157,6 +157,64 @@ private slots:
         QCOMPARE(operations.size(), 0);
     }
 
+    void translateActiveNotice() {
+        if (QStandardPaths::findExecutable("git").isEmpty())
+            QSKIP("Git is not installed");
+        QTemporaryDir workspace;
+        QVERIFY(workspace.isValid());
+        const auto project = workspace.filePath("project");
+        QVERIFY(QDir().mkpath(project));
+        QVERIFY(seed(project));
+        Language language(false, "en");
+        Workbench desk(":memory:");
+        desk.openProject(QUrl::fromLocalFile(project));
+        auto *repo = desk.repository();
+        QQmlApplicationEngine engine;
+        loadUi(engine, desk, language);
+        Window ui{qobject_cast<QQuickWindow *>(engine.rootObjects().value(0))};
+        QVERIFY(ui.view);
+        ui.view->resize(1400, 900);
+        QVERIFY(QTest::qWaitForWindowExposed(ui.view));
+        QTRY_VERIFY(!repo->busy());
+        QSignalSpy notices(&desk, &Workbench::notice);
+        QVERIFY(ui.click("worktree"));
+        QTRY_VERIFY(ui.item("branchName"));
+        QVERIFY(ui.type("branchName", "bad name"));
+        QVERIFY(ui.click("performGit"));
+        QTRY_COMPARE(notices.size(), 1);
+        QTest::keyClick(ui.view, Qt::Key_Escape);
+        QTRY_VERIFY(!ui.item("branchName"));
+        auto *toast = ui.item("toastLabel");
+        QVERIFY(toast);
+        QCOMPARE(toast->property("text").toString(), "Invalid Git branch name.");
+        language.setChoice("zh_CN");
+        QCOMPARE(repo->error(), "无效的 Git 分支名称。");
+        QCOMPARE(toast->property("text").toString(), repo->error());
+        repo->refresh();
+        QTRY_VERIFY(!repo->busy());
+        QVERIFY(repo->error().isEmpty());
+        language.setChoice("en");
+        QCOMPARE(toast->property("text").toString(), "Invalid Git branch name.");
+        QCOMPARE(notices.size(), 1);
+
+        // Git itself rejects a second worktree for the checked-out branch.
+        language.setChoice("zh_CN");
+        repo->createWorktree("main");
+        QTRY_COMPARE(notices.size(), 2);
+        const auto original = repo->error();
+        QVERIFY(!original.isEmpty());
+        QCOMPARE(toast->property("text").toString(), original);
+        language.setChoice("en");
+        QCOMPARE(toast->property("text").toString(), original);
+        QCOMPARE(notices.size(), 2);
+
+        desk.openProject({});
+        QCOMPARE(toast->property("text").toString(), "Select an accessible local folder.");
+        language.setChoice("zh_CN");
+        QCOMPARE(toast->property("text").toString(), "请选择一个可用的本地文件夹。");
+        QCOMPARE(notices.size(), 3);
+    }
+
     void reusedWorktreePath() {
         if (QStandardPaths::findExecutable("git").isEmpty())
             QSKIP("Git is not installed");

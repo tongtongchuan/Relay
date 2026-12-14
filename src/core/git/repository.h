@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/uitext.h"
 #include <QObject>
 #include <QVariant>
 #include <memory>
@@ -55,7 +56,7 @@ signals:
     void errorChanged();
     void previewChanged();
     void busyChanged();
-    void notice(const QString &message);
+    void notice(const UiText &message);
     void committed();
     // A project switch never cancels a write. Report the originating selection
     // so the receiver can register a new worktree without changing focus.
@@ -63,6 +64,7 @@ signals:
     void worktreeCreated(const QString &directory, const QString &sourceDirectory);
 
 private:
+    void showNotice(const char *source) { emit notice({"Repository", source, {}}); }
     struct State;
     std::unique_ptr<State> state;
 };
