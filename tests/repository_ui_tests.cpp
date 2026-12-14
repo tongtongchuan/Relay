@@ -1,0 +1,541 @@
+#include "app/ui.h"
+
+#include <QDir>
+#include <QFile>
+#include <QProcess>
+#include <QQuickItem>
+#include <QQuickWindow>
+#include <QScopeGuard>
+#include <QSemaphore>
+#include <QThreadPool>
+#include <QSignalSpy>
+#include <QStandardPaths>
+#include <QTemporaryDir>
+#include <QTest>
+
+namespace {
+const QString path = "src/搜索/联想 搜索.ts";
+const QByteArray original = R"(export const delay = 100
+
+export function suggest(query: string) {
+  return fetch('/api/search?q=' + query)
+}
+)";
+const QByteArray edited = R"(export const delay = 300
+
+export function suggest(query: string, signal: AbortSignal) {
+  const q = encodeURIComponent(query.trim())
+  return fetch('/api/search?q=' + q, { signal })
+}
+)";
+
+QByteArray git(const QString &directory, const QStringList &args, const QByteArray &input = {}) {
+    QProcess process;
+    process.setWorkingDirectory(directory);
+    process.start("git", args);
+    if (!input.isEmpty())
+        process.write(input);
+    process.closeWriteChannel();
+    if (!process.waitForFinished(10000) || process.exitStatus() != QProcess::NormalExit || process.exitCode()) {
+        const auto message = args.join(' ') + " " + QString::fromUtf8(process.readAllStandardError());
+        QTest::qFail(qPrintable(message), __FILE__, __LINE__);
+    }
+    return process.readAllStandardOutput();
+}
+
+bool save(const QString &fileName, const QByteArray &content) {
+    QFile file(fileName);
+    return file.open(QIODevice::WriteOnly) && file.write(content) == content.size();
+}
+
+bool seed(const QString &directory) {
+    git(directory, {"init", "--initial-branch=main"});
+    git(directory, {"config", "core.autocrlf", "false"});
+    // Import a disposable history without invoking a signer or a user's hooks.
+    auto file = [](const QByteArray &name, const QByteArray &bytes) {
+        return "M 100644 inline " + name + "\ndata " + QByteArray::number(bytes.size()) + '\n' + bytes + '\n';
+    };
+    git(directory, {"fast-import", "--quiet"},
+        "commit refs/heads/main\ncommitter Relay Tests <tests@example.test> 1700000000 +0000\n"
+        "data 16\nAdd search panel\n"
+        + file("README.md", "# Atlas\n\nLocal storefront\n")
+        + file("src/index.ts", "export const version = 1\n")
+        + file(path.toUtf8(), original) + "done\n");
+    git(directory, {"checkout", "HEAD", "--", "."});
+    return save(directory + '/' + path, edited)
+        && save(directory + "/src/index.ts", "export const version = 2\n")
+        && save(directory + "/搜索说明.md", "# Suggestions\n");
+}
+
+QQuickItem *visibleItem(QQuickItem *root, const QString &name) {
+    if (!root->isVisible())
+        return nullptr;
+    if (root->objectName() == name)
+        return root;
+    for (auto *child : root->childItems()) {
+        if (auto *found = visibleItem(child, name))
+            return found;
+    }
+    return nullptr;
+}
+
+struct Window {
+    QQuickWindow *view;
+
+    QQuickItem *item(const QString &name) const { return visibleItem(view->contentItem(), name); }
+
+    bool click(const QString &name) const {
+        // Give the layouts and recycled ListView delegates a chance to settle.
+        QCoreApplication::processEvents();
+        view->grabWindow();
+        auto *button = item(name);
+        if (!button || !button->isEnabled())
+            return false;
+        const auto center = button->mapToScene({button->width() / 2, button->height() / 2}).toPoint();
+        if (!QRect(QPoint(), view->size()).contains(center))
+            return false;
+        QTest::mouseClick(view, Qt::LeftButton, Qt::NoModifier, center);
+        QCoreApplication::processEvents();
+        return true;
+    }
+
+    bool type(const QString &field, const QByteArray &value) const {
+        if (!click(field) || !item(field) || !item(field)->hasActiveFocus())
+            return false;
+        for (const char key : value)
+            QTest::keyClick(view, key);
+        return item(field)->property("text").toByteArray() == value;
+    }
+
+    bool capture(const QString &label) const {
+        if (!qEnvironmentVariableIsSet("RELAY_CAPTURE"))
+            return true;
+        QCoreApplication::processEvents();
+        return view->grabWindow().save(QString("repository-%1-%2.png").arg(QTest::currentDataTag(), label));
+    }
+};
+} // namespace
+
+class RepositoryUiTests : public QObject {
+    Q_OBJECT
+private slots:
+    void reusedWorktreePath() {
+        if (QStandardPaths::findExecutable("git").isEmpty())
+            QSKIP("Git is not installed");
+        QTemporaryDir workspace;
+        QVERIFY(workspace.isValid());
+        const auto atlas = workspace.filePath("atlas");
+        const auto old = atlas + "-topic";
+        QVERIFY(QDir().mkpath(old));
+        QVERIFY(QDir().mkpath(atlas));
+        QVERIFY(seed(atlas));
+        Workbench desk(":memory:");
+        auto *repo = desk.repository();
+        desk.openProject(QUrl::fromLocalFile(old));
+        const auto obsolete = desk.current().value("id").toLongLong();
+        desk.openProject(QUrl::fromLocalFile(atlas));
+        const auto project = desk.current().value("project");
+        desk.select(obsolete);
+        desk.archive();
+        QTRY_VERIFY(!repo->busy());
+        QCOMPARE(desk.current().value("project"), project);
+        QVERIFY(QDir().rename(old, workspace.filePath("moved")));
+
+        QSignalSpy finished(&desk, &Workbench::worktreeFinished);
+        for (const auto &branch : {"topic", "inner"}) {
+            repo->createWorktree(branch);
+            // Switch away before the result arrives. The next worktree must
+            // belong to Atlas even though the old archived path also matches.
+            desk.newWorkspace(1, "Pi");
+            QVERIFY(desk.current().value("project") != project);
+            QTRY_VERIFY(!repo->busy());
+            QCOMPARE(finished.size(), 1);
+            const auto session = finished.takeFirst().first().toLongLong();
+            QVERIFY(session);
+            desk.select(session);
+            QTRY_VERIFY(!repo->busy());
+            QCOMPARE(repo->branch(), branch);
+            QCOMPARE(desk.current().value("project"), project);
+        }
+    }
+
+    void delayedWorktree_data() {
+        QTest::addColumn<bool>("locked");
+        QTest::newRow("dismissed form") << false;
+        QTest::newRow("busy database") << true;
+    }
+
+    void delayedWorktree() {
+        QFETCH(bool, locked);
+        if (QStandardPaths::findExecutable("git").isEmpty())
+            QSKIP("Git is not installed");
+        QTemporaryDir workspace;
+        QVERIFY(workspace.isValid());
+        const auto project = workspace.filePath("project");
+        QVERIFY(QDir().mkpath(project));
+        QVERIFY(seed(project));
+        Language language(false, "en");
+        Workbench desk(workspace.filePath("relay.sqlite"));
+        auto *repo = desk.repository();
+        QQmlApplicationEngine engine;
+        QSignalSpy warnings(&engine, &QQmlEngine::warnings);
+        loadUi(engine, desk, language);
+        Window ui{qobject_cast<QQuickWindow *>(engine.rootObjects().value(0))};
+        QVERIFY(ui.view);
+        ui.view->resize(1400, 900);
+        QVERIFY(QTest::qWaitForWindowExposed(ui.view));
+        desk.openProject(QUrl::fromLocalFile(project));
+        desk.addTab("ACP");
+        const auto source = desk.current().value("id");
+        QTRY_VERIFY(!repo->busy());
+        QVERIFY(ui.click("worktree"));
+        QTRY_VERIFY(ui.item("branchName"));
+        QVERIFY(ui.type("branchName", "slow"));
+        auto *pool = QThreadPool::globalInstance();
+        const int threads = pool->maxThreadCount();
+        QSemaphore started, unblock;
+        const auto restore = qScopeGuard([&] {
+            unblock.release();
+            pool->waitForDone();
+            pool->setMaxThreadCount(threads);
+        });
+        pool->setMaxThreadCount(1);
+        pool->start([&] { started.release(); unblock.acquire(); });
+        QVERIFY(started.tryAcquire(1, 5000));
+        QSignalSpy created(repo, &Repository::worktreeCreated);
+        QVERIFY(ui.click("performGit"));
+        QTRY_VERIFY(repo->writing());
+        if (locked) {
+            const auto parent = desk.current().value("project");
+            const auto cleanup = qScopeGuard([] { QSqlDatabase::removeDatabase("tree-lock"); });
+            auto other = QSqlDatabase::addDatabase("QSQLITE", "tree-lock");
+            other.setDatabaseName(workspace.filePath("relay.sqlite"));
+            QVERIFY(other.open());
+            QSqlQuery lock(other);
+            QVERIFY(lock.exec("BEGIN IMMEDIATE"));
+            QSignalSpy notices(&desk, &Workbench::notice);
+            unblock.release();
+            QTRY_COMPARE(created.size(), 1);
+            QTRY_VERIFY(!repo->busy());
+            const auto sibling = created.first().first().toString();
+            QVERIFY(QDir(sibling).exists());
+            QVERIFY(!ui.item("branchName"));
+            QVERIFY(!notices.isEmpty());
+            QVERIFY(notices.last().first().toString().contains(QDir::toNativeSeparators(sibling)));
+            QVERIFY(!ui.view->close());
+            QVERIFY(lock.exec("ROLLBACK"));
+            desk.newWorkspace(1, "Pi");
+            const auto selected = desk.current().value("id");
+            QVERIFY(selected != source);
+            const auto registered = [&] {
+                int count = 0;
+                for (const auto &row : desk.workspaces()) {
+                    const auto entry = row.toMap();
+                    if (entry.value("path") == sibling && entry.value("project") == parent)
+                        ++count;
+                }
+                return count;
+            };
+            QTRY_COMPARE(registered(), 1);
+            QCOMPARE(created.size(), 1);
+            QCOMPARE(desk.current().value("id"), selected);
+            QCOMPARE(warnings.size(), 0);
+            return;
+        }
+        QTest::keyClick(ui.view, Qt::Key_Escape);
+        QTRY_VERIFY(!ui.item("branchName"));
+        QVERIFY(ui.click("permission"));
+        QTRY_VERIFY(ui.item("option_write"));
+        QVERIFY(ui.click("option_write"));
+        QTRY_VERIFY(ui.item("confirm"));
+        unblock.release();
+        QTRY_COMPARE(created.size(), 1);
+        QTRY_VERIFY(!repo->busy());
+        QCOMPARE(desk.current().value("id"), source);
+        QVERIFY(ui.click("confirm"));
+        QVERIFY(desk.current().value("writable").toBool());
+        const auto sibling = created.first().first().toString();
+        desk.openProject(QUrl::fromLocalFile(sibling));
+        QTRY_VERIFY(!repo->busy());
+        QCOMPARE(desk.current().value("agent").toString(), "Codex");
+        QVERIFY(!desk.current().value("writable").toBool());
+        QCOMPARE(warnings.size(), 0);
+    }
+
+    void stagedDeletionBadge() {
+        if (QStandardPaths::findExecutable("git").isEmpty())
+            QSKIP("Git is not installed");
+        QTemporaryDir project;
+        QVERIFY(project.isValid());
+        QVERIFY(seed(project.path()));
+        git(project.path(), {"rm", "--cached", "--", "README.md"});
+        Language language(false, "en");
+        Workbench desk(":memory:");
+        auto *repo = desk.repository();
+        QQmlApplicationEngine engine;
+        loadUi(engine, desk, language);
+        Window ui{qobject_cast<QQuickWindow *>(engine.rootObjects().value(0))};
+        QVERIFY(ui.view);
+        ui.view->resize(1400, 900);
+        QVERIFY(QTest::qWaitForWindowExposed(ui.view));
+        desk.openProject(QUrl::fromLocalFile(project.path()));
+        QTRY_VERIFY(!repo->busy());
+        QVERIFY(ui.click("commit"));
+        QTRY_VERIFY(ui.item("commitStatus_README.md"));
+        QCOMPARE(ui.item("commitStatus_README.md")->property("text").toString(), "D");
+        QTest::keyClick(ui.view, Qt::Key_Escape);
+        QTRY_VERIFY(!ui.item("commitMessage"));
+        QVERIFY(ui.click("changeFilter"));
+        QTRY_VERIFY(ui.item("option_staged"));
+        QVERIFY(ui.click("option_staged"));
+        QTRY_VERIFY(ui.item("file_README.md") && !ui.item("file_src/index.ts"));
+        QCOMPARE(ui.item("file_README.md")->property("status").toString(), "D");
+        QVERIFY(ui.click("changeFilter"));
+        QTRY_VERIFY(ui.item("option_unstaged"));
+        QVERIFY(ui.click("option_unstaged"));
+        QTRY_VERIFY(ui.item("file_README.md") && ui.item("file_src/index.ts"));
+        QCOMPARE(ui.item("file_README.md")->property("status").toString(), "?");
+
+        // The new filter excludes this path entirely, so close its old patch.
+        QVERIFY(ui.click("file_src/index.ts"));
+        QTRY_VERIFY(!repo->busy() && ui.item("inspectorLines"));
+        QVERIFY(ui.click("changeFilter"));
+        QTRY_VERIFY(ui.item("option_staged"));
+        QVERIFY(ui.click("option_staged"));
+        QTRY_VERIFY(!ui.item("file_src/index.ts"));
+        QCOMPARE(ui.view->property("page").toString(), "chat");
+        QVERIFY(repo->preview().isEmpty());
+        QVERIFY(ui.click("filesTab"));
+        QTRY_VERIFY(ui.item("file_README.md") && !ui.item("file_README.md")->property("changes").toBool());
+        QCOMPARE(ui.item("file_README.md")->property("status").toString(), "?");
+        QVERIFY(ui.click("file_README.md"));
+        QTRY_VERIFY(!repo->busy() && repo->preview()["text"].toString().startsWith("# Atlas"));
+    }
+
+    void workflow_data() {
+        QTest::addColumn<QString>("locale");
+        QTest::newRow("zh_CN") << QString("zh_CN");
+        QTest::newRow("en") << QString("en");
+    }
+
+    void workflow() {
+        QFETCH(QString, locale);
+        if (QStandardPaths::findExecutable("git").isEmpty())
+            QSKIP("Git is not installed");
+        QTemporaryDir workspace;
+        QVERIFY(workspace.isValid());
+        const auto folder = workspace.filePath("Atlas 商城");
+        QVERIFY(QDir().mkpath(folder));
+        const auto project = QFileInfo(folder).canonicalFilePath();
+        QVERIFY(seed(project));
+        const auto status = git(project, {"status", "--porcelain", "-z"});
+        const auto head = git(project, {"rev-parse", "HEAD"}).trimmed();
+
+        Language language(false, locale);
+        Workbench desk(workspace.filePath("relay.sqlite"));
+        auto *repo = desk.repository();
+        QQmlApplicationEngine engine;
+        QSignalSpy warnings(&engine, &QQmlEngine::warnings);
+        loadUi(engine, desk, language);
+        QCOMPARE(engine.rootObjects().size(), 1);
+        Window ui{qobject_cast<QQuickWindow *>(engine.rootObjects().first())};
+        QVERIFY(ui.view);
+        ui.view->resize(1400, 900);
+        QVERIFY(QTest::qWaitForWindowExposed(ui.view));
+
+        // Use the actual picker and its accepted handler. Its folder list is
+        // platform-dependent, so set the selection through the dialog property.
+        auto *picker = ui.view->findChild<QObject *>("folderPicker");
+        QVERIFY(picker);
+        QVERIFY(picker->setProperty("currentFolder", QUrl::fromLocalFile(workspace.path())));
+        QVERIFY(ui.click("openProject"));
+        QTRY_VERIFY(picker->property("visible").toBool());
+        QVERIFY(picker->setProperty("selectedFolder", QUrl::fromLocalFile(project)));
+        QVERIFY(QMetaObject::invokeMethod(picker, "accept"));
+        QTRY_VERIFY(!picker->property("visible").toBool());
+        // Offscreen Qt can leave keyboard focus in the hidden popup window.
+        ui.view->requestActivate();
+        QTRY_VERIFY(QGuiApplication::focusWindow() == ui.view);
+        QTRY_COMPARE(repo->directory(), project);
+        QTRY_VERIFY(!repo->busy());
+        QVERIFY2(repo->isGit(), qPrintable(repo->error()));
+        QCOMPARE(repo->branch(), "main");
+        QCOMPARE(repo->changes().size(), 3);
+        QCOMPARE(desk.current()["path"].toString(), project);
+        const auto originalWorkspace = desk.current()["workspace"].toString();
+
+        const auto row = "file_" + path;
+        const auto stage = "stage_" + path;
+        QTRY_VERIFY(ui.item("changesTab")->property("selected").toBool());
+        QTRY_VERIFY(ui.item(stage) && ui.item(stage)->isEnabled());
+        QVERIFY(ui.click("filesTab"));
+        repo->refresh();
+        QTRY_VERIFY(!repo->busy());
+        QVERIFY(ui.item("filesTab")->property("selected").toBool());
+        QVERIFY(ui.click("changesTab"));
+        QTRY_VERIFY(ui.item(stage) && ui.item(stage)->isEnabled());
+        QVERIFY(ui.click(row));
+        QTRY_VERIFY(!repo->busy() && ui.item("inspectorLines"));
+        QCOMPARE(ui.view->property("previewMode").toString(), "diff");
+        QCOMPARE(ui.view->property("previewPath").toString(), path);
+        QTRY_VERIFY(ui.item("codeRow1") && ui.item("codeRow2"));
+        QCOMPARE(ui.item("codeRow1")->property("mark").toString(), "-");
+        QCOMPARE(ui.item("codeRow2")->property("mark").toString(), "+");
+        QCOMPARE(ui.item("codeRow2")->property("value").toString(), "export const delay = 300");
+        QVERIFY(ui.capture("changes"));
+
+        QVERIFY(ui.click(stage));
+        QTRY_VERIFY(!repo->busy() && ui.item(row) && ui.item(row)->property("staged").toBool());
+        QCOMPARE(git(project, {"diff", "--cached", "--name-only", "-z"}), path.toUtf8() + '\0');
+        QVERIFY(ui.click("changeFilter"));
+        QTRY_VERIFY(ui.item("option_staged"));
+        QVERIFY(ui.click("option_staged"));
+        QTRY_VERIFY(!repo->busy() && ui.item(row) && !ui.item("file_src/index.ts"));
+        QVERIFY(ui.click("commit"));
+        QTRY_VERIFY(ui.item("commitMessage") && ui.item("performGit"));
+        QVERIFY(!ui.item("performGit")->isEnabled());
+        QVERIFY(ui.type("commitMessage", "debounce search suggestions"));
+        QTRY_VERIFY(ui.item("performGit")->isEnabled());
+        QVERIFY(ui.capture("commit"));
+        const auto reviewed = repo->commitRevision();
+
+        // An unrelated refresh keeps the review valid. A command finishing
+        // after the same path was restaged must invalidate the open form.
+        repo->refresh();
+        QTRY_VERIFY(!repo->busy());
+        QVERIFY(ui.item("performGit")->isEnabled());
+        QVERIFY(save(project + '/' + path, "replacement\n"));
+        git(project, {"add", "--", path});
+        desk.command()->run("git status --short");
+        QTRY_VERIFY(!desk.command()->busy() && !repo->busy());
+        QTRY_VERIFY(!ui.item("performGit")->isEnabled());
+        QCOMPARE(ui.item("commitMessage")->property("text").toString(), "debounce search suggestions");
+        QSignalSpy refused(repo, &Repository::notice);
+        repo->commit("stale confirmation", reviewed);
+        QVERIFY(!repo->writing());
+        QCOMPARE(refused.size(), 1);
+        QVERIFY(save(project + '/' + path, edited));
+        git(project, {"add", "--", path});
+        QTest::keyClick(ui.view, Qt::Key_Escape);
+        QTRY_VERIFY(!ui.item("commitMessage"));
+        QCOMPARE(git(project, {"rev-parse", "HEAD"}).trimmed(), head);
+
+        // A second edit is absent from the staged preview. Unstage must not add it.
+        const auto later = edited + "// unstaged change\n";
+        QVERIFY(save(project + '/' + path, later));
+        repo->refresh();
+        QTRY_VERIFY(!repo->busy() && ui.item(row) && ui.item(row)->property("unstaged").toBool());
+        QVERIFY(ui.item(row)->property("staged").toBool());
+        QCOMPARE(git(project, {"show", ":" + path}), edited);
+        const auto unstageLabel = ui.item(row)->property("actionLabel").toString();
+        QVERIFY(ui.click("changeFilter"));
+        QTRY_VERIFY(ui.item("option_unstaged"));
+        QVERIFY(ui.click("option_unstaged"));
+        QTRY_VERIFY(ui.item(row) && ui.item("file_src/index.ts"));
+        QVERIFY(ui.item(row)->property("actionLabel").toString() != unstageLabel);
+        QVERIFY(ui.click(row));
+        QTRY_VERIFY(!repo->busy() && ui.item("inspectorLines"));
+        QCOMPARE(repo->preview()["mode"].toString(), "unstaged");
+        QVERIFY(repo->preview()["text"].toString().contains("+// unstaged change"));
+        QVERIFY(ui.click("changeFilter"));
+        QTRY_VERIFY(ui.item("option_staged"));
+        QVERIFY(ui.click("option_staged"));
+        QTRY_VERIFY(!repo->busy() && ui.item(row) && !ui.item("file_src/index.ts"));
+        QVERIFY(ui.item(row)->property("selected").toBool());
+        QCOMPARE(ui.view->property("previewMode").toString(), "staged");
+        QCOMPARE(repo->preview()["mode"].toString(), "staged");
+        QVERIFY(repo->preview()["text"].toString().contains("+export const delay = 300"));
+        QVERIFY(!repo->preview()["text"].toString().contains("unstaged change"));
+        QVERIFY(ui.click(stage));
+        QTRY_VERIFY(!repo->busy() && !ui.item(row));
+        QCOMPARE(git(project, {"status", "--porcelain", "-z"}), status);
+        QCOMPARE(git(project, {"show", ":" + path}), original);
+        QFile workingFile(project + '/' + path);
+        QVERIFY(workingFile.open(QIODevice::ReadOnly));
+        QCOMPARE(workingFile.readAll(), later);
+        workingFile.close();
+        QVERIFY(save(project + '/' + path, edited));
+
+        QVERIFY(ui.click("commits"));
+        QTRY_VERIFY(ui.item("commit_0"));
+        QVERIFY(ui.click("commit_0"));
+        QTRY_VERIFY(!repo->busy() && ui.item("inspectorLines"));
+        QCOMPARE(ui.view->property("previewMode").toString(), "commit");
+        QCOMPARE(repo->preview()["path"].toString(), QString::fromLatin1(head));
+        QCOMPARE(repo->preview()["files"].toList().size(), 3);
+        QVERIFY(ui.capture("history"));
+
+        QSignalSpy created(repo, &Repository::worktreeCreated);
+        QVERIFY(ui.click("worktree"));
+        QTRY_VERIFY(ui.item("branchName"));
+        QVERIFY(ui.type("branchName", "topic/search"));
+        QVERIFY(ui.capture("branch"));
+        QVERIFY(ui.click("performGit"));
+        QTRY_COMPARE(created.size(), 1);
+        const auto target = created.first().first().toString();
+        QTRY_COMPARE(repo->directory(), target);
+        QTRY_VERIFY(!repo->busy() && !ui.item("branchName"));
+        QCOMPARE(repo->branch(), "topic/search");
+        QCOMPARE(git(target, {"branch", "--show-current"}).trimmed(), "topic/search");
+        QCOMPARE(desk.current()["path"].toString(), target);
+        QVERIFY(repo->changes().isEmpty());
+        const auto newWorkspace = desk.current()["workspace"].toString();
+        QVERIFY(newWorkspace != originalWorkspace);
+
+        QVERIFY(ui.click("filesTab"));
+        QTRY_VERIFY(ui.item("directory_src/搜索"));
+        if (!ui.item("directory_src/搜索")->property("expanded").toBool())
+            QVERIFY(ui.click("directory_src/搜索"));
+        QTRY_VERIFY(ui.item(row));
+        QVERIFY(ui.click(row));
+        QTRY_VERIFY(!repo->busy() && ui.item("inspectorLines"));
+        QCOMPARE(ui.view->property("previewMode").toString(), "file");
+        QCOMPARE(repo->preview()["text"].toByteArray(), original);
+        QVERIFY(ui.capture("worktree"));
+
+        QVERIFY(ui.click("workspace_" + originalWorkspace));
+        QTRY_VERIFY(!repo->busy() && repo->directory() == project);
+        QCOMPARE(repo->branch(), "main");
+        QCOMPARE(repo->changes().size(), 3);
+        QCOMPARE(git(project, {"status", "--porcelain", "-z"}), status);
+        QVERIFY(ui.click("workspace_" + newWorkspace));
+        QTRY_VERIFY(!repo->busy() && repo->directory() == target);
+        QCOMPARE(repo->branch(), "topic/search");
+
+        // A launch from the file manager waits until the Git form has closed.
+        QVERIFY(ui.click("worktree"));
+        QTRY_VERIFY(ui.item("branchName"));
+        QVERIFY(ui.view->setProperty("requestedProject", QUrl::fromLocalFile(project)));
+        QCoreApplication::processEvents();
+        QCOMPARE(repo->directory(), target);
+        QTest::keyClick(ui.view, Qt::Key_Escape);
+        QTRY_VERIFY(repo->directory() == project && !repo->busy());
+        QCOMPARE(repo->branch(), "main");
+        QCOMPARE(warnings.size(), 0);
+    }
+};
+
+int main(int argc, char **argv) {
+    // Set up an isolated home before Qt constructs any GUI or settings objects.
+    QTemporaryDir home;
+    if (!home.isValid())
+        return 1;
+    for (auto key : {"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+                     "XDG_RUNTIME_DIR", "GNUPGHOME"})
+        qputenv(key, QFile::encodeName(home.path()));
+    for (auto key : {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_TEMPLATE_DIR", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"})
+        qunsetenv(key);
+    qputenv("GIT_CONFIG_GLOBAL", QFile::encodeName(home.filePath("empty.gitconfig")));
+    qputenv("GIT_CONFIG_NOSYSTEM", "1");
+    qputenv("GIT_TERMINAL_PROMPT", "0");
+    QGuiApplication app(argc, argv);
+    QCoreApplication::setOrganizationName("RelayTests");
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, home.path());
+    setupUi();
+    RepositoryUiTests tests;
+    return QTest::qExec(&tests, argc, argv);
+}
+
+#include "repository_ui_tests.moc"

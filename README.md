@@ -1,39 +1,50 @@
-# RillDesk
+# Relay
 
-轻量、可自定义模型供应商的非官方开源 Codex 桌面客户端。Tauri 2 用系统 WebView 显示 Svelte 界面，Rust 通过 stdio 启动本机的 `codex app-server`。界面复用当前 `CODEX_HOME`，默认是 `~/.codex`。
+[简体中文](docs/README.zh-CN.md)
 
-## 运行
+Relay is a native desktop workbench for running coding agents in local projects. Work with Codex, Pi and ACP agents in parallel, review changes and create Git worktrees in one window. The application uses C++20, Qt Quick and SQLite.
 
-安装 Rust、Node.js、pnpm（版本见 package.json）、本机 Codex CLI 和 [Tauri 系统依赖](https://v2.tauri.app/start/prerequisites/)。目前在 Linux x86-64 上用 Codex CLI `0.175.0` 验证过。
+![Relay in English with a conversation, agent activity and a file tree](docs/preview-en.png)
 
-```bash
-pnpm install --frozen-lockfile
-pnpm tauri dev
+## Try it
+
+Extract the Linux archive and keep its directory intact. Launch the in-memory demo from the parent directory.
+
+```sh
+./Relay-Linux-x86_64/Relay --demo --language en
 ```
 
-首次打开后选择工作区。设置里可以指定 `codex` 二进制路径，并为各工作区选择新会话的模型供应商、模型 ID、推理强度、沙箱和审批策略。使用 OpenAI 默认供应商时，可复用 `codex login` 的认证。
+Select a file in **Changes** to review a patch. Send **Run tests** to try an approval or **Show code** to view a code block. The sample projects play scripted events. **Opening a real folder enables real operations even in a temporary session.**
 
-「工作区设置」显示新会话的生效设置和对应的 Codex 配置来源，也可查看当前会话返回的设置。RillDesk 会记住各工作区的最近会话和未发送草稿。用输入框旁的「计划模式」可以让 Codex 在需要确认时弹出问题，也可稍后再回答。回复支持 Markdown 和代码复制，「查看变更」可按文件审阅差异。
+## Use a local project
 
-在「添加供应商」中可选择 OpenRouter、Ollama 或 LM Studio 预设。预设会填入 Base URL 和适用的 API Key 环境变量名，保存前可以编辑。选择 Custom 可接入其他支持 OpenAI Responses API 的服务。
+1. Install and sign in to your preferred CLI in a terminal. Start Relay without `--demo` to keep your workspace.
+2. Use **Add project** or pass a trusted folder to `relay`. Check the program path under **Settings**. The default executable names are `codex`, `pi` and `acp-agent`. For OpenCode, set the ACP program to its absolute path and enter `acp` in the arguments field.
+3. Use the plus button in the tab bar to add another agent. Each tab has a draft, model choice and independent conversation. Type `@` to insert a relative file path or `/` to see workspace commands. Use **History** to find a message or restore a closed tab.
+4. Tabs in one workspace share files. For independent checkouts, use the branch menu to create a Git worktree in a sibling directory. Staging and unstaging affect the actual repository. Commits require a configured OpenPGP signing key and a Git identity.
+5. The command tab runs a non-interactive program directly with your user permissions. Use double quotes around arguments containing spaces. The command field does not interpret shell pipelines or redirects.
 
-添加和编辑供应商时，「保存到 Codex 配置」会修改当前 Codex 配置。API Key 字段填写环境变量名，启动程序的环境需要包含对应变量。
+Relay starts Codex with a read-only sandbox by default. Pi limits tools in read-only mode and can still access files outside the project. ACP programs manage their own permissions and require consent in Relay. Your CLI may send prompts, source code and tool results to its configured provider. The [agent guide](docs/agents.md) describes each integration.
 
-## 开发
+## Preferences and data
 
-检查前端类型并构建可执行文件。
+Choose **Settings → Language** to switch between English, Simplified Chinese and the system preference. User messages and actual agent output keep their original language. The command line accepts `--language en`, `--language zh_CN` and `--language system`.
 
-```bash
-pnpm check
-pnpm tauri build --no-bundle
+The SQLite file contains project paths, transcripts, drafts, tool output and the latest session patch in plain text. On Linux its default location is `~/.local/share/Relay/Relay/workspace.sqlite`. QSettings stores layout, language and CLI preferences. Quit the app before making a backup and retain each CLI's own session data for context recovery. A second launch forwards the selected folder to the existing window.
+
+## Build from source
+
+[Build and test](docs/build.md) · [Linux packaging](docs/packaging.md) · [Project structure](docs/architecture.md) (guides in Simplified Chinese)
+
+Use CMake 3.22+, Ninja, a C++20 compiler and Qt 6.8+ with Quick, Quick Controls 2, Concurrent, Network, SQL, the SQLite driver, SVG support, Linguist Tools and Qt Test. Install Git for repository tests. The desktop preset uses cmark-gfm with extensions and KF6 Syntax Highlighting when available. Select `qt-only` to exercise the Qt fallback.
+
+```sh
+cmake --preset desktop
+cmake --build --preset desktop --parallel 4
+ctest --preset desktop
+./build-desktop/relay --demo --language en
 ```
 
-Linux x86-64 的可执行文件位于 `src-tauri/target/release/rilldesk`。
+Use `Ctrl+/` for shortcuts, `Ctrl+K` for history, `Ctrl+L` for the composer and `Ctrl+,` for settings. Use Command on macOS. The native window frame, input method and font rasterization depend on the OS. Testing for this release covered Linux. Windows and macOS builds still need on-device verification.
 
-## 源码
-
-- `src/App.svelte` 提供工作区、会话、审批、变更和设置界面。
-- `src/codex.ts` 维护 JSON-RPC 请求和事件。
-- `src-tauri/src/main.rs` 管理 Codex 子进程。
-
-本项目采用 MIT License。
+The layout and conversational presentation take inspiration from [Paseo](https://github.com/getpaseo/paseo). See the [font and icon licenses](assets/fonts) for Inter, Noto Sans SC, JetBrains Mono and Lucide.
