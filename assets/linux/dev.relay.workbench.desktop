@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Relay
+GenericName=Coding agent workbench
+GenericName[zh_CN]=编程智能体工作台
+Comment=Work with local agents and review code changes
+Comment[zh_CN]=使用本地智能体处理项目并审查代码变更
+Icon=dev.relay.workbench
+Exec=relay %f
+Terminal=false
+Categories=Development;Qt;
+Keywords=code;chat;git;agent;worktree;
+Keywords[zh_CN]=编程;对话;Git;智能体;工作树;
+StartupNotify=true

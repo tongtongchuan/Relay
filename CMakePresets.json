@@ -1,0 +1,34 @@
+{
+    "version": 3,
+    "cmakeMinimumRequired": {"major": 3, "minor": 22, "patch": 0},
+    "configurePresets": [
+        {
+            "name": "desktop",
+            "displayName": "Relay desktop",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build-${presetName}",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+                "BUILD_TESTING": "ON"
+            }
+        },
+        {
+            "name": "qt-only",
+            "displayName": "Relay desktop with Qt Markdown",
+            "inherits": "desktop",
+            "cacheVariables": {
+                "RELAY_USE_CMARK": "OFF",
+                "RELAY_USE_KSYNTAX": "OFF"
+            }
+        }
+    ],
+    "buildPresets": [
+        {"name": "desktop", "configurePreset": "desktop"},
+        {"name": "qt-only", "configurePreset": "qt-only"}
+    ],
+    "testPresets": [
+        {"name": "desktop", "configurePreset": "desktop", "output": {"outputOnFailure": true}},
+        {"name": "qt-only", "configurePreset": "qt-only", "output": {"outputOnFailure": true}}
+    ]
+}
