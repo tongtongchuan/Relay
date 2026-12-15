@@ -14,8 +14,6 @@ Rectangle {
     property var collapsed: ({})
     readonly property string filterText: searchField.text.toLowerCase().trim()
     readonly property var entries: rows()
-    readonly property bool selectionPinned: !!current.pinned
-    onSelectionPinnedChanged: Qt.callLater(list.showSelection)
     color: T.surface
 
     function rows() {
@@ -171,15 +169,25 @@ Rectangle {
             clip: true
             boundsBehavior: Flickable.StopAtBounds
             currentIndex: -1
+            function selectionIndex() {
+                return model ? model.findIndex(item => item.workspace && item.id === bar.current.id) : -1
+            }
             // Replacing the array resets the view, even on a background update.
             function refresh() {
                 const top = contentY - originY
+                const previous = selectionIndex()
+                const item = previous >= 0 ? itemAtIndex(previous) : null
+                // Follow reordering within a folder only while the selection is in view.
+                const follow = item && count === bar.entries.length
+                    && item.y < contentY + height && item.y + item.height > contentY
                 model = bar.entries
                 forceLayout()
                 contentY = originY + Math.max(0, Math.min(top, contentHeight - height))
+                if (follow && previous !== selectionIndex())
+                    showSelection()
             }
             function showSelection() {
-                const index = bar.entries.findIndex(item => item.workspace && item.id === bar.current.id)
+                const index = selectionIndex()
                 if (index >= 0)
                     positionViewAtIndex(index, ListView.Contain)
             }

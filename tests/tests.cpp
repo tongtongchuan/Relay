@@ -1397,6 +1397,17 @@ private slots:
         QTRY_VERIFY(visibleInList(list, name));
         desk.rename("First task");
         QCOMPARE(desk.currentSessions().last().toMap()["title"].toString(), "First task");
+        desk.profiles()->save("Codex", fixture);
+        QVERIFY(desk.send("wait"));
+        QTRY_COMPARE(desk.messages()->rowCount(), 2);
+        QCOMPARE(desk.currentSessions().first().toMap()["id"].toLongLong(), first);
+        QVERIFY(visibleInList(list, name));
+        // A background update must respect a subsequent manual scroll.
+        QVERIFY(QMetaObject::invokeMethod(list, "positionViewAtEnd"));
+        QTRY_VERIFY(!visibleInList(list, name));
+        desk.stop();
+        QTRY_VERIFY(!desk.anyRunning());
+        QVERIFY(!visibleInList(list, name));
         QCOMPARE(ui.warnings.size(), 0);
     }
 
