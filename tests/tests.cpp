@@ -245,6 +245,7 @@ private slots:
         QTest::newRow("unversioned") << 0 << "zh_CN" << "Relay 无法启动" << "版本不兼容" << "备份" << "移到";
         QTest::newRow("version 1") << 1 << "en" << "Relay could not start" << "Incompatible workspace database"
                                  << "back up" << "Move";
+        QTest::newRow("version 3") << 3 << "zh_CN" << "Relay 无法启动" << "版本不兼容" << "备份" << "移到";
     }
 
     void incompatibleDatabase() {
