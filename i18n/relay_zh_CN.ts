@@ -1143,6 +1143,14 @@ Quit Relay and back up its data folder. Move the database and any companion file
 
 请退出 Relay，备份整个数据目录，再把数据库及其配套文件一起移到其他目录，然后重新启动 Relay。</translation>
     </message>
+    <message>
+        <source>New session #%1</source>
+        <translation>新会话 #%1</translation>
+    </message>
+    <message>
+        <source>New session</source>
+        <translation>新会话</translation>
+    </message>
 </context>
 <context>
     <name>TreeRow</name>
@@ -1195,14 +1203,6 @@ Quit Relay and back up its data folder. Move the database and any companion file
     <message>
         <source>Yesterday</source>
         <translation>昨天</translation>
-    </message>
-    <message>
-        <source>New session</source>
-        <translation>新会话</translation>
-    </message>
-    <message>
-        <source>New session #%1</source>
-        <translation>新会话 #%1</translation>
     </message>
     <message>
         <source>Could not open the workspace folder.</source>

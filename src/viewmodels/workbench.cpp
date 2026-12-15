@@ -67,10 +67,7 @@ QVariantMap Workbench::describe(QVariantMap row) const {
     row["stopping"] = conversations.stopping(id);
     row["saving"] = conversations.saving(id);
     row["updated"] = relativeTime(row.value("updated").toLongLong());
-    if (row.value("title").toString().isEmpty()) {
-        const bool distinguish = row.value("untitledPeer").toBool() || row.value("archived").toBool();
-        row["title"] = distinguish ? tr("New session #%1").arg(id) : tr("New session");
-    }
+    row["title"] = Store::sessionTitle(row);
     return row;
 }
 

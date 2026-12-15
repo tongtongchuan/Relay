@@ -901,6 +901,26 @@ private slots:
         QCOMPARE(desk.current()["draft"].toString(), "old draft");
     }
 
+    void searchUntitledSessions() {
+        Workbench desk(":memory:");
+        desk.openWorkspace(QUrl::fromLocalFile(workspace.path()));
+        desk.newSession(desk.current()["workspace"].toLongLong(), "Codex");
+        const auto session = desk.current()["id"];
+        const auto title = desk.current()["title"].toString();
+        QSignalSpy results(&desk, &Workbench::historyReady);
+        for (const bool archived : {false, true}) {
+            if (archived)
+                desk.archive();
+            desk.searchHistory(title);
+            QCOMPARE(results.size(), 1);
+            const auto rows = results.takeFirst().first().toList();
+            QCOMPARE(rows.size(), 1);
+            QCOMPARE(rows.first().toMap()["id"], session);
+            QCOMPARE(rows.first().toMap()["title"].toString(), title);
+            QCOMPARE(rows.first().toMap()["archived"].toBool(), archived);
+        }
+    }
+
     void archiveLastSession() {
         Workbench desk(":memory:");
         desk.openWorkspace(QUrl::fromLocalFile(workspace.path()));

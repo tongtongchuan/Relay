@@ -23,7 +23,7 @@ Result matches(const QSqlDatabase &db, const QString &term, const QVariantList &
         if (cancelled)
             return {};
         auto row = session.toMap();
-        const QString title = row["title"].toString() + " " + row["name"].toString() + " " + row["agent"].toString();
+        const QString title = Store::sessionTitle(row) + " " + row["name"].toString() + " " + row["agent"].toString();
         recent.bindValue(0, row["id"]);
         if (!recent.exec())
             return {{}, recent.lastError().text()};

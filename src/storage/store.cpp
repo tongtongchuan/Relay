@@ -129,6 +129,14 @@ void Store::initialize() {
     query("UPDATE messages SET state='interrupted' WHERE state='running'");
 }
 
+QString Store::sessionTitle(const QVariantMap &row) {
+    const auto title = row.value("title").toString();
+    if (!title.isEmpty())
+        return title;
+    const bool distinguish = row.value("untitledPeer").toBool() || row.value("archived").toBool();
+    return distinguish ? tr("New session #%1").arg(row.value("id").toLongLong()) : tr("New session");
+}
+
 QVariantList Store::openSessions() const {
     return rows(sessionColumns + sessionTables + " WHERE s.archived=0"
                 " ORDER BY w.name COLLATE NOCASE,w.id,s.pinned DESC,s.updated DESC,s.id DESC");

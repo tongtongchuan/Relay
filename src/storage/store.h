@@ -38,6 +38,7 @@ public:
     Q_DISABLE_COPY_MOVE(Store)
 
     QVariantList openSessions() const;
+    static QString sessionTitle(const QVariantMap &row);
     void search(const QString &term);
     QVariantMap session(qint64 id) const;
     qint64 initialSession() const;

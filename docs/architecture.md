@@ -6,7 +6,7 @@ A workspace is one local folder. `Workbench::openWorkspace` resolves the folder 
 
 A workspace remembers the last session the user selected. Sessions share the files and Git state in that folder. Each session has its own title, agent, model, permissions, draft, messages, status and latest agent patch. The sidebar lists unarchived sessions under each folder, with pinned sessions first.
 
-When several untitled sessions in one folder use the same agent, Relay shows their session numbers so users can distinguish them without exposing drafts. The first prompt or an explicit rename supplies the saved title.
+When several untitled sessions in one folder use the same agent, Relay shows their session numbers so users can distinguish them without exposing drafts. History searches match these displayed titles too. The first prompt or an explicit rename supplies the saved title.
 
 `Store::changeSelection` saves the session change and the workspace and application selections in one transaction. `Workbench` updates the UI after the transaction commits. Archiving the active session selects the most recently updated session in that folder. If none remain, Relay switches to another workspace. If no sessions remain anywhere, Relay starts a new session in the original folder. Selecting an archived session in **History** restores it.
 
