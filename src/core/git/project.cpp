@@ -170,6 +170,11 @@ void Project::verifyFile(const QString &path) const {
     }
 }
 
+QString Snapshot::worktreePath(QString branch) const {
+    // The repository root is canonical. Treat a leading ':' in its name literally.
+    return QDir::cleanPath(root + '-' + branch.replace('/', '-'));
+}
+
 QString Project::write(const Request &request, const Snapshot &previous) const {
     const auto &root = previous.root;
     if (root.isEmpty() || rootPath() != root)
@@ -180,12 +185,8 @@ QString Project::write(const Request &request, const Snapshot &previous) const {
         if (branch.isEmpty() || branch.startsWith('-') || branch.contains("@{") || branch.contains(QChar::Null)
             || git({"check-ref-format", "--branch", branch}, {.allowFailure = true}).code)
             throw Failure{QT_TRANSLATE_NOOP("Repository", "Invalid Git branch name.")};
-        QString suffix = branch;
-        suffix.replace('/', '-');
-        const QFileInfo project(root);
-        // A leading ':' in a Unix project name is literal, not a Qt resource.
-        const auto target = QDir::cleanPath(project.absolutePath() + '/' + project.fileName() + '-' + suffix);
-        if (project.isRoot() || QFileInfo::exists(target) || QFileInfo(target).isSymLink())
+        const auto target = previous.worktreePath(branch);
+        if (QFileInfo(root).isRoot() || QFileInfo::exists(target) || QFileInfo(target).isSymLink())
             throw Failure{QT_TRANSLATE_NOOP("Repository", "Choose another branch for the worktree. The target path is unavailable. %1"), target};
 
         QStringList args{"worktree", "add", "--no-guess-remote"};

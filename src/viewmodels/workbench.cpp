@@ -166,13 +166,20 @@ void Workbench::activate(QVariantMap snapshot, qint64 match, int offset) {
     emit selected();
 }
 
+QVariantMap Workbench::findWorkspace(const QString &key, const QVariant &value) const {
+    for (const auto &entry : workspaceList) {
+        const auto folder = entry.toMap();
+        if (folder.value(key) == value)
+            return folder;
+    }
+    return {};
+}
+
 void Workbench::newSession(qint64 target, const QString &agent) {
-    if (!pendingWorktrees.isEmpty()) {
-        for (const auto &entry : workspaceList) {
-            const auto folder = entry.toMap();
-            if (folder.value("id").toLongLong() == target && reportPendingWorktree(folder.value("path").toString()))
-                return;
-        }
+    if (!pendingWorktrees.isEmpty() || !repo.worktreeTarget().isEmpty()) {
+        const auto folder = findWorkspace("id", target);
+        if (reportPendingWorktree(folder.value("path").toString()))
+            return;
     }
     if (target && Profiles::supports(agent) && persistDraft())
         activate(store.newSession(target, agent));
@@ -185,11 +192,10 @@ void Workbench::openWorkspace(const QUrl &folder) {
         showNotice(QT_TR_NOOP("Select an accessible local folder."));
         return;
     }
-    if (pendingWorktrees.contains(path)) {
+    if (pendingWorktrees.contains(path))
         retryWorktrees();
-        if (reportPendingWorktree(path))
-            return;
-    }
+    if (reportPendingWorktree(path))
+        return;
     if (persistDraft())
         activate(store.openWorkspace(path));
 }
@@ -197,11 +203,8 @@ void Workbench::openWorkspace(const QUrl &folder) {
 qint64 Workbench::registerWorktree(const QString &path) {
     // A checkout can reuse a path that still has live turns or a foreground draft.
     // Keep those turns reachable until their approvals and writes have finished.
-    for (const auto &entry : workspaceList) {
-        const auto folder = entry.toMap();
-        if (folder.value("path") == path && folder.value("busy").toBool())
-            return 0;
-    }
+    if (findWorkspace("path", path).value("busy").toBool())
+        return 0;
     const bool replacingCurrent = directory() == path;
     if (replacingCurrent && !persistDraft())
         return 0;
@@ -231,10 +234,14 @@ void Workbench::worktreeCreated(const QString &path) {
 }
 
 bool Workbench::reportPendingWorktree(const QString &path) {
-    if (!pendingWorktrees.contains(path))
+    if (pendingWorktrees.contains(path)) {
+        showNotice(QT_TR_NOOP("Worktree created at %1. Relay is retrying the workspace save. Keep this window open until it finishes."),
+                   QDir::toNativeSeparators(path));
+    } else if (!path.isEmpty() && repo.worktreeTarget() == path) {
+        showNotice(QT_TR_NOOP("Wait for Git to finish creating the worktree at %1."), QDir::toNativeSeparators(path));
+    } else {
         return false;
-    showNotice(QT_TR_NOOP("Worktree created at %1. Relay is retrying the workspace save. Keep this window open until it finishes."),
-               QDir::toNativeSeparators(path));
+    }
     return true;
 }
 

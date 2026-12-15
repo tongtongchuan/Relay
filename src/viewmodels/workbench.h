@@ -84,6 +84,7 @@ private:
     }
     void refresh(qint64 session);
     void refreshNavigation();
+    QVariantMap findWorkspace(const QString &key, const QVariant &value) const;
     void activate(QVariantMap snapshot, qint64 match = 0, int offset = 0);
     bool persistDraft();
     qint64 registerWorktree(const QString &path);

@@ -35,6 +35,7 @@ public:
     QVariantList commits() const;
     QString error() const;
     bool busy() const;
+    QString worktreeTarget() const;
     Q_INVOKABLE bool writing() const;
     QVariantMap preview() const;
 

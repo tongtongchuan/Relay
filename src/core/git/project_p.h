@@ -28,6 +28,7 @@ struct Snapshot {
     QVariantList commits;
 
     QVariantMap change(const QString &path) const;
+    QString worktreePath(QString branch) const;
 };
 
 enum class Action { Scan, Inspect, Stage, Unstage, Commit, Worktree };

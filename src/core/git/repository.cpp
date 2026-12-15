@@ -28,6 +28,8 @@ struct Repository::State {
         source = generation;
         sourceDirectory = directory;
         current = std::move(request);
+        if (current.action == Action::Worktree)
+            worktreeTarget = view.worktreePath(current.path);
         canceled = std::make_shared<std::atomic_bool>(false);
         future.setFuture(QtConcurrent::run(Git::Project::run, directory, view, current, canceled));
         if (!wasActive)
@@ -82,6 +84,7 @@ struct Repository::State {
         }
         if (!result.worktree.isEmpty())
             emit owner.worktreeCreated(result.worktree, sourceDirectory);
+        worktreeTarget.clear();
         advance();
     }
 
@@ -96,7 +99,7 @@ struct Repository::State {
 
     Repository &owner;
     Snapshot view;
-    QString directory, sourceDirectory, path, mode;
+    QString directory, sourceDirectory, worktreeTarget, path, mode;
     Git::Failure error, previewError;
     QVariantMap preview;
     QFutureWatcher<Result> future;
@@ -120,6 +123,7 @@ QVariantList Repository::changes() const { return state->view.changes; }
 QVariantList Repository::commits() const { return state->view.commits; }
 QString Repository::error() const { return state->error.message(); }
 bool Repository::busy() const { return state->active; }
+QString Repository::worktreeTarget() const { return state->worktreeTarget; }
 bool Repository::writing() const { return state->active && !state->current.readOnly(); }
 QVariantMap Repository::preview() const {
     auto result = state->preview;

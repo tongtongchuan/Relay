@@ -193,7 +193,9 @@ private slots:
         // Git itself rejects a second worktree for the checked-out branch.
         language.setChoice("zh_CN");
         repo->createWorktree("main");
+        QCOMPARE(repo->worktreeTarget(), repo->directory() + "-main");
         QTRY_COMPARE(notices.size(), 2);
+        QVERIFY(repo->worktreeTarget().isEmpty());
         const auto original = repo->error();
         QVERIFY(!original.isEmpty());
         QCOMPARE(toast->property("text").toString(), original);
@@ -246,10 +248,28 @@ private slots:
         for (const auto &branch : {"topic", "inner"}) {
             const auto target = repo->directory() + '-' + branch;
             repo->createWorktree(branch);
+            if (QString(branch) == "topic" && !archived) {
+                // Let Git materialize the checkout without delivering its completion event.
+                QVERIFY(QThreadPool::globalInstance()->waitForDone(10000));
+                QVERIFY(QFileInfo::exists(target + "/.git"));
+                QVERIFY(finished.isEmpty());
+                desk.openWorkspace(QUrl::fromLocalFile(target));
+                QCOMPARE(desk.current().value("workspace"), origin);
+                desk.select(obsolete);
+                QCOMPARE(repo->worktreeTarget(), target);
+                desk.newSession(reused.toLongLong(), "Pi");
+                QCOMPARE(desk.current().value("id").toLongLong(), obsolete);
+                desk.profiles()->save("Codex", workspace.filePath("missing-codex"));
+                QSignalSpy notices(&desk, &Workbench::notice);
+                QVERIFY(!desk.send("old write permission"));
+                QCOMPARE(notices.size(), 1);
+                QVERIFY(notices.first().first().toString().contains(QDir::toNativeSeparators(target)));
+            }
             // Switching away cannot redirect registration to the foreground folder.
             desk.openWorkspace(QUrl::fromLocalFile(workspace.path()));
             const auto foreground = desk.current().value("id");
             QTRY_VERIFY(!repo->busy());
+            QVERIFY(repo->worktreeTarget().isEmpty());
             QCOMPARE(desk.current().value("id"), foreground);
             QCOMPARE(finished.size(), 1);
             const auto session = finished.takeFirst().first().toLongLong();

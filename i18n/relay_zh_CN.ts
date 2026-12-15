@@ -1229,6 +1229,10 @@ Quit Relay and back up its data folder. Move the database and any companion file
         <translation>已添加工作树 %1</translation>
     </message>
     <message>
+        <source>Wait for Git to finish creating the worktree at %1.</source>
+        <translation>请等待 Git 在 %1 创建工作树。</translation>
+    </message>
+    <message>
         <source>Worktree created at %1. Relay is retrying the workspace save. Keep this window open until it finishes.</source>
         <translation>工作树已创建在 %1。正在重试保存工作区，请稍后再关闭窗口。</translation>
     </message>
