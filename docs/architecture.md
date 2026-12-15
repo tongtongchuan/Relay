@@ -1,80 +1,89 @@
-# 代码结构
+# Relay architecture
 
-每个本地文件夹对应一个工作区。工作台用 `QFileInfo::canonicalFilePath()` 解析路径，SQLite 对 `workspaces.path` 设置唯一约束。同一目录的符号链接会打开原工作区。工作区记录上次选中的会话，侧栏在文件夹下显示未归档的会话，置顶会话排在前面。
+## Workspaces and sessions
 
-同一工作区内的会话共享目录和 Git 状态。每段会话独立保存标题、智能体、模型、权限、草稿、消息和任务状态。每次发送消息启动一轮任务。切换会话只改变前台选择，后台任务继续接收事件。
+A workspace is one local folder. `Workbench::openWorkspace` resolves the folder with `QFileInfo::canonicalFilePath()`. SQLite enforces uniqueness on `workspaces.path`, so a symlink to an open folder leads back to the same workspace. Each Git worktree has its own folder and workspace.
 
-`Store::changeSelection` 在一个事务中完成会话的创建、恢复或归档，更新工作区的选择和应用的当前会话。事务成功后，`Workbench` 才切换界面。归档当前会话后，优先选中同目录最近更新的会话。若该目录没有其他会话，则切换到另一个工作区。所有会话都已归档时，在原目录开启新会话。
+A workspace remembers the last session the user selected. Sessions share the files and Git state in that folder. Each session has its own title, agent, model, permissions, draft, messages, status and latest agent patch. The sidebar lists unarchived sessions under each folder, with pinned sessions first.
+
+`Store::changeSelection` saves the session change and the workspace and application selections in one transaction. `Workbench` updates the UI after the transaction commits. Archiving the active session selects the most recently updated session in that folder. If none remain, Relay switches to another workspace. If no sessions remain anywhere, Relay starts a new session in the original folder. Selecting an archived session in **History** restores it.
+
+## Source layout
 
 ```text
 src/
-├── app/                   启动选项、单实例、语言和窗口布局
+├── app/                   Startup options, single instance, language and window layout
 ├── core/
-│   ├── conversations.*    会话调度、任务状态和审批
-│   ├── agentregistry.*    发现和创建智能体
-│   ├── profiles.*         CLI 入口与参数偏好
-│   └── git/               仓库调度、扫描、预览和写入校验
+│   ├── conversations.*    Turn scheduling, task state and approvals
+│   ├── agentregistry.*    Agent discovery and creation
+│   ├── profiles.*         CLI paths and arguments
+│   └── git/               Repository scans, previews and write checks
 ├── agents/
-│   ├── agent.h            单轮任务的公共接口
-│   ├── stdioagent.*       握手、超时、审批与中断
-│   ├── jsonrpcagent.*     请求关联、通知和服务端请求
-│   ├── agentprogram.*     可执行文件与 Node.js 入口解析
-│   ├── editpatches.*      Pi 与 ACP 工具变更的逐文件归并
+│   ├── agent.h            Common interface for one turn
+│   ├── stdioagent.*       Handshake, timeouts, approvals and interruption
+│   ├── jsonrpcagent.*     Request matching, notifications and server requests
+│   ├── agentprogram.*     Executable and Node.js entry point resolution
+│   ├── editpatches.*      Per-file edits from Pi and ACP tools
 │   ├── codex/             Codex App Server
 │   ├── pi/                Pi RPC
 │   └── acp/               Agent Client Protocol
-├── transport/             JSONL 帧、进程组和退出清理
-├── models/                消息窗口、文件树列表
-├── viewmodels/            工作台选择与页面状态、会话差异
-├── storage/               SQLite、工作区状态和历史搜索
+├── transport/             JSONL framing, process groups and shutdown
+├── models/                Message window and file tree
+├── viewmodels/            Selection, page state and session diffs
+├── storage/               SQLite, workspace state and history search
 ├── rendering/
-│   ├── markdown/          Markdown 到 Qt 富文本
-│   ├── highlight/         代码着色
-│   └── diff/              多文件补丁索引和逐行预览
+│   ├── markdown/          Markdown to Qt rich text
+│   ├── highlight/         Syntax highlighting
+│   └── diff/              Patch indexing and line previews
 └── ui/
-    ├── Main.qml           主窗口和键盘操作
-    ├── components/        按钮、文本、选择菜单、分页输出
-    ├── shell/             工作区列表、会话条目和标题栏
-    ├── dialogs/           会话设置、Git 表单、权限与退出确认
-    ├── pages/             欢迎页、历史、设置
-    │   ├── chat/          对话、工具事件、审批和输入框
-    │   └── review/        文件树、变更与代码预览
-    └── themes/            颜色、字号、快捷键和图标映射
+    ├── Main.qml           Main window and keyboard shortcuts
+    ├── components/        Buttons, text, menus and paged output
+    ├── shell/             Workspace folders, session rows and header
+    ├── dialogs/           Session settings, Git forms, permissions and exit
+    ├── pages/             Welcome, history and settings
+    │   ├── chat/          Conversation, tool events, approvals and composer
+    │   └── review/        File tree, changes and code previews
+    └── themes/            Colors, type sizes, shortcuts and icons
 ```
 
-## 一次发送经过哪些模块
+## From prompt to saved reply
 
-1. `Composer` 把提示词交给 `Workbench::send`。后者检查工作区目录与授权状态，组装 `Turn`，从智能体注册表获取适配器。
-2. `Conversations` 先通过 `Store::beginTurn` 在同一事务内保存用户消息、清空草稿并更新会话。如果事务失败，不会启动 CLI。
-3. `Agent` 的各个适配器向工作台发布相同的会话 ID、正文增量、工具活动、审批、差异与结束事件。Codex 和 ACP 共用 JSON-RPC 请求关联，Pi 直接处理自身的 RPC 事件。审批按钮在按下时记录会话和请求版本，松开时再次核对。请求超时或被替换后，即使下一条请求的文字完全相同，也需要重新点击。
-4. `StdioTransport` 负责进程启动、分段 UTF-8、JSONL 和收尾。单条消息最多 32 MiB。`TaskProcess` 在 Unix 上创建独立进程组，在 Windows 上使用 Job Object。主动停止先由适配器发送协议中断，超时后清理仍在组内的进程。
-5. `Conversations` 按持久会话 ID 路由事件。正文通常每 50 毫秒合并刷新一次，补丁每 300 毫秒合并一次。结束时立即提交剩余更新。SQLite 写入失败时，在内存中按到达顺序保留消息、会话 ID 和补丁，每 250 毫秒尝试重新提交。保存完成后才允许在该会话接着发消息。强制终止程序会丢失尚未写入的数据。任务完成后，当前目录对应的仓库会重新扫描。
-6. 只为前台会话维护可见消息模型。归档会话保留历史，选择历史记录中的会话即可恢复。关闭窗口前会立即保存当前草稿。若写入受阻，窗口保持打开，编辑器保留原文并继续重试。重启后的新一轮通过已保存的 CLI 会话 ID 恢复上下文。意外退出时未完成的消息会标记为中断。
+1. `Composer` sends the prompt to `Workbench::send`. The workbench checks the folder and permissions, builds a `Turn` and requests an adapter from the agent registry.
+2. `Conversations` calls `Store::beginTurn` to save the user message, clear the draft and update the session in one transaction. The CLI starts only after the commit succeeds.
+3. Each `Agent` handles one turn and reports the CLI session ID, text deltas, tool activity, approval requests, patches and completion. Codex and ACP share JSON-RPC request handling. Pi consumes its own RPC events. Approval buttons capture both the session ID and request revision on press and check both again on release. An expired or replaced request requires another click, even if the text is identical.
+4. `StdioTransport` handles process startup, split UTF-8 sequences, JSONL frames up to 32 MiB and shutdown. `TaskProcess` uses a separate process group on Unix and a Job Object on Windows. To stop a turn, the adapter first sends a protocol interrupt. Relay terminates any remaining processes in the group after the timeout.
+5. `Conversations` routes events by persistent session ID, including after the user switches away. It normally batches text every 50 ms and patches every 300 ms, then flushes pending updates at completion. If SQLite rejects a write, Relay retains pending messages, CLI session IDs and patches in memory and retries every 250 ms. The session must finish saving before it can start another turn. Forced termination can lose pending writes. A completed turn triggers a repository scan if its folder is still active.
+6. Only the foreground session has a visible message model. Closing the window immediately saves the current draft. If a write is blocked, the window stays open with the original text and Relay retries. After a restart, the next turn uses the saved CLI session ID to resume context. Relay marks unfinished messages from an unexpected exit as interrupted.
 
-## 长会话和代码预览
+## Long sessions and previews
 
-`Messages` 用消息 ID 在 SQLite 中双向翻页，每页 80 条。历史搜索在只读连接上执行，过时的查询结果被丢弃。列表保留每段会话最新的一处命中，非空搜索最多返回 200 段会话。点击结果后先加载命中附近的消息，并按字符位置定位长消息的目标页。同一会话的分页读取失败时，保留当前消息、搜索位置和翻页按钮。「回到最新消息」只在读取成功后滚动并跟随新消息。遇到数据库锁定时，可以解锁后再点击。若当前回复仍在保存，写入成功后会自动重试。
+`Messages` pages in both directions by SQLite message ID, 80 messages at a time. History search uses a read-only connection and discards stale results. A nonempty search returns the latest match in each of up to 200 sessions. Selecting a result loads the surrounding messages and uses the character offset to locate the matching page in a long message.
 
-已完成的普通回复使用 Markdown。流式正文先显示纯文本。超过 16,384 个 UTF-16 单元的单条消息使用分页原文视图，翻页避开代理对，复制使用完整的已保存内容。工具输出也使用分页视图。适配器会限制保留的工具输出。复杂 Markdown 超过结构预算时显示转义原文。
+A failed page read in the current session preserves the visible messages, search position and paging controls. **Jump to latest** scrolls and follows new messages after a successful read. If SQLite is locked, try again after the lock clears. If the current reply is still saving, Relay retries automatically once it finishes.
 
-`SessionDiff` 在后台对大补丁建立索引，按当前会话与请求版本丢弃过时的结果。`Review::Patch` 保存文件摘要，只为打开的文件生成逐行视图。代码预览最多取 512 KiB 或 6000 行，文件树最多展示 3 万个文件，优先保留有变更的文件。
+Relay displays streaming replies as plain text and completed replies as Markdown. Messages over 16,384 UTF-16 code units use a paged plain-text view. Page boundaries preserve surrogate pairs, and copying includes the full saved message. Tool output also uses paging, with retention limits in each adapter. Markdown that exceeds the parser's complexity budget falls back to escaped source text.
 
-## Git 和文件操作
+`SessionDiff` indexes large patches in the background and rejects stale results by session and request revision. `Review::Patch` keeps file summaries and builds a line view only for the open file. Previews are limited to 512 KiB or 6,000 lines. The file tree shows up to 30,000 files and prioritizes changed files.
 
-`Repository` 在主线程持有当前仓库和预览状态，调度扫描、选择和写入。后台 `Git::Project` 对不可变快照执行一次操作。连续点击文件只保留最新预览请求，切换工作区不会取消已发起的写操作。文件路径使用相对路径和 Git 的字面量路径匹配。暂存前检查文件是否已变为目录。
+## Git and file operations
 
-同一路径可以同时有暂存区变更和工作区变更。比如用 `git rm --cached` 从索引中移除文件后，提交窗口和「已暂存」显示删除，「未暂存」和「文件」仍显示磁盘上的未跟踪副本。切换变更筛选时，如果正在预览的路径仍在列表中，预览会切换到相应的差异。否则会关闭该预览。
+`Repository` holds repository and preview state on the main thread and schedules scans, previews and writes. Each background `Git::Project` operation uses an immutable snapshot. Rapid file selections keep only the latest pending preview request. Switching workspaces leaves an in-flight write running in its original directory. Relay uses relative paths with literal Git path matching and checks whether a file has become a directory before staging it.
 
-读取变更列表前后会比对暂存区的差异。若发现变动则重新扫描一次，连续变动时暂停提交并提示刷新。提交对话框记录打开时的版本号。刷新时，只有仓库、提交目标或暂存内容改变才会使确认失效。即使 Git 配置隐藏了子模块，暂存清单、预览和提交检查仍包含子模块指针。提交前再次核对分支引用、完整 HEAD 对象 ID 和暂存区，并要求 OpenPGP 签名。
+A path can have both staged and unstaged changes. For example, after `git rm --cached`, the commit dialog and **Staged** show a deletion while **Unstaged** and **Files** show the untracked copy on disk. Changing the filter switches the preview to the corresponding diff if the path is still listed. Otherwise Relay closes the preview.
 
-创建 Git 工作树后，工作台按 Git 返回的目录登记独立工作区。即使该路径曾被使用，也会新建会话，避免恢复之前的智能体上下文和权限。只有发起操作的对话框仍然打开且会话未切换时，才会自动跳转。SQLite 忙时会显示已创建的路径，每 500 毫秒重试登记。重试不会再次执行 Git 命令或切换会话。登记完成前，关闭窗口会提示等待。
+Relay compares staged changes before and after reading the change list. It retries the scan once if the index changes, then pauses commits and asks for a refresh if changes continue. The commit dialog records the review revision when it opens. A refresh invalidates confirmation only if the repository, commit target or staged changes differ. Staged lists, previews and commit checks include submodule pointers even when Git configuration hides them. Before signing, Relay rechecks the branch ref, full HEAD object ID and index. Commits require an OpenPGP signature.
 
-## 变更入口
+After Git creates a worktree, Relay registers its directory and starts a fresh session. If the path was used before, Relay archives the previous sessions so that closing the new one cannot automatically restore an earlier agent or its permissions. The previous sessions remain available in **History**.
 
-| 需求 | 首先查看 | 验证 |
+Relay switches from the source folder only if the original dialog is still open and the initiating session is still active. If SQLite is busy or the old checkout still has a running task, Relay shows the path and retries registration every 500 ms. Retries never repeat the Git command. They keep other folders in focus. If the user is already viewing the reused path when registration finishes, Relay saves the current draft and opens the fresh session there. The window waits for registration before closing.
+
+## Where to make changes
+
+| Task | Start with | CTest suites |
 | --- | --- | --- |
-| 适配新 CLI | [Agent](../src/agents/agent.h)、[注册表](../src/core/agentregistry.cpp)、[设置页](../src/ui/pages/SettingsPage.qml) | `agents`、`taskprocess`、`workbench` |
-| 修改 Git 预览或写入 | [Git 模块](../src/core/git)、[审查页](../src/ui/pages/review) | `repository`、`repository_ui`、`filetree` |
-| 修改状态保存和搜索 | [Store](../src/storage/store.h)、[消息模型](../src/models/messages.cpp) | `workbench`、`instance` |
-| 修改样式、语言或布局 | [主题](../src/ui/themes/T.qml)、[启动与语言](../src/app)、[翻译表](../i18n/relay_zh_CN.ts) | `translations`、`scaling_*`、`snapshot_*` |
-| 调整 Markdown 或高亮 | [渲染模块](../src/rendering) | 两个构建预设的 `transcript` |
+| Add a CLI | [Agent](../src/agents/agent.h), [registry](../src/core/agentregistry.cpp), [settings](../src/ui/pages/SettingsPage.qml) | `agents`, `taskprocess`, `workbench` |
+| Change Git previews or writes | [Git](../src/core/git), [review UI](../src/ui/pages/review) | `repository`, `repository_ui`, `filetree` |
+| Change workspace or session selection | [Store](../src/storage/store.h), [Workbench](../src/viewmodels/workbench.cpp), [sidebar](../src/ui/shell/Sidebar.qml) | `workbench`, `repository_ui`, `instance` |
+| Change history or paging | [Store](../src/storage/store.h), [messages](../src/models/messages.cpp) | `workbench`, `instance` |
+| Change styling, language or layout | [theme](../src/ui/themes/T.qml), [startup and language](../src/app), [translations](../i18n/relay_zh_CN.ts) | `translations`, `scaling_*`, `snapshot_*` |
+| Change Markdown or highlighting | [rendering](../src/rendering) | `transcript` with both presets |

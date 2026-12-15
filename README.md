@@ -20,6 +20,8 @@ Extract the Linux archive and keep its directory intact. Launch Relay from the p
 4. Use the menu beside the session title to rename, pin, complete or archive that session. Other sessions keep running. Use **History** to find a message or restore an archived session.
 5. Sessions in one workspace share files and Git state. For an independent checkout, use the branch menu to create a Git worktree. Its folder appears as a separate workspace. Staging and unstaging affect the actual repository. Commits require a configured OpenPGP signing key and a Git identity.
 
+Use `Ctrl+N` or `Ctrl+T` to start a session. `Ctrl+Tab` and `Ctrl+Shift+Tab` cycle through sessions in the current folder. `Ctrl+W` closes an open preview. Otherwise, it archives the idle session if another session is open in that folder.
+
 Relay starts Codex with a read-only sandbox by default. Pi limits tools in read-only mode and can still access files outside the workspace. ACP programs manage their own permissions and require consent in Relay. Your CLI may send prompts, source code and tool results to its configured provider. The [agent guide](docs/agents.md) describes each integration.
 
 ## Preferences and data
@@ -34,7 +36,7 @@ Relay stops at startup if it finds an incompatible database. It leaves the data 
 
 ## Build from source
 
-[Build and test](docs/build.md) · [Linux packaging](docs/packaging.md) · [Project structure](docs/architecture.md) (guides in Simplified Chinese)
+[Build and test (Simplified Chinese)](docs/build.md) · [Linux packaging](docs/packaging.md) · [Project structure](docs/architecture.md)
 
 Use CMake 3.22+, Ninja, a C++20 compiler and Qt 6.8+ with Quick, Quick Controls 2, Concurrent, Network, SQL, the SQLite driver, SVG support, Linguist Tools and Qt Test. Install Git for repository tests. The desktop preset uses cmark-gfm with extensions and KF6 Syntax Highlighting when available. Select `qt-only` to exercise the Qt fallback.
 
