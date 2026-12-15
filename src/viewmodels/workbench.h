@@ -89,7 +89,7 @@ private:
     qint64 registerWorktree(const QString &path);
     void worktreeCreated(const QString &directory);
     void retryWorktrees();
-    void reportPendingWorktree(const QString &path);
+    bool reportPendingWorktree(const QString &path);
     QString relativeTime(qint64 stamp) const;
     QVariantMap describe(QVariantMap row) const;
     QString directory() const;

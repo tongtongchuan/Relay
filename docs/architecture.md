@@ -75,7 +75,7 @@ Relay compares staged changes before and after reading the change list. It retri
 
 After Git creates a worktree, Relay registers its directory and starts a fresh session. If the path was used before, Relay archives the previous sessions so that closing the new one cannot automatically restore an earlier agent or its permissions. The previous sessions remain available in **History**.
 
-Relay switches from the source folder only if the original dialog is still open and the initiating session is still active. If SQLite is busy or the old checkout still has a running task, Relay shows the path and retries registration every 500 ms. Retries never repeat the Git command. They keep other folders in focus. If the user is already viewing the reused path when registration finishes, Relay saves the current draft and opens the fresh session there. The window waits for registration before closing.
+Relay switches from the source folder only if the original dialog is still open and the initiating session is still active. If SQLite is busy or the old checkout still has a running task, Relay shows the path and retries registration every 500 ms. Until registration finishes, Relay blocks new sessions and prompts in that folder. Other folders remain available. Retries never repeat the Git command. If the user is viewing the reused path when registration finishes, Relay saves the current draft and opens the fresh session there. The window waits for registration before closing.
 
 ## Where to make changes
 

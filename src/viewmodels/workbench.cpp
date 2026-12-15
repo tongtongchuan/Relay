@@ -168,6 +168,13 @@ void Workbench::activate(QVariantMap snapshot, qint64 match, int offset) {
 }
 
 void Workbench::newSession(qint64 target, const QString &agent) {
+    if (!pendingWorktrees.isEmpty()) {
+        for (const auto &entry : workspaceList) {
+            const auto folder = entry.toMap();
+            if (folder.value("id").toLongLong() == target && reportPendingWorktree(folder.value("path").toString()))
+                return;
+        }
+    }
     if (target && Profiles::supports(agent) && persistDraft())
         activate(store.newSession(target, agent));
 }
@@ -181,10 +188,8 @@ void Workbench::openWorkspace(const QUrl &folder) {
     }
     if (pendingWorktrees.contains(path)) {
         retryWorktrees();
-        if (pendingWorktrees.contains(path)) {
-            reportPendingWorktree(path);
+        if (reportPendingWorktree(path))
             return;
-        }
     }
     if (persistDraft())
         activate(store.openWorkspace(path));
@@ -226,9 +231,12 @@ void Workbench::worktreeCreated(const QString &path) {
         showNotice(QT_TR_NOOP("Added worktree %1"), QDir::toNativeSeparators(path));
 }
 
-void Workbench::reportPendingWorktree(const QString &path) {
+bool Workbench::reportPendingWorktree(const QString &path) {
+    if (!pendingWorktrees.contains(path))
+        return false;
     showNotice(QT_TR_NOOP("Worktree created at %1. Relay is retrying the workspace save. Keep this window open until it finishes."),
                QDir::toNativeSeparators(path));
+    return true;
 }
 
 void Workbench::retryWorktrees() {
@@ -313,10 +321,8 @@ bool Workbench::send(const QString &text) {
         return false;
     const auto name = info.value("agent").toString();
     const bool writable = info.value("writable").toBool();
-    if (pendingWorktrees.contains(directory())) {
-        reportPendingWorktree(directory());
+    if (reportPendingWorktree(directory()))
         return false;
-    }
     if (directory().isEmpty() || !QDir(directory()).exists()) {
         showNotice(QT_TR_NOOP("The workspace folder is missing. Check the path or open another folder."));
         return false;
