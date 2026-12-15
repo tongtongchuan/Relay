@@ -68,25 +68,21 @@ static void checkShortcuts(QQuickWindow *win, const ExpectedShortcuts &expected 
         QCOMPARE(findItem(root, "shortcutList")->property("count").toInt(), 3);
     QCOMPARE(bool(findItem(root, "shortcut_Ctrl+N")), workspace);
     QCOMPARE(bool(findItem(root, "shortcut_Ctrl+K")), workspace);
+    QCOMPARE(bool(findItem(root, "shortcut_F5")), workspace);
+    QVERIFY(!findItem(root, "shortcut_Ctrl+`"));
     QCOMPARE(bool(findItem(root, "shortcut_Ctrl+Tab")), expected.multipleTabs);
     QCOMPARE(bool(findItem(root, "shortcut_Ctrl+Shift+Tab")), expected.multipleTabs);
     auto *close = findItem(root, "shortcut_Ctrl+W");
     QCOMPARE(close ? close->property("text").toString() : QString(), expected.closeAction);
-    const auto page = win->property("page").toString();
-    const bool chat = workspace && page == "chat";
+    const bool chat = workspace && win->property("page").toString() == "chat";
     const bool send = findItem(root, "shortcut_Enter");
     const bool newline = findItem(root, "shortcut_Shift+Enter");
     const bool escape = findItem(root, "shortcut_Escape");
-    auto *command = findItem(root, "shortcut_Ctrl+`");
-    const auto commandLabel = command ? command->property("text").toString() : QString();
     QTest::keyClick(win, Qt::Key_Escape);
     QTRY_VERIFY(!findItem(root, "shortcutList"));
     QCOMPARE(send, chat && !expected.busy);
     QCOMPARE(newline, chat && expected.busy);
     QCOMPARE(escape, expected.escape);
-    QCOMPARE(!commandLabel.isEmpty(), workspace && page != "command");
-    if (!commandLabel.isEmpty())
-        QVERIFY(commandLabel == "Open command panel" || commandLabel == "打开命令面板");
 }
 
 static const QString patchFixture = R"(--- a/src/count.ts
@@ -751,28 +747,28 @@ private slots:
         QVERIFY(!desk.current()["archived"].toBool());
     }
 
-    void commands() {
+    void stopBackgroundAgent() {
         Workbench desk(":memory:");
-        QVERIFY(!desk.command());
-        Command detached("");
-        detached.run("invalid");
-        QCOMPARE(detached.state(), "failed");
+        const auto checkWorkspaceBusy = [&desk](bool expected) {
+            const auto workspaces = desk.workspaces();
+            QCOMPARE(workspaces.size(), 1);
+            const auto row = workspaces.first().toMap();
+            QCOMPARE(row.value("busy"), QVariant(expected));
+        };
         desk.openProject(QUrl::fromLocalFile(workspace.path()));
-        auto *first = desk.command();
-        first->run("\"" + fixture + "\" --print \"a b\" ; hello");
-        QTRY_COMPARE(first->state(), "exited");
-        QCOMPARE(first->exitCode(), 0);
-        QCOMPARE(first->output().trimmed(), "a b|;|hello");
-        first->run("\"" + fixture + "\" --pause");
-        QVERIFY(first->busy());
+        desk.profiles()->save("Codex", fixture);
+        QVERIFY(desk.send("wait"));
+        QTRY_COMPARE(desk.messages()->rowCount(), 2);
+        desk.addTab("Pi");
+        const auto id = desk.current()["id"];
+        QVERIFY(!desk.current()["busy"].toBool());
+        checkWorkspaceBusy(true);
         QVERIFY(desk.anyRunning());
-        desk.newWorkspace(desk.current()["project"].toLongLong(), "Codex");
-        QVERIFY(first != desk.command());
+        desk.archive();
+        QCOMPARE(desk.current()["id"], id);
         desk.stopAll();
-        QTRY_COMPARE(first->state(), "stopped");
-        first->clear();
-        QCOMPARE(first->state(), "idle");
-        QVERIFY(!desk.anyRunning());
+        QTRY_VERIFY(!desk.anyRunning());
+        checkWorkspaceBusy(false);
     }
 
     void archiveLastWorkspace() {
@@ -1144,13 +1140,7 @@ private slots:
         QTRY_VERIFY(!desk.anyRunning());
         checkShortcuts(win);
         QTest::keyClick(win, Qt::Key_QuoteLeft, Qt::ControlModifier);
-        QTRY_VERIFY(findItem(win->contentItem(), "commandLine"));
-        checkShortcuts(win, {.closeAction = "Close command panel", .escape = true});
-        auto *openCommand = findItem(win->contentItem(), "runCommand");
-        QVERIFY(openCommand && !openCommand->isEnabled());
-        QTest::keyClick(win, Qt::Key_W, Qt::ControlModifier);
-        QTRY_COMPARE(win->property("page").toString(), "chat");
-        QVERIFY(openCommand->isEnabled());
+        QCOMPARE(win->property("page").toString(), "chat");
         QTest::keyClick(win, Qt::Key_T, Qt::ControlModifier);
         QTRY_COMPARE(desk.tabs().size(), 2);
         QTest::keyClick(win, Qt::Key_W, Qt::ControlModifier);
@@ -1181,17 +1171,12 @@ private slots:
         QVERIFY(submit && !submit->isEnabled());
         checkShortcuts(win, {.busy = true});
 
-        // Escape can still dismiss an overlay or panel while the save is pending.
+        // Escape can still dismiss an overlay while the save is pending.
         QTest::keyClick(win, Qt::Key_B, Qt::ControlModifier);
         QTRY_VERIFY(win->property("overlayOpen").toBool());
         checkShortcuts(win, {.busy = true, .escape = true});
         QTest::keyClick(win, Qt::Key_Escape);
         QTRY_VERIFY(!win->property("overlayOpen").toBool());
-        QTest::keyClick(win, Qt::Key_QuoteLeft, Qt::ControlModifier);
-        QTRY_COMPARE(win->property("page").toString(), "command");
-        checkShortcuts(win, {.closeAction = "Close command panel", .busy = true, .escape = true});
-        QTest::keyClick(win, Qt::Key_Escape);
-        QTRY_COMPARE(win->property("page").toString(), "chat");
         QVERIFY(desk.current()["saving"].toBool());
         checkShortcuts(win, {.busy = true});
 
@@ -1251,6 +1236,8 @@ private slots:
         auto *review = findItem(root, "reviewPane");
         auto *content = findItem(root, "messageContent");
         QVERIFY(content && review);
+        QVERIFY(!findItem(root, "runCommand"));
+        QVERIFY(!findItem(root, "commandTab"));
         QCOMPARE(review->mapToScene(QPointF()).x(), 1400.0 - review->width());
         QCOMPARE(findItem(root, "sidebar")->width(), 272.0);
         QCOMPARE(win->grabWindow().size(), win->size() * win->devicePixelRatio());
@@ -1321,6 +1308,7 @@ private slots:
         QTRY_VERIFY(!desk.current()["busy"].toBool());
         QVERIFY(click(win, "newSession"));
         QTRY_VERIFY(findItem(root, "option_Pi"));
+        QVERIFY(!findItem(root, "option_command"));
         QVERIFY(click(win, "option_Pi"));
         QTRY_COMPARE(desk.messages()->rowCount(), 0);
         QCOMPARE(desk.current()["agent"].toString(), "Pi");
@@ -1375,11 +1363,6 @@ private slots:
         QTRY_VERIFY(findItem(root, "confirm"));
         QVERIFY(click(win, "confirm"));
         QVERIFY(desk.current()["writable"].toBool());
-        QVERIFY(click(win, "runCommand"));
-        QTRY_VERIFY(findItem(root, "commandLine"));
-        checkShortcuts(win, {.multipleTabs = true, .closeAction = "关闭命令面板", .escape = true});
-        QTest::keyClick(win, Qt::Key_W, Qt::ControlModifier);
-        QTRY_VERIFY(!findItem(root, "commandLine"));
         win->resize(800, 600);
         QTRY_VERIFY(!findItem(root, "sidebar"));
         QVERIFY(!findItem(root, "reviewPane"));

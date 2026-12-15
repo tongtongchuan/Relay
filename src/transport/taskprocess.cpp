@@ -82,7 +82,7 @@ TaskProcess::~TaskProcess() {
     disconnect(this, nullptr, this, nullptr);
 }
 
-void TaskProcess::start(const QString &program, const QStringList &args, OpenMode mode) {
+void TaskProcess::start(const QString &program, const QStringList &args) {
     if (state() != NotRunning)
         return;
 #ifdef Q_OS_WIN
@@ -95,7 +95,7 @@ void TaskProcess::start(const QString &program, const QStringList &args, OpenMod
         return;
     }
 #endif
-    QProcess::start(program, args, mode);
+    QProcess::start(program, args);
 }
 
 void TaskProcess::killTree() {

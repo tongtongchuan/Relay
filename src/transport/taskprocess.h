@@ -9,7 +9,7 @@ class TaskProcess final : public QProcess {
 public:
     TaskProcess();
     ~TaskProcess() override;
-    void start(const QString &program, const QStringList &args, OpenMode mode = ReadWrite);
+    void start(const QString &program, const QStringList &args);
     void killTree();
 
 private:

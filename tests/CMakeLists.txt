@@ -64,7 +64,7 @@ set_tests_properties(repository_ui PROPERTIES TIMEOUT 90
 add_executable(relay_process_fixture taskprocess_fixture.cpp)
 target_link_libraries(relay_process_fixture PRIVATE Qt6::Network)
 add_executable(relay_process_tests taskprocess_tests.cpp)
-target_link_libraries(relay_process_tests PRIVATE relay_core Qt6::Network Qt6::Test)
+target_link_libraries(relay_process_tests PRIVATE relay_agents Qt6::Network Qt6::Test)
 add_dependencies(relay_process_tests relay_process_fixture)
 add_test(NAME taskprocess COMMAND relay_process_tests)
 set_tests_properties(taskprocess PROPERTIES TIMEOUT 45

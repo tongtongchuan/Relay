@@ -96,21 +96,6 @@ QString Workbench::directory() const {
     return record.value("path").toString();
 }
 
-bool Workbench::anyRunning() const {
-    if (conversations.anyRunning())
-        return true;
-    for (const auto command : commands)
-        if (command->busy())
-            return true;
-    return false;
-}
-
-void Workbench::stopAll() {
-    conversations.stopAll();
-    for (auto *job : std::as_const(commands))
-        job->stop();
-}
-
 bool Workbench::prepareClose() {
     if (!persistDraft())
         return false;
@@ -142,8 +127,6 @@ void Workbench::refreshNavigation() {
         if (!positions.contains(wid)) {
             positions.insert(wid, workspaceList.size());
             auto entry = session;
-            entry["busy"] = commands.contains(wid) && commands[wid]->busy();
-            entry["waiting"] = false;
             entry["count"] = 0;
             entry["target"] = session.value("selected");
             workspaceList.append(entry);
@@ -205,15 +188,6 @@ void Workbench::select(qint64 session, qint64 match, int offset) {
     record["selected"] = session;
     record["archived"] = record["closed"] = false;
     draft = record.value("draft").toString();
-    if (!commands.contains(workspace)) {
-        auto *job = new Command(directory(), this);
-        commands[workspace] = job;
-        connect(job, &Command::changed, this, &Workbench::refreshNavigation);
-        connect(job, &Command::finished, this, [this, path = directory()] {
-            if (!path.isEmpty() && directory() == path)
-                repo.refresh();
-        });
-    }
     if (previous != workspace) {
         if (repo.directory() != directory())
             repo.open(directory());
@@ -334,14 +308,13 @@ void Workbench::markDone(bool done) {
 void Workbench::archive() {
     for (const auto &tab : tabList) {
         const auto data = tab.toMap();
-        if (data.value("busy").toBool() || data.value("waiting").toBool() || command()->busy()) {
+        if (data.value("busy").toBool() || data.value("waiting").toBool()) {
             showNotice(QT_TR_NOOP("This workspace still has running tasks or pending approvals."));
             return;
         }
     }
     if (!persistDraft() || !store.archive(workspace, true))
         return;
-    const auto old = workspace;
     qint64 next = 0;
     for (const auto &item : std::as_const(workspaceList)) {
         const auto row = item.toMap();
@@ -353,8 +326,6 @@ void Workbench::archive() {
     if (!next)
         next = store.createWorkspace(record.value("project").toLongLong(), "Codex");
     select(next);
-    if (old != workspace)
-        commands.take(old)->deleteLater();
     showNotice(QT_TR_NOOP("Workspace archived. Reopen it from History."));
 }
 

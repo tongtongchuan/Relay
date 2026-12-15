@@ -16,9 +16,8 @@ Extract the Linux archive and keep its directory intact. Launch Relay from the p
 
 1. Install and sign in to your preferred CLI in a terminal. Choose **Open project** on the welcome screen or pass a trusted folder to `relay`.
 2. Check the program path under **Settings**. The default executable names are `codex`, `pi` and `acp-agent`. For OpenCode, set the ACP program to its absolute path and enter `acp` in the arguments field.
-3. Use the plus button in the tab bar to add another agent. Each tab has a draft, model choice and independent conversation. Type `@` to insert a relative file path or `/` to see workspace commands. Use **History** to find a message or restore a closed tab.
+3. Use the plus button in the tab bar to add another agent. Each tab has a draft, model choice and independent conversation. Type `@` to insert a relative file path or `/` for shortcuts such as **New workspace** and **Set model**. Use **History** to find a message or restore a closed tab.
 4. Tabs in one workspace share files. For independent checkouts, use the branch menu to create a Git worktree in a sibling directory. Staging and unstaging affect the actual repository. Commits require a configured OpenPGP signing key and a Git identity.
-5. The command tab runs a non-interactive program directly with your user permissions. Use double quotes around arguments containing spaces. The command field does not interpret shell pipelines or redirects.
 
 Relay starts Codex with a read-only sandbox by default. Pi limits tools in read-only mode and can still access files outside the project. ACP programs manage their own permissions and require consent in Relay. Your CLI may send prompts, source code and tool results to its configured provider. The [agent guide](docs/agents.md) describes each integration.
 

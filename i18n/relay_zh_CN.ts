@@ -253,72 +253,6 @@
     </message>
 </context>
 <context>
-    <name>Command</name>
-    <message>
-        <source>Could not start the command. %1</source>
-        <translation>无法启动命令。%1</translation>
-    </message>
-    <message>
-        <source>Open a local project first.</source>
-        <translation>请先打开本地项目。</translation>
-    </message>
-    <message>
-        <source>Check the command for unmatched quotes or line breaks.</source>
-        <translation>请检查命令中的双引号和换行。</translation>
-    </message>
-    <message>
-        <source>Could not find the program. Check the name or enter its full path.</source>
-        <translation>找不到程序，请检查名称或输入完整路径。</translation>
-    </message>
-</context>
-<context>
-    <name>CommandPane</name>
-    <message>
-        <source>Copy output</source>
-        <translation>复制输出</translation>
-    </message>
-    <message>
-        <source>Clear command and output</source>
-        <translation>清空命令与输出</translation>
-    </message>
-    <message>
-        <source>Run a local program directly in this directory without a shell. Use double quotes around arguments that contain spaces.</source>
-        <translation>直接在此目录运行本地程序，不经过 Shell。参数含空格时用双引号括起。</translation>
-    </message>
-    <message>
-        <source>Stop</source>
-        <translation>停止</translation>
-    </message>
-    <message>
-        <source>Run</source>
-        <translation>运行</translation>
-    </message>
-    <message>
-        <source>Ready</source>
-        <translation>等待命令</translation>
-    </message>
-    <message>
-        <source>Running</source>
-        <translation>运行中</translation>
-    </message>
-    <message>
-        <source>Stopping…</source>
-        <translation>正在停止…</translation>
-    </message>
-    <message>
-        <source>Stopped</source>
-        <translation>已停止</translation>
-    </message>
-    <message>
-        <source>Failed</source>
-        <translation>运行失败</translation>
-    </message>
-    <message>
-        <source>Exit code %1</source>
-        <translation>退出码 %1</translation>
-    </message>
-</context>
-<context>
     <name>Composer</name>
     <message>
         <source>Workspace write</source>
@@ -619,10 +553,6 @@
         <translation>需在设置中配置</translation>
     </message>
     <message>
-        <source>Open command panel</source>
-        <translation>打开命令面板</translation>
-    </message>
-    <message>
         <source>Wait for the current Git operation to finish.</source>
         <translation>请等待当前 Git 操作完成。</translation>
     </message>
@@ -669,10 +599,6 @@
     <message>
         <source>Close preview</source>
         <translation>关闭预览</translation>
-    </message>
-    <message>
-        <source>Close command panel</source>
-        <translation>关闭命令面板</translation>
     </message>
     <message>
         <source>Close tab</source>
@@ -1435,8 +1361,8 @@ Quit Relay and back up its data folder. Move the database and any companion file
         <translation>保存</translation>
     </message>
     <message>
-        <source>Agents or local commands are still running. Quitting stops these tasks and keeps your messages.</source>
-        <translation>还有运行中的智能体或本地命令。退出时会停止这些任务，并保留已有消息。</translation>
+        <source>Relay will stop running agents and save your messages before quitting.</source>
+        <translation>Relay 会在退出前停止正在运行的智能体并保存消息。</translation>
     </message>
     <message>
         <source>Pi can use local tools and extensions to run commands, access the network, and change files outside the project. Some actions may run without approval. Relay provides no system sandbox. Only continue if you trust the project and program.</source>
@@ -1565,10 +1491,6 @@ Quit Relay and back up its data folder. Move the database and any companion file
         <translation>工作区选项</translation>
     </message>
     <message>
-        <source>Open command panel</source>
-        <translation>打开命令面板</translation>
-    </message>
-    <message>
         <source>Open workspace folder</source>
         <translation>打开工作区目录</translation>
     </message>
@@ -1591,10 +1513,6 @@ Quit Relay and back up its data folder. Move the database and any companion file
     <message>
         <source>%1 %2</source>
         <translation>%1 %2</translation>
-    </message>
-    <message>
-        <source>Command</source>
-        <translation>命令</translation>
     </message>
     <message>
         <source>Add agent</source>
