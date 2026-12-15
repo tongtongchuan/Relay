@@ -309,14 +309,17 @@ private slots:
     void failedWorktree_data() {
         QTest::addColumn<bool>("existing");
         QTest::addColumn<bool>("background");
-        QTest::newRow("rejected before checkout") << true << false;
-        QTest::newRow("hook failed after checkout") << false << false;
-        QTest::newRow("hook failed after switching away") << false << true;
+        QTest::addColumn<bool>("locked");
+        QTest::newRow("rejected before checkout") << true << false << false;
+        QTest::newRow("hook failed after checkout") << false << false << false;
+        QTest::newRow("hook failed after switching away") << false << true << false;
+        QTest::newRow("hook failed with a busy database") << false << false << true;
     }
 
     void failedWorktree() {
         QFETCH(bool, existing);
         QFETCH(bool, background);
+        QFETCH(bool, locked);
         if (QStandardPaths::findExecutable("git").isEmpty())
             QSKIP("Git is not installed");
         QTemporaryDir workspace;
@@ -336,7 +339,8 @@ private slots:
         QVERIFY(save(hook, "#!/bin/sh\necho relay-hook-failed >&2\nexit 1\n"));
         QVERIFY(QFile::setPermissions(hook, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
 
-        Workbench desk(":memory:");
+        const auto database = workspace.filePath("relay.sqlite");
+        Workbench desk(database);
         desk.openWorkspace(QUrl::fromLocalFile(target));
         const auto old = desk.current()["id"];
         desk.configure("old model", true);
@@ -345,6 +349,13 @@ private slots:
         QTRY_VERIFY(!repo->busy());
         if (!existing)
             QVERIFY(QDir().rename(target, workspace.filePath("moved")));
+        const auto cleanup = qScopeGuard([] { QSqlDatabase::removeDatabase("hook-lock"); });
+        auto other = QSqlDatabase::addDatabase("QSQLITE", "hook-lock");
+        if (locked) {
+            other.setDatabaseName(database);
+            QVERIFY(other.open());
+            QVERIFY(QSqlQuery(other).exec("BEGIN IMMEDIATE"));
+        }
         QSignalSpy finished(&desk, &Workbench::worktreeFinished);
         repo->createWorktree("topic");
         if (background)
@@ -363,6 +374,23 @@ private slots:
             return;
         }
         QVERIFY(desk.noticeText().contains("relay-hook-failed"));
+        if (locked) {
+            const auto location = QDir::toNativeSeparators(QFileInfo(target).canonicalFilePath());
+            QVERIFY(desk.noticeText().contains(location));
+            QVERIFY(desk.noticeText().contains("retrying"));
+            Language language(false, "zh_CN");
+            desk.retranslate();
+            QVERIFY(desk.noticeText().contains("正在重试保存工作区"));
+            QVERIFY(desk.noticeText().contains(location));
+            QVERIFY(desk.noticeText().endsWith(repo->error()));
+            language.setChoice("en");
+            desk.retranslate();
+            QVERIFY(!desk.prepareClose());
+            QVERIFY(desk.noticeText().contains("relay-hook-failed"));
+            QVERIFY(QSqlQuery(other).exec("ROLLBACK"));
+            QTRY_VERIFY(desk.noticeText().contains("Added worktree"));
+            QVERIFY(desk.prepareClose());
+        }
         if (!background) {
             QVERIFY(repo->error().contains("relay-hook-failed"));
             desk.archive();
@@ -373,6 +401,120 @@ private slots:
         QVERIFY(desk.current()["id"] != old);
         QVERIFY(!desk.current()["writable"].toBool());
     }
+
+#ifdef Q_OS_UNIX
+    void worktreeCollision_data() {
+        QTest::addColumn<bool>("foreign");
+        QTest::newRow("same branch in another repository") << true;
+        QTest::newRow("another branch in the same repository") << false;
+    }
+
+    void worktreeCollision() {
+        QFETCH(bool, foreign);
+        if (QStandardPaths::findExecutable("git").isEmpty())
+            QSKIP("Git is not installed");
+        QTemporaryDir workspace;
+        QVERIFY(workspace.isValid());
+        const auto atlas = workspace.filePath("atlas");
+        const auto target = atlas + "-topic";
+        const auto other = workspace.filePath("other");
+        QVERIFY(QDir().mkpath(atlas));
+        QVERIFY(QDir().mkpath(target));
+        QVERIFY(seed(atlas));
+        if (foreign) {
+            QVERIFY(QDir().mkpath(other));
+            QVERIFY(seed(other));
+        }
+        Workbench desk(":memory:");
+        desk.openWorkspace(QUrl::fromLocalFile(target));
+        const auto old = desk.current()["id"];
+        desk.configure("previous", true);
+        desk.openWorkspace(QUrl::fromLocalFile(atlas));
+        auto *repo = desk.repository();
+        QTRY_VERIFY(!repo->busy());
+        QVERIFY(QDir().rename(target, workspace.filePath("moved")));
+
+        // Another process claims the path between Relay's preflight and Git's add.
+        const auto wrapper = workspace.filePath("git");
+        const auto script = QString("#!/bin/sh\n"
+                                    "export PATH=\"${PATH#*:}\"\n"
+                                    "case \"$*\" in\n"
+                                    "  *'worktree add'*) git -C %1 worktree add -b %2 ../atlas-topic HEAD || exit 1 ;;\n"
+                                    "esac\n"
+                                    "exec git \"$@\"\n")
+                                .arg(foreign ? "../other" : ".", foreign ? "topic" : "other");
+        QVERIFY(save(wrapper, script.toUtf8()));
+        QVERIFY(QFile::setPermissions(wrapper, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        const auto path = qgetenv("PATH");
+        const auto restore = qScopeGuard([&] { qputenv("PATH", path); });
+        qputenv("PATH", QFile::encodeName(workspace.path()) + ':' + path);
+        QSignalSpy created(repo, &Repository::worktreeCreated);
+        repo->createWorktree("topic");
+        QTRY_VERIFY(!repo->busy());
+        QVERIFY(!repo->error().isEmpty());
+        QVERIFY(QFileInfo::exists(target + "/.git"));
+        QVERIFY(created.isEmpty());
+        desk.openWorkspace(QUrl::fromLocalFile(target));
+        QCOMPARE(desk.current()["id"], old);
+        QVERIFY(desk.current()["writable"].toBool());
+    }
+
+    void redirectedWorkspace_data() {
+        QTest::addColumn<QString>("suffix");
+        QTest::newRow("root") << QString();
+        QTest::newRow("subfolder") << QString("/src");
+    }
+
+    void redirectedWorkspace() {
+        QFETCH(QString, suffix);
+        if (QStandardPaths::findExecutable("git").isEmpty())
+            QSKIP("Git is not installed");
+        QTemporaryDir workspace;
+        QVERIFY(workspace.isValid());
+        const auto atlas = workspace.filePath("atlas");
+        const auto target = atlas + "-topic";
+        // An alias as long as the root can still point to a subfolder.
+        const auto old = workspace.filePath("review-tree");
+        QVERIFY(QDir().mkpath(atlas));
+        QVERIFY(QDir().mkpath(old));
+        QVERIFY(seed(atlas));
+        Workbench desk(":memory:");
+        desk.openWorkspace(QUrl::fromLocalFile(old));
+        const auto savedPath = desk.current()["path"];
+        const auto previous = desk.current()["id"].toLongLong();
+        const auto folder = desk.current()["workspace"].toLongLong();
+        desk.configure("old", true);
+        desk.saveDraft("previous draft");
+        desk.openWorkspace(QUrl::fromLocalFile(atlas));
+        const auto source = desk.current()["id"].toLongLong();
+        auto *repo = desk.repository();
+        QTRY_VERIFY(!repo->busy());
+        QVERIFY(QDir().rename(old, workspace.filePath("moved")));
+        QVERIFY(QFile::link(target + suffix, old));
+        QSignalSpy finished(&desk, &Workbench::worktreeFinished);
+        repo->createWorktree("topic");
+        QVERIFY(QThreadPool::globalInstance()->waitForDone(10000));
+        QVERIFY(finished.isEmpty());
+        QCOMPARE(QFileInfo(old).canonicalFilePath(), repo->worktreeTarget() + suffix);
+        desk.newSession(folder, "Pi");
+        QCOMPARE(desk.current()["id"].toLongLong(), source);
+        desk.select(previous);
+        desk.profiles()->save("Codex", workspace.filePath("missing-codex"));
+        QVERIFY(!desk.send("old write permission"));
+        QVERIFY(desk.noticeText().contains("Wait for Git"));
+        desk.select(source);
+        QTRY_VERIFY(!repo->busy());
+        QCOMPARE(finished.size(), 1);
+        desk.archive();
+        QCOMPARE(desk.current()["id"].toLongLong(), finished.first().first().toLongLong());
+        desk.archive();
+        QVERIFY(desk.current()["id"].toLongLong() != previous);
+        QVERIFY(!desk.current()["writable"].toBool());
+        desk.select(previous);
+        QCOMPARE(desk.current()["draft"].toString(), "previous draft");
+        QCOMPARE(desk.current()["path"], savedPath);
+    }
+#endif
 
     void worktreeScope_data() {
         QTest::addColumn<QString>("oldBranch");

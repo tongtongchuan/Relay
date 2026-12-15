@@ -26,7 +26,6 @@ struct Repository::State {
         const bool wasActive = active;
         active = true;
         source = generation;
-        sourceDirectory = directory;
         current = std::move(request);
         if (current.action == Action::Worktree)
             worktreeTarget = view.worktreePath(current.path);
@@ -79,8 +78,8 @@ struct Repository::State {
             owner.showNotice(QT_TRANSLATE_NOOP("Repository", "Git operation completed in the original workspace."));
         }
         if (!result.worktree.isEmpty())
-            emit owner.worktreeCreated(result.worktree, sourceDirectory, result.error.isEmpty());
-        if (!current.readOnly() && !result.error.isEmpty())
+            emit owner.worktreeCreated(result.worktree, result.error);
+        else if (!current.readOnly() && !result.error.isEmpty())
             emit owner.notice(result.error);
         worktreeTarget.clear();
         advance();
@@ -97,7 +96,7 @@ struct Repository::State {
 
     Repository &owner;
     Snapshot view;
-    QString directory, sourceDirectory, worktreeTarget, path, mode;
+    QString directory, worktreeTarget, path, mode;
     Git::Failure error, previewError;
     QVariantMap preview;
     QFutureWatcher<Result> future;

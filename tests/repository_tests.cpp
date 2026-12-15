@@ -565,8 +565,7 @@ exec "$RELAY_TEST_GIT" "$@"
             QVERIFY2(repo.error().isEmpty(), qPrintable(repo.error()));
             QCOMPARE(created.size(), 1);
             const auto arguments = created.takeFirst();
-            QCOMPARE(arguments.at(1).toString(), project);
-            QVERIFY(arguments.at(2).toBool());
+            QVERIFY(arguments.at(1).value<UiText>().isEmpty());
             const QString target = arguments.first().toString();
             // The worktree is placed beside the canonical Git root. Compare canonical
             // parents because the temporary directory may be reached through a symlink.
@@ -584,7 +583,7 @@ exec "$RELAY_TEST_GIT" "$@"
         QVERIFY(!repo.isGit());
         QVERIFY(notices.isEmpty());
         QCOMPARE(created.size(), 1);
-        QCOMPARE(created.first().at(1).toString(), project);
+        QVERIFY(created.first().at(1).value<UiText>().isEmpty());
         QVERIFY(QFileInfo::exists(created.first().first().toString() + "/outside.txt"));
     }
 };

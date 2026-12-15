@@ -8,7 +8,7 @@ A workspace remembers the last session the user selected. Sessions share the fil
 
 When several untitled sessions in one folder use the same agent, Relay shows their session numbers so users can distinguish them without exposing drafts. History searches match these displayed titles too. The first prompt or an explicit rename supplies the saved title.
 
-`Store::changeSelection` saves the session change and the workspace and application selections in one transaction. `Workbench` updates the UI after the transaction commits. Archiving the active session selects the most recently updated session in that folder. If none remain, Relay switches to another workspace. If no sessions remain anywhere, Relay starts a new session in the original folder. Selecting an archived session in **History** restores it.
+`Store::changeSelection` saves the session change and the workspace and application selections in one transaction. `Workbench` updates the UI after the transaction commits. Archiving the active session selects the most recently updated session in that folder. If none remain, Relay switches to another workspace. If no sessions remain anywhere, Relay starts a new session in the original folder. The archive transaction checks whether this replacement is allowed before it changes the active session. A pending worktree can block the replacement even when the sidebar still shows a fallback. Selecting an archived session in **History** restores it.
 
 ## Source layout
 
@@ -75,7 +75,9 @@ A path can have both staged and unstaged changes. For example, after `git rm --c
 
 Relay compares staged changes before and after reading the change list. It retries the scan once if the index changes, then pauses commits and asks for a refresh if changes continue. The commit dialog records the review revision when it opens. A refresh invalidates confirmation only if the repository, commit target or staged changes differ. Staged lists, previews and commit checks include submodule pointers even when Git configuration hides them. Before signing, Relay rechecks the branch ref, full HEAD object ID and index. Commits require an OpenPGP signature.
 
-Before submitting a worktree operation to Git, Relay blocks new sessions and prompts in the target folder and its subfolders. A rejected target that already existed keeps its sessions. A failing `post-checkout` hook can leave a new linked worktree on disk. In that case Relay registers the checkout, shows the Git error and leaves the source dialog open.
+Before submitting a worktree operation to Git, Relay blocks new sessions and prompts in the target folder and its subfolders. It checks both the stored path and its current destination because a folder may have been replaced by a symlink since it was opened. The same checks apply to running tasks and session archival during registration.
+
+A failing `post-checkout` hook can leave a new linked worktree on disk. After a failed `git worktree add`, Relay checks that the checkout shares the source repository's Git common directory and has the requested branch checked out. Relay registers a matching checkout, shows the Git error and leaves the source dialog open. If registration must wait, the notice includes the target path, retry status and original Git error. A pre-existing target or a competing checkout from another repository or branch keeps its sessions.
 
 Registration archives earlier sessions for the root and every previously opened subfolder, clears their saved selections and creates a fresh read-only session at the root in one transaction. Relay compares directory boundaries and checks case aliases against the filesystem. A similarly named sibling remains untouched. Earlier sessions and drafts are available in **History**. Reopening a subfolder starts a new session.
 

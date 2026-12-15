@@ -86,6 +86,7 @@ private:
     Output git(const QStringList &args, const Options &options) const;
     QByteArray read(const QStringList &args) const { return git(args, {}).bytes; }
     QString rootPath() const;
+    bool matchesWorktree(const QString &target, const QString &branch) const;
     QString emptyTree() const;
     CommitTarget commitTarget() const;
     QByteArray stagedIndex() const;

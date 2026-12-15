@@ -47,7 +47,7 @@ public:
     QVariantMap openWorkspace(const QString &path);
     QVariantMap newSession(qint64 workspace, const QString &agent);
     QVariantMap select(qint64 session);
-    QVariantMap archive(qint64 session);
+    QVariantMap archive(qint64 session, const std::function<bool(const QString &)> &canCreate);
     void rename(qint64 session, const QString &title);
     void pin(qint64 session, bool pinned);
     void setStatus(qint64 session, const QString &status);

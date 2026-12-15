@@ -175,6 +175,27 @@ QString Snapshot::worktreePath(QString branch) const {
     return QDir::cleanPath(root + '-' + branch.replace('/', '-'));
 }
 
+bool Project::matchesWorktree(const QString &target, const QString &branch) const {
+    const QFileInfo marker(target + "/.git");
+    if (QFileInfo(target).isSymLink() || marker.isSymLink() || !marker.isFile())
+        return false;
+    try {
+        // Git 2.28 may return a path relative to the directory it ran in.
+        const auto commonDirectory = [this](const QString &directory) {
+            auto path = read({"-C", directory, "rev-parse", "--git-common-dir"});
+            if (path.endsWith('\n'))
+                path.chop(1);
+            return QFileInfo(QDir(directory), QString::fromUtf8(path)).canonicalFilePath();
+        };
+        const auto source = commonDirectory(dir.absolutePath());
+        return !source.isEmpty() && source == commonDirectory(target)
+            && read({"-C", target, "symbolic-ref", "--quiet", "HEAD"}).trimmed() == "refs/heads/" + branch.toUtf8();
+    } catch (const Failure &) {
+        // A failed identity check must not replace the original add error.
+        return false;
+    }
+}
+
 Result Project::write(const Request &request, const Snapshot &previous) const {
     const auto &root = previous.root;
     if (root.isEmpty() || rootPath() != root)
@@ -198,9 +219,9 @@ Result Project::write(const Request &request, const Snapshot &previous) const {
         try {
             git(args, {.write = true});
         } catch (const Failure &failure) {
-            // A post-checkout hook can fail after Git has installed the linked worktree.
-            // Only inspect a target that passed the absence check and reached worktree add.
-            if (QFileInfo(target).isSymLink() || !QFileInfo(target + "/.git").isFile())
+            // A failing hook can leave our checkout behind. A competing
+            // worktree add can also claim the path after the absence check.
+            if (!matchesWorktree(target, branch))
                 throw;
             result.error = failure;
         }

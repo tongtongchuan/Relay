@@ -46,7 +46,7 @@ public:
     // mode: file, diff, staged, unstaged or commit (path = full hash).
     Q_INVOKABLE void inspect(const QString &path, const QString &mode);
 
-    // Writes require an idle, loaded repository. Failures emit notice().
+    // Writes require an idle, loaded repository.
     Q_INVOKABLE void setStaged(const QString &path, bool staged);
     Q_INVOKABLE void commit(const QString &message, quint64 reviewedRevision);
     void commit(const QString &message) { commit(message, commitRevision()); }
@@ -59,8 +59,8 @@ signals:
     void busyChanged();
     void notice(const UiText &message);
     void committed();
-    // A checkout can exist even if Git reports a hook error.
-    void worktreeCreated(const QString &directory, const QString &sourceDirectory, bool success);
+    // Deliver a hook error with the checkout so the UI can also report a pending save.
+    void worktreeCreated(const QString &directory, const UiText &error);
 
 private:
     void showNotice(const char *source) { emit notice({"Repository", source, {}}); }

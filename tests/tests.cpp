@@ -904,6 +904,36 @@ private slots:
         QVERIFY(store.openWorkspace(child)["id"] != nested["id"]);
     }
 
+    void archiveWithStaleNavigation() {
+        const auto db = workspace.filePath("archive-pending.sqlite");
+        Workbench desk(db);
+        desk.openWorkspace(QUrl::fromLocalFile(workspace.path()));
+        const auto folder = desk.current()["workspace"].toLongLong();
+        desk.newSession(folder, "Pi");
+        const auto active = desk.current()["id"].toLongLong();
+        const auto path = desk.current()["path"].toString();
+        const auto cleanup = qScopeGuard([] { QSqlDatabase::removeDatabase("archive-pending"); });
+        auto connection = QSqlDatabase::addDatabase("QSQLITE", "archive-pending");
+        connection.setDatabaseName(db);
+        QVERIFY(connection.open());
+        QSqlQuery sql(connection);
+        QVERIFY(sql.exec("BEGIN IMMEDIATE"));
+        desk.repository()->worktreeCreated(path, {});
+        // The sidebar still shows a sibling that is no longer a fallback in SQLite.
+        QVERIFY(sql.exec(QString("UPDATE sessions SET archived=1 WHERE id<>%1").arg(active)));
+        QVERIFY(sql.exec("COMMIT"));
+        QCOMPARE(desk.currentSessions().size(), 2);
+        desk.archive();
+        QCOMPARE(desk.current()["id"].toLongLong(), active);
+        QVERIFY(desk.noticeText().contains("retrying"));
+        QVERIFY(sql.exec("SELECT id FROM sessions WHERE archived=0"));
+        QVERIFY(sql.next());
+        QCOMPARE(sql.value(0).toLongLong(), active);
+        QVERIFY(!sql.next());
+        QVERIFY(desk.prepareClose());
+        QVERIFY(desk.current()["id"].toLongLong() != active);
+    }
+
     void registerWorktreeDuringTurn_data() {
         QTest::addColumn<bool>("nested");
         QTest::newRow("root") << false;
@@ -926,7 +956,7 @@ private slots:
         desk.configure("old model", true);
         desk.saveDraft("old draft");
         QSignalSpy finished(&desk, &Workbench::worktreeFinished);
-        desk.repository()->worktreeCreated(path, {}, true);
+        desk.repository()->worktreeCreated(path, {});
         QCOMPARE(finished.size(), 1);
         QCOMPARE(finished.first().first().toLongLong(), 0);
         QCOMPARE(desk.currentSessions().size(), 2);

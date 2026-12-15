@@ -5,8 +5,8 @@
 
 namespace WorkspacePath {
 
-// Stored paths are absolute and canonical. The spelling of a directory can
-// change when a checkout replaces it on a case-insensitive volume.
+// Consolidate alternate spellings only when the volume agrees. A stored
+// folder that later becomes a symlink keeps its own history.
 inline bool same(const QString &a, const QString &b) {
     if (a == b)
         return true;
@@ -19,7 +19,7 @@ inline bool same(const QString &a, const QString &b) {
 
 enum class Target { Existing, Creating };
 
-inline bool contains(const QString &root, const QString &path, Target target = Target::Existing) {
+inline bool matchesPrefix(const QString &root, const QString &path, Target target) {
     if (root.isEmpty() || path.size() < root.size()
         || (path.size() > root.size() && path.at(root.size()) != '/'))
         return false;
@@ -31,6 +31,28 @@ inline bool contains(const QString &root, const QString &path, Target target = T
         && !QFileInfo::exists(ancestor))
         return true;
     return same(root, ancestor);
+}
+
+inline bool contains(const QString &root, const QString &path, Target target = Target::Existing) {
+    if (root.isEmpty() || path.isEmpty())
+        return false;
+    // Keep protecting the stored location even if the checkout changed it
+    // into a link pointing out. A different folder may now link into it too.
+    if (matchesPrefix(root, path, target))
+        return true;
+    QFileInfo current(path);
+    for (;;) {
+        const auto resolved = current.canonicalFilePath();
+        if (!resolved.isEmpty())
+            return resolved != path && matchesPrefix(root, resolved, target);
+        if (current.isSymLink())
+            return matchesPrefix(root, current.symLinkTarget(), target);
+        // An omitted subfolder can still have a redirected parent.
+        const auto parent = current.absolutePath();
+        if (parent == current.filePath())
+            return false;
+        current.setFile(parent);
+    }
 }
 
 } // namespace WorkspacePath

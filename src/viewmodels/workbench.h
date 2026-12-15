@@ -5,7 +5,7 @@
 #include "models/filetree.h"
 #include "core/git/repository.h"
 #include "sessiondiff.h"
-#include <QSet>
+#include <QMap>
 #include <QUrl>
 
 class Workbench final : public QObject {
@@ -34,7 +34,7 @@ public:
     bool changesLimited() const { return sessionDiff.limited(); }
     Q_INVOKABLE QVariantMap sessionPreview(const QString &path) const { return sessionDiff.inspect(path); }
     bool anyRunning() const { return conversations.anyRunning(); }
-    QString noticeText() const { return lastNotice.message(); }
+    QString noticeText() const;
     Messages *messages() { return conversations.messages(); }
     Profiles *profiles() { return &agents; }
     FileTree *fileTree() { return &tree; }
@@ -78,16 +78,16 @@ signals:
     void noticeTextChanged();
 
 private:
-    void publishNotice(const UiText &text);
-    void showNotice(const char *source, const QString &detail = {}) {
-        publishNotice({"Workbench", source, detail});
+    void publishNotice(const UiText &text, const UiText &diagnostic = {});
+    void showNotice(const char *source, const QString &detail = {}, const UiText &diagnostic = {}) {
+        publishNotice({"Workbench", source, detail}, diagnostic);
     }
     void refresh(qint64 session);
     void refreshNavigation();
     void activate(QVariantMap snapshot, qint64 match = 0, int offset = 0);
     bool persistDraft();
     qint64 registerWorktree(const QString &path);
-    void worktreeCreated(const QString &directory, const QString &sourceDirectory, bool success);
+    void worktreeCreated(const QString &directory, const UiText &error);
     void retryWorktrees();
     QString pendingWorktreeFor(const QString &path) const;
     bool reportPendingWorktree(const QString &path);
@@ -99,8 +99,8 @@ private:
     Profiles agents;
     Repository repo;
     FileTree tree;
-    UiText lastNotice;
-    QSet<QString> pendingWorktrees;
+    UiText lastNotice, noticeDiagnostic;
+    QMap<QString, UiText> pendingWorktrees;
     QTimer worktreeTimer;
     QTimer draftTimer;
     QTimer dateTimer;

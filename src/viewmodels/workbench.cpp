@@ -25,7 +25,7 @@ Workbench::Workbench(const QString &database, QObject *parent)
     connect(&draftTimer, &QTimer::timeout, this, &Workbench::persistDraft);
     connect(&dateTimer, &QTimer::timeout, this, &Workbench::refreshNavigation);
     dateTimer.start(60000);
-    connect(&repo, &Repository::notice, this, &Workbench::publishNotice);
+    connect(&repo, &Repository::notice, this, [this](const UiText &text) { publishNotice(text); });
     connect(&repo, &Repository::worktreeCreated, this, &Workbench::worktreeCreated);
     worktreeTimer.setInterval(500);
     connect(&worktreeTimer, &QTimer::timeout, this, &Workbench::retryWorktrees);
@@ -92,7 +92,7 @@ bool Workbench::prepareClose() {
     retryWorktrees();
     if (pendingWorktrees.isEmpty())
         return true;
-    reportPendingWorktree(*pendingWorktrees.cbegin());
+    reportPendingWorktree(pendingWorktrees.firstKey());
     return false;
 }
 
@@ -133,14 +133,20 @@ void Workbench::refresh(qint64 session) {
     refreshNavigation();
 }
 
-void Workbench::publishNotice(const UiText &text) {
+QString Workbench::noticeText() const {
+    const auto text = lastNotice.message();
+    return noticeDiagnostic.isEmpty() ? text : text + '\n' + noticeDiagnostic.message();
+}
+
+void Workbench::publishNotice(const UiText &text, const UiText &diagnostic) {
     lastNotice = text;
+    noticeDiagnostic = diagnostic;
     emit noticeTextChanged();
     emit notice(noticeText());
 }
 
 void Workbench::retranslate() {
-    if (lastNotice.source)
+    if (lastNotice.source || noticeDiagnostic.source)
         emit noticeTextChanged();
     repo.retranslate();
     conversations.retranslate();
@@ -187,7 +193,7 @@ void Workbench::openWorkspace(const QUrl &folder) {
         showNotice(QT_TR_NOOP("Select an accessible local folder."));
         return;
     }
-    if (!pendingWorktreeFor(path).isEmpty())
+    if (!pendingWorktrees.isEmpty() && pendingWorktrees.contains(pendingWorktreeFor(path)))
         retryWorktrees();
     if (reportPendingWorktree(path))
         return;
@@ -217,52 +223,53 @@ qint64 Workbench::registerWorktree(const QString &path) {
     return session;
 }
 
-void Workbench::worktreeCreated(const QString &path, const QString &, bool success) {
+void Workbench::worktreeCreated(const QString &path, const UiText &error) {
     const auto session = registerWorktree(path);
     if (!session) {
-        pendingWorktrees.insert(path);
+        pendingWorktrees.insert(path, error);
         worktreeTimer.start();
     }
-    // Keep the Git error visible and leave the source dialog open on failure.
-    if (!success)
-        return;
-    emit worktreeFinished(session);
+    // Only a successful Git command should close the dialog or change folders.
+    if (error.isEmpty())
+        emit worktreeFinished(session);
     if (!session)
         reportPendingWorktree(path);
+    else if (!error.isEmpty())
+        publishNotice(error);
     else if (active != session)
         showNotice(QT_TR_NOOP("Added worktree %1"), QDir::toNativeSeparators(path));
 }
 
 QString Workbench::pendingWorktreeFor(const QString &path) const {
-    for (const auto &root : pendingWorktrees) {
-        if (WorkspacePath::contains(root, path))
-            return root;
+    for (auto it = pendingWorktrees.cbegin(); it != pendingWorktrees.cend(); ++it) {
+        if (WorkspacePath::contains(it.key(), path))
+            return it.key();
     }
-    return {};
+    const auto target = repo.worktreeTarget();
+    return WorkspacePath::contains(target, path, WorkspacePath::Target::Creating) ? target : QString{};
 }
 
 bool Workbench::reportPendingWorktree(const QString &path) {
     const auto root = pendingWorktreeFor(path);
-    if (!root.isEmpty()) {
-        showNotice(QT_TR_NOOP("Worktree created at %1. Relay is retrying the workspace save. Keep this window open until it finishes."),
-                   QDir::toNativeSeparators(root));
-        return true;
-    }
-    const auto target = repo.worktreeTarget();
-    if (!WorkspacePath::contains(target, path, WorkspacePath::Target::Creating))
+    if (root.isEmpty())
         return false;
-    showNotice(QT_TR_NOOP("Wait for Git to finish creating the worktree at %1."), QDir::toNativeSeparators(target));
+    const auto pending = pendingWorktrees.constFind(root);
+    if (pending != pendingWorktrees.cend()) {
+        showNotice(QT_TR_NOOP("Worktree created at %1. Relay is retrying the workspace save. Keep this window open until it finishes."),
+                   QDir::toNativeSeparators(root), pending.value());
+    } else {
+        showNotice(QT_TR_NOOP("Wait for Git to finish creating the worktree at %1."), QDir::toNativeSeparators(root));
+    }
     return true;
 }
 
 void Workbench::retryWorktrees() {
     // Git left a checkout on disk. Retry registration without running Git again.
-    const auto paths = pendingWorktrees;
-    for (const auto &path : paths) {
+    for (const auto &path : pendingWorktrees.keys()) {
         if (!registerWorktree(path))
             continue;
-        pendingWorktrees.remove(path);
-        showNotice(QT_TR_NOOP("Added worktree %1"), QDir::toNativeSeparators(path));
+        const auto error = pendingWorktrees.take(path);
+        showNotice(QT_TR_NOOP("Added worktree %1"), QDir::toNativeSeparators(path), error);
     }
     if (pendingWorktrees.isEmpty())
         worktreeTimer.stop();
@@ -298,11 +305,14 @@ void Workbench::archive() {
     }
     if (!active || !persistDraft())
         return;
-    // Closing the last open session would create a replacement in this folder.
-    if (workspaceList.size() == 1 && sessionList.size() == 1 && reportPendingWorktree(directory()))
-        return;
-    auto next = store.archive(active);
-    if (!next.isEmpty()) {
+    QString blocked;
+    auto next = store.archive(active, [&](const QString &path) {
+        blocked = pendingWorktreeFor(path);
+        return blocked.isEmpty();
+    });
+    if (!blocked.isEmpty()) {
+        reportPendingWorktree(blocked);
+    } else if (!next.isEmpty()) {
         activate(std::move(next));
         showNotice(QT_TR_NOOP("Session archived. Reopen it from History."));
     }
