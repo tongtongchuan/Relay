@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/uitext.h"
 #include <QObject>
 #include <QVariant>
 #include <memory>
@@ -16,7 +17,7 @@ class Repository final : public QObject {
     Q_PROPERTY(QStringList files READ files NOTIFY updated)
     Q_PROPERTY(QVariantList changes READ changes NOTIFY updated)
     Q_PROPERTY(QVariantList commits READ commits NOTIFY updated)
-    Q_PROPERTY(QString error READ error NOTIFY updated)
+    Q_PROPERTY(QString error READ error NOTIFY errorChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
     Q_PROPERTY(QVariantMap preview READ preview NOTIFY previewChanged)
 
@@ -39,6 +40,7 @@ public:
 
     // Empty directory detaches. No read from the previous project is published.
     void open(const QString &directory);
+    void retranslate();
     Q_INVOKABLE void refresh();
     // mode: file, diff, staged, unstaged or commit (path = full hash).
     Q_INVOKABLE void inspect(const QString &path, const QString &mode);
@@ -51,9 +53,10 @@ public:
 
 signals:
     void updated();
+    void errorChanged();
     void previewChanged();
     void busyChanged();
-    void notice(const QString &message);
+    void notice(const UiText &message);
     void committed();
     // A project switch never cancels a write. Report the originating selection
     // so the receiver can register a new worktree without changing focus.
@@ -61,6 +64,7 @@ signals:
     void worktreeCreated(const QString &directory, const QString &sourceDirectory);
 
 private:
+    void showNotice(const char *source) { emit notice({"Repository", source, {}}); }
     struct State;
     std::unique_ptr<State> state;
 };

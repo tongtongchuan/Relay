@@ -2,6 +2,7 @@
 #include "core/command.h"
 #include "core/conversations.h"
 #include "core/profiles.h"
+#include "core/uitext.h"
 #include "models/filetree.h"
 #include "core/git/repository.h"
 #include "sessiondiff.h"
@@ -17,6 +18,7 @@ class Workbench final : public QObject {
     Q_PROPERTY(bool parsing READ parsing NOTIFY changesChanged)
     Q_PROPERTY(bool changesLimited READ changesLimited NOTIFY changesChanged)
     Q_PROPERTY(bool anyRunning READ anyRunning NOTIFY navigationChanged)
+    Q_PROPERTY(QString noticeText READ noticeText NOTIFY noticeTextChanged)
     Q_PROPERTY(Messages *messages READ messages CONSTANT)
     Q_PROPERTY(Profiles *profiles READ profiles CONSTANT)
     Q_PROPERTY(FileTree *fileTree READ fileTree CONSTANT)
@@ -35,15 +37,14 @@ public:
     bool changesLimited() const { return sessionDiff.limited(); }
     Q_INVOKABLE QVariantMap sessionPreview(const QString &path) const { return sessionDiff.inspect(path); }
     bool anyRunning() const;
+    QString noticeText() const { return lastNotice.message(); }
     Messages *messages() { return conversations.messages(); }
     Profiles *profiles() { return &agents; }
     FileTree *fileTree() { return &tree; }
     Repository *repository() { return &repo; }
     Command *command() { return commands.value(workspace); }
 
-    Q_INVOKABLE void searchHistory(const QString &term) {
-        store.search(term.trimmed(), record.value("demo").toBool());
-    }
+    Q_INVOKABLE void searchHistory(const QString &term) { store.search(term.trimmed()); }
     Q_INVOKABLE void select(qint64 session, qint64 match = 0, int offset = 0);
     Q_INVOKABLE void newWorkspace(qint64 project, const QString &agent = "Codex",
                                   const QString &title = {}, bool reuseDirectory = false);
@@ -81,8 +82,13 @@ signals:
     // Zero means Git succeeded but registering the workspace is pending.
     void worktreeFinished(qint64 session);
     void notice(const QString &text);
+    void noticeTextChanged();
 
 private:
+    void publishNotice(const UiText &text);
+    void showNotice(const char *source, const QString &detail = {}) {
+        publishNotice({"Workbench", source, detail});
+    }
     void refresh(qint64 session);
     void refreshNavigation();
     bool persistDraft();
@@ -97,6 +103,7 @@ private:
     Profiles agents;
     Repository repo;
     FileTree tree;
+    UiText lastNotice;
     QHash<qint64, Command *> commands;
     qint64 worktreeProject = 0;
     QMap<QString, qint64> pendingWorktrees; // Created directory -> submitting project ID.

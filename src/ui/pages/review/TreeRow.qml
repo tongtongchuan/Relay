@@ -25,7 +25,7 @@ AbstractButton {
     readonly property bool selected: panel.shell.page === "preview" && path === panel.shell.previewPath
                                      && panel.shell.previewMode === panel.previewMode
     readonly property bool unstage: staged && (!unstaged || panel.mode === "staged")
-    readonly property string actionLabel: unstage ? qsTr("取消暂存") : qsTr("暂存文件")
+    readonly property string actionLabel: unstage ? qsTr("Unstage file") : qsTr("Stage file")
     readonly property color stateColor: status === "D" || status === "U" ? T.red : staged || status === "?" || status === "A" ? T.green : T.amber
     objectName: (folder ? "directory_" : "file_") + path
     implicitHeight: 30
@@ -65,7 +65,7 @@ AbstractButton {
             implicitHeight: 22
             glyph: "at-sign"
             iconSize: 13
-            tip: qsTr("引用到消息")
+            tip: qsTr("Reference in message")
             onClicked: row.panel.shell.attach(row.path)
         }
         Row {

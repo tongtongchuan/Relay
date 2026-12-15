@@ -2,7 +2,6 @@
 #include <QObject>
 #include <QTranslator>
 
-// Construct before the workspace so that new sample conversations use the UI language.
 class Language final : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString choice READ choice WRITE setChoice NOTIFY changed)

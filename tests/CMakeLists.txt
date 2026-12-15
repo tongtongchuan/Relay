@@ -1,7 +1,7 @@
 add_executable(relay_fixture fixture.cpp)
 target_link_libraries(relay_fixture PRIVATE Qt6::Core)
 
-qt_add_executable(relay_tests tests.cpp)
+qt_add_executable(relay_tests tests.cpp workbenchwindow.h)
 target_link_libraries(relay_tests PRIVATE relay_ui Qt6::Test)
 if(qt_kind STREQUAL "SHARED_LIBRARY")
     set_property(TARGET relay_tests PROPERTY QT_QML_MODULE_NO_IMPORT_SCAN TRUE)
@@ -11,7 +11,8 @@ add_test(NAME workbench COMMAND relay_tests)
 set_tests_properties(workbench PROPERTIES TIMEOUT 90
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;RELAY_FIXTURE=$<TARGET_FILE:relay_fixture>")
 foreach(scale 1.25 2)
-    add_test(NAME scaling_${scale} COMMAND relay_tests interface)
+    add_test(NAME scaling_${scale} COMMAND relay_tests
+        interface languageDuringStream shortcutsDuringGeneration shortcutsWhileSaving)
     set_tests_properties(scaling_${scale} PROPERTIES TIMEOUT 45
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_SCALE_FACTOR=${scale};RELAY_FIXTURE=$<TARGET_FILE:relay_fixture>")
 endforeach()
@@ -51,7 +52,7 @@ target_link_libraries(relay_filetree_tests PRIVATE relay_core Qt6::Test)
 add_test(NAME filetree COMMAND relay_filetree_tests)
 set_tests_properties(filetree PROPERTIES TIMEOUT 30)
 
-qt_add_executable(repository_ui_tests repository_ui_tests.cpp)
+qt_add_executable(repository_ui_tests repository_ui_tests.cpp workbenchwindow.h)
 target_link_libraries(repository_ui_tests PRIVATE relay_ui Qt6::Test)
 if(qt_kind STREQUAL "SHARED_LIBRARY")
     set_property(TARGET repository_ui_tests PROPERTY QT_QML_MODULE_NO_IMPORT_SCAN TRUE)

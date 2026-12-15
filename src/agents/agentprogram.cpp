@@ -30,15 +30,15 @@ AgentProgram AgentProgram::resolve(const QString &name, const QString &configure
     const QString interpreter = script ? findProgram("node") : QString();
     QString error;
     if (program.isEmpty()) {
-        error = QCoreApplication::translate("AgentRegistry", "找不到 %1。请安装对应的 CLI，或在设置中指定完整路径。").arg(name);
+        error = QCoreApplication::translate("AgentRegistry", "Could not find %1. Install the CLI or enter its full path in Settings.").arg(name);
     } else if (!file.isAbsolute() || program.contains(QChar::Null) || !file.isFile()
                || !(script ? file.isReadable() : file.isExecutable())) {
-        error = QCoreApplication::translate("AgentRegistry", "无法启动 %1。请在设置中指定可执行文件的完整路径。").arg(name);
+        error = QCoreApplication::translate("AgentRegistry", "Could not start %1. Enter the full path to the executable in Settings.").arg(name);
     } else if (script && interpreter.isEmpty()) {
-        error = QCoreApplication::translate("AgentRegistry", "运行 %1 的脚本需要 PATH 中的 Node.js。").arg(name);
+        error = QCoreApplication::translate("AgentRegistry", "To run the %1 script, add Node.js to PATH.").arg(name);
 #ifdef Q_OS_WIN
     } else if (!script && suffix != "exe") {
-        error = QCoreApplication::translate("AgentRegistry", "请指定 %1 的 .exe 文件或 JavaScript 入口脚本。").arg(name);
+        error = QCoreApplication::translate("AgentRegistry", "Select the %1 .exe file or JavaScript entry point.").arg(name);
 #endif
     }
     return {program, interpreter, error};

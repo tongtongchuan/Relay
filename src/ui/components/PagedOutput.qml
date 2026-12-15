@@ -45,7 +45,7 @@ Rectangle {
         anchors.rightMargin: 4
         spacing: 5
         LabelText {
-            text: panel.count > 1 ? qsTr("原文") + "  ·  " + panel.stamp : panel.stamp
+            text: panel.count > 1 ? qsTr("Plain text  ·  %1").arg(panel.stamp) : panel.stamp
             size: 11
             color: T.muted
             elide: Text.ElideRight
@@ -57,12 +57,12 @@ Rectangle {
             enabled: panel.page > 0
             glyph: "chevron-left"
             implicitHeight: 24
-            tip: qsTr("上一页")
+            tip: qsTr("Previous page")
             onClicked: panel.selected = panel.page - 1
         }
         LabelText {
             visible: panel.count > 1
-            text: (panel.page + 1) + " / " + panel.count
+            text: qsTr("%1 / %2").arg(panel.page + 1).arg(panel.count)
             size: 11
             color: T.muted
         }
@@ -72,7 +72,7 @@ Rectangle {
             enabled: panel.page + 1 < panel.count
             glyph: "chevron-right"
             implicitHeight: 24
-            tip: qsTr("下一页")
+            tip: qsTr("Next page")
             onClicked: panel.selected = panel.follow && panel.page + 2 === panel.count ? -1 : panel.page + 1
         }
         ActionButton {
@@ -80,7 +80,7 @@ Rectangle {
             glyph: "copy"
             iconSize: 13
             implicitHeight: 24
-            tip: qsTr("复制全文")
+            tip: qsTr("Copy full text")
             onClicked: panel.copyRequested()
         }
     }

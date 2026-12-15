@@ -1,4 +1,4 @@
-#include "app/ui.h"
+#include "workbenchwindow.h"
 
 #include <QDir>
 #include <QFile>
@@ -79,7 +79,8 @@ QQuickItem *visibleItem(QQuickItem *root, const QString &name) {
     return nullptr;
 }
 
-struct Window {
+struct Window : WorkbenchWindow {
+    Window(Workbench &desk, Language &language) : view(open(desk, language, {1400, 900})) {}
     QQuickWindow *view;
 
     QQuickItem *item(const QString &name) const { return visibleItem(view->contentItem(), name); }
@@ -119,6 +120,94 @@ struct Window {
 class RepositoryUiTests : public QObject {
     Q_OBJECT
 private slots:
+    void translateCachedErrors() {
+        QTemporaryDir project;
+        QVERIFY(project.isValid());
+        Language language(false, "en");
+        Workbench desk(":memory:");
+        Window ui(desk, language);
+        QVERIFY(ui.view);
+        auto *repo = desk.repository();
+        {
+            const auto oldPath = qgetenv("PATH");
+            const auto restore = qScopeGuard([&] { qputenv("PATH", oldPath); });
+            qputenv("PATH", QFile::encodeName(project.path()));
+            desk.openProject(QUrl::fromLocalFile(project.path()));
+            QTRY_VERIFY(!repo->busy());
+        }
+        QTRY_VERIFY(ui.item("repositoryError"));
+        auto *error = ui.item("repositoryError");
+        QCOMPARE(error->property("text").toString(), "Git not found. Check PATH.");
+        repo->inspect("../outside", "file");
+        QTRY_VERIFY(!repo->busy());
+        QCOMPARE(repo->preview()["error"].toString(), "Cannot preview this path or commit.");
+        QSignalSpy operations(repo, &Repository::busyChanged);
+        QSignalSpy scans(repo, &Repository::updated);
+        QSignalSpy previews(repo, &Repository::previewChanged);
+        language.setChoice("zh_CN");
+        QCOMPARE(error->property("text").toString(), "未找到 Git，请检查 PATH。");
+        QCOMPARE(repo->preview()["error"].toString(), "无法预览此路径或提交。");
+        language.setChoice("en");
+        QCOMPARE(error->property("text").toString(), "Git not found. Check PATH.");
+        QCOMPARE(previews.size(), 2);
+        QCOMPARE(scans.size(), 0);
+        QCOMPARE(operations.size(), 0);
+    }
+
+    void translateActiveNotice() {
+        if (QStandardPaths::findExecutable("git").isEmpty())
+            QSKIP("Git is not installed");
+        QTemporaryDir workspace;
+        QVERIFY(workspace.isValid());
+        const auto project = workspace.filePath("project");
+        QVERIFY(QDir().mkpath(project));
+        QVERIFY(seed(project));
+        Language language(false, "en");
+        Workbench desk(":memory:");
+        desk.openProject(QUrl::fromLocalFile(project));
+        auto *repo = desk.repository();
+        Window ui(desk, language);
+        QVERIFY(ui.view);
+        QTRY_VERIFY(!repo->busy());
+        QSignalSpy notices(&desk, &Workbench::notice);
+        QVERIFY(ui.click("worktree"));
+        QTRY_VERIFY(ui.item("branchName"));
+        QVERIFY(ui.type("branchName", "bad name"));
+        QVERIFY(ui.click("performGit"));
+        QTRY_COMPARE(notices.size(), 1);
+        QTest::keyClick(ui.view, Qt::Key_Escape);
+        QTRY_VERIFY(!ui.item("branchName"));
+        auto *toast = ui.item("toastLabel");
+        QVERIFY(toast);
+        QCOMPARE(toast->property("text").toString(), "Invalid Git branch name.");
+        language.setChoice("zh_CN");
+        QCOMPARE(repo->error(), "无效的 Git 分支名称。");
+        QCOMPARE(toast->property("text").toString(), repo->error());
+        repo->refresh();
+        QTRY_VERIFY(!repo->busy());
+        QVERIFY(repo->error().isEmpty());
+        language.setChoice("en");
+        QCOMPARE(toast->property("text").toString(), "Invalid Git branch name.");
+        QCOMPARE(notices.size(), 1);
+
+        // Git itself rejects a second worktree for the checked-out branch.
+        language.setChoice("zh_CN");
+        repo->createWorktree("main");
+        QTRY_COMPARE(notices.size(), 2);
+        const auto original = repo->error();
+        QVERIFY(!original.isEmpty());
+        QCOMPARE(toast->property("text").toString(), original);
+        language.setChoice("en");
+        QCOMPARE(toast->property("text").toString(), original);
+        QCOMPARE(notices.size(), 2);
+
+        desk.openProject({});
+        QCOMPARE(toast->property("text").toString(), "Select an accessible local folder.");
+        language.setChoice("zh_CN");
+        QCOMPARE(toast->property("text").toString(), "请选择一个可用的本地文件夹。");
+        QCOMPARE(notices.size(), 3);
+    }
+
     void reusedWorktreePath() {
         if (QStandardPaths::findExecutable("git").isEmpty())
             QSKIP("Git is not installed");
@@ -133,6 +222,7 @@ private slots:
         auto *repo = desk.repository();
         desk.openProject(QUrl::fromLocalFile(old));
         const auto obsolete = desk.current().value("id").toLongLong();
+        const auto otherProject = desk.current().value("project").toLongLong();
         desk.openProject(QUrl::fromLocalFile(atlas));
         const auto project = desk.current().value("project");
         desk.select(obsolete);
@@ -146,7 +236,7 @@ private slots:
             repo->createWorktree(branch);
             // Switch away before the result arrives. The next worktree must
             // belong to Atlas even though the old archived path also matches.
-            desk.newWorkspace(1, "Pi");
+            desk.newWorkspace(otherProject, "Pi");
             QVERIFY(desk.current().value("project") != project);
             QTRY_VERIFY(!repo->busy());
             QCOMPARE(finished.size(), 1);
@@ -177,13 +267,8 @@ private slots:
         Language language(false, "en");
         Workbench desk(workspace.filePath("relay.sqlite"));
         auto *repo = desk.repository();
-        QQmlApplicationEngine engine;
-        QSignalSpy warnings(&engine, &QQmlEngine::warnings);
-        loadUi(engine, desk, language);
-        Window ui{qobject_cast<QQuickWindow *>(engine.rootObjects().value(0))};
+        Window ui(desk, language);
         QVERIFY(ui.view);
-        ui.view->resize(1400, 900);
-        QVERIFY(QTest::qWaitForWindowExposed(ui.view));
         desk.openProject(QUrl::fromLocalFile(project));
         desk.addTab("ACP");
         const auto source = desk.current().value("id");
@@ -224,7 +309,7 @@ private slots:
             QVERIFY(notices.last().first().toString().contains(QDir::toNativeSeparators(sibling)));
             QVERIFY(!ui.view->close());
             QVERIFY(lock.exec("ROLLBACK"));
-            desk.newWorkspace(1, "Pi");
+            desk.openProject(QUrl::fromLocalFile(workspace.path()));
             const auto selected = desk.current().value("id");
             QVERIFY(selected != source);
             const auto registered = [&] {
@@ -239,7 +324,7 @@ private slots:
             QTRY_COMPARE(registered(), 1);
             QCOMPARE(created.size(), 1);
             QCOMPARE(desk.current().value("id"), selected);
-            QCOMPARE(warnings.size(), 0);
+            QCOMPARE(ui.warnings.size(), 0);
             return;
         }
         QTest::keyClick(ui.view, Qt::Key_Escape);
@@ -259,7 +344,7 @@ private slots:
         QTRY_VERIFY(!repo->busy());
         QCOMPARE(desk.current().value("agent").toString(), "Codex");
         QVERIFY(!desk.current().value("writable").toBool());
-        QCOMPARE(warnings.size(), 0);
+        QCOMPARE(ui.warnings.size(), 0);
     }
 
     void stagedDeletionBadge() {
@@ -272,12 +357,8 @@ private slots:
         Language language(false, "en");
         Workbench desk(":memory:");
         auto *repo = desk.repository();
-        QQmlApplicationEngine engine;
-        loadUi(engine, desk, language);
-        Window ui{qobject_cast<QQuickWindow *>(engine.rootObjects().value(0))};
+        Window ui(desk, language);
         QVERIFY(ui.view);
-        ui.view->resize(1400, 900);
-        QVERIFY(QTest::qWaitForWindowExposed(ui.view));
         desk.openProject(QUrl::fromLocalFile(project.path()));
         QTRY_VERIFY(!repo->busy());
         QVERIFY(ui.click("commit"));
@@ -334,14 +415,8 @@ private slots:
         Language language(false, locale);
         Workbench desk(workspace.filePath("relay.sqlite"));
         auto *repo = desk.repository();
-        QQmlApplicationEngine engine;
-        QSignalSpy warnings(&engine, &QQmlEngine::warnings);
-        loadUi(engine, desk, language);
-        QCOMPARE(engine.rootObjects().size(), 1);
-        Window ui{qobject_cast<QQuickWindow *>(engine.rootObjects().first())};
+        Window ui(desk, language);
         QVERIFY(ui.view);
-        ui.view->resize(1400, 900);
-        QVERIFY(QTest::qWaitForWindowExposed(ui.view));
 
         // Use the actual picker and its accepted handler. Its folder list is
         // platform-dependent, so set the selection through the dialog property.
@@ -511,7 +586,7 @@ private slots:
         QTest::keyClick(ui.view, Qt::Key_Escape);
         QTRY_VERIFY(repo->directory() == project && !repo->busy());
         QCOMPARE(repo->branch(), "main");
-        QCOMPARE(warnings.size(), 0);
+        QCOMPARE(ui.warnings.size(), 0);
     }
 };
 

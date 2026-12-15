@@ -99,7 +99,7 @@ Item {
             implicitWidth: Math.min(card.margin - 1, 22)
             implicitHeight: 23
             iconSize: 13
-            tip: qsTr("复制消息") + " · " + card.stamp
+            tip: qsTr("Copy message · %1").arg(card.stamp)
             onClicked: card.shell.desk.copy(card.body)
         }
         Column {
@@ -128,8 +128,8 @@ Item {
                         size: 15
                     }
                     LabelText {
-                        text: ({"terminal": "Shell", "edit": qsTr("编辑"), "read": qsTr("读取"),
-                                "search": qsTr("搜索"), "tool": qsTr("工具")})[card.kind] || ""
+                        text: ({"terminal": qsTr("Shell"), "edit": qsTr("Edit"), "read": qsTr("Read"),
+                                "search": qsTr("Search"), "tool": qsTr("Tool")})[card.kind] || ""
                         visible: !!text && text !== card.body
                         size: 13
                         color: T.muted

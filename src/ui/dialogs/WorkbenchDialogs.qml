@@ -19,10 +19,10 @@ Popup {
             close()
     }
     readonly property var titles: ({
-        history: qsTr("历史记录"), settings: qsTr("设置"), shortcuts: qsTr("键盘快捷键"),
-        workspace: qsTr("新建工作区"), rename: qsTr("重命名工作区"), model: qsTr("设置模型"),
-        worktree: qsTr("新建 Git 工作树"), commit: qsTr("提交变更"),
-        permission: qsTr("确认权限"), quit: qsTr("退出 Relay")
+        history: qsTr("History"), settings: qsTr("Settings"), shortcuts: qsTr("Keyboard shortcuts"),
+        workspace: qsTr("New workspace"), rename: qsTr("Rename workspace"), model: qsTr("Set model"),
+        worktree: qsTr("New Git worktree"), commit: qsTr("Commit changes"),
+        permission: qsTr("Confirm access"), quit: qsTr("Quit Relay")
     })
     function show(key) {
         targetSession = current.id
@@ -49,7 +49,7 @@ Popup {
         RowLayout {
             Layout.fillWidth: true
             LabelText { text: dialog.titles[dialog.page] || ""; strong: true; size: 17; Layout.fillWidth: true }
-            ActionButton { glyph: "x"; implicitHeight: 27; tip: qsTr("关闭"); onClicked: dialog.close() }
+            ActionButton { glyph: "x"; implicitHeight: 27; tip: qsTr("Close"); onClicked: dialog.close() }
         }
         Loader {
             id: body
@@ -95,7 +95,7 @@ Popup {
                 Layout.fillWidth: true
                 text: form.model ? dialog.current.model || "" : dialog.current.title
                 maximumLength: form.model ? 240 : 96
-                placeholderText: form.model ? qsTr("模型 ID，留空使用默认值") : qsTr("工作区名称")
+                placeholderText: form.model ? qsTr("Model ID, or leave blank for the default") : qsTr("Workspace name")
                 onAccepted: if (form.model || text.trim()) form.save()
             }
             LabelText {
@@ -103,18 +103,17 @@ Popup {
                 color: T.muted
                 wrapMode: Text.Wrap
                 size: 13
-                text: form.model ? dialog.shell.demo ? qsTr("演示中只保留选项，不调用真实模型。")
-                     : qsTr("请使用 %1 支持的模型 ID。下一轮对话开始生效。").arg(dialog.current.agent) : dialog.current.path
+                text: form.model ? qsTr("Enter a model ID supported by %1. It will apply on the next turn.").arg(dialog.current.agent) : dialog.current.path
             }
             RowLayout {
                 Layout.fillWidth: true
                 Layout.topMargin: 6
                 Item { Layout.fillWidth: true }
-                ActionButton { text: qsTr("取消"); onClicked: dialog.close() }
+                ActionButton { text: qsTr("Cancel"); onClicked: dialog.close() }
                 ActionButton {
                     variant: "primary"
                     objectName: "saveName"
-                    text: qsTr("保存")
+                    text: qsTr("Save")
                     enabled: form.model || !!name.text.trim()
                     implicitHeight: 34
                     onClicked: form.save()
@@ -133,21 +132,21 @@ Popup {
                 wrapMode: Text.Wrap
                 lineHeight: 1.35
                 color: T.body
-                text: confirm.quit ? qsTr("还有运行中的智能体或本地命令。退出时会停止这些任务，并保留已有消息。")
+                text: confirm.quit ? qsTr("Agents or local commands are still running. Quitting stops these tasks and keeps your messages.")
                     : dialog.current.agent === "Pi"
-                    ? qsTr("Pi 将能使用本地工具和扩展。它可以执行命令、访问网络和修改项目外的文件，部分操作不会请求审批。Relay 不提供系统级沙箱。仅在信任该项目和程序时允许。")
-                    : qsTr("文件、命令和网络权限都由外部 ACP 程序管理。它可能直接操作项目外的文件，部分操作不会请求审批。仅在信任该项目和程序时允许。")
+                    ? qsTr("Pi can use local tools and extensions to run commands, access the network, and change files outside the project. Some actions may run without approval. Relay provides no system sandbox. Only continue if you trust the project and program.")
+                    : qsTr("The external ACP program manages file, command, and network access. It may change files outside this project without asking for approval. Only continue if you trust the project and program.")
             }
             RowLayout {
                 Layout.fillWidth: true
                 Item { Layout.fillWidth: true }
-                ActionButton { text: qsTr("取消"); onClicked: dialog.close() }
+                ActionButton { text: qsTr("Cancel"); onClicked: dialog.close() }
                 ActionButton {
                     objectName: "confirm"
                     enabled: confirm.quit || dialog.sameSession
                     variant: "primary"
                     implicitHeight: 34
-                    text: confirm.quit ? qsTr("停止并退出") : qsTr("允许此会话")
+                    text: confirm.quit ? qsTr("Stop and quit") : qsTr("Allow for this session")
                     onClicked: {
                         if (confirm.quit) {
                             dialog.shell.finish()
@@ -165,21 +164,33 @@ Popup {
         ColumnLayout {
             spacing: 10
             Repeater {
-                model: [
-                    [qsTr("新建工作区"), T.ctrl + "+N"], [qsTr("添加项目"), T.ctrl + "+O"],
-                    [qsTr("历史记录"), T.ctrl + "+K"], [qsTr("新建同类智能体标签"), T.ctrl + "+T"],
-                    [qsTr("切换智能体"), T.ctrl + "+Tab"], [qsTr("关闭标签"), T.ctrl + "+W"],
-                    [qsTr("切换侧栏"), T.ctrl + "+B"], [qsTr("切换文件面板"), T.ctrl + "+Shift+D"],
-                    [qsTr("聚焦输入框"), T.ctrl + "+L"], [qsTr("运行命令"), T.ctrl + "+`"],
-                    [qsTr("设置"), T.ctrl + "+,"], [qsTr("发送 / 换行"), "Enter / Shift+Enter"],
-                    [qsTr("刷新文件和变更"), "F5"], [qsTr("关闭面板或停止生成"), "Esc"]
-                ]
+                objectName: "shortcutList"
+                model: {
+                    const entries = []
+                    for (const binding of dialog.shell.shortcuts) {
+                        if (binding.available)
+                            entries.push(binding)
+                    }
+                    // Enter is handled by the message editor, not a window shortcut.
+                    if (dialog.shell.hasWorkspace && dialog.shell.page === "chat") {
+                        if (dialog.current.busy || dialog.current.waiting)
+                            entries.push({label: qsTr("New line"), sequence: "Shift+Enter", nativeText: "Shift+Enter"})
+                        else
+                            entries.push({label: qsTr("Send / New line"), sequence: "Enter", nativeText: "Enter / Shift+Enter"})
+                    }
+                    return entries
+                }
                 delegate: RowLayout {
                     id: shortcut
                     required property var modelData
                     Layout.fillWidth: true
-                    LabelText { text: shortcut.modelData[0]; size: 13; Layout.fillWidth: true }
-                    LabelText { text: shortcut.modelData[1]; color: T.muted; size: 12; font.family: T.mono }
+                    LabelText {
+                        objectName: "shortcut_" + shortcut.modelData.sequence
+                        text: shortcut.modelData.label
+                        size: 13
+                        Layout.fillWidth: true
+                    }
+                    LabelText { text: shortcut.modelData.nativeText; color: T.muted; size: 12; font.family: T.mono }
                 }
             }
         }

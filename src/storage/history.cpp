@@ -11,13 +11,12 @@ struct Result {
     QString error;
 };
 
-// One hit per conversation, ordered by its last activity. Match the displayed
-// text, including the current translations of the offline examples.
+// One hit per conversation, ordered by its last activity.
 Result matches(const QSqlDatabase &db, const QString &term, const QVariantList &sessions,
                const std::atomic_bool &cancelled) {
     QSqlQuery recent(db);
     recent.setForwardOnly(true);
-    if (!recent.prepare("SELECT id,body,sample FROM messages WHERE session=? ORDER BY id DESC"))
+    if (!recent.prepare("SELECT id,body FROM messages WHERE session=? ORDER BY id DESC"))
         return {{}, recent.lastError().text()};
     QVariantList results;
     for (const auto &session : sessions) {
@@ -31,9 +30,7 @@ Result matches(const QSqlDatabase &db, const QString &term, const QVariantList &
         while (recent.next()) {
             if (cancelled)
                 return {};
-            auto body = recent.value(1).toString();
-            if (recent.value(2).toBool())
-                body = Store::tr(body.toUtf8().constData());
+            const auto body = recent.value(1).toString();
             const auto pos = body.indexOf(term, 0, Qt::CaseInsensitive);
             if (pos >= 0) {
                 row["matchId"] = recent.value(0);
@@ -52,14 +49,11 @@ Result matches(const QSqlDatabase &db, const QString &term, const QVariantList &
 }
 }
 
-void Store::search(const QString &term, bool demo) {
+void Store::search(const QString &term) {
     if (cancellation)
         cancellation->store(true);
     cancellation = std::make_shared<std::atomic_bool>(false);
-    auto snapshot = sessions();
-    snapshot.removeIf([demo](const QVariant &row) {
-        return row.toMap().value("demo").toBool() != demo;
-    });
+    const auto snapshot = sessions();
     if (term.isEmpty()) {
         emit historyReady(snapshot);
         return;

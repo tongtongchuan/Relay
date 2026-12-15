@@ -32,12 +32,12 @@ Item {
             ActionButton {
                 glyph: "copy"
                 enabled: !!panel.job.output
-                tip: qsTr("复制输出")
+                tip: qsTr("Copy output")
                 onClicked: panel.shell.desk.copy(panel.job.output)
             }
             ActionButton {
                 glyph: "x"
-                tip: qsTr("清空命令与输出")
+                tip: qsTr("Clear command and output")
                 enabled: !panel.job.busy
                 onClicked: { panel.job.clear(); line.clear() }
             }
@@ -45,7 +45,7 @@ Item {
         LabelText {
             Layout.fillWidth: true
             size: 12
-            text: qsTr("直接在此目录运行本地程序，不经过 Shell。参数含空格时用双引号括起。")
+            text: qsTr("Run a local program directly in this directory without a shell. Use double quotes around arguments that contain spaces.")
             wrapMode: Text.Wrap
             color: T.muted
         }
@@ -62,7 +62,7 @@ Item {
                 onAccepted: panel.run()
             }
             ActionButton {
-                text: panel.job.busy ? qsTr("停止") : qsTr("运行")
+                text: panel.job.busy ? qsTr("Stop") : qsTr("Run")
                 enabled: panel.job.busy || !!line.text.trim()
                 variant: "primary"
                 implicitHeight: 35
@@ -83,8 +83,8 @@ Item {
         }
         LabelText {
             color: panel.job.state === "failed" || panel.job.state === "exited" && panel.job.exitCode ? T.red : T.muted
-            text: ({idle: qsTr("等待命令"), running: qsTr("运行中"), stopping: qsTr("正在停止…"),
-                    stopped: qsTr("已停止"), failed: qsTr("运行失败"), exited: qsTr("退出码 %1").arg(panel.job.exitCode)})[panel.job.state] || ""
+            text: ({idle: qsTr("Ready"), running: qsTr("Running"), stopping: qsTr("Stopping…"),
+                    stopped: qsTr("Stopped"), failed: qsTr("Failed"), exited: qsTr("Exit code %1").arg(panel.job.exitCode)})[panel.job.state] || ""
             size: 13
         }
     }

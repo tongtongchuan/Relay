@@ -109,7 +109,10 @@ int main(int argc, char **argv) {
     auto turn = Object{{"id", "r1"}, {"status", "inProgress"}};
     sendMessage({{"id", start["id"]}, {"result", Object{{"turn", turn}}}});
     event("turn/started", {{"turn", turn}});
-    if (prompt == "wait") {
+    if (prompt == "hello") {
+        event("item/completed", {{"item", Object{{"id", "m1"}, {"type", "agentMessage"}, {"text", "Hello!"}}}});
+        turn["status"] = "completed";
+    } else if (prompt == "wait") {
         event("item/started", {{"item", Object{{"id", "cmd"}, {"type", "commandExecution"}, {"command", "wait"}}}});
         if (receive()["method"] != "turn/interrupt")
             return 9;
@@ -127,6 +130,17 @@ int main(int argc, char **argv) {
         if (reply["id"].toInt() != 2 || reply["result"].toObject()["decision"] !=
             (prompt == "approve" ? "accept" : "decline"))
             return 14;
+        turn["status"] = "completed";
+    } else if (prompt == "switch-language") {
+        // The test releases the second delta by answering this request after the locale switch.
+        event("item/agentMessage/delta", {{"itemId", "m1"}, {"delta", "答"}});
+        const Object request{{"threadId", "t1"}, {"turnId", "r1"}, {"command", "fixture test"}};
+        sendMessage({{"method", "item/commandExecution/requestApproval"}, {"id", 1}, {"params", request}});
+        const auto reply = receive();
+        if (reply["id"].toInt() != 1 || reply["result"]["decision"] != "decline")
+            return 16;
+        event("item/agentMessage/delta", {{"itemId", "m1"}, {"delta", "复"}});
+        // No final text replacement. The displayed answer must come from both deltas.
         turn["status"] = "completed";
     } else if (prompt == "stream" || prompt == "resume") {
         if (resume != (prompt == "resume"))

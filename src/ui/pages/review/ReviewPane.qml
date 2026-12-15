@@ -13,7 +13,7 @@ Rectangle {
     readonly property bool gitChanges: shell.hasGit && mode !== "agent"
     // The first Git scan is asynchronous. Respect manual tab choices on subsequent refreshes.
     property string selectedView: ""
-    readonly property string view: selectedView || (shell.demo || shell.changes.length ? "changes" : "files")
+    readonly property string view: selectedView || (shell.changes.length ? "changes" : "files")
     property string mode: "diff"
     readonly property string previewMode: view === "files" ? "file" : mode
     property bool filtering: false
@@ -38,8 +38,7 @@ Rectangle {
         }
         if (mode !== "diff" && (!shell.hasGit || mode === "agent" && desk.changes.length === 0))
             mode = "diff"
-        const files = shell.demo ? shell.changes.map(f => f.path) : repo.files
-        tree.load(files, view === "files" ? shell.changes : filtered, previewMode)
+        tree.load(repo.files, view === "files" ? shell.changes : filtered, previewMode)
     }
     function open(row, path, folder) {
         if (folder)
@@ -58,8 +57,8 @@ Rectangle {
         filterInput.forceActiveFocus()
     }
     function modeLabel(key) {
-        return ({diff: shell.demo || !shell.hasGit ? qsTr("会话变更") : qsTr("未提交"),
-                 agent: qsTr("会话变更"), staged: qsTr("已暂存"), unstaged: qsTr("未暂存")})[key]
+        return ({diff: !shell.hasGit ? qsTr("Session changes") : qsTr("Uncommitted"),
+                 agent: qsTr("Session changes"), staged: qsTr("Staged"), unstaged: qsTr("Unstaged")})[key]
     }
     function selectMode(next) {
         if (mode === next)
@@ -81,12 +80,12 @@ Rectangle {
     }
     function more(anchor) {
         let items = [
-            {key: "filter", label: qsTr("筛选文件"), icon: "search"},
-            {key: "collapse", label: qsTr("全部折叠"), icon: "list-collapse"},
-            {key: "expand", label: qsTr("全部展开"), icon: "list-tree"}
+            {key: "filter", label: qsTr("Filter files"), icon: "search"},
+            {key: "collapse", label: qsTr("Collapse all"), icon: "list-collapse"},
+            {key: "expand", label: qsTr("Expand all"), icon: "list-tree"}
         ]
         if (shell.hasGit)
-            items.push({divider: true}, {key: "worktree", label: qsTr("新建 Git 工作树"), icon: "git-branch-plus"})
+            items.push({divider: true}, {key: "worktree", label: qsTr("New Git worktree"), icon: "git-branch-plus"})
         shell.choices(anchor, items, key => {
             if (key === "filter")
                 filterFiles()
@@ -134,14 +133,14 @@ Rectangle {
             PanelTab {
                 objectName: "filesTab"
                 glyph: "files"
-                text: qsTr("文件")
+                text: qsTr("Files")
                 selected: pane.view === "files"
                 onClicked: pane.selectedView = "files"
             }
             PanelTab {
                 objectName: "changesTab"
                 glyph: "file-diff"
-                text: qsTr("变更")
+                text: qsTr("Changes")
                 selected: pane.view === "changes"
                 onClicked: pane.selectedView = "changes"
             }
@@ -149,12 +148,12 @@ Rectangle {
             ActionButton {
                 glyph: "search"
                 iconSize: 14
-                tip: qsTr("筛选文件")
+                tip: qsTr("Filter files")
                 onClicked: pane.filtering ? pane.hideFilter() : pane.filterFiles()
             }
             ActionButton {
                 glyph: "panel-right"
-                tip: qsTr("收起文件面板")
+                tip: qsTr("Hide file panel")
                 onClicked: pane.shell.toggleReview()
             }
         }
@@ -165,11 +164,11 @@ Rectangle {
             Layout.rightMargin: 10
             Layout.preferredHeight: T.tabs - 1
             spacing: 6
-            Glyph { name: pane.shell.hasGit || pane.shell.demo ? "git-branch" : "folder"; size: 13 }
+            Glyph { name: pane.shell.hasGit ? "git-branch" : "folder"; size: 13 }
             LabelText {
                 id: branch
                 size: 13
-                text: pane.shell.demo ? "main" : pane.repo.branch || pane.shell.current.name
+                text: pane.repo.branch || pane.shell.current.name
                 color: T.muted
                 elide: Text.ElideMiddle
                 Layout.maximumWidth: pane.width - 88
@@ -180,7 +179,7 @@ Rectangle {
                 glyph: "chevron-down"
                 iconSize: 12
                 implicitHeight: 22
-                tip: qsTr("从分支新建工作树")
+                tip: qsTr("Create worktree from branch")
                 onClicked: pane.shell.dialog("worktree")
             }
             Item { Layout.fillWidth: true }
@@ -188,17 +187,10 @@ Rectangle {
                 visible: pane.shell.hasGit
                 objectName: "worktree"
                 glyph: "git-branch-plus"
-                tip: qsTr("新建 Git 工作树")
+                tip: qsTr("New Git worktree")
                 iconSize: 14
                 implicitHeight: 26
                 onClicked: pane.shell.dialog("worktree")
-            }
-            LabelText {
-                visible: pane.shell.demo
-                text: qsTr("示例")
-                color: T.muted
-                size: 11
-                Layout.rightMargin: 7
             }
         }
         Rectangle { color: T.line; Layout.fillWidth: true; implicitHeight: 1 }
@@ -222,7 +214,7 @@ Rectangle {
                 implicitHeight: 19
                 glyph: "chevron-down"
                 iconSize: 12
-                tip: qsTr("筛选变更")
+                tip: qsTr("Filter changes")
                 onClicked: pane.changeFilter(this)
             }
             Row {
@@ -236,9 +228,8 @@ Rectangle {
             Item { Layout.fillWidth: true }
             ActionButton {
                 objectName: "refreshRepo"
-                visible: !pane.shell.demo
                 enabled: !pane.repo.busy
-                tip: qsTr("刷新工作区")
+                tip: qsTr("Refresh workspace")
                 implicitHeight: 24
                 glyph: pane.repo.busy ? "loader-circle" : "refresh-cw"
                 iconSize: 14
@@ -246,7 +237,7 @@ Rectangle {
             }
             ActionButton {
                 glyph: "ellipsis"
-                tip: qsTr("文件选项")
+                tip: qsTr("File options")
                 implicitHeight: 24
                 onClicked: pane.more(this)
             }
@@ -261,25 +252,26 @@ Rectangle {
             Layout.bottomMargin: 8
             implicitHeight: 31
             rightPadding: 33
-            placeholderText: qsTr("筛选路径")
+            placeholderText: qsTr("Filter paths")
             Keys.onShortcutOverride: event => { if (event.key === Qt.Key_Escape) event.accepted = true }
             Keys.onEscapePressed: pane.hideFilter()
             ActionButton {
                 anchors.verticalCenter: parent.verticalCenter
                 anchors.right: parent.right
-                tip: qsTr("清除筛选")
+                tip: qsTr("Clear filter")
                 implicitHeight: 26
                 glyph: "x"
                 onClicked: pane.hideFilter()
             }
         }
         LabelText {
+            objectName: "repositoryError"
             Layout.fillWidth: true
             Layout.leftMargin: 15
             Layout.rightMargin: 12
             Layout.bottomMargin: 7
             text: pane.repo.error || (pane.desk.changesLimited && pane.view === "changes" && !pane.gitChanges
-                                      ? qsTr("会话变更超过上限，仅显示前 30,000 个文件。") : "")
+                                      ? qsTr("Only the first 30,000 changed files in this session are shown.") : "")
             visible: !!text
             color: T.red
             size: 12
@@ -309,8 +301,8 @@ Rectangle {
                 horizontalAlignment: Text.AlignHCenter
                 visible: list.count === 0 && !pane.repo.error
                 wrapMode: Text.Wrap
-                text: pane.repo.busy || pane.desk.parsing ? qsTr("正在读取项目…") : filterInput.text ? qsTr("没有匹配的文件")
-                    : pane.view === "changes" ? qsTr("暂无变更") : qsTr("文件夹为空")
+                text: pane.repo.busy || pane.desk.parsing ? qsTr("Reading project…") : filterInput.text ? qsTr("No matching files")
+                    : pane.view === "changes" ? qsTr("No changes") : qsTr("Empty folder")
                 color: T.muted
                 size: 13
             }
@@ -323,7 +315,7 @@ Rectangle {
             radius: 0
             glyph: pane.showHistory ? "chevron-down" : "chevron-right"
             iconColor: T.muted
-            text: qsTr("提交历史")
+            text: qsTr("Commits")
             alignLeft: true
             onClicked: pane.showHistory = !pane.showHistory
         }
@@ -341,7 +333,7 @@ Rectangle {
             LabelText {
                 visible: !log.count
                 x: 13
-                text: pane.shell.demo ? qsTr("添加本地 Git 项目后可查看提交。") : qsTr("暂无提交")
+                text: qsTr("No commits yet")
                 color: T.muted
                 size: 12
             }

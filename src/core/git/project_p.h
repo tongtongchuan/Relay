@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/uitext.h"
 #include <QDir>
 #include <QVariant>
 #include <atomic>
@@ -38,10 +39,15 @@ struct Request {
     bool readOnly() const { return action == Action::Scan || action == Action::Inspect; }
 };
 
+struct Failure : UiText {
+    Failure(const char *source = nullptr, const QString &detail = {})
+        : UiText{"Repository", source, detail} {}
+};
+
 struct Result {
     Snapshot snapshot;
     QVariantMap preview;
-    QString error;
+    Failure error;
     QString worktree;
 };
 
@@ -62,7 +68,6 @@ private:
     static constexpr qsizetype maxOutput = 16 * 1024 * 1024;
     static const QStringList diffFlags;
 
-    struct Failure { QString message; };
     struct Output {
         QByteArray bytes;
         int code = 0;

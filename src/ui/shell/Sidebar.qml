@@ -17,11 +17,11 @@ Rectangle {
 
     function projectPicker(anchor) {
         const entries = desk.projects.map(project => ({
-            key: project.id, icon: project.demo ? "flask-conical" : "folder",
-            label: project.name, hint: project.demo ? qsTr("离线演示") : project.path,
+            key: project.id, icon: "folder",
+            label: project.name, hint: project.path,
             checked: current.project === project.id
         }))
-        entries.push({divider: true}, {key: "open", label: qsTr("添加本地项目"), icon: "folder-plus"})
+        entries.push({divider: true}, {key: "open", label: qsTr("Add local project"), icon: "folder-plus"})
         shell.choices(anchor, entries, id => {
             if (id === "open") {
                 shell.openFolder()
@@ -37,8 +37,7 @@ Rectangle {
     function rows() {
         const q = searchField.text.toLowerCase().trim()
         const groups = []
-        const data = desk.workspaces.filter(w => Boolean(w.demo) === shell.demo
-                                           && (!q || (w.title + " " + w.name + " " + w.agent).toLowerCase().includes(q)))
+        const data = desk.workspaces.filter(w => !q || (w.title + " " + w.name + " " + w.agent).toLowerCase().includes(q))
         function group(key, title, glyph, tone, entries) {
             if (entries.length === 0)
                 return
@@ -46,20 +45,20 @@ Rectangle {
             if (!collapsed[key] || q)
                 groups.push(...entries)
         }
-        group("pinned", qsTr("已置顶"), "pin", T.muted, data.filter(w => w.pinned))
-        groups.push({section: true, key: "all", title: qsTr("工作区")})
+        group("pinned", qsTr("Pinned"), "pin", T.muted, data.filter(w => w.pinned))
+        groups.push({section: true, key: "all", title: qsTr("Workspaces")})
         const rest = data.filter(w => !w.pinned)
         if (byProject) {
             for (const project of desk.projects)
                 group("p" + project.id, project.name, "folder", T.muted, rest.filter(w => w.project === project.id))
         } else {
-            group("waiting", qsTr("等待审批"), "circle-alert", T.amber, rest.filter(w => w.waiting))
-            group("review", qsTr("待审查"), "circle-check", T.green, rest.filter(w => !w.waiting && !w.busy && w.status === "review"))
-            group("open", qsTr("进行中"), "circle-dot", T.blue, rest.filter(w => !w.waiting && (w.busy || w.status === "open")))
-            group("done", qsTr("已完成"), "circle-check", T.muted, rest.filter(w => !w.waiting && !w.busy && w.status === "done"))
+            group("waiting", qsTr("Needs approval"), "circle-alert", T.amber, rest.filter(w => w.waiting))
+            group("review", qsTr("Ready to review"), "circle-check", T.green, rest.filter(w => !w.waiting && !w.busy && w.status === "review"))
+            group("open", qsTr("In progress"), "circle-dot", T.blue, rest.filter(w => !w.waiting && (w.busy || w.status === "open")))
+            group("done", qsTr("Done"), "circle-check", T.muted, rest.filter(w => !w.waiting && !w.busy && w.status === "done"))
         }
         if (data.length === 0)
-            groups.push({section: true, key: "empty", title: qsTr("没有匹配的工作区")})
+            groups.push({section: true, key: "empty", title: qsTr("No matching workspaces")})
         return groups
     }
     function clearFilter() {
@@ -94,7 +93,7 @@ Rectangle {
             ActionButton {
                 objectName: "toggleSide"
                 glyph: "panel-left"
-                tip: qsTr("收起侧栏") + "  " + T.ctrl + "+B"
+                tip: qsTr("Hide sidebar  %1").arg(T.ctrl + "+B")
                 onClicked: bar.shell.toggleSide()
             }
         }
@@ -108,21 +107,21 @@ Rectangle {
             Nav {
                 objectName: "newWorkspace"
                 glyph: "plus"
-                text: qsTr("新建工作区")
+                text: qsTr("New workspace")
                 tip: T.ctrl + "+N"
                 onClicked: bar.shell.dialog("workspace")
             }
             Nav {
                 objectName: "history"
                 glyph: "history"
-                text: qsTr("历史记录")
+                text: qsTr("History")
                 tip: T.ctrl + "+K"
                 onClicked: bar.shell.dialog("history")
             }
             Nav {
                 objectName: "projects"
                 glyph: "folders"
-                text: qsTr("项目")
+                text: qsTr("Projects")
                 onClicked: bar.projectPicker(this)
             }
         }
@@ -133,7 +132,7 @@ Rectangle {
             Layout.fillWidth: true
             Layout.margins: 10
             rightPadding: 32
-            placeholderText: qsTr("筛选工作区")
+            placeholderText: qsTr("Filter workspaces")
             Keys.onShortcutOverride: event => { if (event.key === Qt.Key_Escape) event.accepted = true }
             Keys.onEscapePressed: bar.clearFilter()
             ActionButton {
@@ -142,7 +141,7 @@ Rectangle {
                 anchors.rightMargin: 4
                 implicitHeight: 25
                 glyph: "x"
-                tip: qsTr("清除筛选")
+                tip: qsTr("Clear filter")
                 onClicked: bar.clearFilter()
             }
         }
@@ -201,7 +200,7 @@ Rectangle {
                                 implicitHeight: 25
                                 glyph: "search"
                                 iconSize: 13
-                                tip: qsTr("筛选工作区")
+                                tip: qsTr("Filter workspaces")
                                 onClicked: {
                                     if (bar.searching)
                                         bar.clearFilter()
@@ -216,10 +215,10 @@ Rectangle {
                                 implicitHeight: 25
                                 glyph: "sliders-horizontal"
                                 iconSize: 13
-                                tip: qsTr("工作区分组")
+                                tip: qsTr("Group workspaces")
                                 onClicked: bar.shell.choices(this, [
-                                    {key: "status", label: qsTr("按状态分组"), icon: "circle-dot", checked: !bar.byProject},
-                                    {key: "project", label: qsTr("按项目分组"), icon: "folder", checked: bar.byProject}
+                                    {key: "status", label: qsTr("Group by status"), icon: "circle-dot", checked: !bar.byProject},
+                                    {key: "project", label: qsTr("Group by project"), icon: "folder", checked: bar.byProject}
                                 ], key => bar.shell.groupByProject = (key === "project"))
                             }
                             Glyph {
@@ -259,16 +258,16 @@ Rectangle {
                 objectName: "openProject"
                 glyph: "folder-plus"
                 iconColor: T.muted
-                text: qsTr("添加项目")
+                text: qsTr("Add project")
                 tip: T.ctrl + "+O"
                 onClicked: bar.shell.openFolder()
             }
             Item { Layout.fillWidth: true }
-            ActionButton { glyph: "keyboard"; tip: qsTr("快捷键"); onClicked: bar.shell.dialog("shortcuts") }
+            ActionButton { glyph: "keyboard"; tip: qsTr("Shortcuts"); onClicked: bar.shell.dialog("shortcuts") }
             ActionButton {
                 objectName: "settings"
                 glyph: "settings"
-                tip: qsTr("设置")
+                tip: qsTr("Settings")
                 onClicked: bar.shell.settings()
             }
         }

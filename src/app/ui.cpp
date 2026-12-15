@@ -16,7 +16,7 @@ void setupUi() {
     for (const auto font : {"Inter-Regular", "Inter-SemiBold", "JetBrainsMono-Regular",
                             "NotoSansSC-Regular", "NotoSansSC-SemiBold", "lucide"}) {
         if (QFontDatabase::addApplicationFont(QStringLiteral(":/assets/fonts/%1.ttf").arg(font)) < 0)
-            qWarning() << "Unable to load font" << font;
+            qWarning().noquote() << QCoreApplication::translate("Relay", "Could not load font %1.").arg(font);
     }
     for (auto script : {QChar::Script_Han, QChar::Script_Common})
         QFontDatabase::setApplicationFallbackFontFamilies(script, {"Noto Sans SC"});
@@ -33,6 +33,11 @@ void loadUi(QQmlApplicationEngine &engine, Workbench &desk, Language &language) 
     engine.setInitialProperties({{"desk", QVariant::fromValue(&desk)},
                                  {"language", QVariant::fromValue(&language)}});
     engine.load(QUrl("qrc:/ui/Main.qml"));
+}
+
+void loadStartupError(QQmlApplicationEngine &engine, const QString &message) {
+    engine.setInitialProperties({{"message", message}});
+    engine.load(QUrl("qrc:/ui/StartupError.qml"));
 }
 
 // Persist logical dimensions only. The window manager chooses a visible position

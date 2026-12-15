@@ -51,7 +51,7 @@ ColumnLayout {
         id: term
         objectName: "search"
         Layout.fillWidth: true
-        placeholderText: qsTr("搜索工作区、智能体或消息正文")
+        placeholderText: qsTr("Search workspaces, agents, or messages")
         onTextEdited: { page.waiting = true; page.enter = false; timer.restart() }
         onAccepted: {
             if (page.waiting) {
@@ -72,7 +72,7 @@ ColumnLayout {
         model: page.waiting ? [] : page.results
         clip: true
         ScrollBar.vertical: ScrollBar { width: 8 }
-        LabelText { visible: !list.count; text: page.waiting ? qsTr("搜索中…") : qsTr("没有匹配的会话"); anchors.centerIn: parent; color: T.muted }
+        LabelText { visible: !list.count; text: page.waiting ? qsTr("Searching…") : qsTr("No matching sessions"); anchors.centerIn: parent; color: T.muted }
         delegate: AbstractButton {
             id: row
             required property var modelData
@@ -111,8 +111,8 @@ ColumnLayout {
                     LabelText {
                         Layout.fillWidth: true
                         elide: Text.ElideRight
-                        text: [row.modelData.name, row.modelData.agent, row.modelData.archived ? qsTr("已归档") : "",
-                               row.modelData.closed ? qsTr("已关闭") : "", row.modelData.demo ? qsTr("演示") : ""].filter(Boolean).join("  ·  ")
+                        text: [row.modelData.name, row.modelData.agent, row.modelData.archived ? qsTr("Archived") : "",
+                               row.modelData.closed ? qsTr("Closed") : ""].filter(Boolean).join("  ·  ")
                         size: 12
                         color: T.muted
                     }
@@ -124,7 +124,7 @@ ColumnLayout {
     LabelText {
         color: T.muted
         size: 12
-        text: qsTr("选中已归档的工作区或已关闭的标签即可恢复。")
+        text: qsTr("Select a closed tab or archived workspace to restore it.")
         Layout.fillWidth: true
         wrapMode: Text.Wrap
     }

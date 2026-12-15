@@ -39,7 +39,7 @@ Rectangle {
             spacing: 8
             Glyph { name: "shield-alert"; color: T.amber; size: 16 }
             LabelText {
-                text: approval.request.title || qsTr("等待审批")
+                text: approval.request.title || qsTr("Needs approval")
                 size: 14
                 strong: true
                 Layout.fillWidth: true
@@ -50,7 +50,7 @@ Rectangle {
                 glyph: "copy"
                 implicitHeight: 23
                 iconSize: 13
-                tip: qsTr("复制审批内容")
+                tip: qsTr("Copy request")
                 onClicked: approval.desk.copy(output.text)
             }
         }
@@ -72,19 +72,19 @@ Rectangle {
                 elide: Text.ElideRight
                 size: 12
                 color: T.muted
-                text: approval.desk.current.demo ? qsTr("演示不会执行真实命令") : approval.desk.current.agent
+                text: approval.desk.current.agent
             }
             DecisionButton {
                 objectName: "decline"
                 accept: false
-                text: qsTr("拒绝")
+                text: qsTr("Deny")
                 variant: "outline"
                 enabled: !approval.desk.current.stopping
             }
             DecisionButton {
                 objectName: "approve"
                 accept: true
-                text: approval.request.scope || qsTr("允许一次")
+                text: approval.request.scope || qsTr("Allow once")
                 variant: "primary"
                 enabled: approval.allowed
             }

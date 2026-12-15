@@ -1,14 +1,14 @@
 # Linux x86_64 离线包
 
-下载 `Relay-Linux-x86_64.tar.gz` 和同名 `.sha256`，在下载目录运行以下命令。程序使用包内的 Qt、QML、插件和字体，移动时保留整个目录。直接运行 `Relay` 打开日常工作区，`--demo` 打开内存演示数据。
+下载 `Relay-Linux-x86_64.tar.gz` 和同名 `.sha256`，在下载目录运行以下命令。程序使用包内的 Qt、QML、插件和字体，移动时保留整个目录。首次启动时，在欢迎页选择本地项目。
 
 ```sh
 sha256sum -c Relay-Linux-x86_64.tar.gz.sha256
 tar -xzf Relay-Linux-x86_64.tar.gz
-./Relay-Linux-x86_64/Relay --demo
+./Relay-Linux-x86_64/Relay
 ```
 
-桌面环境自动选择 Wayland 或 X11。必要时可在命令前加 `QT_QPA_PLATFORM=wayland` 或 `QT_QPA_PLATFORM=xcb`。Git、GPG 和各智能体的命令行程序使用本机安装与凭据。离线演示和截图无需这些程序或开发环境。
+桌面环境自动选择 Wayland 或 X11。必要时可在命令前加 `QT_QPA_PLATFORM=wayland` 或 `QT_QPA_PLATFORM=xcb`。Git、GPG 和各智能体的命令行程序使用本机安装与凭据。生成欢迎页截图无需这些程序或开发环境。
 
 ## 构建
 
@@ -35,7 +35,7 @@ tar -xzf Relay-Linux-x86_64.tar.gz
 
 ## 验证与部署范围
 
-打包脚本在独立的临时 HOME 中清空开发环境变量，以 Qt 的 offscreen 平台和软件渲染分别生成简体中文与英文的 `--snapshot`。两个版本都能生成截图且内容不同时，才发布目录、压缩包和校验文件。解压后可以用以下命令复查。
+打包脚本在独立的临时 HOME 中清空开发环境变量，以 Qt 的 offscreen 平台和软件渲染用 `--snapshot` 分别生成简体中文和英文的欢迎页截图。两个版本都能生成截图且内容不同时，才发布目录、压缩包和校验文件。解压后可以用以下命令复查。
 
 ```sh
 test_home=$(mktemp -d)
@@ -54,4 +54,4 @@ file "$test_home/relay.png"
 - `Relay` 是指向 `bin/relay` 的相对链接。可执行文件使用相对 RPATH，`bin/qt6.conf` 指向包内的 `plugins/`、`qml/` 和 `translations/`。启动程序不会改写子进程的动态库搜索路径。
 - `lib/` 包含可替换的 Qt 6 动态库、Qt Concurrent、SQLite、cmark-gfm 及扩展、KF6 Syntax Highlighting。替换时保持 SONAME 与 ABI 兼容。更换 Qt 版本时请同步更新同一版本的插件和 QML 模块。
 - `plugins/` 和 `qml/` 提供 Qt Quick Dialogs、Basic 控件、SVG、SQLite、输入法以及 offscreen、XCB、Wayland 支持。`translations/` 包含 Qt Base 和 Qt Declarative 的简体中文翻译。
-- 字体和图标资源随可执行程序内嵌。`share/relay/licenses/` 保存字体、图标及随包第三方库的许可和版权说明。智能体配置与部署指南位于 `share/relay/`。
+- Relay 的简体中文翻译、字体和图标资源内嵌在可执行程序中。`share/relay/licenses/` 保存字体、图标及随包第三方库的许可和版权说明。智能体配置与部署指南位于 `share/relay/`。

@@ -35,11 +35,11 @@ QVariantMap AgentRegistry::describe(const QString &name, const QString &executab
     const auto program = known ? AgentProgram::resolve(name, executable) : AgentProgram{executable, {}, {}};
     QString error = program.error;
     if (!known) {
-        error = QCoreApplication::translate("AgentRegistry", "未知的智能体 %1。").arg(name);
+        error = QCoreApplication::translate("AgentRegistry", "Unknown agent %1.").arg(name);
     } else if (error.isEmpty() && !arguments.isEmpty() && !acp) {
-        error = QCoreApplication::translate("AgentRegistry", "只有 ACP 支持自定义启动参数。");
+        error = QCoreApplication::translate("AgentRegistry", "Only ACP supports custom launch arguments.");
     } else if (error.isEmpty() && !validArguments(arguments)) {
-        error = QCoreApplication::translate("AgentRegistry", "请检查 ACP 参数中的双引号或无效字符。");
+        error = QCoreApplication::translate("AgentRegistry", "Check for unmatched double quotes or invalid characters in the ACP arguments.");
     }
     return {{"name", name}, {"executable", program.executable}, {"interpreter", program.interpreter},
             {"available", error.isEmpty()}, {"error", error},

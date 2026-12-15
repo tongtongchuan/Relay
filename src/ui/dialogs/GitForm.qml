@@ -51,7 +51,7 @@ ColumnLayout {
             size: 13
             visible: form.commit
             color: T.muted
-            text: qsTr("已暂存 %1 个文件").arg(form.staged.length)
+            text: qsTr("Staged files · %1").arg(form.staged.length)
         }
     }
     ListView {
@@ -84,16 +84,16 @@ ColumnLayout {
         color: T.muted
         size: 13
         text: form.commit ? form.staged.length
-            ? qsTr("仅提交暂存区内容，使用本机 GPG 密钥签名。请确认暂存文件与签名配置。")
-            : qsTr("暂无已暂存的文件。点击变更列表中文件右侧的图标进行暂存。")
-            : qsTr("选择未被占用的本地分支，或输入新分支名。Relay 会在仓库旁创建独立工作树并打开新工作区。")
+            ? qsTr("Only staged changes will be committed. Review the files and check your local GPG signing key.")
+            : qsTr("No files are staged. Use the icon next to a file under Changes to stage it.")
+            : qsTr("Choose a local branch that is not checked out, or enter a new branch name. Relay creates a worktree beside the repository and opens it in a new workspace.")
     }
     RowLayout {
         Layout.fillWidth: true
         Field {
             id: input
             objectName: form.commit ? "commitMessage" : "branchName"
-            placeholderText: form.commit ? qsTr("提交说明") : qsTr("分支名")
+            placeholderText: form.commit ? qsTr("Commit message") : qsTr("Branch name")
             Layout.fillWidth: true
             enabled: !form.submitted
             onAccepted: form.apply()
@@ -101,7 +101,7 @@ ColumnLayout {
         ActionButton {
             visible: !form.commit
             glyph: "git-branch"
-            tip: qsTr("选择本地分支")
+            tip: qsTr("Choose a local branch")
             arrow: true
             enabled: form.repo.branches.length > 0
             onClicked: form.dialog.shell.choices(this, form.repo.branches.map(name => ({
@@ -113,8 +113,8 @@ ColumnLayout {
     LabelText {
         visible: form.submitted || form.stale || !!form.repo.error
         Layout.fillWidth: true
-        text: form.submitted ? qsTr("正在处理，请稍候…")
-            : form.stale ? qsTr("暂存内容或提交目标已更改。请关闭窗口并重新确认。") : form.repo.error
+        text: form.submitted ? qsTr("Working…")
+            : form.stale ? qsTr("Staged changes or the commit target changed. Close this dialog and review again.") : form.repo.error
         color: form.submitted ? T.muted : T.red
         wrapMode: Text.Wrap
         maximumLineCount: 4
@@ -124,13 +124,13 @@ ColumnLayout {
     RowLayout {
         Layout.fillWidth: true
         Item { Layout.fillWidth: true }
-        ActionButton { text: qsTr("关闭"); onClicked: form.dialog.close() }
+        ActionButton { text: qsTr("Close"); onClicked: form.dialog.close() }
         ActionButton {
             id: submit
             objectName: "performGit"
             variant: "primary"
             implicitHeight: 34
-            text: form.commit ? qsTr("签名并提交") : form.existing ? qsTr("检出到工作树") : qsTr("创建分支和工作树")
+            text: form.commit ? qsTr("Sign and commit") : form.existing ? qsTr("Create worktree") : qsTr("Create branch and worktree")
             enabled: !form.repo.busy && !form.stale && !!input.text.trim()
                      && (form.commit ? !!form.staged.length : form.repo.branch !== input.text.trim())
             onClicked: form.apply()

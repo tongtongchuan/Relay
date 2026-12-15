@@ -51,11 +51,11 @@ Acp::Acp(const QString &program, QStringList args, QObject *parent)
 
 void Acp::start(const Turn &input) {
     if (!input.writable) {
-        finish(tr("ACP 的文件权限由外部程序管理。请确认信任该程序并允许写入后再运行。"));
+        finish(tr("The external ACP program manages file access. Only enable write access if you trust this program."));
         return;
     }
     if (!input.effort.isEmpty()) {
-        finish(tr("ACP 暂不支持设置推理强度，请选择默认值。"));
+        finish(tr("ACP does not support reasoning effort. Choose Auto."));
         return;
     }
     launch(input, arguments);
@@ -70,7 +70,7 @@ void Acp::connected() {
 void Acp::result(const QString &method, const Object &payload) {
     if (method == "initialize") {
         if (payload["protocolVersion"].toInt() != 1) {
-            finish(tr("ACP 程序不支持协议版本 1。"));
+            finish(tr("This ACP program does not support protocol version 1."));
             return;
         }
         const auto capabilities = payload["agentCapabilities"].toObject();
@@ -84,12 +84,12 @@ void Acp::result(const QString &method, const Object &payload) {
             else if (capabilities["loadSession"].toBool())
                 request("session/load", params);
             else
-                finish(tr("该 ACP 程序不支持恢复历史会话，请新建会话。"));
+                finish(tr("This ACP program cannot resume sessions. Start a new session."));
         }
     } else if (method == "session/new" || method == "session/resume" || method == "session/load") {
         const auto id = payload["sessionId"].toString(turn.thread);
         if (id.isEmpty() || (!turn.thread.isEmpty() && id != turn.thread)) {
-            finish(tr("ACP 未返回匹配的会话 ID。"));
+            finish(tr("ACP returned a different session ID."));
             return;
         }
         turn.thread = id;
@@ -102,7 +102,7 @@ void Acp::result(const QString &method, const Object &payload) {
                 return;
             }
         }
-        finish(tr("ACP 程序未确认切换到所选模型。"));
+        finish(tr("The ACP program did not confirm the selected model."));
     } else if (method == "session/set_model") {
         prompt();
     } else if (method == "session/prompt") {
@@ -112,13 +112,13 @@ void Acp::result(const QString &method, const Object &payload) {
         if (reason == "end_turn" || reason == "cancelled")
             finish({}, reason == "cancelled");
         else if (reason == "max_tokens")
-            finish(tr("ACP 回复已达到长度上限。"));
+            finish(tr("The ACP reply reached the length limit."));
         else if (reason == "max_turn_requests")
-            finish(tr("ACP 已达到本轮调用上限。"));
+            finish(tr("ACP reached the tool call limit for this turn."));
         else if (reason == "refusal")
-            finish(tr("ACP 程序拒绝了本轮请求。"));
+            finish(tr("The ACP program declined this request."));
         else
-            finish(tr("ACP 返回了未知的停止原因（%1）。").arg(reason));
+            finish(tr("ACP reported an unknown stop reason (%1).").arg(reason));
     }
 }
 
@@ -153,7 +153,7 @@ void Acp::chooseModel(const Object &payload) {
             return;
         }
     }
-    finish(tr("该 ACP 程序未提供模型 %1，请选择默认值或可用模型。").arg(turn.model));
+    finish(tr("This ACP program does not offer %1. Choose the default model or an available model.").arg(turn.model));
 }
 
 void Acp::prompt() {
@@ -197,7 +197,7 @@ void Acp::notification(const QString &method, const Object &params) {
         QStringList steps;
         for (const QJsonValue entry : update["entries"].toArray())
             steps << entry["content"].toString();
-        emit activity("acp-plan", "info", tr("工作计划"), steps.join('\n'), "completed");
+        emit activity("acp-plan", "info", tr("Plan"), steps.join('\n'), "completed");
     }
 }
 
@@ -236,7 +236,7 @@ void Acp::updateTool(const Object &update) {
         tools.insert(id, tool);
     const auto details = lines.isEmpty() ? withLocations(describeInput(tool["rawInput"]), tool["locations"].toArray())
                                          : lines.join('\n');
-    emit activity("tool/" + id, kind, tool["title"].toString(tr("调用工具")), details.right(32000),
+    emit activity("tool/" + id, kind, tool["title"].toString(tr("Tool call")), details.right(32000),
                   done ? status : "running");
 }
 
@@ -267,11 +267,11 @@ void Acp::serverRequest(const QString &method, const QJsonValue &id, const Objec
     }
     const bool identified = !detail.isEmpty();
     const auto card = [heading, detail, identified, single = !allow.isEmpty()] {
-        const auto reason = !identified ? tr("缺少操作详情，无法批准此请求。")
-                          : !single ? tr("该程序未提供单次授权选项。") : QString();
-        return QVariantMap{{"title", heading.trimmed().isEmpty() ? tr("请求调用工具") : heading},
+        const auto reason = !identified ? tr("This request cannot be approved because the operation details are missing.")
+                          : !single ? tr("This program does not offer one-time approval.") : QString();
+        return QVariantMap{{"title", heading.trimmed().isEmpty() ? tr("Allow tool call?") : heading},
                            {"detail", detail},
-                           {"reason", reason}, {"scope", tr("允许一次")}};
+                           {"reason", reason}, {"scope", tr("Allow once")}};
     };
     ask(id, card, !identified || allow.isEmpty() ? Object{} : selected(allow),
         reject.isEmpty() ? cancelled : selected(reject), cancelled);

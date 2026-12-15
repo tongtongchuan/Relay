@@ -32,18 +32,18 @@ void Codex::result(const QString &method, const Object &payload) {
     } else if (method == "thread/start" || method == "thread/resume") {
         const QString id = payload["thread"].toObject()["id"].toString();
         if (id.isEmpty() || (!turn.thread.isEmpty() && id != turn.thread)) {
-            finish(tr("Codex 未返回匹配的会话 ID。"));
+            finish(tr("Codex returned a different thread ID."));
             return;
         }
         const auto sandbox = payload["sandbox"].toObject()["type"].toString();
         if ((payload.contains("sandbox") && sandbox != (turn.writable ? "workspaceWrite" : "readOnly"))
             || (payload.contains("approvalPolicy") && payload["approvalPolicy"] != "on-request")
             || (payload.contains("approvalsReviewer") && payload["approvalsReviewer"] != "user")) {
-            finish(tr("Codex 未应用所选的沙箱或人工审批策略。请检查 CLI 配置。"));
+            finish(tr("Codex did not apply the selected sandbox or manual approval policy. Check your CLI configuration."));
             return;
         }
         if (payload.contains("cwd") && QDir(payload["cwd"].toString()) != QDir(turn.directory)) {
-            finish(tr("Codex 返回的工作目录与当前项目不一致。"));
+            finish(tr("The working directory returned by Codex does not match this project."));
             return;
         }
         turn.thread = id;
@@ -57,7 +57,7 @@ void Codex::result(const QString &method, const Object &payload) {
     } else if (method == "turn/start") {
         const auto id = payload["turn"].toObject()["id"].toString();
         if (id.isEmpty() || (!turnId.isEmpty() && id != turnId)) {
-            finish(tr("Codex 未返回匹配的轮次 ID。"));
+            finish(tr("Codex returned a different turn ID."));
             return;
         }
         turnId = id;
@@ -84,7 +84,7 @@ void Codex::notification(const QString &method, const Object &p) {
         if (status == "completed" || status == "interrupted")
             finish({}, status == "interrupted");
         else
-            finish(completed["error"].toObject()["message"].toString(tr("本轮请求失败。")));
+            finish(completed["error"].toObject()["message"].toString(tr("This turn failed.")));
     } else if (stopping()) {
         return;
     } else if (method == "serverRequest/resolved") {
@@ -102,7 +102,7 @@ void Codex::notification(const QString &method, const Object &p) {
     } else if (method == "item/started" || method == "item/completed") {
         itemChanged(p["item"].toObject(), method == "item/completed");
     } else if (method == "error" && !p["willRetry"].toBool()) {
-        finish(p["error"].toObject()["message"].toString(tr("Codex 请求失败。")));
+        finish(p["error"].toObject()["message"].toString(tr("Codex request failed.")));
     }
 }
 
@@ -132,15 +132,15 @@ void Codex::itemChanged(const Object &item, bool done) {
             changePaths.remove(id);
         else
             changePaths.insert(id, paths.join('\n'));
-        const auto label = paths.size() == 1 ? paths.first() : tr("%1 个文件").arg(paths.size());
+        const auto label = paths.size() == 1 ? paths.first() : tr("%1 files").arg(paths.size());
         emit activity(id, "edit", label, paths.join('\n'), state);
     } else if (type == "webSearch") {
-        emit activity(id, "search", tr("搜索"), item["query"].toString(), state);
+        emit activity(id, "search", tr("Search"), item["query"].toString(), state);
     } else if (type == "mcpToolCall" || type == "dynamicToolCall" || type == "collabAgentToolCall") {
-        emit activity(id, "info", item["tool"].toString(tr("调用工具")),
+        emit activity(id, "info", item["tool"].toString(tr("Tool call")),
                       item["error"].toObject()["message"].toString(item["server"].toString()), state);
     } else if (type == "plan" && done) {
-        emit activity(id, "info", tr("工作计划"), item["text"].toString(), state);
+        emit activity(id, "info", tr("Plan"), item["text"].toString(), state);
     }
 }
 
@@ -158,17 +158,17 @@ void Codex::serverRequest(const QString &method, const QJsonValue &id, const Obj
         reply(id, deny);
         return;
     }
-    const char *title = command ? QT_TR_NOOP("请求运行命令") : QT_TR_NOOP("请求修改文件");
+    const char *title = command ? QT_TR_NOOP("Allow command?") : QT_TR_NOOP("Allow file changes?");
     QString detail = command ? p["command"].toString() : changePaths.value(p["itemId"].toString());
-    const char *scope = QT_TR_NOOP("允许一次");
+    const char *scope = QT_TR_NOOP("Allow once");
     Object allow{{"decision", "accept"}};
     const QString root = p["grantRoot"].toString();
     const auto network = p["networkApprovalContext"].toObject();
     if (permissions) {
         // Show all requested permissions. An explicit approval never lasts beyond this turn.
         const auto grants = p["permissions"].toObject();
-        title = QT_TR_NOOP("请求本轮额外权限");
-        scope = QT_TR_NOOP("本轮允许");
+        title = QT_TR_NOOP("Grant additional permissions for this turn?");
+        scope = QT_TR_NOOP("Allow for this turn");
         if (!grants.isEmpty()) {
             detail = QString::fromUtf8(QJsonDocument(grants).toJson(QJsonDocument::Indented)).trimmed();
             allow = Object{{"permissions", grants}, {"scope", "turn"}};
@@ -176,21 +176,21 @@ void Codex::serverRequest(const QString &method, const QJsonValue &id, const Obj
             detail.clear();
         }
     } else if (files && !root.isEmpty()) {
-        title = QT_TR_NOOP("请求本会话的目录写入权限");
-        scope = QT_TR_NOOP("本会话允许");
+        title = QT_TR_NOOP("Allow directory writes for this session?");
+        scope = QT_TR_NOOP("Allow for this session");
         detail = root;
     } else if (command && !network.isEmpty()) {
-        title = QT_TR_NOOP("请求网络访问");
+        title = QT_TR_NOOP("Allow network access?");
         detail = network["host"].toString().isEmpty() ? QString() :
                  network["protocol"].toString() + "://" + network["host"].toString() + "\n" + detail;
     } else if (command && p["kind"] == "writeStdin") {
-        title = QT_TR_NOOP("请求向终端发送输入");
+        title = QT_TR_NOOP("Allow terminal input?");
     }
     const bool identified = !detail.trimmed().isEmpty();
     if (!identified)
         allow = {};
     const auto card = [title, scope, detail, identified, dir = p["cwd"].toString(), reason = p["reason"].toString()] {
-        QString text = identified ? detail : tr("缺少操作详情，无法批准此请求。");
+        QString text = identified ? detail : tr("This request cannot be approved because the operation details are missing.");
         if (!dir.isEmpty())
             text += "\n" + dir;
         return QVariantMap{{"title", tr(title)}, {"detail", text}, {"reason", reason}, {"scope", tr(scope)}};

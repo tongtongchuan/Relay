@@ -17,7 +17,7 @@ Project::Project(const QString &directory, Stop stop)
     const QFileInfo info(directory);
     const auto canonical = info.canonicalFilePath();
     if (!info.isDir() || canonical.isEmpty())
-        throw Failure{QCoreApplication::translate("Repository", "找不到项目目录。")};
+        throw Failure{QT_TRANSLATE_NOOP("Repository", "Project directory not found.")};
     dir.setPath(canonical);
 }
 
@@ -28,13 +28,13 @@ Result Project::run(const QString &directory, const Snapshot &previous, const Re
         if (request.action == Action::Scan)
             project.scan(result.snapshot);
         else if (project.dir.absolutePath() != previous.directory)
-            throw Failure{QCoreApplication::translate("Repository", "仓库已更改，请刷新后重试。")};
+            throw Failure{QT_TRANSLATE_NOOP("Repository", "The repository changed. Refresh and try again.")};
         else if (request.action == Action::Inspect)
             result.preview = project.inspect(request, previous.change(request.path));
         else
             result.worktree = project.write(request, previous);
     } catch (const Failure &failure) {
-        result.error = failure.message;
+        result.error = failure;
     }
     return result;
 }
@@ -57,7 +57,7 @@ Project::Output Project::git(const QStringList &args, const Options &options) co
     if (canceled->load())
         throw Failure{};
     if (program.isEmpty())
-        throw Failure{QCoreApplication::translate("Repository", "未找到 Git，请检查 PATH。")};
+        throw Failure{QT_TRANSLATE_NOOP("Repository", "Git not found. Check PATH.")};
 
     auto env = QProcessEnvironment::systemEnvironment();
     // An IDE launched from a Git hook must never inherit that hook's target.
@@ -77,7 +77,7 @@ Project::Output Project::git(const QStringList &args, const Options &options) co
     process.start(program, QStringList{"--no-pager", "--literal-pathspecs", "-c", "core.fsmonitor=false",
                                        "-c", "color.ui=false", "-c", "core.quotePath=false"} + args);
     if (!process.waitForStarted(5000))
-        throw Failure{QCoreApplication::translate("Repository", "无法启动 Git。%1").arg(process.errorString())};
+        throw Failure{QT_TRANSLATE_NOOP("Repository", "Could not start Git. %1"), process.errorString()};
     if (!options.input.isEmpty())
         process.write(options.input);
     process.closeWriteChannel();
@@ -101,9 +101,9 @@ Project::Output Project::git(const QStringList &args, const Options &options) co
             if (canceled->load())
                 throw Failure{};
             if (timeout)
-                throw Failure{QCoreApplication::translate("Repository", "Git 操作超时，请刷新后重试。")};
+                throw Failure{QT_TRANSLATE_NOOP("Repository", "Git timed out. Refresh and try again.")};
             if (!options.preview)
-                throw Failure{QCoreApplication::translate("Repository", "Git 输出过大，请缩小项目范围。")};
+                throw Failure{QT_TRANSLATE_NOOP("Repository", "Git output is too large. Open a smaller project.")};
             output.bytes.truncate(limit);
             return output;
         }
@@ -112,7 +112,9 @@ Project::Output Project::git(const QStringList &args, const Options &options) co
     output.code = process.exitCode();
     if (process.exitStatus() != QProcess::NormalExit || (output.code && !options.allowFailure)) {
         const auto message = QString::fromUtf8(error).trimmed();
-        throw Failure{message.isEmpty() ? QCoreApplication::translate("Repository", "Git 操作失败。") : message};
+        if (message.isEmpty())
+            throw Failure{QT_TRANSLATE_NOOP("Repository", "Git operation failed.")};
+        throw Failure{nullptr, message};
     }
     return output;
 }
@@ -121,7 +123,7 @@ QString Project::rootPath() const {
     auto output = git({"rev-parse", "--show-toplevel"}, {.allowFailure = true});
     if (output.code) {
         if (QFileInfo::exists(dir.filePath(".git")))
-            throw Failure{QCoreApplication::translate("Repository", "无法读取仓库，请检查 Git 配置与目录权限。")};
+            throw Failure{QT_TRANSLATE_NOOP("Repository", "Could not read the repository. Check the Git configuration and directory permissions.")};
         return {};
     }
     if (output.bytes.endsWith('\n'))
@@ -140,7 +142,7 @@ CommitTarget Project::commitTarget() const {
     const auto head = git({"rev-parse", "--verify", "--quiet", "HEAD"}, {.allowFailure = true});
     if (ref.code > 1 || head.code > 1 || (ref.code && head.code)
         || (!ref.code && !ref.bytes.startsWith("refs/heads/")))
-        throw Failure{QCoreApplication::translate("Repository", "无法确认 Git HEAD，请刷新后重试。")};
+        throw Failure{QT_TRANSLATE_NOOP("Repository", "Cannot verify Git HEAD. Refresh and try again.")};
     return {ref.bytes.trimmed(), head.bytes.trimmed()};
 }
 
@@ -155,7 +157,7 @@ QByteArray Project::stagedIndex() const {
 // the index now contains a directory at that exact name. Gitlinks are files
 // in the index even when their submodule checkout is a directory on disk.
 void Project::verifyFile(const QString &path) const {
-    const Failure stale{QCoreApplication::translate("Repository", "文件已不在变更列表中，请刷新。")};
+    const Failure stale{QT_TRANSLATE_NOOP("Repository", "The file is no longer in Changes. Please refresh.")};
     if (!localPath(path))
         throw stale;
     const auto entries = read({"ls-files", "--stage", "-z", "--", path});
@@ -171,20 +173,20 @@ void Project::verifyFile(const QString &path) const {
 QString Project::write(const Request &request, const Snapshot &previous) const {
     const auto &root = previous.root;
     if (root.isEmpty() || rootPath() != root)
-        throw Failure{QCoreApplication::translate("Repository", "仓库已更改，请刷新后重试。")};
+        throw Failure{QT_TRANSLATE_NOOP("Repository", "The repository changed. Refresh and try again.")};
 
     if (request.action == Action::Worktree) {
         const QString branch = request.path;
         if (branch.isEmpty() || branch.startsWith('-') || branch.contains("@{") || branch.contains(QChar::Null)
             || git({"check-ref-format", "--branch", branch}, {.allowFailure = true}).code)
-            throw Failure{QCoreApplication::translate("Repository", "无效的 Git 分支名称。")};
+            throw Failure{QT_TRANSLATE_NOOP("Repository", "Invalid Git branch name.")};
         QString suffix = branch;
         suffix.replace('/', '-');
         const QFileInfo project(root);
         // A leading ':' in a Unix project name is literal, not a Qt resource.
         const auto target = QDir::cleanPath(project.absolutePath() + '/' + project.fileName() + '-' + suffix);
         if (project.isRoot() || QFileInfo::exists(target) || QFileInfo(target).isSymLink())
-            throw Failure{QCoreApplication::translate("Repository", "请为工作树选择其他分支，目标路径不可用。%1").arg(target)};
+            throw Failure{QT_TRANSLATE_NOOP("Repository", "Choose another branch for the worktree. The target path is unavailable. %1"), target};
 
         QStringList args{"worktree", "add", "--no-guess-remote"};
         if (git({"show-ref", "--quiet", "--verify", "refs/heads/" + branch}, {.allowFailure = true}).code)
@@ -197,14 +199,14 @@ QString Project::write(const Request &request, const Snapshot &previous) const {
 
     if (request.action == Action::Commit) {
         if (dir.absolutePath() != root)
-            throw Failure{QCoreApplication::translate("Repository", "请打开 Git 根目录后再提交，以确认全部暂存内容。")};
+            throw Failure{QT_TRANSLATE_NOOP("Repository", "Open the repository root to review all staged changes before committing.")};
         const auto message = request.path.trimmed();
         if (message.isEmpty() || message.contains(QChar::Null))
-            throw Failure{QCoreApplication::translate("Repository", "请输入有效的提交说明。")};
+            throw Failure{QT_TRANSLATE_NOOP("Repository", "Enter a valid commit message.")};
         if (previous.index.isEmpty() || previous.index != stagedIndex())
-            throw Failure{QCoreApplication::translate("Repository", "暂存区为空或已更改，请刷新并确认后再提交。")};
+            throw Failure{QT_TRANSLATE_NOOP("Repository", "The index is empty or has changed. Refresh and review the staged files before committing.")};
         if (previous.target != commitTarget())
-            throw Failure{QCoreApplication::translate("Repository", "分支或 HEAD 已更改，请刷新并重新确认提交目标。")};
+            throw Failure{QT_TRANSLATE_NOOP("Repository", "The branch or HEAD has changed. Refresh and review the commit target again.")};
         // Never fall back to an unsigned commit if the user's signer is unavailable.
         git({"-c", "gpg.format=openpgp", "commit", "-S", "--file=-"},
             {.write = true, .input = message.toUtf8()});
@@ -213,7 +215,7 @@ QString Project::write(const Request &request, const Snapshot &previous) const {
 
     const auto change = previous.change(request.path);
     if (change.isEmpty())
-        throw Failure{QCoreApplication::translate("Repository", "文件已不在变更列表中，请刷新。")};
+        throw Failure{QT_TRANSLATE_NOOP("Repository", "The file is no longer in Changes. Please refresh.")};
     verifyFile(request.path);
     QStringList args;
     if (request.action == Action::Stage) {

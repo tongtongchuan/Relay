@@ -63,23 +63,24 @@ struct Repository::State {
                 preview = result.preview;
                 preview["path"] = path;
                 preview["mode"] = mode;
-                preview["error"] = result.error;
+                previewError = result.error;
                 emit owner.previewChanged();
             } else if (!result.error.isEmpty()) {
                 error = result.error;
                 emit owner.updated();
-                emit owner.notice(error);
+                emit owner.notice(result.error);
             } else {
                 owner.refresh();
                 if (current.action == Action::Commit) {
                     emit owner.committed();
-                    emit owner.notice(Repository::tr("已签名并提交暂存的变更。"));
+                    owner.showNotice(QT_TRANSLATE_NOOP("Repository", "Signed and committed the staged changes."));
                 }
             }
         } else if (!current.readOnly() && result.worktree.isEmpty()) {
-            const auto message = result.error.isEmpty()
-                ? Repository::tr("已完成原项目的 Git 操作。") : result.error;
-            emit owner.notice(message);
+            if (result.error.isEmpty())
+                owner.showNotice(QT_TRANSLATE_NOOP("Repository", "Git operation completed in the original project."));
+            else
+                emit owner.notice(result.error);
         }
         if (!result.worktree.isEmpty())
             emit owner.worktreeCreated(result.worktree, sourceDirectory);
@@ -88,8 +89,8 @@ struct Repository::State {
 
     void write(Action action, const QString &argument) {
         if (active || view.root.isEmpty()) {
-            emit owner.notice(active ? Repository::tr("请等待当前 Git 操作完成。")
-                                     : Repository::tr("当前目录不是 Git 工作树。"));
+            owner.showNotice(active ? QT_TRANSLATE_NOOP("Repository", "Wait for the current Git operation to finish.")
+                                    : QT_TRANSLATE_NOOP("Repository", "This directory is not a Git worktree."));
             return;
         }
         start({action, argument});
@@ -97,7 +98,8 @@ struct Repository::State {
 
     Repository &owner;
     Snapshot view;
-    QString directory, sourceDirectory, error, path, mode;
+    QString directory, sourceDirectory, path, mode;
+    Git::Failure error, previewError;
     QVariantMap preview;
     QFutureWatcher<Result> future;
     Git::Stop canceled;
@@ -106,7 +108,9 @@ struct Repository::State {
     bool active = false, scanPending = false, inspectPending = false;
 };
 
-Repository::Repository(QObject *parent) : QObject(parent), state(std::make_unique<State>(*this)) {}
+Repository::Repository(QObject *parent) : QObject(parent), state(std::make_unique<State>(*this)) {
+    connect(this, &Repository::updated, this, &Repository::errorChanged);
+}
 Repository::~Repository() = default;
 QString Repository::directory() const { return state->directory; }
 bool Repository::isGit() const { return !state->view.root.isEmpty(); }
@@ -116,10 +120,22 @@ QStringList Repository::branches() const { return state->view.branches; }
 QStringList Repository::files() const { return state->view.files; }
 QVariantList Repository::changes() const { return state->view.changes; }
 QVariantList Repository::commits() const { return state->view.commits; }
-QString Repository::error() const { return state->error; }
+QString Repository::error() const { return state->error.message(); }
 bool Repository::busy() const { return state->active; }
 bool Repository::writing() const { return state->active && !state->current.readOnly(); }
-QVariantMap Repository::preview() const { return state->preview; }
+QVariantMap Repository::preview() const {
+    auto result = state->preview;
+    if (!state->previewError.isEmpty())
+        result["error"] = state->previewError.message();
+    return result;
+}
+
+void Repository::retranslate() {
+    if (state->error.source)
+        emit errorChanged();
+    if (state->previewError.source)
+        emit previewChanged();
+}
 
 void Repository::open(const QString &directory) {
     if (state->directory == directory) {
@@ -130,7 +146,7 @@ void Repository::open(const QString &directory) {
     ++state->commitRevision;
     state->cancelRead();
     state->directory = directory;
-    state->error.clear();
+    state->error = {};
     state->view = {};
     state->scanPending = false;
     inspect({}, {});
@@ -154,6 +170,7 @@ void Repository::inspect(const QString &path, const QString &mode) {
     state->mode = mode;
     state->inspectPending = !path.isEmpty() && !state->directory.isEmpty();
     state->preview.clear();
+    state->previewError = {};
     emit previewChanged();
     if (!state->active)
         state->advance();
@@ -165,7 +182,7 @@ void Repository::setStaged(const QString &path, bool staged) {
 
 void Repository::commit(const QString &message, quint64 reviewedRevision) {
     if (reviewedRevision != commitRevision()) {
-        emit notice(tr("暂存内容或提交目标已更改。请关闭窗口并重新确认。"));
+        showNotice(QT_TR_NOOP("Staged changes or the commit target changed. Close this dialog and review again."));
         return;
     }
     state->write(Action::Commit, message);

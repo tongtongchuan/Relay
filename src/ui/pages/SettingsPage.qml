@@ -12,11 +12,11 @@ ColumnLayout {
     readonly property var language: shell.language
     readonly property var profiles: shell.desk.profiles
     readonly property var entries: [
-        {key: "system", label: qsTr("跟随系统")},
-        {key: "zh_CN", label: "简体中文"},
+        {key: "system", label: qsTr("System")},
+        {key: "zh_CN", label: qsTr("Simplified Chinese")},
         {key: "en", label: "English"}
     ]
-    property string agent: shell.current.agent
+    property string agent: shell.current.agent || "Codex"
     property var drafts: ({})
     readonly property var status: {
         const locale = language.locale
@@ -43,11 +43,11 @@ ColumnLayout {
     }
     FileDialog {
         id: picker
-        title: qsTr("选择智能体程序")
+        title: qsTr("Select agent program")
         options: FileDialog.DontUseNativeDialog
         onAccepted: path.text = settings.shell.desk.localPath(selectedFile)
     }
-    LabelText { text: qsTr("界面语言"); strong: true; size: 13 }
+    LabelText { text: qsTr("Language"); strong: true; size: 13 }
     RowLayout {
         spacing: 7
         Repeater {
@@ -64,7 +64,7 @@ ColumnLayout {
         }
     }
     Rectangle { Layout.fillWidth: true; Layout.topMargin: 5; Layout.bottomMargin: 4; color: T.line; implicitHeight: 1 }
-    LabelText { text: qsTr("本地智能体"); strong: true; size: 13 }
+    LabelText { text: qsTr("Local agents"); strong: true; size: 13 }
     RowLayout {
         Layout.fillWidth: true
         spacing: 7
@@ -82,21 +82,21 @@ ColumnLayout {
             }
         }
     }
-    LabelText { text: qsTr("可执行文件或脚本的完整路径"); color: T.muted; size: 12 }
+    LabelText { text: qsTr("Full path to executable or script"); color: T.muted; size: 12 }
     RowLayout {
         Layout.fillWidth: true
         Field {
             id: path
             objectName: settings.agent.toLowerCase() + "Path"
             Layout.fillWidth: true
-            placeholderText: qsTr("留空时从 PATH 查找 %1").arg(settings.agent === "ACP" ? "acp-agent" : settings.agent.toLowerCase())
+            placeholderText: qsTr("Leave blank to find %1 on PATH").arg(settings.agent === "ACP" ? "acp-agent" : settings.agent.toLowerCase())
             onAccepted: settings.save()
         }
         ActionButton {
             glyph: "folder-open"
             variant: "outline"
             implicitHeight: 35
-            tip: qsTr("选择程序")
+            tip: qsTr("Choose program")
             onClicked: picker.open()
         }
     }
@@ -105,7 +105,7 @@ ColumnLayout {
         visible: settings.agent === "ACP"
         objectName: "acpArguments"
         Layout.fillWidth: true
-        placeholderText: qsTr("启动参数（可选，请勿填写密钥）")
+        placeholderText: qsTr("Optional arguments, without secrets")
     }
     RowLayout {
         spacing: 6
@@ -126,7 +126,7 @@ ColumnLayout {
         }
     }
     LabelText {
-        text: qsTr("仅检查本地程序。请在终端完成登录，保存的路径会从下一轮对话开始使用。")
+        text: qsTr("Only the local program is checked. Sign in from a terminal. Saved paths take effect on your next turn.")
         size: 12
         color: T.muted
         Layout.fillWidth: true
@@ -137,18 +137,18 @@ ColumnLayout {
         Layout.fillWidth: true
         LabelText {
             size: 12
-            text: "Relay  " + Qt.application.version
+            text: qsTr("Relay  %1").arg(Qt.application.version)
             color: T.muted
         }
         Item { Layout.fillWidth: true }
         ActionButton {
-            text: qsTr("关闭")
+            text: qsTr("Close")
             onClicked: settings.dialog.close()
         }
         ActionButton {
             objectName: "saveSettings"
             variant: "primary"
-            text: qsTr("保存配置")
+            text: qsTr("Save settings")
             implicitHeight: 34
             onClicked: settings.save()
         }

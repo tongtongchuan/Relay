@@ -30,13 +30,16 @@ private slots:
         QProcess lupdate;
         lupdate.setWorkingDirectory(root);
         lupdate.start(qEnvironmentVariable("RELAY_LUPDATE"),
-                      {"src", "-locations", "none", "-source-language", "zh_CN",
-                       "-target-language", "en", "-no-obsolete", "-ts", extracted});
+                      {"src", "-locations", "none", "-source-language", "en",
+                       "-target-language", "zh_CN", "-no-obsolete", "-ts", extracted});
         QVERIFY2(lupdate.waitForFinished(), qPrintable(lupdate.errorString()));
         QVERIFY2(lupdate.exitCode() == 0, lupdate.readAllStandardError().constData());
 
-        QTranslator english;
-        QVERIFY(english.load(":/i18n/relay_en.qm"));
+        QTranslator chinese;
+        QVERIFY(chinese.load(":/i18n/relay_zh_CN.qm"));
+        QCOMPARE(chinese.language(), "zh_CN");
+        const QRegularExpression han(R"(\p{sc=Han})");
+        QVERIFY(han.isValid());
         QFile file(extracted);
         QVERIFY(file.open(QFile::ReadOnly));
         QXmlStreamReader xml(&file);
@@ -50,7 +53,8 @@ private slots:
             if (xml.name() != u"source")
                 continue;
             const auto source = xml.readElementText();
-            const auto label = english.translate(context.constData(), source.toUtf8().constData());
+            QVERIFY2(!source.contains(han), qPrintable(context + " / " + source));
+            const auto label = chinese.translate(context.constData(), source.toUtf8().constData());
             QVERIFY2(!label.trimmed().isEmpty(), qPrintable(context + " / " + source));
             QCOMPARE(placeholders(label), placeholders(source));
             ++count;

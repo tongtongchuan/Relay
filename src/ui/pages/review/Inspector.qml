@@ -10,7 +10,7 @@ Item {
     required property var shell
     readonly property var dataView: shell.preview
     readonly property var files: dataView.files || []
-    readonly property bool sourceFile: shell.previewMode === "file" && !shell.sample.path
+    readonly property bool sourceFile: shell.previewMode === "file" && !shell.sessionDiff.path
     readonly property bool commit: shell.previewMode === "commit"
     readonly property var selected: files[fileIndex] || dataView
     readonly property var rows: {
@@ -25,7 +25,7 @@ Item {
         return selected.lines || []
     }
     readonly property string path: selected.path || shell.previewPath
-    readonly property bool ready: dataView.path === shell.previewPath && (shell.sample.path || dataView.mode === shell.previewMode)
+    readonly property bool ready: dataView.path === shell.previewPath && (shell.sessionDiff.path || dataView.mode === shell.previewMode)
     property int fileIndex: 0
     property bool raw: false
     property bool wrap: true
@@ -38,7 +38,7 @@ Item {
     function fileMenu(anchor) {
         const entries = files.map((file, i) => ({
             key: i, label: file.path, checked: i === fileIndex, icon: "file-diff",
-            hint: file.binary ? qsTr("二进制文件") : "+" + file.added + "  −" + file.removed
+            hint: file.binary ? qsTr("Binary file") : qsTr("+%1  −%2").arg(file.added).arg(file.removed)
         }))
         shell.choices(anchor, entries, i => fileIndex = i, Math.min(width - 24, 450))
     }
@@ -63,49 +63,50 @@ Item {
             }
             ActionButton {
                 visible: panel.files.length > 1 && !panel.raw
-                text: (panel.fileIndex + 1) + " / " + panel.files.length
+                text: qsTr("%1 / %2").arg(panel.fileIndex + 1).arg(panel.files.length)
                 arrow: true
                 size: 12
-                tip: qsTr("选择提交中的文件")
+                tip: qsTr("Select a file in this commit")
                 onClicked: panel.fileMenu(this)
             }
             ActionButton {
-                visible: !panel.shell.demo && !panel.commit
+                objectName: "referenceFile"
+                visible: !panel.commit
                 glyph: "at-sign"
-                tip: qsTr("引用到消息")
+                tip: qsTr("Reference in message")
                 onClicked: panel.shell.attach(panel.path)
             }
             ActionButton {
                 visible: !panel.raw
                 glyph: "wrap-text"
                 selected: panel.wrap
-                tip: qsTr("自动换行")
+                tip: qsTr("Wrap lines")
                 onClicked: panel.wrap = !panel.wrap
             }
             ActionButton {
                 objectName: "raw"
                 glyph: "code"
                 selected: panel.raw
-                tip: qsTr("切换原文")
+                tip: qsTr("Toggle raw text")
                 onClicked: panel.raw = !panel.raw
             }
             ActionButton {
                 glyph: "copy"
                 enabled: !!panel.dataView.text
-                tip: qsTr("复制原文")
+                tip: qsTr("Copy raw text")
                 onClicked: panel.shell.desk.copy(panel.dataView.text)
             }
             ActionButton {
                 objectName: "closePreview"
                 glyph: "x"
-                tip: qsTr("关闭预览")
+                tip: qsTr("Close preview")
                 onClicked: panel.shell.closePreview()
             }
         }
         Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: T.line }
         LabelText {
             visible: !!panel.dataView.truncated
-            text: qsTr("文件较大，仅显示开头部分。")
+            text: qsTr("This file is large. Only the first part is shown.")
             color: T.amber
             size: 12
             Layout.margins: 10
@@ -118,9 +119,9 @@ Item {
             color: panel.dataView.error ? T.red : T.muted
             horizontalAlignment: Text.AlignHCenter
             wrapMode: Text.Wrap
-            text: !panel.ready ? qsTr("读取中…") : panel.dataView.error ? panel.dataView.error
-                  : panel.selected.binary ? qsTr("二进制文件无法以文本预览。")
-                  : panel.sourceFile ? qsTr("空文件") : qsTr("没有可显示的行变更。")
+            text: !panel.ready ? qsTr("Loading…") : panel.dataView.error ? panel.dataView.error
+                  : panel.selected.binary ? qsTr("Binary files cannot be previewed as text.")
+                  : panel.sourceFile ? qsTr("Empty file") : qsTr("No line changes to show.")
         }
         PlainOutput {
             visible: panel.ready && panel.raw && !panel.dataView.error
