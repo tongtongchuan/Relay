@@ -16,7 +16,10 @@ qint64 now() { return QDateTime::currentMSecsSinceEpoch(); }
 
 const QString sessionColumns =
     "SELECT s.id, s.workspace, s.agent, s.updated, s.model, s.title, s.status,"
-    " s.pinned, s.archived, w.name, w.path ";
+    " s.pinned, s.archived, w.name, w.path,"
+    " CASE WHEN s.title IS NULL THEN EXISTS (SELECT 1 FROM sessions peer"
+    " WHERE peer.workspace=s.workspace AND peer.archived=0 AND peer.id<>s.id"
+    " AND peer.agent=s.agent AND peer.title IS NULL) END AS untitledPeer ";
 const QString sessionTables =
     " FROM sessions s JOIN workspaces w ON w.id=s.workspace ";
 }

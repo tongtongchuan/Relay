@@ -14,6 +14,8 @@ Rectangle {
     property var collapsed: ({})
     readonly property string filterText: searchField.text.toLowerCase().trim()
     readonly property var entries: rows()
+    readonly property bool selectionPinned: !!current.pinned
+    onSelectionPinnedChanged: Qt.callLater(list.showSelection)
     color: T.surface
 
     function rows() {
@@ -169,7 +171,7 @@ Rectangle {
             clip: true
             boundsBehavior: Flickable.StopAtBounds
             currentIndex: -1
-            // Replacing the array resets the view. Only an explicit selection should scroll it.
+            // Replacing the array resets the view, even on a background update.
             function refresh() {
                 const top = contentY - originY
                 model = bar.entries
@@ -181,6 +183,8 @@ Rectangle {
                 if (index >= 0)
                     positionViewAtIndex(index, ListView.Contain)
             }
+            onHeightChanged: if (height > 0 && !bar.searching) showSelection()
+            onVisibleChanged: if (visible) showSelection()
             Component.onCompleted: {
                 refresh()
                 Qt.callLater(showSelection)

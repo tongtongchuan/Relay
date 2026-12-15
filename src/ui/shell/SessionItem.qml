@@ -9,12 +9,21 @@ AbstractButton {
     id: button
     required property var row
     required property bool selected
-    readonly property string status: row.waiting ? qsTr("Needs approval") : row.busy ? qsTr("Running")
-        : row.status === "review" ? qsTr("Ready to review") : row.status === "done" ? qsTr("Done") : ""
+    readonly property var status: {
+        if (row.waiting)
+            return {text: qsTr("Needs approval"), icon: "circle-alert", color: T.amber}
+        if (row.busy)
+            return {text: qsTr("Running"), icon: "circle-dot", color: T.blue}
+        if (row.status === "review")
+            return {text: qsTr("Ready to review"), icon: "circle-check", color: T.green}
+        if (row.status === "done")
+            return {text: qsTr("Done"), icon: "circle-check", color: T.muted}
+        return null
+    }
     objectName: "session_" + row.id
     implicitHeight: 35
     hoverEnabled: true
-    Accessible.name: [row.title, row.agent, status].filter(Boolean).join(" · ")
+    Accessible.name: [row.title, row.agent, status?.text].filter(Boolean).join(" · ")
     padding: 0
     topInset: 1
     bottomInset: 1
@@ -42,9 +51,8 @@ AbstractButton {
         Glyph { visible: !!button.row.pinned; name: "pin"; size: 12 }
         Glyph {
             visible: !!button.status
-            name: button.row.waiting ? "circle-alert" : button.row.busy ? "circle-dot" : "circle-check"
-            color: button.row.waiting ? T.amber : button.row.busy ? T.blue
-                 : button.row.status === "review" ? T.green : T.muted
+            name: button.status?.icon ?? ""
+            color: button.status?.color ?? T.muted
             size: 13
         }
         LabelText {

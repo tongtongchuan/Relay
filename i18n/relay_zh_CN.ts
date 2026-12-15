@@ -1201,6 +1201,10 @@ Quit Relay and back up its data folder. Move the database and any companion file
         <translation>新会话</translation>
     </message>
     <message>
+        <source>New session #%1</source>
+        <translation>新会话 #%1</translation>
+    </message>
+    <message>
         <source>Could not open the workspace folder.</source>
         <translation>无法打开工作区文件夹。</translation>
     </message>

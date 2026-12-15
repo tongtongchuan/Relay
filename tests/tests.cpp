@@ -24,6 +24,11 @@ static QQuickItem *findItem(QQuickItem *parent, const QString &name) {
     return nullptr;
 }
 
+static bool visibleInList(QQuickItem *list, const QString &name) {
+    auto *item = findItem(list, name);
+    return item && list->boundingRect().contains(item->mapToItem(list, item->boundingRect().center()));
+}
+
 static bool click(QQuickWindow *win, const QString &name) {
     // Polish pending QML layouts before mapping item coordinates, even on slow displays.
     QCoreApplication::processEvents();
@@ -1323,25 +1328,55 @@ private slots:
         QVERIFY(win);
         auto *list = findItem(win->contentItem(), "sessionList");
         QVERIFY(list);
-        auto visible = [list](const QString &name) {
-            auto *item = findItem(list, name);
-            return item && list->boundingRect().contains(item->mapToItem(list, item->boundingRect().center()));
-        };
         QTRY_VERIFY(list->height() > 0);
         QVERIFY(QMetaObject::invokeMethod(list, "positionViewAtEnd"));
-        QTRY_VERIFY(visible(folder));
+        QTRY_VERIFY(visibleInList(list, folder));
         QVERIFY(click(win, folder));
-        QTRY_VERIFY(!visible(session));
-        QVERIFY(visible(folder));
+        QTRY_VERIFY(!visibleInList(list, session));
+        QVERIFY(visibleInList(list, folder));
         QVERIFY(click(win, folder));
-        QTRY_VERIFY(visible(session));
+        QTRY_VERIFY(visibleInList(list, session));
         desk.rename("Updated title");
-        QTRY_VERIFY(visible(session));
+        QTRY_VERIFY(visibleInList(list, session));
         QVERIFY(click(win, session));
         QCOMPARE("session_" + desk.current()["id"].toString(), session);
         QTest::keyClick(win, Qt::Key_N, Qt::ControlModifier);
         QTRY_COMPARE(desk.currentSessions().size(), 2);
-        QTRY_VERIFY(visible("session_" + desk.current()["id"].toString()));
+        QTRY_VERIFY(visibleInList(list, "session_" + desk.current()["id"].toString()));
+        QCOMPARE(ui.warnings.size(), 0);
+    }
+
+    void sidebarSessionOrder() {
+        Language language(false, "en");
+        Workbench desk(":memory:");
+        desk.openWorkspace(QUrl::fromLocalFile(workspace.path()));
+        const auto folder = desk.current()["workspace"].toLongLong();
+        const auto first = desk.current()["id"].toLongLong();
+        const auto name = "session_" + QString::number(first);
+        desk.saveDraft("first draft");
+        for (int i = 1; i < 45; ++i)
+            desk.newSession(folder, "Codex");
+        QSet<QString> titles;
+        for (const auto &row : desk.currentSessions())
+            titles.insert(row.toMap()["title"].toString());
+        QCOMPARE(titles.size(), 45);
+        desk.select(first);
+        QCOMPARE(desk.current()["draft"].toString(), "first draft");
+        const auto title = desk.current()["title"].toString();
+        QCOMPARE(desk.currentSessions().last().toMap()["title"].toString(), title);
+        WorkbenchWindow ui;
+        auto *win = ui.open(desk, language, {1280, 800});
+        QVERIFY(win);
+        auto *list = findItem(win->contentItem(), "sessionList");
+        QVERIFY(list);
+        QTRY_VERIFY(visibleInList(list, name));
+        desk.pin(true);
+        QCOMPARE(desk.currentSessions().first().toMap()["title"].toString(), title);
+        QTRY_VERIFY(visibleInList(list, name));
+        desk.pin(false);
+        QTRY_VERIFY(visibleInList(list, name));
+        desk.rename("First task");
+        QCOMPARE(desk.currentSessions().last().toMap()["title"].toString(), "First task");
         QCOMPARE(ui.warnings.size(), 0);
     }
 
