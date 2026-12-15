@@ -749,6 +749,12 @@ private slots:
 
     void stopBackgroundAgent() {
         Workbench desk(":memory:");
+        const auto checkWorkspaceBusy = [&desk](bool expected) {
+            const auto workspaces = desk.workspaces();
+            QCOMPARE(workspaces.size(), 1);
+            const auto row = workspaces.first().toMap();
+            QCOMPARE(row.value("busy"), QVariant(expected));
+        };
         desk.openProject(QUrl::fromLocalFile(workspace.path()));
         desk.profiles()->save("Codex", fixture);
         QVERIFY(desk.send("wait"));
@@ -756,13 +762,13 @@ private slots:
         desk.addTab("Pi");
         const auto id = desk.current()["id"];
         QVERIFY(!desk.current()["busy"].toBool());
-        QVERIFY(desk.workspaces().first().toMap()["busy"].toBool());
+        checkWorkspaceBusy(true);
         QVERIFY(desk.anyRunning());
         desk.archive();
         QCOMPARE(desk.current()["id"], id);
         desk.stopAll();
         QTRY_VERIFY(!desk.anyRunning());
-        QVERIFY(!desk.workspaces().first().toMap()["busy"].toBool());
+        checkWorkspaceBusy(false);
     }
 
     void archiveLastWorkspace() {
