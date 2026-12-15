@@ -34,10 +34,10 @@ target_link_libraries(relay_text_tests PRIVATE relay_rendering Qt6::Test)
 add_test(NAME transcript COMMAND relay_text_tests)
 set_tests_properties(transcript PROPERTIES TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
-add_executable(repository_tests repository_tests.cpp)
-target_link_libraries(repository_tests PRIVATE relay_core Qt6::Test)
-add_test(NAME repository COMMAND repository_tests)
-set_tests_properties(repository PROPERTIES TIMEOUT 90)
+add_executable(workspace_files_tests workspace_files_tests.cpp)
+target_link_libraries(workspace_files_tests PRIVATE relay_core Qt6::Test)
+add_test(NAME workspace_files COMMAND workspace_files_tests)
+set_tests_properties(workspace_files PROPERTIES TIMEOUT 90)
 
 add_executable(relay_agent_fixture agent_fixture.cpp)
 target_link_libraries(relay_agent_fixture PRIVATE Qt6::Core)
@@ -51,15 +51,15 @@ set_tests_properties(agents PROPERTIES TIMEOUT 60
 add_executable(relay_filetree_tests filetree_tests.cpp)
 target_link_libraries(relay_filetree_tests PRIVATE relay_core Qt6::Test)
 add_test(NAME filetree COMMAND relay_filetree_tests)
-set_tests_properties(filetree PROPERTIES TIMEOUT 30)
+set_tests_properties(filetree PROPERTIES TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
-qt_add_executable(repository_ui_tests repository_ui_tests.cpp workbenchwindow.h)
-target_link_libraries(repository_ui_tests PRIVATE relay_ui Qt6::Test)
+qt_add_executable(workspace_files_ui_tests workspace_files_ui_tests.cpp workbenchwindow.h)
+target_link_libraries(workspace_files_ui_tests PRIVATE relay_ui Qt6::Test)
 if(qt_kind STREQUAL "SHARED_LIBRARY")
-    set_property(TARGET repository_ui_tests PROPERTY QT_QML_MODULE_NO_IMPORT_SCAN TRUE)
+    set_property(TARGET workspace_files_ui_tests PROPERTY QT_QML_MODULE_NO_IMPORT_SCAN TRUE)
 endif()
-add_test(NAME repository_ui COMMAND repository_ui_tests)
-set_tests_properties(repository_ui PROPERTIES TIMEOUT 90
+add_test(NAME workspace_files_ui COMMAND workspace_files_ui_tests)
+set_tests_properties(workspace_files_ui PROPERTIES TIMEOUT 90
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software")
 
 add_executable(relay_process_fixture taskprocess_fixture.cpp)

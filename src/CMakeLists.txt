@@ -21,7 +21,7 @@ target_link_libraries(relay_agents PUBLIC relay_transport)
 
 add_library(relay_storage STATIC
     storage/store.cpp storage/store.h
-    storage/history.cpp storage/workspacepath.h
+    storage/history.cpp
 )
 target_link_libraries(relay_storage PUBLIC Qt6::Sql PRIVATE Qt6::Concurrent)
 
@@ -34,11 +34,9 @@ target_link_libraries(relay_models PUBLIC relay_storage)
 add_library(relay_core STATIC
     core/uitext.h
     core/conversations.cpp core/conversations.h
-    core/git/repository.cpp core/git/repository.h
-    core/git/project.cpp core/git/project_p.h
-    core/git/scan.cpp core/git/preview.cpp
     core/profiles.cpp core/profiles.h
     viewmodels/workbench.cpp viewmodels/workbench.h
+    viewmodels/workspacefiles.cpp viewmodels/workspacefiles.h
     viewmodels/sessiondiff.cpp viewmodels/sessiondiff.h
 )
 target_link_libraries(relay_core PUBLIC relay_agents relay_models relay_rendering PRIVATE Qt6::Concurrent)

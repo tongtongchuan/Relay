@@ -162,6 +162,13 @@ Item {
                 }
             }
         }
+        AgentChanges {
+            shell: chat.shell
+            Layout.fillWidth: true
+            Layout.leftMargin: chat.gutter
+            Layout.rightMargin: chat.gutter
+            Layout.bottomMargin: 8
+        }
         ApprovalCard {
             id: approval
             objectName: "approvalCard"

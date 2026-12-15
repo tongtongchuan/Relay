@@ -1,4 +1,5 @@
 add_library(relay_rendering STATIC
+    preview.h
     diff/review.cpp diff/review.h
     highlight/codeformat.cpp highlight/codeformat_p.h
     markdown/transcript.cpp markdown/transcript.h

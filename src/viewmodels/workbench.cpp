@@ -1,13 +1,11 @@
 #include "workbench.h"
 #include "rendering/diff/review.h"
 #include "rendering/markdown/transcript.h"
-#include "storage/workspacepath.h"
 #include <QClipboard>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
 #include <QGuiApplication>
-#include <algorithm>
 
 Workbench::Workbench(const QString &database, QObject *parent)
     : QObject(parent), store(database), conversations(store), agents(database != ":memory:") {
@@ -25,11 +23,8 @@ Workbench::Workbench(const QString &database, QObject *parent)
     connect(&draftTimer, &QTimer::timeout, this, &Workbench::persistDraft);
     connect(&dateTimer, &QTimer::timeout, this, &Workbench::refreshNavigation);
     dateTimer.start(60000);
-    connect(&repo, &Repository::notice, this, [this](const UiText &text) { publishNotice(text); });
-    connect(&repo, &Repository::worktreeCreated, this, &Workbench::worktreeCreated);
-    worktreeTimer.setInterval(500);
-    connect(&worktreeTimer, &QTimer::timeout, this, &Workbench::retryWorktrees);
     connect(&conversations, &Conversations::changed, this, &Workbench::refresh);
+    connect(&files, &WorkspaceFiles::pathsChanged, this, [this] { tree.load(files.paths()); });
     connect(&sessionDiff, &SessionDiff::updated, this, &Workbench::changesChanged);
     connect(&conversations, &Conversations::patchChanged, this, [this](qint64 id, const QString &patch) {
         if (id == active)
@@ -37,7 +32,7 @@ Workbench::Workbench(const QString &database, QObject *parent)
     });
     connect(&conversations, &Conversations::finished, this, [this](qint64 id) {
         if (!directory().isEmpty() && store.session(id).value("path") == directory())
-            repo.refresh();
+            files.refresh();
     });
     select(store.initialSession());
 }
@@ -87,13 +82,7 @@ QString Workbench::directory() const {
 }
 
 bool Workbench::prepareClose() {
-    if (!persistDraft())
-        return false;
-    retryWorktrees();
-    if (pendingWorktrees.isEmpty())
-        return true;
-    reportPendingWorktree(pendingWorktrees.firstKey());
-    return false;
+    return persistDraft();
 }
 
 void Workbench::refreshNavigation() {
@@ -133,22 +122,16 @@ void Workbench::refresh(qint64 session) {
     refreshNavigation();
 }
 
-QString Workbench::noticeText() const {
-    const auto text = lastNotice.message();
-    return noticeDiagnostic.isEmpty() ? text : text + '\n' + noticeDiagnostic.message();
-}
-
-void Workbench::publishNotice(const UiText &text, const UiText &diagnostic) {
-    lastNotice = text;
-    noticeDiagnostic = diagnostic;
+void Workbench::showNotice(const char *source, const QString &detail) {
+    lastNotice = {"Workbench", source, detail};
     emit noticeTextChanged();
     emit notice(noticeText());
 }
 
 void Workbench::retranslate() {
-    if (lastNotice.source || noticeDiagnostic.source)
+    if (lastNotice.source)
         emit noticeTextChanged();
-    repo.retranslate();
+    files.retranslate();
     conversations.retranslate();
     refresh(active);
 }
@@ -165,8 +148,8 @@ void Workbench::activate(QVariantMap snapshot, qint64 match, int offset) {
     workspace = snapshot.value("workspace").toLongLong();
     record = std::move(snapshot);
     draft = record.value("draft").toString();
-    if (repo.directory() != directory())
-        repo.open(directory());
+    if (files.directory() != directory())
+        files.open(directory());
     emit currentChanged();
     refreshNavigation();
     sessionDiff.set(active, store.patch(active));
@@ -175,13 +158,6 @@ void Workbench::activate(QVariantMap snapshot, qint64 match, int offset) {
 }
 
 void Workbench::newSession(qint64 target, const QString &agent) {
-    if (!pendingWorktrees.isEmpty() || !repo.worktreeTarget().isEmpty()) {
-        const auto folder = std::find_if(workspaceList.cbegin(), workspaceList.cend(), [target](const QVariant &entry) {
-            return entry.toMap().value("id").toLongLong() == target;
-        });
-        if (folder == workspaceList.cend() || reportPendingWorktree(folder->toMap().value("path").toString()))
-            return;
-    }
     if (target && Profiles::supports(agent) && persistDraft())
         activate(store.newSession(target, agent));
 }
@@ -193,86 +169,8 @@ void Workbench::openWorkspace(const QUrl &folder) {
         showNotice(QT_TR_NOOP("Select an accessible local folder."));
         return;
     }
-    if (!pendingWorktrees.isEmpty() && pendingWorktrees.contains(pendingWorktreeFor(path)))
-        retryWorktrees();
-    if (reportPendingWorktree(path))
-        return;
     if (persistDraft())
         activate(store.openWorkspace(path));
-}
-
-qint64 Workbench::registerWorktree(const QString &path) {
-    // A checkout can reuse a path that still has live turns or a foreground draft.
-    // Keep those turns reachable until their approvals and writes have finished.
-    for (const auto &entry : workspaceList) {
-        const auto folder = entry.toMap();
-        if (folder.value("busy").toBool() && WorkspacePath::contains(path, folder.value("path").toString()))
-            return 0;
-    }
-    const bool replacingCurrent = WorkspacePath::contains(path, directory());
-    if (replacingCurrent && !persistDraft())
-        return 0;
-    auto snapshot = store.registerWorktree(path, replacingCurrent);
-    const auto session = snapshot.value("id").toLongLong();
-    if (session) {
-        if (replacingCurrent)
-            activate(std::move(snapshot));
-        else
-            refreshNavigation();
-    }
-    return session;
-}
-
-void Workbench::worktreeCreated(const QString &path, const UiText &error) {
-    const auto session = registerWorktree(path);
-    if (!session) {
-        pendingWorktrees.insert(path, error);
-        worktreeTimer.start();
-    }
-    // Only a successful Git command should close the dialog or change folders.
-    if (error.isEmpty())
-        emit worktreeFinished(session);
-    if (!session)
-        reportPendingWorktree(path);
-    else if (!error.isEmpty())
-        publishNotice(error);
-    else if (active != session)
-        showNotice(QT_TR_NOOP("Added worktree %1"), QDir::toNativeSeparators(path));
-}
-
-QString Workbench::pendingWorktreeFor(const QString &path) const {
-    for (auto it = pendingWorktrees.cbegin(); it != pendingWorktrees.cend(); ++it) {
-        if (WorkspacePath::contains(it.key(), path))
-            return it.key();
-    }
-    const auto target = repo.worktreeTarget();
-    return WorkspacePath::contains(target, path, WorkspacePath::Target::Creating) ? target : QString{};
-}
-
-bool Workbench::reportPendingWorktree(const QString &path) {
-    const auto root = pendingWorktreeFor(path);
-    if (root.isEmpty())
-        return false;
-    const auto pending = pendingWorktrees.constFind(root);
-    if (pending != pendingWorktrees.cend()) {
-        showNotice(QT_TR_NOOP("Worktree created at %1. Relay is retrying the workspace save. Keep this window open until it finishes."),
-                   QDir::toNativeSeparators(root), pending.value());
-    } else {
-        showNotice(QT_TR_NOOP("Wait for Git to finish creating the worktree at %1."), QDir::toNativeSeparators(root));
-    }
-    return true;
-}
-
-void Workbench::retryWorktrees() {
-    // Git left a checkout on disk. Retry registration without running Git again.
-    for (const auto &path : pendingWorktrees.keys()) {
-        if (!registerWorktree(path))
-            continue;
-        const auto error = pendingWorktrees.take(path);
-        showNotice(QT_TR_NOOP("Added worktree %1"), QDir::toNativeSeparators(path), error);
-    }
-    if (pendingWorktrees.isEmpty())
-        worktreeTimer.stop();
 }
 
 void Workbench::showFolder() {
@@ -305,14 +203,8 @@ void Workbench::archive() {
     }
     if (!active || !persistDraft())
         return;
-    QString blocked;
-    auto next = store.archive(active, [&](const QString &path) {
-        blocked = pendingWorktreeFor(path);
-        return blocked.isEmpty();
-    });
-    if (!blocked.isEmpty()) {
-        reportPendingWorktree(blocked);
-    } else if (!next.isEmpty()) {
+    auto next = store.archive(active);
+    if (!next.isEmpty()) {
         activate(std::move(next));
         showNotice(QT_TR_NOOP("Session archived. Reopen it from History."));
     }
@@ -350,8 +242,6 @@ bool Workbench::send(const QString &text) {
         return false;
     const auto name = info.value("agent").toString();
     const bool writable = info.value("writable").toBool();
-    if (reportPendingWorktree(directory()))
-        return false;
     if (directory().isEmpty() || !QDir(directory()).exists()) {
         showNotice(QT_TR_NOOP("The workspace folder is missing. Check the path or open another folder."));
         return false;

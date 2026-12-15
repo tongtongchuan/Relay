@@ -15,13 +15,12 @@ Popup {
     property var targetSession
     readonly property bool sameSession: current.id === targetSession
     onSameSessionChanged: {
-        if (visible && !sameSession && ["permission", "model", "rename", "commit", "worktree"].includes(page))
+        if (visible && !sameSession && ["permission", "model", "rename"].includes(page))
             close()
     }
     readonly property var titles: ({
         history: qsTr("History"), settings: qsTr("Settings"), shortcuts: qsTr("Keyboard shortcuts"),
         rename: qsTr("Rename session"), model: qsTr("Set model"),
-        worktree: qsTr("New Git worktree"), commit: qsTr("Commit changes"),
         permission: qsTr("Confirm access"), quit: qsTr("Quit Relay")
     })
     function show(key) {
@@ -60,7 +59,6 @@ Popup {
                 case "history": return history
                 case "settings": return settings
                 case "shortcuts": return shortcuts
-                case "worktree": case "commit": return git
                 case "model": case "rename": return edit
                 default: return confirmation
                 }
@@ -69,7 +67,6 @@ Popup {
     }
     Component { id: history; HistoryPage { dialog: dialog } }
     Component { id: settings; SettingsPage { dialog: dialog } }
-    Component { id: git; GitForm { dialog: dialog } }
     Component {
         id: edit
         ColumnLayout {

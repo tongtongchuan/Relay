@@ -1,5 +1,6 @@
 #include "review.h"
 #include "rendering/highlight/codeformat_p.h"
+#include "rendering/preview.h"
 #include <QRegularExpression>
 
 namespace {
@@ -172,19 +173,6 @@ void parse(const QString &diff, bool withRows, Visitor visit) {
 }
 }
 
-void Review::limitLines(QByteArray &bytes, bool &truncated) {
-    qsizetype i = -1;
-    for (int line = 0; line < previewLines; ++line) {
-        i = bytes.indexOf('\n', i + 1);
-        if (i < 0)
-            return;
-    }
-    if (i + 1 < bytes.size()) {
-        truncated = true;
-        bytes.truncate(i + 1);
-    }
-}
-
 QVariantList Review::files(const QString &diff) {
     QVariantList result;
     parse(diff, true, [&](const File &file, qsizetype start, qsizetype length) {
@@ -195,7 +183,7 @@ QVariantList Review::files(const QString &diff) {
 
 Review::Patch::Patch(const QString &diff) : text(diff) {
     parse(diff, false, [&](const File &file, qsizetype start, qsizetype length) {
-        if (summary.size() >= maxFiles) {
+        if (summary.size() >= PreviewLimits::maxFiles) {
             capped = true;
             return;
         }
@@ -211,13 +199,13 @@ QVariantMap Review::Patch::inspect(const QString &path) const {
     if (!ranges.contains(path))
         return {};
     const auto [start, length] = ranges.value(path);
-    auto bytes = QStringView(text).sliced(start, std::min(length, previewBytes)).toUtf8();
-    bool truncated = length > previewBytes || bytes.size() > previewBytes;
-    bytes.truncate(previewBytes);
-    limitLines(bytes, truncated);
+    auto bytes = QStringView(text).sliced(start, std::min(length, PreviewLimits::maxBytes)).toUtf8();
+    bool truncated = length > PreviewLimits::maxBytes || bytes.size() > PreviewLimits::maxBytes;
+    bytes.truncate(PreviewLimits::maxBytes);
+    PreviewLimits::limitLines(bytes, truncated);
     const auto raw = QString::fromUtf8(bytes);
     const auto file = files(raw).value(0).toMap();
-    return {{"path", path}, {"mode", "diff"}, {"text", raw}, {"truncated", truncated},
+    return {{"path", path}, {"text", raw}, {"truncated", truncated},
             {"lines", file.value("lines")}, {"binary", file.value("binary")}};
 }
 

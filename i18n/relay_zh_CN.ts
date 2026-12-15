@@ -73,6 +73,33 @@
     </message>
 </context>
 <context>
+    <name>AgentChanges</name>
+    <message>
+        <source>Latest changes from %1</source>
+        <translation>%1 最近上报的改动</translation>
+    </message>
+    <message>
+        <source>1 file</source>
+        <translation>1 个文件</translation>
+    </message>
+    <message>
+        <source>%1 files</source>
+        <translation>%1 个文件</translation>
+    </message>
+    <message>
+        <source>View changes</source>
+        <translation>查看改动</translation>
+    </message>
+    <message>
+        <source>Only the first 30,000 changed files in this session are shown.</source>
+        <translation>会话变更超过上限，仅显示前 30,000 个文件。</translation>
+    </message>
+    <message>
+        <source>View the latest changes reported by this agent</source>
+        <translation>查看此智能体最后一次上报的改动</translation>
+    </message>
+</context>
+<context>
     <name>AgentRegistry</name>
     <message>
         <source>Unknown agent %1.</source>
@@ -279,16 +306,16 @@
         <translation>新建会话</translation>
     </message>
     <message>
+        <source>Workspace files</source>
+        <translation>工作区文件</translation>
+    </message>
+    <message>
         <source>New session with…</source>
         <translation>选择智能体新建会话…</translation>
     </message>
     <message>
         <source>History</source>
         <translation>历史记录</translation>
-    </message>
-    <message>
-        <source>Files and changes</source>
-        <translation>查看文件和变更</translation>
     </message>
     <message>
         <source>Set model</source>
@@ -363,58 +390,54 @@
     </message>
 </context>
 <context>
-    <name>GitForm</name>
+    <name>FilesPane</name>
     <message>
-        <source>Staged files · %1</source>
-        <translation>已暂存 %1 个文件</translation>
+        <source>Expand all</source>
+        <translation>全部展开</translation>
     </message>
     <message>
-        <source>Only staged changes will be committed. Review the files and check your local GPG signing key.</source>
-        <translation>仅提交暂存区内容，使用本机 GPG 密钥签名。请确认暂存文件与签名配置。</translation>
+        <source>Collapse all</source>
+        <translation>全部折叠</translation>
     </message>
     <message>
-        <source>No files are staged. Use the icon next to a file under Changes to stage it.</source>
-        <translation>暂无已暂存的文件。点击变更列表中文件右侧的图标进行暂存。</translation>
+        <source>Files</source>
+        <translation>文件</translation>
     </message>
     <message>
-        <source>Choose a local branch that is not checked out, or enter a new branch name. Relay creates a worktree beside the repository and opens it in a new workspace.</source>
-        <translation>选择未被占用的本地分支，或输入新分支名。Relay 会在仓库旁创建独立工作树并打开新工作区。</translation>
+        <source>Filter files</source>
+        <translation>筛选文件</translation>
     </message>
     <message>
-        <source>Commit message</source>
-        <translation>提交说明</translation>
+        <source>Refresh files</source>
+        <translation>刷新文件</translation>
     </message>
     <message>
-        <source>Branch name</source>
-        <translation>分支名</translation>
+        <source>File options</source>
+        <translation>文件选项</translation>
     </message>
     <message>
-        <source>Choose a local branch</source>
-        <translation>选择本地分支</translation>
+        <source>Hide file panel</source>
+        <translation>收起文件面板</translation>
     </message>
     <message>
-        <source>Working…</source>
-        <translation>正在处理，请稍候…</translation>
+        <source>Filter paths</source>
+        <translation>筛选路径</translation>
     </message>
     <message>
-        <source>Staged changes or the commit target changed. Close this dialog and review again.</source>
-        <translation>暂存内容或提交目标已更改。请关闭窗口并重新确认。</translation>
+        <source>Clear filter</source>
+        <translation>清除筛选</translation>
     </message>
     <message>
-        <source>Close</source>
-        <translation>关闭</translation>
+        <source>Reading workspace…</source>
+        <translation>正在读取工作区…</translation>
     </message>
     <message>
-        <source>Sign and commit</source>
-        <translation>签名并提交</translation>
+        <source>No matching files</source>
+        <translation>没有匹配的文件</translation>
     </message>
     <message>
-        <source>Create worktree</source>
-        <translation>检出到工作树</translation>
-    </message>
-    <message>
-        <source>Create branch and worktree</source>
-        <translation>创建分支和工作树</translation>
+        <source>Empty folder</source>
+        <translation>文件夹为空</translation>
     </message>
 </context>
 <context>
@@ -451,12 +474,16 @@
         <translation>+%1  −%2</translation>
     </message>
     <message>
+        <source>Agent changes</source>
+        <translation>智能体改动</translation>
+    </message>
+    <message>
         <source>%1 / %2</source>
         <translation>%1 / %2</translation>
     </message>
     <message>
-        <source>Select a file in this commit</source>
-        <translation>选择提交中的文件</translation>
+        <source>Select a changed file</source>
+        <translation>选择改动的文件</translation>
     </message>
     <message>
         <source>Reference in message</source>
@@ -533,10 +560,6 @@
         <translation>需在设置中配置</translation>
     </message>
     <message>
-        <source>Wait for the current Git operation to finish.</source>
-        <translation>请等待当前 Git 操作完成。</translation>
-    </message>
-    <message>
         <source>Relay will quit when tasks have stopped and conversations are saved.</source>
         <translation>正在停止任务并保存会话，完成后将自动退出。</translation>
     </message>
@@ -589,8 +612,8 @@
         <translation>聚焦输入框</translation>
     </message>
     <message>
-        <source>Refresh files and changes</source>
-        <translation>刷新文件和变更</translation>
+        <source>Refresh files</source>
+        <translation>刷新文件</translation>
     </message>
     <message>
         <source>Dismiss panel or stop generation</source>
@@ -746,216 +769,6 @@
     <message>
         <source>Could not load font %1.</source>
         <translation>无法加载字体 %1。</translation>
-    </message>
-</context>
-<context>
-    <name>Repository</name>
-    <message>
-        <source>Git not found. Check PATH.</source>
-        <translation>未找到 Git，请检查 PATH。</translation>
-    </message>
-    <message>
-        <source>Could not start Git. %1</source>
-        <translation>无法启动 Git。%1</translation>
-    </message>
-    <message>
-        <source>Git timed out. Refresh and try again.</source>
-        <translation>Git 操作超时，请刷新后重试。</translation>
-    </message>
-    <message>
-        <source>Git operation failed.</source>
-        <translation>Git 操作失败。</translation>
-    </message>
-    <message>
-        <source>Could not read the repository. Check the Git configuration and directory permissions.</source>
-        <translation>无法读取仓库，请检查 Git 配置与目录权限。</translation>
-    </message>
-    <message>
-        <source>The branch or HEAD has changed. Refresh and review the commit target again.</source>
-        <translation>分支或 HEAD 已更改，请刷新并重新确认提交目标。</translation>
-    </message>
-    <message>
-        <source>A Git filename is not valid UTF-8. Changes cannot be read.</source>
-        <translation>Git 文件名不是有效的 UTF-8，无法读取变更。</translation>
-    </message>
-    <message>
-        <source>More than %1 files changed. Open a smaller folder.</source>
-        <translation>变更文件超过 %1 个，请打开更小的文件夹。</translation>
-    </message>
-    <message>
-        <source>The file list shows up to %1 files, giving priority to changed files.</source>
-        <translation>文件列表最多显示 %1 个文件，优先保留变更文件。</translation>
-    </message>
-    <message>
-        <source>Only regular files within the workspace can be previewed.</source>
-        <translation>只能预览工作区内的普通文件。</translation>
-    </message>
-    <message>
-        <source>Cannot preview this path or commit.</source>
-        <translation>无法预览此路径或提交。</translation>
-    </message>
-    <message>
-        <source>Unsupported preview mode.</source>
-        <translation>不支持此预览方式。</translation>
-    </message>
-    <message>
-        <source>Workspace folder not found.</source>
-        <translation>找不到工作区文件夹。</translation>
-    </message>
-    <message>
-        <source>The repository changed. Refresh and try again.</source>
-        <translation>仓库已更改，请刷新后重试。</translation>
-    </message>
-    <message>
-        <source>Git output is too large. Open a smaller folder.</source>
-        <translation>Git 输出过大，请打开更小的文件夹。</translation>
-    </message>
-    <message>
-        <source>Cannot verify Git HEAD. Refresh and try again.</source>
-        <translation>无法确认 Git HEAD，请刷新后重试。</translation>
-    </message>
-    <message>
-        <source>Invalid Git branch name.</source>
-        <translation>无效的 Git 分支名称。</translation>
-    </message>
-    <message>
-        <source>Choose another branch for the worktree. The target path is unavailable. %1</source>
-        <translation>请为工作树选择其他分支，目标路径不可用。%1</translation>
-    </message>
-    <message>
-        <source>Open the repository root to review all staged changes before committing.</source>
-        <translation>请打开 Git 根目录后再提交，以确认全部暂存内容。</translation>
-    </message>
-    <message>
-        <source>Enter a valid commit message.</source>
-        <translation>请输入有效的提交说明。</translation>
-    </message>
-    <message>
-        <source>The index is empty or has changed. Refresh and review the staged files before committing.</source>
-        <translation>暂存区为空或已更改，请刷新并确认后再提交。</translation>
-    </message>
-    <message>
-        <source>The file is no longer in Changes. Please refresh.</source>
-        <translation>文件已不在变更列表中，请刷新。</translation>
-    </message>
-    <message>
-        <source>Signed and committed the staged changes.</source>
-        <translation>已签名并提交暂存的变更。</translation>
-    </message>
-    <message>
-        <source>Git operation completed in the original workspace.</source>
-        <translation>Git 操作已在原工作区完成。</translation>
-    </message>
-    <message>
-        <source>Wait for the current Git operation to finish.</source>
-        <translation>请等待当前 Git 操作完成。</translation>
-    </message>
-    <message>
-        <source>This directory is not a Git worktree.</source>
-        <translation>当前目录不是 Git 工作树。</translation>
-    </message>
-    <message>
-        <source>Staged changes or the commit target changed. Close this dialog and review again.</source>
-        <translation>暂存内容或提交目标已更改。请关闭窗口并重新确认。</translation>
-    </message>
-</context>
-<context>
-    <name>ReviewPane</name>
-    <message>
-        <source>Session changes</source>
-        <translation>会话变更</translation>
-    </message>
-    <message>
-        <source>Uncommitted</source>
-        <translation>未提交</translation>
-    </message>
-    <message>
-        <source>Staged</source>
-        <translation>已暂存</translation>
-    </message>
-    <message>
-        <source>Unstaged</source>
-        <translation>未暂存</translation>
-    </message>
-    <message>
-        <source>Filter files</source>
-        <translation>筛选文件</translation>
-    </message>
-    <message>
-        <source>Collapse all</source>
-        <translation>全部折叠</translation>
-    </message>
-    <message>
-        <source>Expand all</source>
-        <translation>全部展开</translation>
-    </message>
-    <message>
-        <source>New Git worktree</source>
-        <translation>新建 Git 工作树</translation>
-    </message>
-    <message>
-        <source>Files</source>
-        <translation>文件</translation>
-    </message>
-    <message>
-        <source>Changes</source>
-        <translation>变更</translation>
-    </message>
-    <message>
-        <source>Hide file panel</source>
-        <translation>收起文件面板</translation>
-    </message>
-    <message>
-        <source>Create worktree from branch</source>
-        <translation>从分支新建工作树</translation>
-    </message>
-    <message>
-        <source>Filter changes</source>
-        <translation>筛选变更</translation>
-    </message>
-    <message>
-        <source>Refresh workspace</source>
-        <translation>刷新工作区</translation>
-    </message>
-    <message>
-        <source>File options</source>
-        <translation>文件选项</translation>
-    </message>
-    <message>
-        <source>Filter paths</source>
-        <translation>筛选路径</translation>
-    </message>
-    <message>
-        <source>Clear filter</source>
-        <translation>清除筛选</translation>
-    </message>
-    <message>
-        <source>Only the first 30,000 changed files in this session are shown.</source>
-        <translation>会话变更超过上限，仅显示前 30,000 个文件。</translation>
-    </message>
-    <message>
-        <source>No matching files</source>
-        <translation>没有匹配的文件</translation>
-    </message>
-    <message>
-        <source>Reading workspace…</source>
-        <translation>正在读取工作区…</translation>
-    </message>
-    <message>
-        <source>No changes</source>
-        <translation>暂无变更</translation>
-    </message>
-    <message>
-        <source>Empty folder</source>
-        <translation>文件夹为空</translation>
-    </message>
-    <message>
-        <source>Commits</source>
-        <translation>提交历史</translation>
-    </message>
-    <message>
-        <source>No commits yet</source>
-        <translation>暂无提交</translation>
     </message>
 </context>
 <context>
@@ -1155,14 +968,6 @@ Quit Relay and back up its data folder. Move the database and any companion file
 <context>
     <name>TreeRow</name>
     <message>
-        <source>Unstage file</source>
-        <translation>取消暂存</translation>
-    </message>
-    <message>
-        <source>Stage file</source>
-        <translation>暂存文件</translation>
-    </message>
-    <message>
         <source>Reference in message</source>
         <translation>引用到消息</translation>
     </message>
@@ -1225,18 +1030,6 @@ Quit Relay and back up its data folder. Move the database and any companion file
         <translation>请选择一个可用的本地文件夹。</translation>
     </message>
     <message>
-        <source>Added worktree %1</source>
-        <translation>已添加工作树 %1</translation>
-    </message>
-    <message>
-        <source>Wait for Git to finish creating the worktree at %1.</source>
-        <translation>请等待 Git 在 %1 创建工作树。</translation>
-    </message>
-    <message>
-        <source>Worktree created at %1. Relay is retrying the workspace save. Keep this window open until it finishes.</source>
-        <translation>工作树已创建在 %1。正在重试保存工作区，请稍后再关闭窗口。</translation>
-    </message>
-    <message>
         <source>Open the permissions menu and confirm that the ACP program may manage access.</source>
         <translation>请在权限菜单中确认将权限交给 ACP 程序管理。</translation>
     </message>
@@ -1266,14 +1059,6 @@ Quit Relay and back up its data folder. Move the database and any companion file
     <message>
         <source>Rename session</source>
         <translation>重命名会话</translation>
-    </message>
-    <message>
-        <source>New Git worktree</source>
-        <translation>新建 Git 工作树</translation>
-    </message>
-    <message>
-        <source>Commit changes</source>
-        <translation>提交变更</translation>
     </message>
     <message>
         <source>Confirm access</source>
@@ -1337,6 +1122,21 @@ Quit Relay and back up its data folder. Move the database and any companion file
     </message>
 </context>
 <context>
+    <name>WorkspaceFiles</name>
+    <message>
+        <source>Cannot read the workspace folder.</source>
+        <translation>无法读取工作区文件夹。</translation>
+    </message>
+    <message>
+        <source>Only the first %1 files are shown.</source>
+        <translation>仅显示前 %1 个文件。</translation>
+    </message>
+    <message>
+        <source>Only regular files within the workspace can be previewed.</source>
+        <translation>只能预览工作区内的普通文件。</translation>
+    </message>
+</context>
+<context>
     <name>WorkspaceHeader</name>
     <message>
         <source>Rename session</source>
@@ -1363,8 +1163,8 @@ Quit Relay and back up its data folder. Move the database and any companion file
         <translation>复制工作区路径</translation>
     </message>
     <message>
-        <source>New Git worktree</source>
-        <translation>新建 Git 工作树</translation>
+        <source>Show files</source>
+        <translation>显示文件</translation>
     </message>
     <message>
         <source>Archive session</source>
@@ -1381,18 +1181,6 @@ Quit Relay and back up its data folder. Move the database and any companion file
     <message>
         <source>Open workspace folder</source>
         <translation>打开工作区目录</translation>
-    </message>
-    <message>
-        <source>Commit</source>
-        <translation>提交</translation>
-    </message>
-    <message>
-        <source>Commit staged changes</source>
-        <translation>提交暂存的变更</translation>
-    </message>
-    <message>
-        <source>Show files and changes</source>
-        <translation>显示文件和变更</translation>
     </message>
 </context>
 <context>

@@ -1,17 +1,29 @@
 #include "store.h"
-#include "workspacepath.h"
 #include <QDateTime>
 #include <QFileInfo>
 #include <QScopeGuard>
 #include <QSqlError>
 #include <QSqlRecord>
 #include <QUuid>
-#include <stdexcept>
-#include <limits>
 #include <algorithm>
+#include <filesystem>
+#include <limits>
+#include <stdexcept>
 
 namespace {
 constexpr int schemaVersion = 3;
+const QString defaultAgent = QStringLiteral("Codex");
+
+// Check alternate spellings against the volume before sharing a workspace.
+bool sameFolder(const QString &a, const QString &b) {
+    if (a == b)
+        return true;
+    if (a.compare(b, Qt::CaseInsensitive) != 0)
+        return false;
+    std::error_code error;
+    return std::filesystem::equivalent(QFileInfo(a).filesystemFilePath(),
+                                       QFileInfo(b).filesystemFilePath(), error);
+}
 
 qint64 now() { return QDateTime::currentMSecsSinceEpoch(); }
 
@@ -165,7 +177,7 @@ qint64 Store::ensureWorkspace(const QString &path) {
         return existing.value(0).toLongLong();
     auto folders = query("SELECT id,path FROM workspaces");
     while (folders.next()) {
-        if (WorkspacePath::same(path, folders.value(1).toString()))
+        if (sameFolder(path, folders.value(1).toString()))
             return folders.value(0).toLongLong();
     }
     const auto name = QFileInfo(path).fileName();
@@ -181,13 +193,6 @@ qint64 Store::insertSession(qint64 workspace, const QString &agent) {
     return insert.lastInsertId().toLongLong();
 }
 
-void Store::saveSelection(const QVariantMap &record, bool activate) {
-    const auto id = record.value("id");
-    query("UPDATE workspaces SET selected=? WHERE id=?", {id, record.value("workspace")});
-    if (activate)
-        query("INSERT OR REPLACE INTO state(name,value) VALUES('active',?)", {id});
-}
-
 QVariantMap Store::changeSelection(const std::function<qint64()> &choose) {
     // A failed selection must also roll back session creation or archival.
     QVariantMap record;
@@ -200,7 +205,8 @@ QVariantMap Store::changeSelection(const std::function<qint64()> &choose) {
             query("UPDATE sessions SET archived=0 WHERE id=?", {id});
             record["archived"] = false;
         }
-        saveSelection(record, true);
+        query("UPDATE workspaces SET selected=? WHERE id=?", {id, record.value("workspace")});
+        query("INSERT OR REPLACE INTO state(name,value) VALUES('active',?)", {id});
     });
     return ok ? record : QVariantMap{};
 }
@@ -211,38 +217,8 @@ QVariantMap Store::openWorkspace(const QString &path) {
         auto selected = query("SELECT selected FROM workspaces WHERE id=?", {workspace});
         if (selected.next() && !selected.isNull(0))
             return selected.value(0).toLongLong();
-        return insertSession(workspace, "Codex");
+        return insertSession(workspace, defaultAgent);
     });
-}
-
-QVariantMap Store::registerWorktree(const QString &path, bool activate) {
-    // A freshly created checkout must never resume an agent from an earlier use of this path.
-    QVariantMap record;
-    const bool ok = transaction([&] {
-        const auto workspace = ensureWorkspace(path);
-        // A previously opened subfolder is a workspace in its own right. Retire
-        // its selection too, even if the new checkout omits that subfolder.
-        const auto folders = rows("SELECT id,path FROM workspaces");
-        for (const auto &entry : folders) {
-            const auto folder = entry.toMap();
-            const auto previous = folder.value("path").toString();
-            if (!WorkspacePath::contains(path, previous))
-                continue;
-            const auto id = folder.value("id").toLongLong();
-            query("UPDATE workspaces SET selected=NULL WHERE id=?", {id});
-            query("UPDATE sessions SET archived=1 WHERE workspace=? AND archived=0", {id});
-            if (id != workspace && WorkspacePath::same(path, previous)) {
-                // Consolidate old spellings without losing transcripts or drafts.
-                query("UPDATE sessions SET workspace=? WHERE workspace=?", {workspace, id});
-                query("DELETE FROM workspaces WHERE id=?", {id});
-            }
-        }
-        query("UPDATE workspaces SET name=?,path=? WHERE id=? AND path<>?",
-              {QFileInfo(path).fileName(), path, workspace, path});
-        record = session(insertSession(workspace, "Codex"));
-        saveSelection(record, activate);
-    }, false); // The workbench reports the recovery path and retries this transaction.
-    return ok ? record : QVariantMap{};
 }
 
 QVariantMap Store::newSession(qint64 workspace, const QString &agent) {
@@ -265,29 +241,21 @@ void Store::setStatus(qint64 session, const QString &status) {
     query("UPDATE sessions SET status=? WHERE id=?", {status, session});
 }
 
-QVariantMap Store::archive(qint64 session, const std::function<bool(const QString &)> &canCreate) {
+QVariantMap Store::archive(qint64 session) {
     return changeSelection([&]() -> qint64 {
-        auto current = query("SELECT s.workspace,w.path FROM sessions s JOIN workspaces w ON w.id=s.workspace"
-                             " WHERE s.id=?", {session});
+        auto current = query("SELECT workspace FROM sessions WHERE id=?", {session});
         if (!current.next())
             return 0;
         const auto workspace = current.value(0).toLongLong();
-        // Decide whether a replacement is needed under the same write lock as
-        // the archive. A blocked creation must leave the active session intact.
-        auto sibling = query("SELECT id FROM sessions WHERE workspace=? AND archived=0 AND id<>?"
-                             " ORDER BY updated DESC,id DESC LIMIT 1", {workspace, session});
-        auto next = sibling.next() ? sibling.value(0).toLongLong() : 0;
-        if (!next) {
-            auto other = query("SELECT s.id FROM workspaces w JOIN sessions s ON w.selected=s.id"
-                               " WHERE w.id<>? AND s.archived=0 ORDER BY s.updated DESC,s.id DESC LIMIT 1", {workspace});
-            if (other.next())
-                next = other.value(0).toLongLong();
-            else if (!canCreate(current.value(1).toString()))
-                return 0;
-        }
         query("UPDATE sessions SET archived=1 WHERE id=?", {session});
         query("UPDATE workspaces SET selected=NULL WHERE id=? AND selected=?", {workspace, session});
-        return next ? next : insertSession(workspace, "Codex");
+        auto sibling = query("SELECT id FROM sessions WHERE workspace=? AND archived=0"
+                             " ORDER BY updated DESC,id DESC LIMIT 1", {workspace});
+        if (sibling.next())
+            return sibling.value(0).toLongLong();
+        auto other = query("SELECT s.id FROM workspaces w JOIN sessions s ON w.selected=s.id"
+                           " WHERE s.archived=0 ORDER BY s.updated DESC,s.id DESC LIMIT 1");
+        return other.next() ? other.value(0).toLongLong() : insertSession(workspace, defaultAgent);
     });
 }
 

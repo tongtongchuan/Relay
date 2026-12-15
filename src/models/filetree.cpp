@@ -1,53 +1,17 @@
 #include "filetree.h"
-#include "rendering/diff/review.h"
-#include <QSet>
+#include "rendering/preview.h"
 
 #include <QDir>
+#include <QSet>
 #include <QStringTokenizer>
 #include <algorithm>
-#include <limits>
 
 namespace {
-enum Role { Name = Qt::UserRole + 1, Path, Depth, Folder, Expanded, Status, Added, Removed, Staged, Unstaged, Binary };
-
-struct Change {
-    QString status;
-    int added = 0;
-    int removed = 0;
-    bool staged = false;
-    bool unstaged = false;
-    bool binary = false;
-
-    static Change from(const QVariantMap &change, const QString &mode) {
-        static const QHash<QString, QString> patchCodes{
-            {"added", "A"}, {"deleted", "D"}, {"modified", "M"}, {"renamed", "R"}, {"copied", "C"}};
-        const auto worktree = change.value("worktreeStatus").toString();
-        const bool showWorktree = mode == "file" || mode == "unstaged" || (mode != "staged" && worktree == "?");
-        const auto raw = showWorktree && !worktree.isEmpty() ? worktree : change.value("status").toString();
-        return {patchCodes.value(raw, raw), change.value("added").toInt(), change.value("removed").toInt(),
-                change.value("staged").toBool(), change.value("unstaged").toBool(), change.value("binary").toBool()};
-    }
-
-    void include(const Change &other) {
-        auto sum = [](int a, int b) {
-            return int(std::clamp<qint64>(qint64(a) + b, 0, std::numeric_limits<int>::max()));
-        };
-        added = sum(added, other.added);
-        removed = sum(removed, other.removed);
-        staged |= other.staged;
-        unstaged |= other.unstaged;
-        binary |= other.binary;
-        if (status.isEmpty() || other.status == "U")
-            status = other.status;
-        else if (!other.status.isEmpty() && other.status != status && status != "U")
-            status = "M";
-    }
-};
+enum Role { Name = Qt::UserRole + 1, Path, Depth, Folder, Expanded };
 
 struct Node {
     QString path;
     QString name;
-    Change change{};
     QList<int> children{};
     qsizetype prefixLength = 0;
     int depth = -1;
@@ -102,36 +66,17 @@ bool byName(const Node &left, const Node &right) {
     return !b.isEmpty() || (a.isEmpty() && left.name < right.name);
 }
 
-QList<Node> tree(const QStringList &files, const QVariantList &changes, const QString &mode) {
-    const bool changesOnly = mode != "file";
-    QHash<QString, Change> leaves;
-    // Git status and the file scan have separate limits. Reserve room for
-    // changed files first, even when they lie outside the scan's first page.
-    leaves.reserve(std::min(Review::maxFiles, changes.size() + (changesOnly ? 0 : files.size())));
-    QSet<QString> deleted;
-    for (const auto &value : changes) {
-        const auto change = value.toMap();
-        const auto path = QDir::fromNativeSeparators(change.value("path").toString());
-        const auto summary = Change::from(change, mode);
-        if (!changesOnly && summary.status == "D") {
-            deleted.insert(path);
-            leaves.remove(path);
-        } else if (leaves.size() < Review::maxFiles || leaves.contains(path)) {
-            leaves.insert(path, summary);
-        }
-    }
-    if (!changesOnly) {
-        for (const auto &file : files) {
-            if (leaves.size() >= Review::maxFiles)
-                break;
-            const auto path = QDir::fromNativeSeparators(file);
-            if (!deleted.contains(path) && !leaves.contains(path))
-                leaves.insert(path, Change{});
-        }
+QList<Node> tree(const QStringList &files) {
+    QSet<QString> leaves;
+    leaves.reserve(std::min(PreviewLimits::maxFiles, files.size()));
+    for (const auto &file : files) {
+        if (leaves.size() == PreviewLimits::maxFiles)
+            break;
+        leaves.insert(QDir::fromNativeSeparators(file));
     }
 
     // Parents precede children in the arena. No recursion is needed for
-    // inserting, aggregating, filtering or traversing very deep paths.
+    // inserting, filtering or traversing very deep paths.
     QList<Node> nodes(1);
     nodes.reserve(leaves.size() + 1);
     // These views point into the immutable leaves table for this build.
@@ -162,23 +107,20 @@ QList<Node> tree(const QStringList &files, const QVariantList &changes, const QS
         parents.insert(path, parent);
         return parent;
     };
-    for (auto it = leaves.cbegin(); it != leaves.cend(); ++it) {
-        const auto &path = it.key();
+    for (const auto &path : std::as_const(leaves)) {
         if (path.isEmpty() || path.startsWith('/') || path.endsWith('/') || path.contains(QChar::Null)
             || path == "." || path == ".." || path.startsWith("../") || QDir::cleanPath(path) != path)
             continue;
         const auto slash = path.lastIndexOf('/');
         const int parent = slash < 0 ? 0 : directory(path, slash);
         nodes[parent].children.append(int(nodes.size()));
-        nodes.append(Node{path, path.sliced(slash + 1), it.value()});
+        nodes.append(Node{path, path.sliced(slash + 1)});
     }
 
     for (int i = int(nodes.size()) - 1; i >= 0; --i) {
         auto &node = nodes[i];
         if (!node.folder())
             continue;
-        for (const int child : std::as_const(node.children))
-            node.change.include(nodes.at(child).change);
         if (i && node.children.size() == 1 && nodes.at(node.children.first()).folder()) {
             auto &only = nodes[node.children.first()];
             node.prefixLength = only.prefixLength;
@@ -219,11 +161,10 @@ struct FileTree::State {
     QList<Node> nodes;
     QList<int> rows;
     QString filter;
-    bool changesOnly = false;
-    Expansion files{Expansion::Root}, changes{Expansion::All}, search{Expansion::All};
+    Expansion files{Expansion::Root}, search{Expansion::All};
 
     Expansion &view() {
-        return filter.isEmpty() ? (changesOnly ? changes : files) : search;
+        return filter.isEmpty() ? files : search;
     }
 
     void match() {
@@ -267,9 +208,7 @@ FileTree::FileTree(QObject *parent) : QAbstractListModel(parent), state(std::mak
 FileTree::~FileTree() = default;
 
 QHash<int, QByteArray> FileTree::roleNames() const {
-    return {{Name, "name"}, {Path, "path"}, {Depth, "depth"}, {Folder, "folder"}, {Expanded, "expanded"},
-            {Status, "status"}, {Added, "added"}, {Removed, "removed"}, {Staged, "staged"},
-            {Unstaged, "unstaged"}, {Binary, "binary"}};
+    return {{Name, "name"}, {Path, "path"}, {Depth, "depth"}, {Folder, "folder"}, {Expanded, "expanded"}};
 }
 
 int FileTree::rowCount(const QModelIndex &parent) const {
@@ -287,12 +226,6 @@ QVariant FileTree::data(const QModelIndex &index, int role) const {
     case Depth: return node.depth;
     case Folder: return node.folder();
     case Expanded: return node.folder() && state->view().open(node);
-    case Status: return node.change.status;
-    case Added: return node.change.added;
-    case Removed: return node.change.removed;
-    case Staged: return node.change.staged;
-    case Unstaged: return node.change.unstaged;
-    case Binary: return node.change.binary;
     default: return {};
     }
 }
@@ -311,14 +244,13 @@ void FileTree::setFilter(const QString &filter) {
     emit filterChanged();
 }
 
-void FileTree::load(const QStringList &files, const QVariantList &changes, const QString &mode) {
-    auto nodes = tree(files, changes, mode);
+void FileTree::load(const QStringList &files) {
+    auto nodes = tree(files);
     beginResetModel();
-    if (files.isEmpty() && changes.isEmpty()) {
+    if (files.isEmpty()) {
         state->files = {Expansion::Root};
-        state->changes = state->search = {Expansion::All};
+        state->search = {Expansion::All};
     }
-    state->changesOnly = mode != "file";
     state->nodes = std::move(nodes);
     state->match();
     state->rows = state->visible();

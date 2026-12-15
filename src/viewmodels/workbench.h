@@ -3,9 +3,8 @@
 #include "core/profiles.h"
 #include "core/uitext.h"
 #include "models/filetree.h"
-#include "core/git/repository.h"
 #include "sessiondiff.h"
-#include <QMap>
+#include "workspacefiles.h"
 #include <QUrl>
 
 class Workbench final : public QObject {
@@ -21,7 +20,7 @@ class Workbench final : public QObject {
     Q_PROPERTY(Messages *messages READ messages CONSTANT)
     Q_PROPERTY(Profiles *profiles READ profiles CONSTANT)
     Q_PROPERTY(FileTree *fileTree READ fileTree CONSTANT)
-    Q_PROPERTY(Repository *repository READ repository CONSTANT)
+    Q_PROPERTY(WorkspaceFiles *workspaceFiles READ workspaceFiles CONSTANT)
 
 public:
     explicit Workbench(const QString &database, QObject *parent = nullptr);
@@ -34,11 +33,11 @@ public:
     bool changesLimited() const { return sessionDiff.limited(); }
     Q_INVOKABLE QVariantMap sessionPreview(const QString &path) const { return sessionDiff.inspect(path); }
     bool anyRunning() const { return conversations.anyRunning(); }
-    QString noticeText() const;
+    QString noticeText() const { return lastNotice.message(); }
     Messages *messages() { return conversations.messages(); }
     Profiles *profiles() { return &agents; }
     FileTree *fileTree() { return &tree; }
-    Repository *repository() { return &repo; }
+    WorkspaceFiles *workspaceFiles() { return &files; }
 
     Q_INVOKABLE void searchHistory(const QString &term) { store.search(term.trimmed()); }
     Q_INVOKABLE void select(qint64 session, qint64 match = 0, int offset = 0);
@@ -72,36 +71,24 @@ signals:
     void navigationChanged();
     void changesChanged();
     void selected();
-    // Zero means Git succeeded but registering the workspace is pending.
-    void worktreeFinished(qint64 session);
     void notice(const QString &text);
     void noticeTextChanged();
 
 private:
-    void publishNotice(const UiText &text, const UiText &diagnostic = {});
-    void showNotice(const char *source, const QString &detail = {}, const UiText &diagnostic = {}) {
-        publishNotice({"Workbench", source, detail}, diagnostic);
-    }
+    void showNotice(const char *source, const QString &detail = {});
     void refresh(qint64 session);
     void refreshNavigation();
     void activate(QVariantMap snapshot, qint64 match = 0, int offset = 0);
     bool persistDraft();
-    qint64 registerWorktree(const QString &path);
-    void worktreeCreated(const QString &directory, const UiText &error);
-    void retryWorktrees();
-    QString pendingWorktreeFor(const QString &path) const;
-    bool reportPendingWorktree(const QString &path);
     QString relativeTime(qint64 stamp) const;
     QVariantMap describe(QVariantMap row) const;
     QString directory() const;
     Store store;
     Conversations conversations;
     Profiles agents;
-    Repository repo;
+    WorkspaceFiles files;
     FileTree tree;
-    UiText lastNotice, noticeDiagnostic;
-    QMap<QString, UiText> pendingWorktrees;
-    QTimer worktreeTimer;
+    UiText lastNotice;
     QTimer draftTimer;
     QTimer dateTimer;
     qint64 active = 0;

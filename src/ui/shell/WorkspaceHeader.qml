@@ -19,8 +19,6 @@ Item {
             {key: "done", label: current.status === "done" ? qsTr("Reopen") : qsTr("Mark as done"), icon: "circle-check"}
         ]
         items.push({divider: true}, {key: "path", label: qsTr("Copy workspace path"), icon: "copy"})
-        if (shell.hasGit)
-            items.push({key: "worktree", label: qsTr("New Git worktree"), icon: "git-branch-plus"})
         items.push({divider: true}, {key: "archive", label: qsTr("Archive session"), icon: "archive"})
         shell.choices(anchor, items, key => {
             if (key === "pin")
@@ -83,22 +81,11 @@ Item {
             onClicked: bar.desk.showFolder()
         }
         ActionButton {
-            objectName: "commit"
-            visible: bar.shell.hasGit
-            variant: "outline"
-            glyph: "git-commit-horizontal"
-            text: bar.wide ? qsTr("Commit") : ""
-            iconColor: T.muted
-            tip: qsTr("Commit staged changes")
-            enabled: !bar.shell.repo.busy
-            onClicked: bar.shell.dialog("commit")
-        }
-        ActionButton {
-            visible: !bar.shell.reviewOpen
-            objectName: "toggleReview"
+            visible: !bar.shell.filesOpen
+            objectName: "toggleFiles"
             glyph: "panel-right"
-            tip: qsTr("Show files and changes")
-            onClicked: bar.shell.toggleReview()
+            tip: qsTr("Show files")
+            onClicked: bar.shell.toggleFiles()
         }
     }
     Rectangle { y: T.header - 1; width: parent.width; height: 1; color: T.line }

@@ -1,5 +1,5 @@
 #include "editpatches.h"
-#include "rendering/diff/review.h"
+#include "rendering/preview.h"
 
 #include <QDir>
 #include <QRegularExpression>
@@ -9,7 +9,7 @@
 
 namespace {
 // Retain enough for the shared previewer to detect and label truncation.
-constexpr auto perFile = Review::previewBytes + 1;
+constexpr auto perFile = PreviewLimits::maxBytes + 1;
 constexpr qsizetype perTurn = 4 * 1024 * 1024;
 
 QString relativePath(const QString &directory, const QString &file) {
@@ -107,7 +107,7 @@ QString hunk(QStringView before, QStringView after) {
                       .arg(skipped + (added != 0)).arg(added);
     int lines = 0;
     const auto append = [&](QChar sign, QStringView text) {
-        while (!text.isEmpty() && out.size() < perFile && lines++ <= Review::previewLines) {
+        while (!text.isEmpty() && out.size() < perFile && lines++ <= PreviewLimits::maxLines) {
             auto line = firstLine(text);
             out += sign;
             out += line.left(perFile - out.size());
@@ -118,7 +118,7 @@ QString hunk(QStringView before, QStringView after) {
     };
     // Preserve matching lines between disjoint edits. Keep the alignment
     // table small, falling back to one replacement for a very large window.
-    if (removed && added && removed + added <= Review::previewLines &&
+    if (removed && added && removed + added <= PreviewLimits::maxLines &&
         removed * added <= 256 * 1024 && before.size() + after.size() <= perFile) {
         const auto split = [](QStringView text) {
             QList<QStringView> lines;
@@ -194,7 +194,7 @@ void EditPatches::add(const QString &path, const QString &header, QStringView hu
     entry += hunks.left(std::max<qsizetype>(0, perFile - previous - entry.size()));
     if (!entry.endsWith('\n'))
         entry += '\n';
-    if (size + entry.size() > perTurn || (fresh && files.size() >= Review::maxFiles)) {
+    if (size + entry.size() > perTurn || (fresh && files.size() >= PreviewLimits::maxFiles)) {
         omitted = true;
         return;
     }

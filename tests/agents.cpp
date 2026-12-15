@@ -1,6 +1,7 @@
 #include "core/agentregistry.h"
 #include "agents/editpatches.h"
 #include "rendering/diff/review.h"
+#include "rendering/preview.h"
 #include "transport/stdiotransport.h"
 
 #include <QDir>
@@ -256,7 +257,7 @@ private slots:
         QVERIFY(patch.inspect("failed").isEmpty());
         QVERIFY(!patch.inspect("second").isEmpty());
         QVERIFY(patch.inspect("large.txt")["truncated"].toBool());
-        QVERIFY(patch.inspect("large.txt")["lines"].toList().size() <= Review::previewLines);
+        QVERIFY(patch.inspect("large.txt")["lines"].toList().size() <= PreviewLimits::maxLines);
         if (adapter == "Pi") {
             QVERIFY(text.contains("@@ -13,1 +13,1 @@"));
             QVERIFY(!text.contains("display-only"));

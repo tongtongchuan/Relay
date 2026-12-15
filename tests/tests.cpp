@@ -858,135 +858,6 @@ private slots:
         checkWorkspaceBusy(false);
     }
 
-    void worktreeAliasesRollback() {
-        const auto db = workspace.filePath("aliases.sqlite");
-        Store store(db);
-        const auto root = workspace.filePath("atlas-topic");
-        const auto alias = workspace.filePath("atlas-Topic");
-        const auto child = alias + "/missing";
-        // Seed distinct saved spellings before the replacement checkout exists.
-        const auto original = store.openWorkspace(root);
-        const auto other = store.openWorkspace(alias);
-        const auto nested = store.openWorkspace(child);
-        QVERIFY(original["workspace"] != other["workspace"]);
-        QVERIFY(store.saveDraft(other["id"].toLongLong(), "preserved"));
-        QVERIFY(QDir().mkpath(root));
-        if (!QFileInfo::exists(alias)) {
-#ifdef Q_OS_UNIX
-            QVERIFY(QFile::link(root, alias));
-#else
-            QSKIP("A case-insensitive volume or directory symlinks are required");
-#endif
-        }
-        const auto cleanup = qScopeGuard([] { QSqlDatabase::removeDatabase("worktree-rollback"); });
-        auto connection = QSqlDatabase::addDatabase("QSQLITE", "worktree-rollback");
-        connection.setDatabaseName(db);
-        QVERIFY(connection.open());
-        QSqlQuery sql(connection);
-        QVERIFY(sql.exec("CREATE TRIGGER reject_session BEFORE INSERT ON sessions"
-                         " BEGIN SELECT RAISE(ABORT,'session failed'); END"));
-        QVERIFY(store.registerWorktree(root, true).isEmpty());
-        QCOMPARE(store.openSessions().size(), 3);
-        QCOMPARE(store.openWorkspace(root)["id"], original["id"]);
-        QCOMPARE(store.openWorkspace(alias)["id"], other["id"]);
-        QCOMPARE(store.openWorkspace(child)["id"], nested["id"]);
-        QVERIFY(sql.exec("DROP TRIGGER reject_session"));
-
-        const auto fresh = store.registerWorktree(root, true);
-        QCOMPARE(fresh["workspace"], original["workspace"]);
-        QCOMPARE(store.openSessions().size(), 1);
-        QCOMPARE(store.openWorkspace(alias)["id"], fresh["id"]);
-        const auto history = store.session(other["id"].toLongLong());
-        QCOMPARE(history["workspace"], fresh["workspace"]);
-        QCOMPARE(history["draft"].toString(), "preserved");
-        QVERIFY(history["archived"].toBool());
-        QVERIFY(store.session(nested["id"].toLongLong())["archived"].toBool());
-        QVERIFY(store.openWorkspace(child)["id"] != nested["id"]);
-    }
-
-    void archiveWithStaleNavigation() {
-        const auto db = workspace.filePath("archive-pending.sqlite");
-        Workbench desk(db);
-        desk.openWorkspace(QUrl::fromLocalFile(workspace.path()));
-        const auto folder = desk.current()["workspace"].toLongLong();
-        desk.newSession(folder, "Pi");
-        const auto active = desk.current()["id"].toLongLong();
-        const auto path = desk.current()["path"].toString();
-        const auto cleanup = qScopeGuard([] { QSqlDatabase::removeDatabase("archive-pending"); });
-        auto connection = QSqlDatabase::addDatabase("QSQLITE", "archive-pending");
-        connection.setDatabaseName(db);
-        QVERIFY(connection.open());
-        QSqlQuery sql(connection);
-        QVERIFY(sql.exec("BEGIN IMMEDIATE"));
-        desk.repository()->worktreeCreated(path, {});
-        // The sidebar still shows a sibling that is no longer a fallback in SQLite.
-        QVERIFY(sql.exec(QString("UPDATE sessions SET archived=1 WHERE id<>%1").arg(active)));
-        QVERIFY(sql.exec("COMMIT"));
-        QCOMPARE(desk.currentSessions().size(), 2);
-        desk.archive();
-        QCOMPARE(desk.current()["id"].toLongLong(), active);
-        QVERIFY(desk.noticeText().contains("retrying"));
-        QVERIFY(sql.exec("SELECT id FROM sessions WHERE archived=0"));
-        QVERIFY(sql.next());
-        QCOMPARE(sql.value(0).toLongLong(), active);
-        QVERIFY(!sql.next());
-        QVERIFY(desk.prepareClose());
-        QVERIFY(desk.current()["id"].toLongLong() != active);
-    }
-
-    void registerWorktreeDuringTurn_data() {
-        QTest::addColumn<bool>("nested");
-        QTest::newRow("root") << false;
-        QTest::newRow("subfolder") << true;
-    }
-
-    void registerWorktreeDuringTurn() {
-        QFETCH(bool, nested);
-        Workbench desk(":memory:");
-        const auto root = workspace.filePath("checkout");
-        QVERIFY(QDir().mkpath(root + "/src"));
-        const auto path = QFileInfo(root).canonicalFilePath();
-        desk.openWorkspace(QUrl::fromLocalFile(nested ? path + "/src" : path));
-        const auto running = desk.current()["id"].toLongLong();
-        desk.profiles()->save("Codex", fixture);
-        QVERIFY(desk.send("wait"));
-        QTRY_COMPARE(desk.messages()->rowCount(), 2);
-        desk.newSession(desk.current()["workspace"].toLongLong(), "Pi");
-        const auto old = desk.current()["id"].toLongLong();
-        desk.configure("old model", true);
-        desk.saveDraft("old draft");
-        QSignalSpy finished(&desk, &Workbench::worktreeFinished);
-        desk.repository()->worktreeCreated(path, {});
-        QCOMPARE(finished.size(), 1);
-        QCOMPARE(finished.first().first().toLongLong(), 0);
-        QCOMPARE(desk.currentSessions().size(), 2);
-        const auto target = desk.current()["workspace"].toLongLong();
-        desk.newSession(target, "Pi");
-        QCOMPARE(desk.current()["id"].toLongLong(), old);
-        QCOMPARE(desk.current()["draft"].toString(), "old draft");
-        QCOMPARE(desk.currentSessions().size(), 2);
-        QVERIFY(!desk.send("old context"));
-        const auto other = workspace.filePath("unrelated");
-        QVERIFY(QDir().mkpath(other));
-        desk.openWorkspace(QUrl::fromLocalFile(other));
-        desk.newSession(desk.current()["workspace"].toLongLong(), "Pi");
-        QCOMPARE(desk.currentSessions().size(), 2);
-        const auto foreground = desk.current()["id"];
-        desk.newSession(target, "Codex");
-        QCOMPARE(desk.current()["id"], foreground);
-        desk.select(running);
-        QVERIFY(desk.current()["busy"].toBool());
-        desk.stop();
-        desk.select(old);
-        QTRY_COMPARE(desk.currentSessions().size(), 1);
-        QCOMPARE(desk.current()["path"].toString(), path);
-        QVERIFY(desk.current()["id"].toLongLong() != old);
-        QVERIFY(!desk.current()["writable"].toBool());
-        QVERIFY(desk.current()["draft"].toString().isEmpty());
-        desk.select(old);
-        QCOMPARE(desk.current()["draft"].toString(), "old draft");
-    }
-
     void searchUntitledSessions() {
         Workbench desk(":memory:");
         desk.openWorkspace(QUrl::fromLocalFile(workspace.path()));
@@ -1188,23 +1059,23 @@ private slots:
         QQuickWindow original;
         original.resize(935, 670);
         original.setProperty("sideWidth", 318);
-        original.setProperty("reviewWidth", 396);
+        original.setProperty("filesWidth", 396);
         original.setProperty("sideOpen", true);
-        original.setProperty("reviewOpen", false);
+        original.setProperty("filesOpen", false);
         saveLayout(original);
         // A temporary overlay in a narrow window must not replace either desktop choice.
         original.setProperty("narrow", true);
         original.setProperty("compact", true);
         original.setProperty("sideOpen", false);
-        original.setProperty("reviewOpen", true);
+        original.setProperty("filesOpen", true);
         saveLayout(original);
         QQuickWindow restored;
         restoreLayout(restored);
         QCOMPARE(restored.size(), original.size().boundedTo(restored.screen()->availableSize()));
         QCOMPARE(restored.property("sideWidth").toInt(), 318);
-        QCOMPARE(restored.property("reviewWidth").toInt(), 396);
+        QCOMPARE(restored.property("filesWidth").toInt(), 396);
         QVERIFY(restored.property("sideOpen").toBool());
-        QVERIFY(!restored.property("reviewOpen").toBool());
+        QVERIFY(!restored.property("filesOpen").toBool());
         QSettings().remove("layout");
     }
 
@@ -1628,12 +1499,12 @@ private slots:
         QVERIFY(win);
         QTest::qWait(80);
         auto *root = win->contentItem();
-        auto *review = findItem(root, "reviewPane");
+        auto *files = findItem(root, "filesPane");
         auto *content = findItem(root, "messageContent");
-        QVERIFY(content && review);
+        QVERIFY(content && files);
         QVERIFY(!findItem(root, "runCommand"));
         QVERIFY(!findItem(root, "commandTab"));
-        QCOMPARE(review->mapToScene(QPointF()).x(), 1400.0 - review->width());
+        QCOMPARE(files->mapToScene(QPointF()).x(), 1400.0 - files->width());
         QCOMPARE(findItem(root, "sidebar")->width(), 272.0);
         QCOMPARE(win->grabWindow().size(), win->size() * win->devicePixelRatio());
         QCOMPARE(content->mapToScene(QPointF()).x(), 300.0);
@@ -1643,7 +1514,7 @@ private slots:
         QCOMPARE(notices.size(), 0);
         QTest::keyClick(win, Qt::Key_L, Qt::ControlModifier);
         QTRY_VERIFY(findItem(root, "editor") && findItem(root, "editor")->hasActiveFocus());
-        QVERIFY(click(win, "file_src/count.ts"));
+        QVERIFY(click(win, "viewChanges"));
         QTRY_COMPARE(win->property("previewPath").toString(), "src/count.ts");
         QTRY_VERIFY(findItem(root, "inspectorLines"));
         QTRY_VERIFY(findItem(root, "inspectorLines")->property("count").toInt() > 8);
@@ -1653,16 +1524,20 @@ private slots:
         QVERIFY(codeRow->height() <= 26);
         QCOMPARE(sourceLine->property("textFormat").toInt(), int(Qt::RichText));
         QVERIFY(sourceLine->property("text").toString().contains("  <font"));
+        QVERIFY(click(win, "changeFiles"));
+        QTRY_VERIFY(findItem(root, "option_README.md"));
+        QVERIFY(click(win, "option_README.md"));
+        QCOMPARE(win->property("previewPath").toString(), "README.md");
         QVERIFY(click(win, "raw"));
         QTRY_VERIFY(!findItem(root, "inspectorLines"));
         checkShortcuts(win, {.closeAction = "关闭预览", .escape = true});
         QVERIFY(click(win, "closePreview"));
         QCOMPARE(win->property("page").toString(), "chat");
-        QVERIFY(click(win, "file_src/count.ts"));
+        QVERIFY(click(win, "viewChanges"));
         QTest::keyClick(win, Qt::Key_W, Qt::ControlModifier);
         QTRY_COMPARE(win->property("page").toString(), "chat");
         QCOMPARE(win->property("previewPath").toString(), QString());
-        QVERIFY(click(win, "file_src/count.ts"));
+        QVERIFY(click(win, "viewChanges"));
         QVERIFY(click(win, "referenceFile"));
         QTRY_VERIFY(findItem(root, "editor") && findItem(root, "editor")->hasActiveFocus());
         QCOMPARE(desk.current()["draft"].toString(), "@src/count.ts ");
@@ -1707,6 +1582,7 @@ private slots:
         QVERIFY(!findItem(root, "option_command"));
         QVERIFY(click(win, "option_Pi"));
         QTRY_COMPARE(desk.messages()->rowCount(), 0);
+        QVERIFY(!findItem(root, "viewChanges"));
         QCOMPARE(desk.current()["agent"].toString(), "Pi");
         checkShortcuts(win, {.multipleSessions = true, .closeAction = "归档会话"});
         QTest::keyClick(win, Qt::Key_Tab, Qt::ControlModifier);
@@ -1750,7 +1626,7 @@ private slots:
         QTRY_COMPARE(desk.currentSessions().size(), 3);
         QCOMPARE(desk.current()["workspace"].toString(), folder);
         QCOMPARE(desk.workspaces().size(), 1);
-        QTRY_VERIFY(!desk.repository()->busy());
+        QTRY_VERIFY(!desk.workspaceFiles()->busy());
         QVERIFY(click(win, "newSession_" + folder));
         QTRY_VERIFY(findItem(root, "option_ACP"));
         QVERIFY(click(win, "option_ACP"));
@@ -1764,11 +1640,11 @@ private slots:
         QVERIFY(desk.current()["writable"].toBool());
         win->resize(800, 600);
         QTRY_VERIFY(!findItem(root, "sidebar"));
-        QVERIFY(!findItem(root, "reviewPane"));
-        QVERIFY(click(win, "toggleReview"));
-        QTRY_VERIFY(findItem(root, "reviewPane"));
+        QVERIFY(!findItem(root, "filesPane"));
+        QVERIFY(click(win, "toggleFiles"));
+        QTRY_VERIFY(findItem(root, "filesPane"));
         QTest::keyClick(win, Qt::Key_Escape);
-        QTRY_VERIFY(!findItem(root, "reviewPane"));
+        QTRY_VERIFY(!findItem(root, "filesPane"));
         QCOMPARE(ui.warnings.size(), 0);
     }
 };

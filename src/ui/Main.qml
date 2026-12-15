@@ -7,7 +7,7 @@ import "components"
 import "dialogs"
 import "pages"
 import "pages/chat"
-import "pages/review"
+import "pages/files"
 import "shell"
 import "themes"
 
@@ -16,26 +16,23 @@ ApplicationWindow {
     required property var desk
     required property var language
     readonly property var current: desk.current
-    readonly property var repo: desk.repository
+    readonly property var files: desk.workspaceFiles
     readonly property bool hasWorkspace: !!current.id
     readonly property bool canStopGeneration: hasWorkspace && current.busy && !current.stopping
-    readonly property bool hasGit: repo.isGit
-    readonly property var changes: hasGit ? repo.changes : desk.changes
     property string page: "chat"
     property string previewPath: ""
-    property string previewMode: ""
     property var sessionDiff: ({})
-    readonly property var preview: sessionDiff.path ? sessionDiff : repo.preview
+    readonly property var preview: sessionDiff.path ? sessionDiff : files.preview
     readonly property bool narrow: width < 950
     readonly property bool compact: width < 1110
     property bool sideOpen: !narrow
-    property bool reviewOpen: !compact
+    property bool filesOpen: !compact
     property int sideWidth: 272
-    property int reviewWidth: 322
+    property int filesWidth: 322
     readonly property bool modalOpen: dialogs.visible || picker.visible || menu.visible
-    readonly property bool overlayOpen: narrow && sideOpen || compact && reviewOpen
+    readonly property bool overlayOpen: narrow && sideOpen || compact && filesOpen
     property bool quitting: false
-    // A second launch must not change the target of an open permission or Git dialog.
+    // A second launch must not change the target of an open permission dialog.
     property url requestedFolder
     function applyRequest() {
         if (!modalOpen && !quitting && requestedFolder.toString().length) {
@@ -63,43 +60,44 @@ ApplicationWindow {
     function dialog(which) { dialogs.show(which) }
     function settings() { dialog("settings") }
     function openFolder() { picker.open() }
-    function toggleReview() {
-        reviewOpen = !reviewOpen
-        if (narrow && reviewOpen)
+    function toggleFiles() {
+        filesOpen = !filesOpen
+        if (narrow && filesOpen)
             sideOpen = false
     }
     function toggleSide() {
         sideOpen = !sideOpen
         if (narrow && sideOpen)
-            reviewOpen = false
+            filesOpen = false
     }
     function closeOverlays() {
         if (narrow)
             sideOpen = false
         if (compact)
-            reviewOpen = false
+            filesOpen = false
     }
-    function inspector(path, mode) {
-        previewPath = path
-        previewMode = mode
+    function openFile(path) {
         sessionDiff = ({})
-        if (mode === "agent" || (!hasGit && mode !== "file")) {
-            sessionDiff = desk.sessionPreview(path)
-            if (!sessionDiff.path)
-                return
-        } else {
-            repo.inspect(path, mode)
-        }
+        previewPath = path
+        files.inspect(path)
+        page = "preview"
+        closeOverlays()
+    }
+    function openChange(path) {
+        const patch = desk.sessionPreview(path)
+        if (!patch.path)
+            return
+        files.inspect("")
+        sessionDiff = patch
+        previewPath = path
         page = "preview"
         closeOverlays()
     }
     function closePreview() {
         previewPath = ""
-        previewMode = ""
         sessionDiff = ({})
-        if (page === "preview")
-            page = "chat"
-        repo.inspect("", "")
+        page = "chat"
+        files.inspect("")
     }
     function newSession() {
         desk.newSession(current.workspace, current.agent)
@@ -148,10 +146,7 @@ ApplicationWindow {
             close()
     }
     onClosing: close => {
-        if (repo.writing()) {
-            close.accepted = false
-            root.toast(() => qsTr("Wait for the current Git operation to finish."))
-        } else if (desk.anyRunning) {
+        if (desk.anyRunning) {
             close.accepted = false
             if (quitting)
                 root.toast(() => qsTr("Relay will quit when tasks have stopped and conversations are saved."))
@@ -163,17 +158,15 @@ ApplicationWindow {
         }
     }
     onNarrowChanged: sideOpen = !narrow
-    onCompactChanged: reviewOpen = !compact
+    onCompactChanged: filesOpen = !compact
     property string inactivePath: ""
     onActiveChanged: {
         if (!active) {
             inactivePath = !hasWorkspace || modalOpen ? "" : current.path
             return
         }
-        // Opening a new workspace already starts its own scan. A delayed second
-        // scan can disable stage/commit buttons just as the user clicks them.
-        if (inactivePath && current.path === inactivePath && !modalOpen && !repo.busy)
-            repo.refresh()
+        if (inactivePath && current.path === inactivePath && !modalOpen)
+            files.refresh()
         inactivePath = ""
     }
     Connections {
@@ -240,9 +233,9 @@ ApplicationWindow {
             onActivated: closeShortcut.action.run()
         },
         CommandShortcut { sequence: "Ctrl+B"; label: qsTr("Toggle sidebar"); onActivated: root.toggleSide() },
-        CommandShortcut { sequence: "Ctrl+Shift+D"; label: qsTr("Toggle file panel"); onActivated: root.toggleReview() },
+        CommandShortcut { sequence: "Ctrl+Shift+D"; label: qsTr("Toggle file panel"); onActivated: root.toggleFiles() },
         CommandShortcut { sequence: "Ctrl+L"; label: qsTr("Focus message box"); onActivated: root.focusEditor() },
-        CommandShortcut { sequence: "F5"; label: qsTr("Refresh files and changes"); onActivated: root.repo.refresh() },
+        CommandShortcut { sequence: "F5"; label: qsTr("Refresh files"); onActivated: root.files.refresh() },
         CommandShortcut {
             sequence: "Escape"
             label: qsTr("Dismiss panel or stop generation")
@@ -263,7 +256,7 @@ ApplicationWindow {
             ColumnLayout {
                 anchors.fill: parent
                 anchors.leftMargin: root.sideOpen && !root.narrow ? side.width : 0
-                anchors.rightMargin: root.reviewOpen && !root.compact ? review.width : 0
+                anchors.rightMargin: root.filesOpen && !root.compact ? filePanel.width : 0
                 spacing: 0
                 WorkspaceHeader { shell: root; Layout.fillWidth: true }
                 StackLayout {
@@ -290,13 +283,13 @@ ApplicationWindow {
                 height: parent.height
                 z: root.narrow ? 3 : 1
             }
-            ReviewPane {
-                id: review
-                objectName: "reviewPane"
+            FilesPane {
+                id: filePanel
+                objectName: "filesPane"
                 shell: root
-                visible: root.reviewOpen
+                visible: root.filesOpen
                 anchors.right: parent.right
-                width: root.compact ? Math.max(325, root.reviewWidth) : Math.min(root.reviewWidth, root.width * 0.29)
+                width: root.compact ? Math.max(325, root.filesWidth) : Math.min(root.filesWidth, root.width * 0.29)
                 height: parent.height
                 z: root.compact ? 3 : 1
             }
@@ -311,14 +304,14 @@ ApplicationWindow {
                 onDoubleClicked: root.sideWidth = 272
             }
             MouseArea {
-                x: review.x - 3
+                x: filePanel.x - 3
                 width: 6
                 z: 4
                 height: parent.height
-                visible: review.visible && !root.compact
+                visible: filePanel.visible && !root.compact
                 cursorShape: Qt.SplitHCursor
-                onPositionChanged: mouse => { if (pressed) root.reviewWidth = Math.max(264, Math.min(530, root.width - x - mouse.x)) }
-                onDoubleClicked: root.reviewWidth = 322
+                onPositionChanged: mouse => { if (pressed) root.filesWidth = Math.max(264, Math.min(530, root.width - x - mouse.x)) }
+                onDoubleClicked: root.filesWidth = 322
             }
         }
     }

@@ -26,7 +26,7 @@ Rectangle {
     readonly property var shortcuts: [
         {key: "new", label: qsTr("New session"), icon: "plus"},
         {key: "history", label: qsTr("History"), icon: "history"},
-        {key: "files", label: qsTr("Files and changes"), icon: "files"},
+        {key: "files", label: qsTr("Workspace files"), icon: "files"},
         {key: "model", label: qsTr("Set model"), icon: "brain"},
         {key: "settings", label: qsTr("Open settings"), icon: "settings"}
     ]
@@ -44,7 +44,7 @@ Rectangle {
         const q = token.slice(1).toLowerCase()
         if (token[0] === "/")
             return shortcuts.filter(option => option.key.startsWith(q))
-        const files = shell.repo.files
+        const files = shell.files.paths
         const result = []
         for (const path of files) {
             if (path.toLowerCase().includes(q))
@@ -103,8 +103,8 @@ Rectangle {
         if (key === "new")
             shell.newSession()
         else if (key === "files") {
-            if (!shell.reviewOpen)
-                shell.toggleReview()
+            if (!shell.filesOpen)
+                shell.toggleFiles()
         } else
             shell.dialog(key)
     }
@@ -264,10 +264,10 @@ Rectangle {
             Item { Layout.fillWidth: true }
             ActionButton {
                 visible: !composer.compact
-                glyph: "list-checks"
+                glyph: "files"
                 implicitHeight: 28
-                tip: qsTr("Files and changes")
-                onClicked: composer.shell.toggleReview()
+                tip: qsTr("Workspace files")
+                onClicked: composer.shell.toggleFiles()
             }
             ActionButton {
                 objectName: "submit"

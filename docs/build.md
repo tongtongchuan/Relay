@@ -4,7 +4,7 @@
 
 - CMake 3.22 或更高版本、Ninja、支持 C++20 的编译器。
 - Qt 6.8 或更高版本，包含 Quick、Quick Controls 2、SQL、Concurrent、Network 和 Linguist Tools。运行时需要 SQLite 驱动、SVG 插件、Basic 控件样式、Quick Dialogs 及其 QML 依赖。Qt 文件选择器的中文文字来自 `qtbase_zh_CN.qm` 和 `qtdeclarative_zh_CN.qm`。
-- 测试需要 Qt Test。使用 Git 2.28 或更新版本运行临时仓库测试，有 GnuPG 时额外验证临时 OpenPGP 密钥签名。
+- 测试需要 Qt Test。
 - 安装 cmark-gfm 及其 extensions、KF6 Syntax Highlighting 可以使用 GFM 和语言专用语法高亮。未找到可选依赖时，使用 Qt Markdown 和通用高亮。Linux 依赖包名详见[打包指南](packaging.md)。
 
 ## 用同一套预设构建
@@ -39,11 +39,11 @@ Windows 及 macOS 的命令用于说明构建路径。本次实机验证只覆�
 
 ## 测试范围
 
-默认套件使用临时目录、本地 Git 仓库和合成的 JSONL 消息。交互测试在 Qt offscreen 平台和软件渲染器下运行，包含 100%、125% 和 200% 缩放。欢迎页截图位于 `build-desktop/tests/relay-*.png`，覆盖 1400×900、1280×800、1152×720 和 800×600。需要定位问题时，可按名称单独执行。
+默认套件使用临时目录和合成的 JSONL 消息。交互测试在 Qt offscreen 平台和软件渲染器下运行，包含 100%、125% 和 200% 缩放。欢迎页截图位于 `build-desktop/tests/relay-*.png`，覆盖 1400×900、1280×800、1152×720 和 800×600。需要定位问题时，可按名称单独执行。
 
 ```sh
 ctest --preset desktop -R '^(agents|taskprocess|instance)$'
-ctest --preset desktop -R '^(repository|repository_ui|filetree|transcript)$'
+ctest --preset desktop -R '^(workspace_files|workspace_files_ui|filetree|transcript)$'
 ctest --preset desktop -R '^(workbench|translations|scaling_.*)$'
 ```
 

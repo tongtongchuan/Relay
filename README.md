@@ -2,9 +2,9 @@
 
 [简体中文](docs/README.zh-CN.md)
 
-Relay is a native desktop workbench for running coding agents in local projects. Work with Codex, Pi and ACP agents in parallel, review changes and create Git worktrees in one window. The application uses C++20, Qt Quick and SQLite.
+Relay is a native desktop workbench for running coding agents in local projects. Run Codex, Pi and ACP agents in parallel, organize sessions by folder and browse files alongside the conversation. The application uses C++20, Qt Quick and SQLite.
 
-![Reviewing changes in a local Git repository](docs/review-en.png)
+![Two sessions in the Atlas workspace with the file browser open](docs/workspace-en.png)
 
 ## Open a folder
 
@@ -18,7 +18,8 @@ Extract the Linux archive and keep its directory intact. Launch Relay from the p
 2. Check the program path under **Settings**. The default executable names are `codex`, `pi` and `acp-agent`. For OpenCode, set the ACP program to its absolute path and enter `acp` in the arguments field.
 3. Expand a folder in the sidebar to switch sessions. Choose **New session** to use the current agent or click **+** beside any folder to choose an agent there. Each session has its own conversation, draft, model and permissions. Type `@` to insert a relative file path or `/` for shortcuts.
 4. Use the menu beside the session title to rename, pin, complete or archive that session. Other sessions keep running. Use **History** to find a message or restore an archived session.
-5. Sessions in one workspace share files and Git state. For an independent checkout, use the branch menu to create a Git worktree. Its folder appears as a separate workspace. Staging and unstaging affect the actual repository. Commits require a configured OpenPGP signing key and a Git identity.
+5. Sessions in one workspace share the same files. Select a file in the right panel to preview its current contents. Press `F5` to refresh the file list and the open file.
+6. When an agent reports edits, choose **View changes** above the message box to inspect its latest patch for that session. Use the file counter to switch between changed files. This preview is read-only and can differ from what is on disk.
 
 Use `Ctrl+N` or `Ctrl+T` to start a session. `Ctrl+Tab` and `Ctrl+Shift+Tab` cycle through sessions in the current folder. `Ctrl+W` closes an open preview. Otherwise, it archives the idle session if another session is open in that folder.
 
@@ -38,7 +39,7 @@ Relay stops at startup if it finds an incompatible database. It leaves the data 
 
 [Build and test (Simplified Chinese)](docs/build.md) · [Linux packaging](docs/packaging.md) · [Project structure](docs/architecture.md)
 
-Use CMake 3.22+, Ninja, a C++20 compiler and Qt 6.8+ with Quick, Quick Controls 2, Concurrent, Network, SQL, the SQLite driver, SVG support, Linguist Tools and Qt Test. Install Git for repository tests. The desktop preset uses cmark-gfm with extensions and KF6 Syntax Highlighting when available. Select `qt-only` to exercise the Qt fallback.
+Use CMake 3.22+, Ninja, a C++20 compiler and Qt 6.8+ with Quick, Quick Controls 2, Concurrent, Network, SQL, the SQLite driver, SVG support, Linguist Tools and Qt Test. The desktop preset uses cmark-gfm with extensions and KF6 Syntax Highlighting when available. Select `qt-only` to exercise the Qt fallback.
 
 ```sh
 cmake --preset desktop

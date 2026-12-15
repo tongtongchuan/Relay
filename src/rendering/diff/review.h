@@ -2,11 +2,6 @@
 #include <QVariantList>
 
 namespace Review {
-inline constexpr qsizetype maxFiles = 30000;
-inline constexpr qsizetype previewBytes = 512 * 1024;
-inline constexpr int previewLines = 6000;
-void limitLines(QByteArray &bytes, bool &truncated);
-
 // The index retains a single copy of the raw patch. Only an opened file
 // acquires a bounded list of line maps for rendering.
 class Patch {

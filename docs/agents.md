@@ -24,9 +24,11 @@ All three programs run as the current user in the selected workspace folder and 
 
 ## Session changes
 
-Codex supplies a patch for the entire turn. A successful Pi `edit` can return `result.details.patch`. Completed ACP tools can return `diff` entries with paths and old and new text. Relay groups edits by file in the workspace and shows successive edits in order. Pi paths follow the tool's conventions for stripping a leading `@` and expanding `~/`. Relay treats those characters literally in ACP paths. Previews also work in folders without Git. If a tool supplies only a path or fails, the tool log remains available.
+Choose **View changes** in a conversation to open the latest patch the agent reported in that session. The preview is read-only. A later turn without a patch leaves the previous report available. The **Files** panel shows the current files on disk, which may have changed since the report. Agents still request permission for operations according to their own protocols.
 
-Pi and ACP previews use only the content returned by the tools. Relay aligns matching lines in small ACP edits and shows larger edits as a single replacement. These records can differ from the final Git diff. Each preview reads at most 512 KiB or 6,000 lines. Relay keeps up to 4,194,304 UTF-16 code units of Pi or ACP patches per turn and shows a notice in the conversation if the limit is reached.
+Codex supplies a patch for the entire turn. A successful Pi `edit` can return `result.details.patch`. Completed ACP tools can return `diff` entries with paths and old and new text. Relay groups edits by file in the workspace and shows successive edits in order. Pi paths follow the tool's conventions for stripping a leading `@` and expanding `~/`. Relay treats those characters literally in ACP paths. If a tool supplies only a path or fails, the tool log remains available.
+
+Pi and ACP previews use only the content returned by the tools. Relay aligns matching lines in small ACP edits and shows larger edits as a single replacement. Each preview reads at most 512 KiB or 6,000 lines. Relay keeps up to 4,194,304 UTF-16 code units of Pi or ACP patches per turn and shows a notice in the conversation if the limit is reached.
 
 ## Resuming and troubleshooting
 

@@ -49,11 +49,11 @@ void restoreLayout(QQuickWindow &window) {
     if (saved.isValid() && window.screen())
         window.resize(saved.boundedTo(window.screen()->availableSize()).expandedTo(window.minimumSize()));
     window.setProperty("sideWidth", qBound(218, prefs.value("sideWidth", 272).toInt(), 390));
-    window.setProperty("reviewWidth", qBound(264, prefs.value("reviewWidth", 322).toInt(), 530));
+    window.setProperty("filesWidth", qBound(264, prefs.value("filesWidth", 322).toInt(), 530));
     if (!window.property("narrow").toBool())
         window.setProperty("sideOpen", prefs.value("sideOpen", true));
     if (!window.property("compact").toBool())
-        window.setProperty("reviewOpen", prefs.value("reviewOpen", true));
+        window.setProperty("filesOpen", prefs.value("filesOpen", true));
     if (prefs.value("maximized").toBool())
         window.setWindowState(Qt::WindowMaximized);
 }
@@ -64,10 +64,10 @@ void saveLayout(const QQuickWindow &window) {
     if (window.windowState() == Qt::WindowNoState)
         prefs.setValue("size", window.size());
     prefs.setValue("maximized", window.windowState() == Qt::WindowMaximized);
-    for (const auto *name : {"sideWidth", "reviewWidth"})
+    for (const auto *name : {"sideWidth", "filesWidth"})
         prefs.setValue(name, window.property(name));
     if (!window.property("narrow").toBool())
         prefs.setValue("sideOpen", window.property("sideOpen"));
     if (!window.property("compact").toBool())
-        prefs.setValue("reviewOpen", window.property("reviewOpen"));
+        prefs.setValue("filesOpen", window.property("filesOpen"));
 }

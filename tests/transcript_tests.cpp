@@ -1,5 +1,6 @@
 #include "rendering/diff/review.h"
 #include "rendering/markdown/transcript.h"
+#include "rendering/preview.h"
 #include <QTest>
 #include <QTextBlock>
 #include <QTextDocument>
@@ -127,8 +128,8 @@ private slots:
         QVERIFY(!summary[0].toMap().contains("patch"));
         const auto large = patch.inspect("large.log");
         QVERIFY(large["truncated"].toBool());
-        QVERIFY(large["lines"].toList().size() <= Review::previewLines);
-        QVERIFY(large["text"].toString().size() <= Review::previewBytes);
+        QVERIFY(large["lines"].toList().size() <= PreviewLimits::maxLines);
+        QVERIFY(large["text"].toString().size() <= PreviewLimits::maxBytes);
         const auto small = patch.inspect("tmp.c");
         QCOMPARE(small["text"].toString(), second);
         QCOMPARE(small["lines"].toList().size(), 3);

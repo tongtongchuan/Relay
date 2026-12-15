@@ -9,12 +9,11 @@ Item {
     id: panel
     required property var shell
     readonly property var dataView: shell.preview
-    readonly property var files: dataView.files || []
-    readonly property bool sourceFile: shell.previewMode === "file" && !shell.sessionDiff.path
-    readonly property bool commit: shell.previewMode === "commit"
-    readonly property var selected: files[fileIndex] || dataView
+    readonly property bool sourceFile: !shell.sessionDiff.path
+    readonly property var files: sourceFile ? [] : shell.desk.changes
+    readonly property int fileIndex: files.findIndex(file => file.path === shell.previewPath)
     readonly property var rows: {
-        if (dataView.error || selected.binary || !dataView.text)
+        if (dataView.error || dataView.binary || !dataView.text)
             return []
         if (sourceFile) {
             const lines = dataView.text.split("\n")
@@ -22,25 +21,22 @@ Item {
                 lines.pop()
             return lines
         }
-        return selected.lines || []
+        return dataView.lines || []
     }
-    readonly property string path: selected.path || shell.previewPath
-    readonly property bool ready: dataView.path === shell.previewPath && (shell.sessionDiff.path || dataView.mode === shell.previewMode)
-    property int fileIndex: 0
+    readonly property string path: shell.previewPath
+    readonly property bool ready: dataView.path === shell.previewPath
     property bool raw: false
     property bool wrap: true
     onDataViewChanged: {
-        fileIndex = 0
         raw = false
         code.positionViewAtBeginning()
     }
-    onFileIndexChanged: code.positionViewAtBeginning()
     function fileMenu(anchor) {
         const entries = files.map((file, i) => ({
-            key: i, label: file.path, checked: i === fileIndex, icon: "file-diff",
+            key: file.path, label: file.path, checked: i === fileIndex, icon: "file-diff",
             hint: file.binary ? qsTr("Binary file") : qsTr("+%1  −%2").arg(file.added).arg(file.removed)
         }))
-        shell.choices(anchor, entries, i => fileIndex = i, Math.min(width - 24, 450))
+        shell.choices(anchor, entries, path => shell.openChange(path), Math.min(width - 24, 450))
     }
     ColumnLayout {
         anchors.fill: parent
@@ -51,6 +47,12 @@ Item {
             Layout.rightMargin: 10
             Layout.preferredHeight: 44
             spacing: 5
+            LabelText {
+                visible: !panel.sourceFile && panel.width > 510
+                text: qsTr("Agent changes")
+                color: T.muted
+                size: 12
+            }
             FileBadge { filename: panel.path }
             LabelText {
                 Layout.fillWidth: true
@@ -62,16 +64,16 @@ Item {
                 HoverHandler { id: fileHover }
             }
             ActionButton {
-                visible: panel.files.length > 1 && !panel.raw
+                objectName: "changeFiles"
+                visible: panel.files.length > 1
                 text: qsTr("%1 / %2").arg(panel.fileIndex + 1).arg(panel.files.length)
                 arrow: true
                 size: 12
-                tip: qsTr("Select a file in this commit")
+                tip: qsTr("Select a changed file")
                 onClicked: panel.fileMenu(this)
             }
             ActionButton {
                 objectName: "referenceFile"
-                visible: !panel.commit
                 glyph: "at-sign"
                 tip: qsTr("Reference in message")
                 onClicked: panel.shell.attach(panel.path)
@@ -120,7 +122,7 @@ Item {
             horizontalAlignment: Text.AlignHCenter
             wrapMode: Text.Wrap
             text: !panel.ready ? qsTr("Loading…") : panel.dataView.error ? panel.dataView.error
-                  : panel.selected.binary ? qsTr("Binary files cannot be previewed as text.")
+                  : panel.dataView.binary ? qsTr("Binary files cannot be previewed as text.")
                   : panel.sourceFile ? qsTr("Empty file") : qsTr("No line changes to show.")
         }
         PlainOutput {

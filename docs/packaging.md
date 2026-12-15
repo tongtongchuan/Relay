@@ -10,7 +10,7 @@ tar -xzf Relay-Linux-x86_64.tar.gz
 
 Keep the directory intact when moving it. Relay loads Qt, QML modules, plugins and fonts from the bundle. On first launch, choose **Open folder** to create a workspace.
 
-The desktop environment selects Wayland or X11 automatically. If necessary, prefix the launch command with `QT_QPA_PLATFORM=wayland` or `QT_QPA_PLATFORM=xcb`. Relay uses the host's Git, GPG and agent CLIs and their existing credentials. The welcome screen snapshot works without those programs or a development environment.
+The desktop environment selects Wayland or X11 automatically. If necessary, prefix the launch command with `QT_QPA_PLATFORM=wayland` or `QT_QPA_PLATFORM=xcb`. Relay uses the host's agent CLIs and their existing credentials. The welcome screen snapshot works without those programs or a development environment.
 
 ## Build the bundle
 

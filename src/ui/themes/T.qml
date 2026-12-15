@@ -23,7 +23,6 @@ QtObject {
     readonly property bool mac: Qt.platform.os === "osx"
     readonly property string ctrl: mac ? "⌘" : "Ctrl"
     readonly property int header: 44
-    readonly property int tabs: 35
 
     function agentIcon(name) {
         return name === "Codex" ? "orbit" : name === "Pi" ? "pi" : "plug"
