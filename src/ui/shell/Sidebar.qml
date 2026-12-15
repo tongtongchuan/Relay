@@ -214,6 +214,8 @@ Rectangle {
                 id: entry
                 required property var modelData
                 width: list.width
+                // Equal row heights keep the scroll offset exact across mixed folder sizes.
+                height: 36
                 sourceComponent: modelData.folder ? folder : session
                 Component {
                     id: folder

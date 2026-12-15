@@ -21,7 +21,6 @@ AbstractButton {
         return null
     }
     objectName: "session_" + row.id
-    implicitHeight: 35
     hoverEnabled: true
     Accessible.name: [row.title, row.agent, status?.text].filter(Boolean).join(" · ")
     padding: 0

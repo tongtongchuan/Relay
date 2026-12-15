@@ -15,7 +15,6 @@ RowLayout {
     signal toggle()
     signal create(var anchor)
     spacing: 2
-    implicitHeight: 37
     AbstractButton {
         id: fold
         objectName: "workspace_" + folder.row.id

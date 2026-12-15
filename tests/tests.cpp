@@ -1335,22 +1335,36 @@ private slots:
             const auto path = workspace.filePath(QString("folder-%1").arg(i, 2, 10, QChar('0')));
             QVERIFY(QDir().mkpath(path));
             desk.openWorkspace(QUrl::fromLocalFile(path));
-            if (i == 0)
+            if (i == 0) {
                 first = desk.current()["id"].toLongLong();
+                // Exercise a long block of sessions followed by short folder groups.
+                const auto workspaceId = desk.current()["workspace"].toLongLong();
+                for (int j = 0; j < 20; ++j)
+                    desk.newSession(workspaceId, "Codex");
+            }
             if (i == 26) {
                 folder = "workspace_" + desk.current()["workspace"].toString();
                 session = "session_" + desk.current()["id"].toString();
             }
         }
-        desk.select(first);
+        const auto last = "session_" + desk.current()["id"].toString();
         WorkbenchWindow ui;
-        auto *win = ui.open(desk, language, {1280, 800});
+        auto *win = ui.open(desk, language, {1280, 600});
         QVERIFY(win);
         auto *list = findItem(win->contentItem(), "sessionList");
         QVERIFY(list);
-        QTRY_VERIFY(list->height() > 0);
+        QTRY_VERIFY(visibleInList(list, last));
+        desk.rename("Last session");
+        win->grabWindow();
+        QVERIFY(visibleInList(list, last));
+        desk.select(first);
+        QTRY_VERIFY(visibleInList(list, "session_" + QString::number(first)));
         QVERIFY(QMetaObject::invokeMethod(list, "positionViewAtEnd"));
-        QTRY_VERIFY(visibleInList(list, folder));
+        QTRY_VERIFY(visibleInList(list, last));
+        desk.rename("First session");
+        win->grabWindow();
+        QVERIFY(visibleInList(list, last));
+        QVERIFY(visibleInList(list, folder));
         QVERIFY(click(win, folder));
         QTRY_VERIFY(!visibleInList(list, session));
         QVERIFY(visibleInList(list, folder));
