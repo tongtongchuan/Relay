@@ -24,11 +24,6 @@ Workbench::Workbench(const QString &database, QObject *parent)
     connect(&dateTimer, &QTimer::timeout, this, &Workbench::refreshNavigation);
     dateTimer.start(60000);
     connect(&repo, &Repository::notice, this, &Workbench::publishNotice);
-    // Git serializes writes. Capture ownership here, before the user can
-    // switch projects and without inferring it from a possibly reused path.
-    connect(&repo, &Repository::worktreeStarted, this, [this] {
-        worktreeProject = record.value("project").toLongLong();
-    });
     connect(&repo, &Repository::worktreeCreated, this, &Workbench::worktreeCreated);
     worktreeTimer.setInterval(500);
     connect(&worktreeTimer, &QTimer::timeout, this, &Workbench::retryWorktrees);
@@ -42,13 +37,7 @@ Workbench::Workbench(const QString &database, QObject *parent)
         if (!directory().isEmpty() && store.session(id).value("path") == directory())
             repo.refresh();
     });
-    auto first = store.initialSession();
-    if (!first) {
-        const auto projects = store.projects();
-        if (!projects.isEmpty())
-            first = store.createWorkspace(projects.first().toMap().value("id").toLongLong(), "Codex");
-    }
-    select(first);
+    select(store.initialSession());
 }
 
 Workbench::~Workbench() {
@@ -79,7 +68,7 @@ QVariantMap Workbench::describe(QVariantMap row) const {
     row["saving"] = conversations.saving(id);
     row["updated"] = relativeTime(row.value("updated").toLongLong());
     if (row.value("title").toString().isEmpty())
-        row["title"] = tr("New workspace");
+        row["title"] = tr("New session");
     return row;
 }
 
@@ -102,48 +91,34 @@ bool Workbench::prepareClose() {
     retryWorktrees();
     if (pendingWorktrees.isEmpty())
         return true;
-    reportPendingWorktree(pendingWorktrees.firstKey());
+    reportPendingWorktree(*pendingWorktrees.cbegin());
     return false;
 }
 
 void Workbench::refreshNavigation() {
-    const auto projects = store.projects();
-    const auto sessions = store.sessions();
-    // A live workspace always has a project and a tab. Keep the cached
-    // navigation available if SQLite is temporarily unreadable.
-    if (active && (projects.isEmpty() || sessions.isEmpty()))
+    const auto rows = store.openSessions();
+    // Keep the previous navigation if SQLite is temporarily unreadable.
+    if (active && rows.isEmpty())
         return;
-    projectList = projects;
-    tabList.clear();
     workspaceList.clear();
-    QHash<qint64, int> positions;
-    for (const auto &row : sessions) {
-        const auto session = describe(row.toMap());
-        if (session.value("closed").toBool() || session.value("archived").toBool())
-            continue;
-        const auto wid = session.value("workspace").toLongLong();
-        if (wid == workspace)
-            tabList.append(session);
-        if (!positions.contains(wid)) {
-            positions.insert(wid, workspaceList.size());
-            auto entry = session;
-            entry["count"] = 0;
-            entry["target"] = session.value("selected");
-            workspaceList.append(entry);
+    sessionList.clear();
+    // The store groups rows by folder, with pinned sessions first in each group.
+    for (qsizetype i = 0; i < rows.size();) {
+        const auto first = rows.at(i).toMap();
+        const auto id = first.value("workspace").toLongLong();
+        QVariantList sessions;
+        bool busy = false, waiting = false;
+        while (i < rows.size() && rows.at(i).toMap().value("workspace").toLongLong() == id) {
+            const auto entry = describe(rows.at(i++).toMap());
+            busy |= entry.value("busy").toBool();
+            waiting |= entry.value("waiting").toBool();
+            sessions.append(entry);
         }
-        auto &item = workspaceList[positions.value(wid)];
-        auto entry = item.toMap();
-        entry["busy"] = entry.value("busy").toBool() || session.value("busy").toBool();
-        entry["count"] = entry.value("count").toInt() + 1;
-        if (session.value("waiting").toBool()) {
-            entry["waiting"] = true;
-            entry["target"] = session.value("id");
-        }
-        item = entry;
+        workspaceList.append(QVariantMap{{"id", id}, {"name", first.value("name")}, {"path", first.value("path")},
+                                         {"sessions", sessions}, {"busy", busy}, {"waiting", waiting}});
+        if (id == workspace)
+            sessionList = sessions;
     }
-    std::sort(tabList.begin(), tabList.end(), [](const auto &a, const auto &b) {
-        return a.toMap().value("id").toLongLong() < b.toMap().value("id").toLongLong();
-    });
     emit navigationChanged();
 }
 
@@ -172,72 +147,38 @@ void Workbench::retranslate() {
 }
 
 void Workbench::select(qint64 session, qint64 match, int offset) {
-    if (!session)
-        return;
-    if (!persistDraft())
-        return;
-    auto snapshot = store.session(session);
+    if (session && persistDraft())
+        activate(store.select(session), match, offset);
+}
+
+void Workbench::activate(QVariantMap snapshot, qint64 match, int offset) {
     if (snapshot.isEmpty())
         return;
-    if (!store.select(session))
-        return;
-    active = session;
-    const auto previous = workspace;
+    active = snapshot.value("id").toLongLong();
     workspace = snapshot.value("workspace").toLongLong();
     record = std::move(snapshot);
-    record["selected"] = session;
-    record["archived"] = record["closed"] = false;
     draft = record.value("draft").toString();
-    if (previous != workspace) {
-        if (repo.directory() != directory())
-            repo.open(directory());
-        else {
-            repo.inspect({}, {});
-            if (!directory().isEmpty())
-                repo.refresh();
-        }
-    }
+    if (repo.directory() != directory())
+        repo.open(directory());
     emit currentChanged();
     refreshNavigation();
-    sessionDiff.set(session, store.patch(session));
-    conversations.select(session, match, offset);
+    sessionDiff.set(active, store.patch(active));
+    conversations.select(active, match, offset);
     emit selected();
 }
 
-void Workbench::newWorkspace(qint64 project, const QString &agent, const QString &title, bool reuseDirectory) {
-    if (!Profiles::supports(agent))
-        return;
-    const auto folder = reuseDirectory && project == record.value("project").toLongLong()
-        ? record.value("directory").toString() : QString();
-    select(store.createWorkspace(project, agent, title.simplified().left(96), folder));
+void Workbench::newSession(qint64 target, const QString &agent) {
+    if (target && Profiles::supports(agent) && persistDraft())
+        activate(store.newSession(target, agent));
 }
 
-void Workbench::addTab(const QString &agent) {
-    if (workspace && Profiles::supports(agent))
-        select(store.addTab(workspace, agent));
-}
-
-void Workbench::closeTab(qint64 session) {
-    if (conversations.busy(session)) {
-        showNotice(QT_TR_NOOP("Finish the task or respond to the pending approval first."));
-        return;
-    }
-    const auto replacement = store.closeTab(session);
-    if (!replacement)
-        showNotice(QT_TR_NOOP("Keep at least one agent tab open in each workspace."));
-    else if (session == active)
-        select(replacement);
-    else
-        refreshNavigation();
-}
-
-void Workbench::openProject(const QUrl &folder) {
+void Workbench::openWorkspace(const QUrl &folder) {
     const QFileInfo info(folder.toLocalFile());
-    if (!folder.isLocalFile() || !info.isDir() || !info.isReadable()) {
+    const auto path = info.canonicalFilePath();
+    if (!folder.isLocalFile() || path.isEmpty() || !info.isDir() || !info.isReadable()) {
         showNotice(QT_TR_NOOP("Select an accessible local folder."));
         return;
     }
-    const auto path = info.canonicalFilePath();
     if (pendingWorktrees.contains(path)) {
         retryWorktrees();
         if (pendingWorktrees.contains(path)) {
@@ -245,21 +186,22 @@ void Workbench::openProject(const QUrl &folder) {
             return;
         }
     }
-    select(store.openProject(path, info.fileName().isEmpty() ? path : info.fileName()));
+    if (persistDraft())
+        activate(store.openWorkspace(path));
 }
 
 void Workbench::worktreeCreated(const QString &path) {
-    const auto tab = store.registerWorktree(worktreeProject, path);
-    if (!tab) {
-        pendingWorktrees.insert(path, worktreeProject);
+    const auto session = store.registerWorktree(path);
+    if (!session) {
+        pendingWorktrees.insert(path);
         worktreeTimer.start();
         emit worktreeFinished(0);
         reportPendingWorktree(path);
         return;
     }
     refreshNavigation();
-    emit worktreeFinished(tab);
-    if (active != tab)
+    emit worktreeFinished(session);
+    if (active != session)
         showNotice(QT_TR_NOOP("Added worktree %1"), QDir::toNativeSeparators(path));
 }
 
@@ -270,10 +212,10 @@ void Workbench::reportPendingWorktree(const QString &path) {
 
 void Workbench::retryWorktrees() {
     // Git has already succeeded. Only retry SQLite, and never navigate
-    // from a delayed registration into a new dialog or another tab.
+    // from a delayed registration into a new dialog or another session.
     while (!pendingWorktrees.isEmpty()) {
-        const auto path = pendingWorktrees.firstKey();
-        if (!store.registerWorktree(pendingWorktrees.first(), path))
+        const auto path = *pendingWorktrees.cbegin();
+        if (!store.registerWorktree(path))
             return;
         pendingWorktrees.remove(path);
         refreshNavigation();
@@ -285,48 +227,38 @@ void Workbench::retryWorktrees() {
 void Workbench::showFolder() {
     if (directory().isEmpty() || !QDir(directory()).exists() ||
         !QDesktopServices::openUrl(QUrl::fromLocalFile(directory())))
-        showNotice(QT_TR_NOOP("Could not open the project folder."));
+        showNotice(QT_TR_NOOP("Could not open the workspace folder."));
 }
 
 void Workbench::rename(const QString &title) {
     if (title.simplified().isEmpty())
         return;
-    store.rename(workspace, title.simplified().left(96));
+    store.rename(active, title.simplified().left(96));
     refresh(active);
 }
 
 void Workbench::pin(bool pinned) {
-    store.pin(workspace, pinned);
+    store.pin(active, pinned);
     refresh(active);
 }
 
 void Workbench::markDone(bool done) {
-    store.setStatus(workspace, done ? "done" : "open");
+    store.setStatus(active, done ? "done" : "open");
     refresh(active);
 }
 
 void Workbench::archive() {
-    for (const auto &tab : tabList) {
-        const auto data = tab.toMap();
-        if (data.value("busy").toBool() || data.value("waiting").toBool()) {
-            showNotice(QT_TR_NOOP("This workspace still has running tasks or pending approvals."));
-            return;
-        }
-    }
-    if (!persistDraft() || !store.archive(workspace, true))
+    if (conversations.busy(active)) {
+        showNotice(QT_TR_NOOP("Finish the task or respond to the pending approval first."));
         return;
-    qint64 next = 0;
-    for (const auto &item : std::as_const(workspaceList)) {
-        const auto row = item.toMap();
-        if (row.value("workspace") != record.value("workspace")) {
-            next = row.value("selected").toLongLong();
-            break;
-        }
     }
-    if (!next)
-        next = store.createWorkspace(record.value("project").toLongLong(), "Codex");
-    select(next);
-    showNotice(QT_TR_NOOP("Workspace archived. Reopen it from History."));
+    if (!active || !persistDraft())
+        return;
+    auto next = store.archive(active);
+    if (!next.isEmpty()) {
+        activate(std::move(next));
+        showNotice(QT_TR_NOOP("Session archived. Reopen it from History."));
+    }
 }
 
 void Workbench::saveDraft(const QString &text) {
@@ -362,7 +294,7 @@ bool Workbench::send(const QString &text) {
     const auto name = info.value("agent").toString();
     const bool writable = info.value("writable").toBool();
     if (directory().isEmpty() || !QDir(directory()).exists()) {
-        showNotice(QT_TR_NOOP("The project folder is missing. Check the path or add the project again."));
+        showNotice(QT_TR_NOOP("The workspace folder is missing. Check the path or open another folder."));
         return false;
     }
     if (name == "ACP" && !writable) {

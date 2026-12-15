@@ -105,7 +105,7 @@ bool Project::changes(Snapshot &view, const QString &prefix) const {
         const bool staged = !untracked && !conflict && xy[0] != '.';
         auto &file = byPath[path];
         if (byPath.size() > maxFiles)
-            throw Failure{QT_TRANSLATE_NOOP("Repository", "More than %1 files changed. Open a smaller project."), QString::number(maxFiles)};
+            throw Failure{QT_TRANSLATE_NOOP("Repository", "More than %1 files changed. Open a smaller folder."), QString::number(maxFiles)};
         file["path"] = path;
         file["name"] = QFileInfo(path).fileName();
         // A cached deletion and an untracked replacement produce two

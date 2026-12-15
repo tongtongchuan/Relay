@@ -5,13 +5,13 @@
 #include "models/filetree.h"
 #include "core/git/repository.h"
 #include "sessiondiff.h"
+#include <QSet>
 #include <QUrl>
 
 class Workbench final : public QObject {
     Q_OBJECT
-    Q_PROPERTY(QVariantList projects READ projects NOTIFY navigationChanged)
     Q_PROPERTY(QVariantList workspaces READ workspaces NOTIFY navigationChanged)
-    Q_PROPERTY(QVariantList tabs READ tabs NOTIFY navigationChanged)
+    Q_PROPERTY(QVariantList currentSessions READ currentSessions NOTIFY navigationChanged)
     Q_PROPERTY(QVariantMap current READ current NOTIFY currentChanged)
     Q_PROPERTY(QVariantList changes READ changes NOTIFY changesChanged)
     Q_PROPERTY(bool parsing READ parsing NOTIFY changesChanged)
@@ -26,9 +26,8 @@ class Workbench final : public QObject {
 public:
     explicit Workbench(const QString &database, QObject *parent = nullptr);
     ~Workbench() override;
-    QVariantList projects() const { return projectList; }
     QVariantList workspaces() const { return workspaceList; }
-    QVariantList tabs() const { return tabList; }
+    QVariantList currentSessions() const { return sessionList; }
     QVariantMap current() const;
     QVariantList changes() const { return sessionDiff.changes(); }
     bool parsing() const { return sessionDiff.busy(); }
@@ -43,11 +42,8 @@ public:
 
     Q_INVOKABLE void searchHistory(const QString &term) { store.search(term.trimmed()); }
     Q_INVOKABLE void select(qint64 session, qint64 match = 0, int offset = 0);
-    Q_INVOKABLE void newWorkspace(qint64 project, const QString &agent = "Codex",
-                                  const QString &title = {}, bool reuseDirectory = false);
-    Q_INVOKABLE void addTab(const QString &agent);
-    Q_INVOKABLE void closeTab(qint64 session);
-    Q_INVOKABLE void openProject(const QUrl &folder);
+    Q_INVOKABLE void newSession(qint64 workspace, const QString &agent);
+    Q_INVOKABLE void openWorkspace(const QUrl &folder);
     Q_INVOKABLE void showFolder();
     Q_INVOKABLE QString localPath(const QUrl &file) const { return file.toLocalFile(); }
     Q_INVOKABLE void rename(const QString &title);
@@ -88,6 +84,7 @@ private:
     }
     void refresh(qint64 session);
     void refreshNavigation();
+    void activate(QVariantMap snapshot, qint64 match = 0, int offset = 0);
     bool persistDraft();
     void worktreeCreated(const QString &directory);
     void retryWorktrees();
@@ -101,8 +98,7 @@ private:
     Repository repo;
     FileTree tree;
     UiText lastNotice;
-    qint64 worktreeProject = 0;
-    QMap<QString, qint64> pendingWorktrees; // Created directory -> submitting project ID.
+    QSet<QString> pendingWorktrees;
     QTimer worktreeTimer;
     QTimer draftTimer;
     QTimer dateTimer;
@@ -111,8 +107,7 @@ private:
     QString draft;
     bool draftDirty = false;
     QVariantMap record;
-    QVariantList projectList;
     QVariantList workspaceList;
-    QVariantList tabList;
+    QVariantList sessionList;
     SessionDiff sessionDiff;
 };

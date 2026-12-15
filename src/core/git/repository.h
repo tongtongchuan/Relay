@@ -58,9 +58,7 @@ signals:
     void busyChanged();
     void notice(const UiText &message);
     void committed();
-    // A project switch never cancels a write. Report the originating selection
-    // so the receiver can register a new worktree without changing focus.
-    void worktreeStarted();
+    // A workspace switch never cancels a write.
     void worktreeCreated(const QString &directory, const QString &sourceDirectory);
 
 private:

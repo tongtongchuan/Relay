@@ -2,7 +2,7 @@
 #include "rendering/diff/review.h"
 #include <QFutureWatcher>
 
-// Keep at most one background parse and one replacement for the visible tab.
+// Keep at most one background parse and one replacement for the visible session.
 // Finishing an old parse can never replace the newly selected session.
 class SessionDiff final : public QObject {
     Q_OBJECT

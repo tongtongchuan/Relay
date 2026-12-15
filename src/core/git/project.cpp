@@ -17,7 +17,7 @@ Project::Project(const QString &directory, Stop stop)
     const QFileInfo info(directory);
     const auto canonical = info.canonicalFilePath();
     if (!info.isDir() || canonical.isEmpty())
-        throw Failure{QT_TRANSLATE_NOOP("Repository", "Project directory not found.")};
+        throw Failure{QT_TRANSLATE_NOOP("Repository", "Workspace folder not found.")};
     dir.setPath(canonical);
 }
 
@@ -103,7 +103,7 @@ Project::Output Project::git(const QStringList &args, const Options &options) co
             if (timeout)
                 throw Failure{QT_TRANSLATE_NOOP("Repository", "Git timed out. Refresh and try again.")};
             if (!options.preview)
-                throw Failure{QT_TRANSLATE_NOOP("Repository", "Git output is too large. Open a smaller project.")};
+                throw Failure{QT_TRANSLATE_NOOP("Repository", "Git output is too large. Open a smaller folder.")};
             output.bytes.truncate(limit);
             return output;
         }

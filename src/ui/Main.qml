@@ -26,26 +26,24 @@ ApplicationWindow {
     property string previewMode: ""
     property var sessionDiff: ({})
     readonly property var preview: sessionDiff.path ? sessionDiff : repo.preview
-    property int previousWorkspace: 0
     readonly property bool narrow: width < 950
     readonly property bool compact: width < 1110
     property bool sideOpen: !narrow
     property bool reviewOpen: !compact
-    property bool groupByProject: false
     property int sideWidth: 272
     property int reviewWidth: 322
     readonly property bool modalOpen: dialogs.visible || picker.visible || menu.visible
     readonly property bool overlayOpen: narrow && sideOpen || compact && reviewOpen
     property bool quitting: false
     // A second launch must not change the target of an open permission or Git dialog.
-    property url requestedProject
+    property url requestedFolder
     function applyRequest() {
-        if (!modalOpen && !quitting && requestedProject.toString().length) {
-            desk.openProject(requestedProject)
-            requestedProject = ""
+        if (!modalOpen && !quitting && requestedFolder.toString().length) {
+            desk.openWorkspace(requestedFolder)
+            requestedFolder = ""
         }
     }
-    onRequestedProjectChanged: Qt.callLater(applyRequest)
+    onRequestedFolderChanged: Qt.callLater(applyRequest)
     onModalOpenChanged: if (!modalOpen) Qt.callLater(applyRequest)
     title: hasWorkspace ? qsTr("%1 — Relay").arg(current.title) : "Relay"
     color: "white"
@@ -103,30 +101,33 @@ ApplicationWindow {
             page = "chat"
         repo.inspect("", "")
     }
-    function switchTab(direction) {
-        const tabs = desk.tabs
-        const pos = tabs.findIndex(row => row.id === current.id)
-        if (tabs.length > 1)
-            desk.select(tabs[(pos + direction + tabs.length) % tabs.length].id)
-        page = "chat"
+    function newSession() {
+        desk.newSession(current.workspace, current.agent)
+    }
+    function switchSession(direction) {
+        const sessions = desk.currentSessions
+        const pos = sessions.findIndex(row => row.id === current.id)
+        if (sessions.length > 1)
+            desk.select(sessions[(pos + direction + sessions.length) % sessions.length].id)
     }
     signal editorFocusRequested()
     signal referenceRequested(string path)
     function focusEditor() {
         closeOverlays()
-        page = "chat"
+        if (previewPath)
+            closePreview()
         editorFocusRequested()
     }
     function attach(path) {
         focusEditor()
         referenceRequested(path)
     }
-    function selectAgent(anchor) {
+    function selectAgent(anchor, workspace) {
         const items = ["Codex", "Pi", "ACP"].map(name => ({
             key: name, icon: T.agentIcon(name), label: name,
             hint: desk.profiles.get(name).available ? qsTr("Local program found") : qsTr("Configure in Settings")
         }))
-        choices(anchor, items, agent => desk.addTab(agent))
+        choices(anchor, items, agent => desk.newSession(workspace, agent))
     }
     function toast(message) {
         toastLabel.text = Qt.binding(message)
@@ -136,7 +137,7 @@ ApplicationWindow {
         if (overlayOpen)
             closeOverlays()
         else if (page !== "chat")
-            page = "chat"
+            closePreview()
         else if (canStopGeneration)
             desk.stop()
     }
@@ -163,14 +164,13 @@ ApplicationWindow {
     }
     onNarrowChanged: sideOpen = !narrow
     onCompactChanged: reviewOpen = !compact
-    Component.onCompleted: previousWorkspace = current.workspace || 0
     property string inactivePath: ""
     onActiveChanged: {
         if (!active) {
             inactivePath = !hasWorkspace || modalOpen ? "" : current.path
             return
         }
-        // Opening a new project already starts its own scan. A delayed second
+        // Opening a new workspace already starts its own scan. A delayed second
         // scan can disable stage/commit buttons just as the user clicks them.
         if (inactivePath && current.path === inactivePath && !modalOpen && !repo.busy)
             repo.refresh()
@@ -181,9 +181,6 @@ ApplicationWindow {
         function onSelected() {
             if (menu.visible)
                 menu.close()
-            if (root.previousWorkspace !== root.current.workspace || root.sessionDiff.path)
-                root.closePreview()
-            root.previousWorkspace = root.current.workspace
             root.focusEditor()
         }
         function onChangesChanged() {
@@ -206,9 +203,9 @@ ApplicationWindow {
     FolderDialog {
         id: picker
         objectName: "folderPicker"
-        title: qsTr("Add local project")
+        title: qsTr("Open folder")
         options: FolderDialog.DontUseNativeDialog
-        onAccepted: root.desk.openProject(selectedFolder)
+        onAccepted: root.desk.openWorkspace(selectedFolder)
     }
     // Opening the help dialog disables activation, but keeps its list of available keys.
     component CommandShortcut: Shortcut {
@@ -216,16 +213,16 @@ ApplicationWindow {
         property bool available: root.hasWorkspace
         enabled: available && !root.modalOpen
     }
-    readonly property bool multipleTabs: hasWorkspace && desk.tabs.length > 1
+    readonly property bool multipleSessions: hasWorkspace && desk.currentSessions.length > 1
+    Shortcut { sequence: "Ctrl+T"; enabled: root.hasWorkspace && !root.modalOpen; onActivated: root.newSession() }
     readonly property list<CommandShortcut> shortcuts: [
-        CommandShortcut { sequence: "Ctrl+O"; label: qsTr("Add project"); available: true; onActivated: root.openFolder() },
+        CommandShortcut { sequence: "Ctrl+O"; label: qsTr("Open folder"); available: true; onActivated: root.openFolder() },
         CommandShortcut { sequence: "Ctrl+,"; label: qsTr("Settings"); available: true; onActivated: root.settings() },
         CommandShortcut { sequence: "Ctrl+/"; label: qsTr("Keyboard shortcuts"); available: true; onActivated: root.dialog("shortcuts") },
-        CommandShortcut { sequence: "Ctrl+N"; label: qsTr("New workspace"); onActivated: root.dialog("workspace") },
+        CommandShortcut { sequence: "Ctrl+N"; label: qsTr("New session"); onActivated: root.newSession() },
         CommandShortcut { sequence: "Ctrl+K"; label: qsTr("History"); onActivated: root.dialog("history") },
-        CommandShortcut { sequence: "Ctrl+T"; label: qsTr("New tab with the same agent"); onActivated: root.desk.addTab(root.current.agent) },
-        CommandShortcut { sequence: "Ctrl+Tab"; label: qsTr("Next tab"); available: root.multipleTabs; onActivated: root.switchTab(1) },
-        CommandShortcut { sequence: "Ctrl+Shift+Tab"; label: qsTr("Previous tab"); available: root.multipleTabs; onActivated: root.switchTab(-1) },
+        CommandShortcut { sequence: "Ctrl+Tab"; label: qsTr("Next session"); available: root.multipleSessions; onActivated: root.switchSession(1) },
+        CommandShortcut { sequence: "Ctrl+Shift+Tab"; label: qsTr("Previous session"); available: root.multipleSessions; onActivated: root.switchSession(-1) },
         CommandShortcut {
             id: closeShortcut
             sequence: "Ctrl+W"
@@ -234,8 +231,8 @@ ApplicationWindow {
                     return null
                 if (root.page === "preview")
                     return {label: qsTr("Close preview"), run: root.closePreview}
-                if (root.multipleTabs && !root.current.busy)
-                    return {label: qsTr("Close tab"), run: () => root.desk.closeTab(root.current.id)}
+                if (root.multipleSessions && !root.current.busy)
+                    return {label: qsTr("Archive session"), run: () => root.desk.archive()}
                 return null
             }
             label: action ? action.label : ""

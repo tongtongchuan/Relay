@@ -14,7 +14,7 @@ StdioAgent::StdioAgent(QString name, QString executable, QObject *parent)
         if (state == Stopping)
             finish();
         else if (state == Starting)
-            finish(tr("%1 timed out. Check the CLI sign-in and project configuration.").arg(this->name));
+            finish(tr("%1 timed out. Check the CLI sign-in and workspace configuration.").arg(this->name));
     });
     connect(&transport, &StdioTransport::started, this, &StdioAgent::connected);
     connect(&transport, &StdioTransport::received, this, &StdioAgent::receive);
@@ -48,7 +48,7 @@ void StdioAgent::launch(const Turn &input, const QStringList &arguments) {
         return;
     turn = input;
     if (!QDir::isAbsolutePath(turn.directory) || !QDir(turn.directory).exists()) {
-        finish(tr("The project directory could not be found. Reopen the project."));
+        finish(tr("The workspace folder could not be found. Reopen the folder."));
         return;
     }
     const auto program = AgentProgram::resolve(name, executable);

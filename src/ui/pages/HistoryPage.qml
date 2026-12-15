@@ -51,7 +51,7 @@ ColumnLayout {
         id: term
         objectName: "search"
         Layout.fillWidth: true
-        placeholderText: qsTr("Search workspaces, agents, or messages")
+        placeholderText: qsTr("Search sessions, folders, agents, or messages")
         onTextEdited: { page.waiting = true; page.enter = false; timer.restart() }
         onAccepted: {
             if (page.waiting) {
@@ -83,6 +83,9 @@ ColumnLayout {
             padding: 9
             objectName: "history_" + index
             Accessible.name: modelData.title
+            ToolTip.visible: hovered
+            ToolTip.delay: 650
+            ToolTip.text: modelData.path
             onClicked: page.choose(index)
             background: Rectangle {
                 color: row.hovered || list.currentIndex === row.index ? T.surface : "transparent"
@@ -111,8 +114,7 @@ ColumnLayout {
                     LabelText {
                         Layout.fillWidth: true
                         elide: Text.ElideRight
-                        text: [row.modelData.name, row.modelData.agent, row.modelData.archived ? qsTr("Archived") : "",
-                               row.modelData.closed ? qsTr("Closed") : ""].filter(Boolean).join("  ·  ")
+                        text: [row.modelData.name, row.modelData.agent, row.modelData.archived ? qsTr("Archived") : ""].filter(Boolean).join("  ·  ")
                         size: 12
                         color: T.muted
                     }
@@ -124,7 +126,7 @@ ColumnLayout {
     LabelText {
         color: T.muted
         size: 12
-        text: qsTr("Select a closed tab or archived workspace to restore it.")
+        text: qsTr("Select an archived session to restore it.")
         Layout.fillWidth: true
         wrapMode: Text.Wrap
     }

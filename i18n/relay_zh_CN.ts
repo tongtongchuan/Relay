@@ -152,22 +152,6 @@
         <source>Jump to latest</source>
         <translation>回到最新消息</translation>
     </message>
-    <message>
-        <source>%1 agents</source>
-        <translation>%1 个智能体</translation>
-    </message>
-    <message>
-        <source>%1 · %2</source>
-        <translation>%1 · %2</translation>
-    </message>
-    <message>
-        <source>Needs approval</source>
-        <translation>等待审批</translation>
-    </message>
-    <message>
-        <source>Running</source>
-        <translation>运行中</translation>
-    </message>
 </context>
 <context>
     <name>Codex</name>
@@ -180,8 +164,8 @@
         <translation>Codex 未应用所选的沙箱或人工审批策略。请检查 CLI 配置。</translation>
     </message>
     <message>
-        <source>The working directory returned by Codex does not match this project.</source>
-        <translation>Codex 返回的工作目录与当前项目不一致。</translation>
+        <source>The working directory returned by Codex does not match this workspace.</source>
+        <translation>Codex 返回的工作目录与当前工作区不一致。</translation>
     </message>
     <message>
         <source>Codex returned a different turn ID.</source>
@@ -256,7 +240,7 @@
     <name>Composer</name>
     <message>
         <source>Workspace write</source>
-        <translation>项目可写</translation>
+        <translation>工作区可写</translation>
     </message>
     <message>
         <source>Allow writes</source>
@@ -291,8 +275,12 @@
         <translation>高</translation>
     </message>
     <message>
-        <source>New workspace</source>
-        <translation>新建工作区</translation>
+        <source>New session</source>
+        <translation>新建会话</translation>
+    </message>
+    <message>
+        <source>New session with…</source>
+        <translation>选择智能体新建会话…</translation>
     </message>
     <message>
         <source>History</source>
@@ -325,10 +313,6 @@
     <message>
         <source>Quick commands</source>
         <translation>快捷命令</translation>
-    </message>
-    <message>
-        <source>Add agent</source>
-        <translation>添加智能体</translation>
     </message>
     <message>
         <source>Message %1…</source>
@@ -436,8 +420,8 @@
 <context>
     <name>HistoryPage</name>
     <message>
-        <source>Search workspaces, agents, or messages</source>
-        <translation>搜索工作区、智能体或消息正文</translation>
+        <source>Search sessions, folders, agents, or messages</source>
+        <translation>搜索会话、文件夹、智能体或消息</translation>
     </message>
     <message>
         <source>No matching sessions</source>
@@ -452,12 +436,8 @@
         <translation>已归档</translation>
     </message>
     <message>
-        <source>Closed</source>
-        <translation>已关闭</translation>
-    </message>
-    <message>
-        <source>Select a closed tab or archived workspace to restore it.</source>
-        <translation>选中已归档的工作区或已关闭的标签即可恢复。</translation>
+        <source>Select an archived session to restore it.</source>
+        <translation>选择已归档的会话即可恢复。</translation>
     </message>
 </context>
 <context>
@@ -561,12 +541,24 @@
         <translation>正在停止任务并保存会话，完成后将自动退出。</translation>
     </message>
     <message>
-        <source>Add local project</source>
-        <translation>添加本地项目</translation>
+        <source>Open folder</source>
+        <translation>打开文件夹</translation>
     </message>
     <message>
-        <source>Add project</source>
-        <translation>添加项目</translation>
+        <source>New session</source>
+        <translation>新建会话</translation>
+    </message>
+    <message>
+        <source>Next session</source>
+        <translation>下一个会话</translation>
+    </message>
+    <message>
+        <source>Previous session</source>
+        <translation>上一个会话</translation>
+    </message>
+    <message>
+        <source>Archive session</source>
+        <translation>归档会话</translation>
     </message>
     <message>
         <source>Settings</source>
@@ -577,32 +569,12 @@
         <translation>键盘快捷键</translation>
     </message>
     <message>
-        <source>New workspace</source>
-        <translation>新建工作区</translation>
-    </message>
-    <message>
         <source>History</source>
         <translation>历史记录</translation>
     </message>
     <message>
-        <source>New tab with the same agent</source>
-        <translation>新建同类智能体标签</translation>
-    </message>
-    <message>
-        <source>Next tab</source>
-        <translation>下一个标签</translation>
-    </message>
-    <message>
-        <source>Previous tab</source>
-        <translation>上一个标签</translation>
-    </message>
-    <message>
         <source>Close preview</source>
         <translation>关闭预览</translation>
-    </message>
-    <message>
-        <source>Close tab</source>
-        <translation>关闭标签</translation>
     </message>
     <message>
         <source>Toggle sidebar</source>
@@ -756,12 +728,12 @@
         <translation>指定界面语言（system、zh_CN 或 en）。</translation>
     </message>
     <message>
-        <source>Open a local project.</source>
-        <translation>打开本地项目。</translation>
+        <source>Open a folder as a workspace.</source>
+        <translation>打开文件夹作为工作区。</translation>
     </message>
     <message>
-        <source>Could not open the project folder “%1”.</source>
-        <translation>无法打开项目文件夹“%1”。</translation>
+        <source>Could not open the folder “%1”.</source>
+        <translation>无法打开文件夹“%1”。</translation>
     </message>
     <message>
         <source>Cannot create the data directory “%1”.</source>
@@ -779,10 +751,6 @@
 <context>
     <name>Repository</name>
     <message>
-        <source>Project directory not found.</source>
-        <translation>找不到项目目录。</translation>
-    </message>
-    <message>
         <source>Git not found. Check PATH.</source>
         <translation>未找到 Git，请检查 PATH。</translation>
     </message>
@@ -793,10 +761,6 @@
     <message>
         <source>Git timed out. Refresh and try again.</source>
         <translation>Git 操作超时，请刷新后重试。</translation>
-    </message>
-    <message>
-        <source>Git output is too large. Open a smaller project.</source>
-        <translation>Git 输出过大，请缩小项目范围。</translation>
     </message>
     <message>
         <source>Git operation failed.</source>
@@ -811,20 +775,20 @@
         <translation>分支或 HEAD 已更改，请刷新并重新确认提交目标。</translation>
     </message>
     <message>
-        <source>Only regular files within the project can be previewed.</source>
-        <translation>只能预览项目内的普通文件。</translation>
-    </message>
-    <message>
         <source>A Git filename is not valid UTF-8. Changes cannot be read.</source>
         <translation>Git 文件名不是有效的 UTF-8，无法读取变更。</translation>
     </message>
     <message>
-        <source>More than %1 files changed. Open a smaller project.</source>
-        <translation>变更文件超过 %1 个，请缩小项目范围。</translation>
+        <source>More than %1 files changed. Open a smaller folder.</source>
+        <translation>变更文件超过 %1 个，请打开更小的文件夹。</translation>
     </message>
     <message>
         <source>The file list shows up to %1 files, giving priority to changed files.</source>
         <translation>文件列表最多显示 %1 个文件，优先保留变更文件。</translation>
+    </message>
+    <message>
+        <source>Only regular files within the workspace can be previewed.</source>
+        <translation>只能预览工作区内的普通文件。</translation>
     </message>
     <message>
         <source>Cannot preview this path or commit.</source>
@@ -835,8 +799,16 @@
         <translation>不支持此预览方式。</translation>
     </message>
     <message>
+        <source>Workspace folder not found.</source>
+        <translation>找不到工作区文件夹。</translation>
+    </message>
+    <message>
         <source>The repository changed. Refresh and try again.</source>
         <translation>仓库已更改，请刷新后重试。</translation>
+    </message>
+    <message>
+        <source>Git output is too large. Open a smaller folder.</source>
+        <translation>Git 输出过大，请打开更小的文件夹。</translation>
     </message>
     <message>
         <source>Cannot verify Git HEAD. Refresh and try again.</source>
@@ -871,8 +843,8 @@
         <translation>已签名并提交暂存的变更。</translation>
     </message>
     <message>
-        <source>Git operation completed in the original project.</source>
-        <translation>已完成原项目的 Git 操作。</translation>
+        <source>Git operation completed in the original workspace.</source>
+        <translation>Git 操作已在原工作区完成。</translation>
     </message>
     <message>
         <source>Wait for the current Git operation to finish.</source>
@@ -962,12 +934,12 @@
         <translation>会话变更超过上限，仅显示前 30,000 个文件。</translation>
     </message>
     <message>
-        <source>Reading project…</source>
-        <translation>正在读取项目…</translation>
-    </message>
-    <message>
         <source>No matching files</source>
         <translation>没有匹配的文件</translation>
+    </message>
+    <message>
+        <source>Reading workspace…</source>
+        <translation>正在读取工作区…</translation>
     </message>
     <message>
         <source>No changes</source>
@@ -984,6 +956,25 @@
     <message>
         <source>No commits yet</source>
         <translation>暂无提交</translation>
+    </message>
+</context>
+<context>
+    <name>SessionItem</name>
+    <message>
+        <source>Needs approval</source>
+        <translation>等待审批</translation>
+    </message>
+    <message>
+        <source>Running</source>
+        <translation>运行中</translation>
+    </message>
+    <message>
+        <source>Ready to review</source>
+        <translation>待审查</translation>
+    </message>
+    <message>
+        <source>Done</source>
+        <translation>已完成</translation>
     </message>
 </context>
 <context>
@@ -1044,76 +1035,36 @@
 <context>
     <name>Sidebar</name>
     <message>
-        <source>Add local project</source>
-        <translation>添加本地项目</translation>
-    </message>
-    <message>
-        <source>Pinned</source>
-        <translation>已置顶</translation>
-    </message>
-    <message>
         <source>Workspaces</source>
         <translation>工作区</translation>
-    </message>
-    <message>
-        <source>Needs approval</source>
-        <translation>等待审批</translation>
-    </message>
-    <message>
-        <source>Ready to review</source>
-        <translation>待审查</translation>
-    </message>
-    <message>
-        <source>In progress</source>
-        <translation>进行中</translation>
-    </message>
-    <message>
-        <source>Done</source>
-        <translation>已完成</translation>
-    </message>
-    <message>
-        <source>No matching workspaces</source>
-        <translation>没有匹配的工作区</translation>
     </message>
     <message>
         <source>Hide sidebar  %1</source>
         <translation>收起侧栏  %1</translation>
     </message>
     <message>
-        <source>New workspace</source>
-        <translation>新建工作区</translation>
-    </message>
-    <message>
         <source>History</source>
         <translation>历史记录</translation>
-    </message>
-    <message>
-        <source>Projects</source>
-        <translation>项目</translation>
-    </message>
-    <message>
-        <source>Filter workspaces</source>
-        <translation>筛选工作区</translation>
     </message>
     <message>
         <source>Clear filter</source>
         <translation>清除筛选</translation>
     </message>
     <message>
-        <source>Group workspaces</source>
-        <translation>工作区分组</translation>
+        <source>New session</source>
+        <translation>新建会话</translation>
     </message>
     <message>
-        <source>Group by status</source>
-        <translation>按状态分组</translation>
+        <source>Filter sessions</source>
+        <translation>筛选会话</translation>
     </message>
     <message>
-        <source>Group by project</source>
-        <translation>按项目分组</translation>
+        <source>No matching sessions</source>
+        <translation>没有匹配的会话</translation>
     </message>
     <message>
-        <source>Add project</source>
-        <translation>添加项目</translation>
+        <source>Open folder</source>
+        <translation>打开文件夹</translation>
     </message>
     <message>
         <source>Shortcuts</source>
@@ -1138,10 +1089,6 @@
 <context>
     <name>StdioAgent</name>
     <message>
-        <source>%1 timed out. Check the CLI sign-in and project configuration.</source>
-        <translation>等待 %1 响应超时，请检查 CLI 登录和项目配置。</translation>
-    </message>
-    <message>
         <source>Could not start %1.
 %2</source>
         <translation>无法启动 %1。
@@ -1154,16 +1101,16 @@
 %2</translation>
     </message>
     <message>
-        <source>The project directory could not be found. Reopen the project.</source>
-        <translation>找不到项目目录，请重新打开项目。</translation>
-    </message>
-    <message>
         <source>Changes in this turn exceeded the limit. Some files are missing from session changes.</source>
         <translation>本轮变更过大，部分文件未包含在会话变更中。</translation>
     </message>
     <message>
         <source>Could not send a request to %1.</source>
         <translation>无法向 %1 发送请求。</translation>
+    </message>
+    <message>
+        <source>%1 timed out. Check the CLI sign-in and workspace configuration.</source>
+        <translation>等待 %1 响应超时，请检查 CLI 登录和工作区配置。</translation>
     </message>
     <message>
         <source>A message from %1 was too large.</source>
@@ -1176,6 +1123,10 @@
     <message>
         <source>%1 exited unexpectedly (%2). Check the launch arguments, sign-in status, and session settings.</source>
         <translation>%1 意外退出（%2）。请检查启动参数、登录状态和会话配置。</translation>
+    </message>
+    <message>
+        <source>The workspace folder could not be found. Reopen the folder.</source>
+        <translation>找不到工作区文件夹，请重新打开文件夹。</translation>
     </message>
 </context>
 <context>
@@ -1215,8 +1166,8 @@ Quit Relay and back up its data folder. Move the database and any companion file
         <translation>打开本地文件夹，开始使用 Codex、Pi 或 ACP 智能体。</translation>
     </message>
     <message>
-        <source>Open project</source>
-        <translation>打开项目</translation>
+        <source>Open folder</source>
+        <translation>打开文件夹</translation>
     </message>
     <message>
         <source>Settings</source>
@@ -1246,16 +1197,24 @@ Quit Relay and back up its data folder. Move the database and any companion file
         <translation>昨天</translation>
     </message>
     <message>
-        <source>New workspace</source>
-        <translation>新工作区</translation>
+        <source>New session</source>
+        <translation>新会话</translation>
+    </message>
+    <message>
+        <source>Could not open the workspace folder.</source>
+        <translation>无法打开工作区文件夹。</translation>
+    </message>
+    <message>
+        <source>Session archived. Reopen it from History.</source>
+        <translation>会话已归档，可从历史记录中恢复。</translation>
+    </message>
+    <message>
+        <source>The workspace folder is missing. Check the path or open another folder.</source>
+        <translation>找不到工作区文件夹，请检查路径或打开其他文件夹。</translation>
     </message>
     <message>
         <source>Finish the task or respond to the pending approval first.</source>
         <translation>请先结束这个会话的任务或处理审批。</translation>
-    </message>
-    <message>
-        <source>Keep at least one agent tab open in each workspace.</source>
-        <translation>每个工作区至少要保留一个智能体标签。</translation>
     </message>
     <message>
         <source>Select an accessible local folder.</source>
@@ -1268,22 +1227,6 @@ Quit Relay and back up its data folder. Move the database and any companion file
     <message>
         <source>Worktree created at %1. Relay is retrying the workspace save. Keep this window open until it finishes.</source>
         <translation>工作树已创建在 %1。正在重试保存工作区，请稍后再关闭窗口。</translation>
-    </message>
-    <message>
-        <source>Could not open the project folder.</source>
-        <translation>无法打开项目文件夹。</translation>
-    </message>
-    <message>
-        <source>This workspace still has running tasks or pending approvals.</source>
-        <translation>工作区里还有任务或待处理的审批。</translation>
-    </message>
-    <message>
-        <source>Workspace archived. Reopen it from History.</source>
-        <translation>工作区已归档，可从历史记录重新打开。</translation>
-    </message>
-    <message>
-        <source>The project folder is missing. Check the path or add the project again.</source>
-        <translation>项目文件夹不存在。请检查路径或重新添加项目。</translation>
     </message>
     <message>
         <source>Open the permissions menu and confirm that the ACP program may manage access.</source>
@@ -1309,16 +1252,12 @@ Quit Relay and back up its data folder. Move the database and any companion file
         <translation>键盘快捷键</translation>
     </message>
     <message>
-        <source>New workspace</source>
-        <translation>新建工作区</translation>
-    </message>
-    <message>
-        <source>Rename workspace</source>
-        <translation>重命名工作区</translation>
-    </message>
-    <message>
         <source>Set model</source>
         <translation>设置模型</translation>
+    </message>
+    <message>
+        <source>Rename session</source>
+        <translation>重命名会话</translation>
     </message>
     <message>
         <source>New Git worktree</source>
@@ -1345,8 +1284,8 @@ Quit Relay and back up its data folder. Move the database and any companion file
         <translation>模型 ID，留空使用默认值</translation>
     </message>
     <message>
-        <source>Workspace name</source>
-        <translation>工作区名称</translation>
+        <source>Session name</source>
+        <translation>会话名称</translation>
     </message>
     <message>
         <source>Enter a model ID supported by %1. It will apply on the next turn.</source>
@@ -1365,12 +1304,12 @@ Quit Relay and back up its data folder. Move the database and any companion file
         <translation>Relay 会在退出前停止正在运行的智能体并保存消息。</translation>
     </message>
     <message>
-        <source>Pi can use local tools and extensions to run commands, access the network, and change files outside the project. Some actions may run without approval. Relay provides no system sandbox. Only continue if you trust the project and program.</source>
-        <translation>Pi 将能使用本地工具和扩展。它可以执行命令、访问网络和修改项目外的文件，部分操作不会请求审批。Relay 不提供系统级沙箱。仅在信任该项目和程序时允许。</translation>
+        <source>Pi can use local tools and extensions to run commands, access the network, and change files outside the workspace. Some actions may run without approval. Relay provides no system sandbox. Only continue if you trust the folder and program.</source>
+        <translation>Pi 可以使用本地工具和扩展运行命令、访问网络和修改工作区外的文件，部分操作不会请求审批。Relay 不提供系统级沙箱。仅在信任该文件夹和程序时允许。</translation>
     </message>
     <message>
-        <source>The external ACP program manages file, command, and network access. It may change files outside this project without asking for approval. Only continue if you trust the project and program.</source>
-        <translation>文件、命令和网络权限都由外部 ACP 程序管理。它可能直接操作项目外的文件，部分操作不会请求审批。仅在信任该项目和程序时允许。</translation>
+        <source>The external ACP program manages file, command, and network access. It may change files outside this workspace without asking for approval. Only continue if you trust the folder and program.</source>
+        <translation>文件、命令和网络访问都由外部 ACP 程序管理。它可能在未经审批的情况下修改工作区外的文件。仅在信任该文件夹和程序时允许。</translation>
     </message>
     <message>
         <source>Stop and quit</source>
@@ -1390,49 +1329,10 @@ Quit Relay and back up its data folder. Move the database and any companion file
     </message>
 </context>
 <context>
-    <name>WorkspaceForm</name>
-    <message>
-        <source>Projects</source>
-        <translation>项目</translation>
-    </message>
-    <message>
-        <source>Add project</source>
-        <translation>添加项目</translation>
-    </message>
-    <message>
-        <source>Use current Git worktree</source>
-        <translation>使用当前 Git 工作树</translation>
-    </message>
-    <message>
-        <source>Agent</source>
-        <translation>智能体</translation>
-    </message>
-    <message>
-        <source>Workspace name</source>
-        <translation>工作区名称</translation>
-    </message>
-    <message>
-        <source>Leave blank to use your first message</source>
-        <translation>留空时使用第一条消息</translation>
-    </message>
-    <message>
-        <source>New Git worktree</source>
-        <translation>新建 Git 工作树</translation>
-    </message>
-    <message>
-        <source>Cancel</source>
-        <translation>取消</translation>
-    </message>
-    <message>
-        <source>Create</source>
-        <translation>创建</translation>
-    </message>
-</context>
-<context>
     <name>WorkspaceHeader</name>
     <message>
-        <source>Rename workspace</source>
-        <translation>重命名工作区</translation>
+        <source>Rename session</source>
+        <translation>重命名会话</translation>
     </message>
     <message>
         <source>Unpin</source>
@@ -1459,36 +1359,16 @@ Quit Relay and back up its data folder. Move the database and any companion file
         <translation>新建 Git 工作树</translation>
     </message>
     <message>
-        <source>Archive workspace</source>
-        <translation>归档工作区</translation>
+        <source>Archive session</source>
+        <translation>归档会话</translation>
     </message>
     <message>
-        <source>%1  ·  %2</source>
-        <translation>%1  ·  %2</translation>
-    </message>
-    <message>
-        <source>Needs approval</source>
-        <translation>等待审批</translation>
-    </message>
-    <message>
-        <source>Running</source>
-        <translation>运行中</translation>
-    </message>
-    <message>
-        <source>Default model</source>
-        <translation>默认模型</translation>
-    </message>
-    <message>
-        <source>Open session history</source>
-        <translation>打开历史会话</translation>
+        <source>Session options</source>
+        <translation>会话选项</translation>
     </message>
     <message>
         <source>Show sidebar</source>
         <translation>显示侧栏</translation>
-    </message>
-    <message>
-        <source>Workspace options</source>
-        <translation>工作区选项</translation>
     </message>
     <message>
         <source>Open workspace folder</source>
@@ -1506,28 +1386,12 @@ Quit Relay and back up its data folder. Move the database and any companion file
         <source>Show files and changes</source>
         <translation>显示文件和变更</translation>
     </message>
-    <message>
-        <source>Close tab</source>
-        <translation>关闭标签</translation>
-    </message>
-    <message>
-        <source>%1 %2</source>
-        <translation>%1 %2</translation>
-    </message>
-    <message>
-        <source>Add agent</source>
-        <translation>添加智能体</translation>
-    </message>
-    <message>
-        <source>All tabs</source>
-        <translation>全部标签</translation>
-    </message>
 </context>
 <context>
     <name>WorkspaceItem</name>
     <message>
-        <source>%1 agents</source>
-        <translation>%1 个智能体</translation>
+        <source>New session in %1</source>
+        <translation>在 %1 中新建会话</translation>
     </message>
 </context>
 </TS>

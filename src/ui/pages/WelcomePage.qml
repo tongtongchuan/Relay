@@ -34,9 +34,9 @@ Item {
             Layout.topMargin: 12
             spacing: 10
             ActionButton {
-                objectName: "openProject"
+                objectName: "openFolder"
                 glyph: "folder-open"
-                text: qsTr("Open project")
+                text: qsTr("Open folder")
                 tip: T.ctrl + "+O"
                 variant: "primary"
                 implicitHeight: 36

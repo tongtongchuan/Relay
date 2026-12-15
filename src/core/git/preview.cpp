@@ -15,7 +15,7 @@ QByteArray Project::readFile(const QString &path, qsizetype limit) const {
     const QFileInfo info(dir.absolutePath() + '/' + path);
     if (!localPath(path) || !info.isFile() || info.isSymLink()
         || !localPath(dir.relativeFilePath(info.canonicalFilePath())))
-        throw Failure{QT_TRANSLATE_NOOP("Repository", "Only regular files within the project can be previewed.")};
+        throw Failure{QT_TRANSLATE_NOOP("Repository", "Only regular files within the workspace can be previewed.")};
     QFile file(info.filePath());
     if (!file.open(QIODevice::ReadOnly))
         throw Failure{nullptr, file.errorString()};

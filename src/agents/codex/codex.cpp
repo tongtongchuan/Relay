@@ -43,7 +43,7 @@ void Codex::result(const QString &method, const Object &payload) {
             return;
         }
         if (payload.contains("cwd") && QDir(payload["cwd"].toString()) != QDir(turn.directory)) {
-            finish(tr("The working directory returned by Codex does not match this project."));
+            finish(tr("The working directory returned by Codex does not match this workspace."));
             return;
         }
         turn.thread = id;

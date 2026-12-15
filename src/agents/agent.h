@@ -12,7 +12,7 @@ struct Turn {
     QString effort = {};
 };
 
-// An adapter owns a single turn. Its lifetime is independent of the selected tab.
+// An adapter owns a single turn. Its lifetime is independent of the selected session.
 class Agent : public QObject {
     Q_OBJECT
 public:

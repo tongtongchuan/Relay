@@ -29,7 +29,7 @@ struct TurnChanges {
     bool empty() const { return messages.isEmpty() && !thread && !patch && !success; }
 };
 
-// Closing a tab and archiving a workspace never delete a message.
+// Archiving a session never deletes its messages.
 class Store : public QObject {
     Q_OBJECT
 public:
@@ -37,22 +37,19 @@ public:
     ~Store();
     Q_DISABLE_COPY_MOVE(Store)
 
-    QVariantList projects() const;
-    QVariantList sessions() const;
+    QVariantList openSessions() const;
     void search(const QString &term);
     QVariantMap session(qint64 id) const;
     qint64 initialSession() const;
-    qint64 openProject(const QString &path, const QString &name);
-    qint64 createWorkspace(qint64 project, const QString &agent, const QString &title = {},
-                           const QString &directory = {});
-    qint64 registerWorktree(qint64 project, const QString &directory);
-    qint64 addTab(qint64 workspace, const QString &agent);
-    bool select(qint64 session);
-    qint64 closeTab(qint64 session);
-    void rename(qint64 workspace, const QString &title);
-    void pin(qint64 workspace, bool pinned);
-    void setStatus(qint64 workspace, const QString &status);
-    bool archive(qint64 workspace, bool archived);
+    qint64 registerWorktree(const QString &path);
+    // Return the committed selection, or an empty map if navigation failed.
+    QVariantMap openWorkspace(const QString &path);
+    QVariantMap newSession(qint64 workspace, const QString &agent);
+    QVariantMap select(qint64 session);
+    QVariantMap archive(qint64 session);
+    void rename(qint64 session, const QString &title);
+    void pin(qint64 session, bool pinned);
+    void setStatus(qint64 session, const QString &status);
 
     bool saveDraft(qint64 session, const QString &text);
     void configure(qint64 session, const QString &model, const QString &effort, bool writable);
@@ -74,9 +71,10 @@ private:
     bool transaction(const std::function<void()> &operation, bool reportFailure = true);
     void setPatch(qint64 session, const QString &patch);
     void initialize();
-    qint64 insertWorkspace(qint64 project, const QString &title, const QString &agent,
-                           const QString &directory, qint64 time);
-    qint64 insertTab(qint64 workspace, const QString &agent, qint64 time);
+    QVariantList sessions() const;
+    QVariantMap changeSelection(const std::function<qint64()> &choose);
+    qint64 ensureWorkspace(const QString &path);
+    qint64 insertSession(qint64 workspace, const QString &agent);
     void close();
     QSqlDatabase db;
     bool ready = false;

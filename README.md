@@ -6,7 +6,7 @@ Relay is a native desktop workbench for running coding agents in local projects.
 
 ![Reviewing changes in a local Git repository](docs/review-en.png)
 
-## Open a project
+## Open a folder
 
 Extract the Linux archive and keep its directory intact. Launch Relay from the parent directory.
 
@@ -14,18 +14,19 @@ Extract the Linux archive and keep its directory intact. Launch Relay from the p
 ./Relay-Linux-x86_64/Relay --language en
 ```
 
-1. Install and sign in to your preferred CLI in a terminal. Choose **Open project** on the welcome screen or pass a trusted folder to `relay`.
+1. Install and sign in to your preferred CLI in a terminal. Choose **Open folder** on the welcome screen or pass a trusted folder to `relay`. Each folder is one workspace. Reopening it returns to its last selected session.
 2. Check the program path under **Settings**. The default executable names are `codex`, `pi` and `acp-agent`. For OpenCode, set the ACP program to its absolute path and enter `acp` in the arguments field.
-3. Use the plus button in the tab bar to add another agent. Each tab has a draft, model choice and independent conversation. Type `@` to insert a relative file path or `/` for shortcuts such as **New workspace** and **Set model**. Use **History** to find a message or restore a closed tab.
-4. Tabs in one workspace share files. For independent checkouts, use the branch menu to create a Git worktree in a sibling directory. Staging and unstaging affect the actual repository. Commits require a configured OpenPGP signing key and a Git identity.
+3. Expand a folder in the sidebar to switch sessions. Choose **New session** to use the current agent or click **+** beside any folder to choose an agent there. Each session has its own conversation, draft, model and permissions. Type `@` to insert a relative file path or `/` for shortcuts.
+4. Use the menu beside the session title to rename, pin, complete or archive that session. Other sessions keep running. Use **History** to find a message or restore an archived session.
+5. Sessions in one workspace share files and Git state. For an independent checkout, use the branch menu to create a Git worktree. Its folder appears as a separate workspace. Staging and unstaging affect the actual repository. Commits require a configured OpenPGP signing key and a Git identity.
 
-Relay starts Codex with a read-only sandbox by default. Pi limits tools in read-only mode and can still access files outside the project. ACP programs manage their own permissions and require consent in Relay. Your CLI may send prompts, source code and tool results to its configured provider. The [agent guide](docs/agents.md) describes each integration.
+Relay starts Codex with a read-only sandbox by default. Pi limits tools in read-only mode and can still access files outside the workspace. ACP programs manage their own permissions and require consent in Relay. Your CLI may send prompts, source code and tool results to its configured provider. The [agent guide](docs/agents.md) describes each integration.
 
 ## Preferences and data
 
 Relay follows the system language by default. Choose **Settings → Language** to switch between English, Simplified Chinese and the system preference. User messages and agent output keep their original language. The command line accepts `--language en`, `--language zh_CN` and `--language system`.
 
-The SQLite file contains project paths, transcripts, drafts, tool output and the latest session patch in plain text. On Linux its default location is `~/.local/share/Relay/Relay/workspace.sqlite`. QSettings stores layout, language and CLI preferences. Keep each CLI's own session data for context recovery. A second launch forwards the selected folder to the existing window.
+The SQLite file contains workspace paths, transcripts, drafts, tool output and the latest session patch in plain text. On Linux its default location is `~/.local/share/Relay/Relay/workspace.sqlite`. QSettings stores layout, language and CLI preferences. Keep each CLI's own session data for context recovery. A second launch forwards the selected folder to the existing window.
 
 ### Upgrading from an earlier database format
 

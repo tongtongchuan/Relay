@@ -173,30 +173,6 @@ Item {
             Layout.rightMargin: chat.gutter
             Layout.bottomMargin: 10
         }
-        ActionButton {
-            visible: chat.desk.tabs.length > 1 && !chat.current.waiting && !chat.compact
-            objectName: "agentList"
-            Layout.leftMargin: chat.gutter
-            Layout.bottomMargin: 11
-            text: qsTr("%1 agents").arg(chat.desk.tabs.length)
-            glyph: "circle-dot"
-            iconColor: T.blue
-            iconSize: 13
-            tone: T.muted
-            size: 12
-            implicitHeight: 28
-            variant: "outline"
-            fill: "white"
-            radius: 14
-            onClicked: {
-                const items = chat.desk.tabs.map((tab, index) => ({
-                    key: tab.id, icon: T.agentIcon(tab.agent), label: qsTr("%1 · %2").arg(tab.agent).arg(index + 1),
-                    hint: tab.waiting ? qsTr("Needs approval") : tab.busy ? qsTr("Running") : tab.updated,
-                    checked: tab.id === chat.current.id
-                }))
-                chat.shell.choices(this, items, id => chat.desk.select(id))
-            }
-        }
         Composer {
             shell: chat.shell
             Layout.fillWidth: true

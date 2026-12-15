@@ -132,7 +132,7 @@ private slots:
             const auto oldPath = qgetenv("PATH");
             const auto restore = qScopeGuard([&] { qputenv("PATH", oldPath); });
             qputenv("PATH", QFile::encodeName(project.path()));
-            desk.openProject(QUrl::fromLocalFile(project.path()));
+            desk.openWorkspace(QUrl::fromLocalFile(project.path()));
             QTRY_VERIFY(!repo->busy());
         }
         QTRY_VERIFY(ui.item("repositoryError"));
@@ -164,7 +164,7 @@ private slots:
         QVERIFY(seed(project));
         Language language(false, "en");
         Workbench desk(":memory:");
-        desk.openProject(QUrl::fromLocalFile(project));
+        desk.openWorkspace(QUrl::fromLocalFile(project));
         auto *repo = desk.repository();
         Window ui(desk, language);
         QVERIFY(ui.view);
@@ -201,7 +201,7 @@ private slots:
         QCOMPARE(toast->property("text").toString(), original);
         QCOMPARE(notices.size(), 2);
 
-        desk.openProject({});
+        desk.openWorkspace({});
         QCOMPARE(toast->property("text").toString(), "Select an accessible local folder.");
         language.setChoice("zh_CN");
         QCOMPARE(toast->property("text").toString(), "请选择一个可用的本地文件夹。");
@@ -220,32 +220,42 @@ private slots:
         QVERIFY(seed(atlas));
         Workbench desk(":memory:");
         auto *repo = desk.repository();
-        desk.openProject(QUrl::fromLocalFile(old));
+        desk.openWorkspace(QUrl::fromLocalFile(old));
         const auto obsolete = desk.current().value("id").toLongLong();
-        const auto otherProject = desk.current().value("project").toLongLong();
-        desk.openProject(QUrl::fromLocalFile(atlas));
-        const auto project = desk.current().value("project");
+        const auto reused = desk.current().value("workspace");
+        desk.configure("old model", true);
+        desk.openWorkspace(QUrl::fromLocalFile(atlas));
+        const auto origin = desk.current().value("workspace");
         desk.select(obsolete);
         desk.archive();
         QTRY_VERIFY(!repo->busy());
-        QCOMPARE(desk.current().value("project"), project);
+        QCOMPARE(desk.current().value("workspace"), origin);
         QVERIFY(QDir().rename(old, workspace.filePath("moved")));
 
         QSignalSpy finished(&desk, &Workbench::worktreeFinished);
         for (const auto &branch : {"topic", "inner"}) {
+            const auto target = repo->directory() + '-' + branch;
             repo->createWorktree(branch);
-            // Switch away before the result arrives. The next worktree must
-            // belong to Atlas even though the old archived path also matches.
-            desk.newWorkspace(otherProject, "Pi");
-            QVERIFY(desk.current().value("project") != project);
+            // Switching away cannot redirect registration to the foreground folder.
+            desk.openWorkspace(QUrl::fromLocalFile(workspace.path()));
+            const auto foreground = desk.current().value("id");
             QTRY_VERIFY(!repo->busy());
+            QCOMPARE(desk.current().value("id"), foreground);
             QCOMPARE(finished.size(), 1);
             const auto session = finished.takeFirst().first().toLongLong();
-            QVERIFY(session);
+            QVERIFY(session && session != obsolete);
             desk.select(session);
             QTRY_VERIFY(!repo->busy());
             QCOMPARE(repo->branch(), branch);
-            QCOMPARE(desk.current().value("project"), project);
+            QCOMPARE(repo->directory(), target);
+            QVERIFY(desk.current().value("workspace") != origin);
+            if (QString(branch) == "topic")
+                QCOMPARE(desk.current().value("workspace"), reused);
+            QVERIFY(!desk.current().value("writable").toBool());
+            QVERIFY(desk.current().value("model").toString().isEmpty());
+            QCOMPARE(desk.currentSessions().size(), 1);
+            desk.openWorkspace(QUrl::fromLocalFile(target));
+            QCOMPARE(desk.current().value("id").toLongLong(), session);
         }
     }
 
@@ -269,8 +279,8 @@ private slots:
         auto *repo = desk.repository();
         Window ui(desk, language);
         QVERIFY(ui.view);
-        desk.openProject(QUrl::fromLocalFile(project));
-        desk.addTab("ACP");
+        desk.openWorkspace(QUrl::fromLocalFile(project));
+        desk.newSession(desk.current()["workspace"].toLongLong(), "ACP");
         const auto source = desk.current().value("id");
         QTRY_VERIFY(!repo->busy());
         QVERIFY(ui.click("worktree"));
@@ -291,7 +301,7 @@ private slots:
         QVERIFY(ui.click("performGit"));
         QTRY_VERIFY(repo->writing());
         if (locked) {
-            const auto parent = desk.current().value("project");
+            const auto parent = desk.current().value("workspace");
             const auto cleanup = qScopeGuard([] { QSqlDatabase::removeDatabase("tree-lock"); });
             auto other = QSqlDatabase::addDatabase("QSQLITE", "tree-lock");
             other.setDatabaseName(workspace.filePath("relay.sqlite"));
@@ -309,14 +319,14 @@ private slots:
             QVERIFY(notices.last().first().toString().contains(QDir::toNativeSeparators(sibling)));
             QVERIFY(!ui.view->close());
             QVERIFY(lock.exec("ROLLBACK"));
-            desk.openProject(QUrl::fromLocalFile(workspace.path()));
+            desk.openWorkspace(QUrl::fromLocalFile(workspace.path()));
             const auto selected = desk.current().value("id");
             QVERIFY(selected != source);
             const auto registered = [&] {
                 int count = 0;
                 for (const auto &row : desk.workspaces()) {
                     const auto entry = row.toMap();
-                    if (entry.value("path") == sibling && entry.value("project") == parent)
+                    if (entry.value("path") == sibling && entry.value("id") != parent)
                         ++count;
                 }
                 return count;
@@ -340,7 +350,7 @@ private slots:
         QVERIFY(ui.click("confirm"));
         QVERIFY(desk.current().value("writable").toBool());
         const auto sibling = created.first().first().toString();
-        desk.openProject(QUrl::fromLocalFile(sibling));
+        desk.openWorkspace(QUrl::fromLocalFile(sibling));
         QTRY_VERIFY(!repo->busy());
         QCOMPARE(desk.current().value("agent").toString(), "Codex");
         QVERIFY(!desk.current().value("writable").toBool());
@@ -359,7 +369,7 @@ private slots:
         auto *repo = desk.repository();
         Window ui(desk, language);
         QVERIFY(ui.view);
-        desk.openProject(QUrl::fromLocalFile(project.path()));
+        desk.openWorkspace(QUrl::fromLocalFile(project.path()));
         QTRY_VERIFY(!repo->busy());
         QVERIFY(ui.click("commit"));
         QTRY_VERIFY(ui.item("commitStatus_README.md"));
@@ -423,7 +433,7 @@ private slots:
         auto *picker = ui.view->findChild<QObject *>("folderPicker");
         QVERIFY(picker);
         QVERIFY(picker->setProperty("currentFolder", QUrl::fromLocalFile(workspace.path())));
-        QVERIFY(ui.click("openProject"));
+        QVERIFY(ui.click("openFolder"));
         QTRY_VERIFY(picker->property("visible").toBool());
         QVERIFY(picker->setProperty("selectedFolder", QUrl::fromLocalFile(project)));
         QVERIFY(QMetaObject::invokeMethod(picker, "accept"));
@@ -438,6 +448,20 @@ private slots:
         QCOMPARE(repo->changes().size(), 3);
         QCOMPARE(desk.current()["path"].toString(), project);
         const auto originalWorkspace = desk.current()["workspace"].toString();
+        const auto originalSession = desk.current()["id"].toString();
+        const auto review = locale == "zh_CN" ? QString("检查搜索联想") : QString("Review suggestions");
+        desk.rename(review);
+        desk.pin(true);
+        QVERIFY(ui.click("newSession_" + originalWorkspace));
+        QVERIFY(ui.click("option_Pi"));
+        QTRY_COMPARE(desk.current()["agent"].toString(), "Pi");
+        desk.rename(locale == "zh_CN" ? "更新使用说明" : "Update README");
+        QCOMPARE(desk.current()["workspace"].toString(), originalWorkspace);
+        QCOMPARE(desk.workspaces().size(), 1);
+        QVERIFY(ui.click("session_" + originalSession));
+        QCOMPARE(desk.current()["title"].toString(), review);
+        QCOMPARE(repo->directory(), project);
+        QCOMPARE(repo->changes().size(), 3);
 
         const auto row = "file_" + path;
         const auto stage = "stage_" + path;
@@ -555,6 +579,9 @@ private slots:
         QVERIFY(repo->changes().isEmpty());
         const auto newWorkspace = desk.current()["workspace"].toString();
         QVERIFY(newWorkspace != originalWorkspace);
+        const auto newSession = desk.current()["id"].toString();
+        QCOMPARE(desk.current()["name"].toString(), QFileInfo(target).fileName());
+        QCOMPARE(desk.workspaces().size(), 2);
 
         QVERIFY(ui.click("filesTab"));
         QTRY_VERIFY(ui.item("directory_src/搜索"));
@@ -567,19 +594,19 @@ private slots:
         QCOMPARE(repo->preview()["text"].toByteArray(), original);
         QVERIFY(ui.capture("worktree"));
 
-        QVERIFY(ui.click("workspace_" + originalWorkspace));
+        QVERIFY(ui.click("session_" + originalSession));
         QTRY_VERIFY(!repo->busy() && repo->directory() == project);
         QCOMPARE(repo->branch(), "main");
         QCOMPARE(repo->changes().size(), 3);
         QCOMPARE(git(project, {"status", "--porcelain", "-z"}), status);
-        QVERIFY(ui.click("workspace_" + newWorkspace));
+        QVERIFY(ui.click("session_" + newSession));
         QTRY_VERIFY(!repo->busy() && repo->directory() == target);
         QCOMPARE(repo->branch(), "topic/search");
 
         // A launch from the file manager waits until the Git form has closed.
         QVERIFY(ui.click("worktree"));
         QTRY_VERIFY(ui.item("branchName"));
-        QVERIFY(ui.view->setProperty("requestedProject", QUrl::fromLocalFile(project)));
+        QVERIFY(ui.view->setProperty("requestedFolder", QUrl::fromLocalFile(project)));
         QCoreApplication::processEvents();
         QCOMPARE(repo->directory(), target);
         QTest::keyClick(ui.view, Qt::Key_Escape);

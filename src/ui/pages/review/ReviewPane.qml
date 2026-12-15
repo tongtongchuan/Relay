@@ -301,7 +301,7 @@ Rectangle {
                 horizontalAlignment: Text.AlignHCenter
                 visible: list.count === 0 && !pane.repo.error
                 wrapMode: Text.Wrap
-                text: pane.repo.busy || pane.desk.parsing ? qsTr("Reading project…") : filterInput.text ? qsTr("No matching files")
+                text: pane.repo.busy || pane.desk.parsing ? qsTr("Reading workspace…") : filterInput.text ? qsTr("No matching files")
                     : pane.view === "changes" ? qsTr("No changes") : qsTr("Empty folder")
                 color: T.muted
                 size: 13

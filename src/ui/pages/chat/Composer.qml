@@ -24,7 +24,7 @@ Rectangle {
         {key: "high", label: qsTr("High")}
     ]
     readonly property var shortcuts: [
-        {key: "new", label: qsTr("New workspace"), icon: "plus"},
+        {key: "new", label: qsTr("New session"), icon: "plus"},
         {key: "history", label: qsTr("History"), icon: "history"},
         {key: "files", label: qsTr("Files and changes"), icon: "files"},
         {key: "model", label: qsTr("Set model"), icon: "brain"},
@@ -97,7 +97,7 @@ Rectangle {
         if (file)
             insertReference(choice.key)
         else if (choice.key === "new")
-            shell.dialog("workspace")
+            shell.newSession()
         else if (choice.key === "files") {
             if (!shell.reviewOpen)
                 shell.toggleReview()
@@ -121,18 +121,20 @@ Rectangle {
         const choices = [
             {key: "file", label: qsTr("Reference a file"), icon: "at-sign"},
             {key: "commands", label: qsTr("Quick commands"), icon: "square-terminal"},
-            {key: "agent", label: qsTr("Add agent"), icon: "bot"}
+            {key: "agent", label: qsTr("New session with…"), icon: "bot"}
         ]
         shell.choices(anchor, choices, key => {
             if (key === "agent")
-                shell.selectAgent(anchor)
+                shell.selectAgent(anchor, current.workspace)
             else if (key === "commands") {
                 shell.choices(anchor, shortcuts, choice => {
                     if (choice === "files") {
                         if (!shell.reviewOpen)
                             shell.toggleReview()
-                    } else
-                        shell.dialog(choice === "new" ? "workspace" : choice)
+                    } else if (choice === "new")
+                        shell.newSession()
+                    else
+                        shell.dialog(choice)
                 })
             } else {
                 focusEditor()

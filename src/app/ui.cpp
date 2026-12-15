@@ -50,7 +50,6 @@ void restoreLayout(QQuickWindow &window) {
         window.resize(saved.boundedTo(window.screen()->availableSize()).expandedTo(window.minimumSize()));
     window.setProperty("sideWidth", qBound(218, prefs.value("sideWidth", 272).toInt(), 390));
     window.setProperty("reviewWidth", qBound(264, prefs.value("reviewWidth", 322).toInt(), 530));
-    window.setProperty("groupByProject", prefs.value("groupByProject", false));
     if (!window.property("narrow").toBool())
         window.setProperty("sideOpen", prefs.value("sideOpen", true));
     if (!window.property("compact").toBool())
@@ -65,7 +64,7 @@ void saveLayout(const QQuickWindow &window) {
     if (window.windowState() == Qt::WindowNoState)
         prefs.setValue("size", window.size());
     prefs.setValue("maximized", window.windowState() == Qt::WindowMaximized);
-    for (const auto *name : {"groupByProject", "sideWidth", "reviewWidth"})
+    for (const auto *name : {"sideWidth", "reviewWidth"})
         prefs.setValue(name, window.property(name));
     if (!window.property("narrow").toBool())
         prefs.setValue("sideOpen", window.property("sideOpen"));

@@ -20,7 +20,7 @@ Popup {
     }
     readonly property var titles: ({
         history: qsTr("History"), settings: qsTr("Settings"), shortcuts: qsTr("Keyboard shortcuts"),
-        workspace: qsTr("New workspace"), rename: qsTr("Rename workspace"), model: qsTr("Set model"),
+        rename: qsTr("Rename session"), model: qsTr("Set model"),
         worktree: qsTr("New Git worktree"), commit: qsTr("Commit changes"),
         permission: qsTr("Confirm access"), quit: qsTr("Quit Relay")
     })
@@ -59,7 +59,6 @@ Popup {
                 switch (dialog.page) {
                 case "history": return history
                 case "settings": return settings
-                case "workspace": return workspace
                 case "shortcuts": return shortcuts
                 case "worktree": case "commit": return git
                 case "model": case "rename": return edit
@@ -70,7 +69,6 @@ Popup {
     }
     Component { id: history; HistoryPage { dialog: dialog } }
     Component { id: settings; SettingsPage { dialog: dialog } }
-    Component { id: workspace; WorkspaceForm { dialog: dialog } }
     Component { id: git; GitForm { dialog: dialog } }
     Component {
         id: edit
@@ -95,7 +93,7 @@ Popup {
                 Layout.fillWidth: true
                 text: form.model ? dialog.current.model || "" : dialog.current.title
                 maximumLength: form.model ? 240 : 96
-                placeholderText: form.model ? qsTr("Model ID, or leave blank for the default") : qsTr("Workspace name")
+                placeholderText: form.model ? qsTr("Model ID, or leave blank for the default") : qsTr("Session name")
                 onAccepted: if (form.model || text.trim()) form.save()
             }
             LabelText {
@@ -134,8 +132,8 @@ Popup {
                 color: T.body
                 text: confirm.quit ? qsTr("Relay will stop running agents and save your messages before quitting.")
                     : dialog.current.agent === "Pi"
-                    ? qsTr("Pi can use local tools and extensions to run commands, access the network, and change files outside the project. Some actions may run without approval. Relay provides no system sandbox. Only continue if you trust the project and program.")
-                    : qsTr("The external ACP program manages file, command, and network access. It may change files outside this project without asking for approval. Only continue if you trust the project and program.")
+                    ? qsTr("Pi can use local tools and extensions to run commands, access the network, and change files outside the workspace. Some actions may run without approval. Relay provides no system sandbox. Only continue if you trust the folder and program.")
+                    : qsTr("The external ACP program manages file, command, and network access. It may change files outside this workspace without asking for approval. Only continue if you trust the folder and program.")
             }
             RowLayout {
                 Layout.fillWidth: true

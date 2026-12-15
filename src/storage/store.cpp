@@ -10,16 +10,15 @@
 #include <algorithm>
 
 namespace {
-constexpr int schemaVersion = 2;
+constexpr int schemaVersion = 3;
 
 qint64 now() { return QDateTime::currentMSecsSinceEpoch(); }
 
 const QString sessionColumns =
-    "SELECT s.id, w.project, s.workspace, s.agent, s.updated, s.closed, s.model,"
-    " w.title, w.status, w.pinned, w.archived, w.selected, w.directory,"
-    " p.name, COALESCE(NULLIF(w.directory, ''), p.path) AS path ";
+    "SELECT s.id, s.workspace, s.agent, s.updated, s.model, s.title, s.status,"
+    " s.pinned, s.archived, w.name, w.path ";
 const QString sessionTables =
-    " FROM sessions s JOIN workspaces w ON w.id=s.workspace JOIN projects p ON p.id=w.project ";
+    " FROM sessions s JOIN workspaces w ON w.id=s.workspace ";
 }
 
 Store::Store(const QString &path) {
@@ -106,14 +105,13 @@ void Store::initialize() {
     version.finish();
     // Early releases created tables without setting user_version.
     if (schema == 0 && !query("SELECT 1 FROM sqlite_master LIMIT 1").next()) {
-        query("CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT, path TEXT UNIQUE)");
-        query("CREATE TABLE workspaces (id INTEGER PRIMARY KEY, project INTEGER NOT NULL REFERENCES projects(id),"
-              " title TEXT, directory TEXT, selected INTEGER REFERENCES sessions(id), pinned INTEGER DEFAULT 0,"
-              " archived INTEGER DEFAULT 0, status TEXT DEFAULT 'open')");
+        query("CREATE TABLE workspaces (id INTEGER PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE,"
+              " selected INTEGER REFERENCES sessions(id))");
         query("CREATE TABLE sessions (id INTEGER PRIMARY KEY, workspace INTEGER NOT NULL REFERENCES workspaces(id),"
               " agent TEXT, updated INTEGER, thread TEXT, patch TEXT, draft TEXT, model TEXT, effort TEXT,"
-              " writable INTEGER DEFAULT 0, closed INTEGER DEFAULT 0)");
-        query("CREATE INDEX tabs ON sessions(workspace, closed)");
+              " writable INTEGER DEFAULT 0, title TEXT, status TEXT DEFAULT 'open',"
+              " pinned INTEGER DEFAULT 0, archived INTEGER DEFAULT 0)");
+        query("CREATE INDEX workspace_sessions ON sessions(workspace, archived)");
         query("CREATE TABLE messages (id INTEGER PRIMARY KEY, session INTEGER NOT NULL REFERENCES sessions(id),"
               " kind TEXT, body TEXT, details TEXT, state TEXT, time INTEGER)");
         query("CREATE INDEX timeline ON messages(session, id)");
@@ -128,12 +126,13 @@ void Store::initialize() {
     query("UPDATE messages SET state='interrupted' WHERE state='running'");
 }
 
-QVariantList Store::projects() const {
-    return rows("SELECT id,name,path FROM projects ORDER BY name COLLATE NOCASE");
+QVariantList Store::openSessions() const {
+    return rows(sessionColumns + sessionTables + " WHERE s.archived=0"
+                " ORDER BY w.name COLLATE NOCASE,w.id,s.pinned DESC,s.updated DESC,s.id DESC");
 }
 
 QVariantList Store::sessions() const {
-    return rows(sessionColumns + sessionTables + " ORDER BY s.updated DESC,s.id ASC");
+    return rows(sessionColumns + sessionTables + " ORDER BY s.updated DESC,s.id DESC");
 }
 
 QVariantMap Store::session(qint64 id) const {
@@ -143,104 +142,103 @@ QVariantMap Store::session(qint64 id) const {
 }
 
 qint64 Store::initialSession() const {
-    auto q = query("SELECT s.id" + sessionTables +
-                   " WHERE w.archived=0 AND s.closed=0 ORDER BY"
-                   " s.id=(SELECT value FROM state WHERE name='active') DESC,"
-                   " s.updated DESC, s.id ASC LIMIT 1");
+    auto q = query("SELECT id FROM sessions WHERE archived=0 ORDER BY"
+                   " id=(SELECT value FROM state WHERE name='active') DESC, updated DESC,id DESC LIMIT 1");
     return q.next() ? q.value(0).toLongLong() : 0;
 }
 
-qint64 Store::openProject(const QString &path, const QString &name) {
-    auto existing = query("SELECT w.selected FROM workspaces w JOIN projects p ON w.project=p.id"
-                          " JOIN sessions s ON w.selected=s.id"
-                          " WHERE COALESCE(NULLIF(w.directory,''),p.path)=? ORDER BY w.archived,s.updated DESC LIMIT 1",
-                          {path});
+qint64 Store::ensureWorkspace(const QString &path) {
+    auto existing = query("SELECT id FROM workspaces WHERE path=?", {path});
     if (existing.next())
         return existing.value(0).toLongLong();
-    qint64 first = 0;
-    const bool ok = transaction([&] {
-        auto project = query("SELECT id FROM projects WHERE path=?", {path});
-        const auto id = project.next() ? project.value(0).toLongLong()
-            : query("INSERT INTO projects(name,path) VALUES (?,?)", {name, path}).lastInsertId().toLongLong();
-        first = insertWorkspace(id, {}, "Codex", {}, now());
-    });
-    return ok ? first : 0;
+    const auto name = QFileInfo(path).fileName();
+    return query("INSERT INTO workspaces(name,path) VALUES (?,?)", {name.isEmpty() ? path : name, path})
+        .lastInsertId().toLongLong();
 }
 
-qint64 Store::insertTab(qint64 workspace, const QString &agent, qint64 time) {
+qint64 Store::insertSession(qint64 workspace, const QString &agent) {
     auto insert = query("INSERT INTO sessions(workspace,agent,updated)"
-                        " SELECT id,?,? FROM workspaces WHERE id=?", {agent, time, workspace});
+                        " SELECT id,?,? FROM workspaces WHERE id=?", {agent, now(), workspace});
     if (insert.numRowsAffected() != 1)
         return 0;
-    const auto sid = insert.lastInsertId().toLongLong();
-    query("UPDATE workspaces SET selected=? WHERE id=?", {sid, workspace});
-    return sid;
+    return insert.lastInsertId().toLongLong();
 }
 
-qint64 Store::insertWorkspace(qint64 project, const QString &title, const QString &agent,
-                              const QString &directory, qint64 time) {
-    auto insert = query("INSERT INTO workspaces(project,title,directory)"
-                        " SELECT id,?,? FROM projects WHERE id=?", {title, directory, project});
-    return insert.numRowsAffected() ? insertTab(insert.lastInsertId().toLongLong(), agent, time) : 0;
-}
-
-qint64 Store::createWorkspace(qint64 project, const QString &agent, const QString &title,
-                              const QString &directory) {
-    qint64 first = 0;
-    const bool ok = transaction([&] { first = insertWorkspace(project, title, agent, directory, now()); });
-    return ok ? first : 0;
-}
-
-qint64 Store::registerWorktree(qint64 project, const QString &directory) {
-    qint64 tab = 0;
+QVariantMap Store::changeSelection(const std::function<qint64()> &choose) {
+    // A failed selection must also roll back session creation or archival.
+    QVariantMap record;
     const bool ok = transaction([&] {
-        tab = insertWorkspace(project, QFileInfo(directory).fileName(), "Codex", directory, now());
+        const auto id = choose();
+        record = session(id);
+        if (record.isEmpty())
+            return;
+        if (record.value("archived").toBool()) {
+            query("UPDATE sessions SET archived=0 WHERE id=?", {id});
+            record["archived"] = false;
+        }
+        query("UPDATE workspaces SET selected=? WHERE id=?", {id, record.value("workspace")});
+        query("INSERT OR REPLACE INTO state(name,value) VALUES('active',?)", {id});
+    });
+    return ok ? record : QVariantMap{};
+}
+
+QVariantMap Store::openWorkspace(const QString &path) {
+    return changeSelection([&] {
+        const auto workspace = ensureWorkspace(path);
+        auto selected = query("SELECT selected FROM workspaces WHERE id=?", {workspace});
+        if (selected.next() && !selected.isNull(0))
+            return selected.value(0).toLongLong();
+        return insertSession(workspace, "Codex");
+    });
+}
+
+qint64 Store::registerWorktree(const QString &path) {
+    // A freshly created checkout must never resume an agent from an earlier use of this path.
+    qint64 session = 0;
+    const bool ok = transaction([&] {
+        const auto workspace = ensureWorkspace(path);
+        session = insertSession(workspace, "Codex");
+        query("UPDATE workspaces SET selected=? WHERE id=?", {session, workspace});
     }, false); // The workbench reports the recovery path and retries this transaction.
-    return ok ? tab : 0;
+    return ok ? session : 0;
 }
 
-qint64 Store::addTab(qint64 workspace, const QString &agent) {
-    qint64 tab = 0;
-    const bool ok = transaction([&] { tab = insertTab(workspace, agent, now()); });
-    return ok ? tab : 0;
+QVariantMap Store::newSession(qint64 workspace, const QString &agent) {
+    return changeSelection([&] { return insertSession(workspace, agent); });
 }
 
-bool Store::select(qint64 session) {
-    return transaction([&] {
-        query("UPDATE sessions SET closed=0 WHERE id=? AND closed=1", {session});
-        query("UPDATE workspaces SET selected=?,archived=0 WHERE id=(SELECT workspace FROM sessions WHERE id=?)",
-              {session, session});
-        query("INSERT OR REPLACE INTO state(name,value) VALUES('active',?)", {session});
+QVariantMap Store::select(qint64 session) {
+    return changeSelection([session] { return session; });
+}
+
+void Store::pin(qint64 session, bool pinned) {
+    query("UPDATE sessions SET pinned=? WHERE id=?", {pinned, session});
+}
+
+void Store::rename(qint64 session, const QString &title) {
+    query("UPDATE sessions SET title=? WHERE id=?", {title, session});
+}
+
+void Store::setStatus(qint64 session, const QString &status) {
+    query("UPDATE sessions SET status=? WHERE id=?", {status, session});
+}
+
+QVariantMap Store::archive(qint64 session) {
+    return changeSelection([&]() -> qint64 {
+        auto current = query("SELECT workspace FROM sessions WHERE id=?", {session});
+        if (!current.next())
+            return 0;
+        const auto workspace = current.value(0).toLongLong();
+        query("UPDATE sessions SET archived=1 WHERE id=?", {session});
+        query("UPDATE workspaces SET selected=NULL WHERE id=? AND selected=?", {workspace, session});
+        auto sibling = query("SELECT id FROM sessions WHERE workspace=? AND archived=0"
+                             " ORDER BY updated DESC,id DESC LIMIT 1", {workspace});
+        if (sibling.next())
+            return sibling.value(0).toLongLong();
+        auto other = query("SELECT s.id FROM sessions s JOIN workspaces w ON w.selected=s.id"
+                           " ORDER BY s.updated DESC,s.id DESC LIMIT 1");
+        return other.next() ? other.value(0).toLongLong() : insertSession(workspace, "Codex");
     });
-}
-
-qint64 Store::closeTab(qint64 session) {
-    auto other = query("SELECT id,workspace FROM sessions WHERE workspace=(SELECT workspace FROM sessions WHERE id=?)"
-                       " AND closed=0 AND id<>? ORDER BY updated DESC,id LIMIT 1", {session, session});
-    if (!other.next())
-        return 0;
-    const auto replacement = other.value(0).toLongLong();
-    const bool ok = transaction([&] {
-        query("UPDATE sessions SET closed=1 WHERE id=?", {session});
-        query("UPDATE workspaces SET selected=? WHERE id=? AND selected=?", {replacement, other.value(1), session});
-    });
-    return ok ? replacement : 0;
-}
-
-void Store::pin(qint64 workspace, bool pinned) {
-    query("UPDATE workspaces SET pinned=? WHERE id=?", {pinned, workspace});
-}
-
-void Store::rename(qint64 workspace, const QString &title) {
-    query("UPDATE workspaces SET title=? WHERE id=?", {title, workspace});
-}
-
-void Store::setStatus(qint64 workspace, const QString &status) {
-    query("UPDATE workspaces SET status=? WHERE id=?", {status, workspace});
-}
-
-bool Store::archive(qint64 workspace, bool archived) {
-    return query("UPDATE workspaces SET archived=? WHERE id=?", {archived, workspace}).isActive();
 }
 
 bool Store::saveDraft(qint64 session, const QString &text) {
@@ -263,9 +261,8 @@ QString Store::patch(qint64 session) const {
 Message Store::beginTurn(qint64 session, const QString &prompt) {
     Message result;
     const bool ok = transaction([&] {
-        query("UPDATE workspaces SET status='open',title=COALESCE(NULLIF(title,''),?)"
-              " WHERE id=(SELECT workspace FROM sessions WHERE id=?)", {prompt.simplified().left(64), session});
-        query("UPDATE sessions SET updated=?,draft=NULL WHERE id=?", {now(), session});
+        query("UPDATE sessions SET status='open',title=COALESCE(NULLIF(title,''),?),updated=?,draft=NULL"
+              " WHERE id=?", {prompt.simplified().left(64), now(), session});
         result = addMessage(session, "user", prompt);
     });
     return ok ? result : Message{};
@@ -293,8 +290,7 @@ bool Store::saveTurn(qint64 session, TurnChanges &changes, bool retry) {
         if (changes.success) {
             query("UPDATE sessions SET updated=? WHERE id=?", {now(), session});
             if (*changes.success)
-                query("UPDATE workspaces SET status='review' WHERE status='open' AND id="
-                      "(SELECT workspace FROM sessions WHERE id=?)", {session});
+                query("UPDATE sessions SET status='review' WHERE status='open' AND id=?", {session});
         }
     }, !retry);
     // Even COMMIT can fail with a concurrent reader. Publish IDs only after it succeeds.

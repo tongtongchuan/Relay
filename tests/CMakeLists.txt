@@ -12,7 +12,7 @@ set_tests_properties(workbench PROPERTIES TIMEOUT 90
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;RELAY_FIXTURE=$<TARGET_FILE:relay_fixture>")
 foreach(scale 1.25 2)
     add_test(NAME scaling_${scale} COMMAND relay_tests
-        interface languageDuringStream shortcutsDuringGeneration shortcutsWhileSaving)
+        interface sidebarSessions languageDuringStream shortcutsDuringGeneration shortcutsWhileSaving)
     set_tests_properties(scaling_${scale} PROPERTIES TIMEOUT 45
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_SCALE_FACTOR=${scale};RELAY_FIXTURE=$<TARGET_FILE:relay_fixture>")
 endforeach()

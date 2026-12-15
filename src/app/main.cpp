@@ -19,7 +19,7 @@ void options(QCommandLineParser &parser) {
                       "widthxheight"});
     parser.addOption({{"l", "language"}, QCoreApplication::translate("Relay", "Override the UI language (system, zh_CN or en)."),
                       "locale"});
-    parser.addPositionalArgument("folder", QCoreApplication::translate("Relay", "Open a local project."), "[folder]");
+    parser.addPositionalArgument("folder", QCoreApplication::translate("Relay", "Open a folder as a workspace."), "[folder]");
 }
 }
 
@@ -54,13 +54,13 @@ int main(int argc, char **argv) {
     }
     QString folder;
     if (!args.isEmpty() && !parser.isSet("snapshot")) {
-        const QFileInfo project(args.first());
-        if (!project.isDir() || !project.isReadable()) {
-            qCritical().noquote() << QCoreApplication::translate("Relay", "Could not open the project folder “%1”.")
+        const QFileInfo directory(args.first());
+        if (!directory.isDir() || !directory.isReadable()) {
+            qCritical().noquote() << QCoreApplication::translate("Relay", "Could not open the folder “%1”.")
                                          .arg(args.first());
             return 2;
         }
-        folder = project.absoluteFilePath();
+        folder = directory.absoluteFilePath();
     }
     QString database = ":memory:";
     std::unique_ptr<Instance> instance;
@@ -86,7 +86,7 @@ int main(int argc, char **argv) {
         setupUi();
         Workbench desk(database);
         if (!folder.isEmpty())
-            desk.openProject(QUrl::fromLocalFile(folder));
+            desk.openWorkspace(QUrl::fromLocalFile(folder));
         QQmlApplicationEngine engine;
         loadUi(engine, desk, language);
         auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
@@ -98,7 +98,7 @@ int main(int argc, char **argv) {
                     window->showNormal();
                 window->requestActivate();
                 if (!path.isEmpty())
-                    window->setProperty("requestedProject", QUrl::fromLocalFile(path));
+                    window->setProperty("requestedFolder", QUrl::fromLocalFile(path));
             });
             if (!parser.isSet("size")) {
                 restoreLayout(*window);
