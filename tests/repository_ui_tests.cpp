@@ -234,6 +234,8 @@ private slots:
         const auto reused = desk.current().value("workspace");
         desk.configure("old model", true);
         desk.saveDraft("old draft");
+        if (!archived)
+            desk.newSession(reused.toLongLong(), "Pi");
         desk.openWorkspace(QUrl::fromLocalFile(atlas));
         const auto origin = desk.current().value("workspace");
         if (archived) {
@@ -255,7 +257,13 @@ private slots:
                 QVERIFY(finished.isEmpty());
                 desk.openWorkspace(QUrl::fromLocalFile(target));
                 QCOMPARE(desk.current().value("workspace"), origin);
-                desk.select(obsolete);
+                desk.archive(); // Closing the source selects the existing Pi session.
+                QCOMPARE(desk.current().value("agent").toString(), "Pi");
+                desk.archive(); // Its existing sibling remains available.
+                QCOMPARE(desk.current().value("id").toLongLong(), obsolete);
+                desk.archive(); // A replacement session would be created at the pending path.
+                QCOMPARE(desk.current().value("id").toLongLong(), obsolete);
+                QCOMPARE(desk.current().value("draft").toString(), "old draft");
                 QCOMPARE(repo->worktreeTarget(), target);
                 desk.newSession(reused.toLongLong(), "Pi");
                 QCOMPARE(desk.current().value("id").toLongLong(), obsolete);

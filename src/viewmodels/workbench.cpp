@@ -288,6 +288,9 @@ void Workbench::archive() {
     }
     if (!active || !persistDraft())
         return;
+    // Closing the last open session would create a replacement in this folder.
+    if (workspaceList.size() == 1 && sessionList.size() == 1 && reportPendingWorktree(directory()))
+        return;
     auto next = store.archive(active);
     if (!next.isEmpty()) {
         activate(std::move(next));
