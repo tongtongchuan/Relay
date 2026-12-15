@@ -59,8 +59,8 @@ signals:
     void busyChanged();
     void notice(const UiText &message);
     void committed();
-    // A workspace switch never cancels a write.
-    void worktreeCreated(const QString &directory, const QString &sourceDirectory);
+    // A checkout can exist even if Git reports a hook error.
+    void worktreeCreated(const QString &directory, const QString &sourceDirectory, bool success);
 
 private:
     void showNotice(const char *source) { emit notice({"Repository", source, {}}); }

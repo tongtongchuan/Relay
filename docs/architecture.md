@@ -2,7 +2,7 @@
 
 ## Workspaces and sessions
 
-A workspace is one local folder. `Workbench::openWorkspace` resolves the folder with `QFileInfo::canonicalFilePath()`. SQLite enforces uniqueness on `workspaces.path`, so a symlink to an open folder leads back to the same workspace. Each Git worktree has its own folder and workspace.
+A workspace is one local folder. `Workbench::openWorkspace` resolves the folder with `QFileInfo::canonicalFilePath()`, so a symlink to an open folder leads back to the same workspace. SQLite enforces uniqueness on `workspaces.path`. When two paths differ only in case, Relay checks whether the filesystem resolves them to the same directory. Distinct folders on a case-sensitive volume keep separate workspaces. Each Git worktree has its own folder and workspace.
 
 A workspace remembers the last session the user selected. Sessions share the files and Git state in that folder. Each session has its own title, agent, model, permissions, draft, messages, status and latest agent patch. The sidebar lists unarchived sessions under each folder, with pinned sessions first.
 
@@ -75,7 +75,9 @@ A path can have both staged and unstaged changes. For example, after `git rm --c
 
 Relay compares staged changes before and after reading the change list. It retries the scan once if the index changes, then pauses commits and asks for a refresh if changes continue. The commit dialog records the review revision when it opens. A refresh invalidates confirmation only if the repository, commit target or staged changes differ. Staged lists, previews and commit checks include submodule pointers even when Git configuration hides them. Before signing, Relay rechecks the branch ref, full HEAD object ID and index. Commits require an OpenPGP signature.
 
-Before submitting a worktree operation to Git, Relay records the target path and blocks new sessions and prompts there. A failed Git operation releases the path. After Git creates the worktree, Relay registers its directory and starts a fresh session. If the path was used before, Relay archives the previous sessions so that closing the new one cannot automatically restore an earlier agent or its permissions. The previous sessions remain available in **History**.
+Before submitting a worktree operation to Git, Relay blocks new sessions and prompts in the target folder and its subfolders. A rejected target that already existed keeps its sessions. A failing `post-checkout` hook can leave a new linked worktree on disk. In that case Relay registers the checkout, shows the Git error and leaves the source dialog open.
+
+Registration archives earlier sessions for the root and every previously opened subfolder, clears their saved selections and creates a fresh read-only session at the root in one transaction. Relay compares directory boundaries and checks case aliases against the filesystem. A similarly named sibling remains untouched. Earlier sessions and drafts are available in **History**. Reopening a subfolder starts a new session.
 
 Relay switches from the source folder only if the original dialog is still open and the initiating session is still active. If SQLite is busy or the old checkout still has a running task, Relay keeps the target blocked, shows the path and retries registration every 500 ms. Other folders remain available. Retries never repeat the Git command. If the user is viewing the reused path when registration finishes, Relay saves the current draft and opens the fresh session there. The window waits for registration before closing.
 

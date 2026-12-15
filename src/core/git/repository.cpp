@@ -68,7 +68,6 @@ struct Repository::State {
             } else if (!result.error.isEmpty()) {
                 error = result.error;
                 emit owner.updated();
-                emit owner.notice(result.error);
             } else {
                 owner.refresh();
                 if (current.action == Action::Commit) {
@@ -76,14 +75,13 @@ struct Repository::State {
                     owner.showNotice(QT_TRANSLATE_NOOP("Repository", "Signed and committed the staged changes."));
                 }
             }
-        } else if (!current.readOnly() && result.worktree.isEmpty()) {
-            if (result.error.isEmpty())
-                owner.showNotice(QT_TRANSLATE_NOOP("Repository", "Git operation completed in the original workspace."));
-            else
-                emit owner.notice(result.error);
+        } else if (!current.readOnly() && result.worktree.isEmpty() && result.error.isEmpty()) {
+            owner.showNotice(QT_TRANSLATE_NOOP("Repository", "Git operation completed in the original workspace."));
         }
         if (!result.worktree.isEmpty())
-            emit owner.worktreeCreated(result.worktree, sourceDirectory);
+            emit owner.worktreeCreated(result.worktree, sourceDirectory, result.error.isEmpty());
+        if (!current.readOnly() && !result.error.isEmpty())
+            emit owner.notice(result.error);
         worktreeTarget.clear();
         advance();
     }

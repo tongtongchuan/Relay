@@ -1,4 +1,5 @@
 #include "store.h"
+#include "workspacepath.h"
 #include <QDateTime>
 #include <QFileInfo>
 #include <QScopeGuard>
@@ -162,6 +163,11 @@ qint64 Store::ensureWorkspace(const QString &path) {
     auto existing = query("SELECT id FROM workspaces WHERE path=?", {path});
     if (existing.next())
         return existing.value(0).toLongLong();
+    auto folders = query("SELECT id,path FROM workspaces");
+    while (folders.next()) {
+        if (WorkspacePath::same(path, folders.value(1).toString()))
+            return folders.value(0).toLongLong();
+    }
     const auto name = QFileInfo(path).fileName();
     return query("INSERT INTO workspaces(name,path) VALUES (?,?)", {name.isEmpty() ? path : name, path})
         .lastInsertId().toLongLong();
@@ -214,8 +220,25 @@ QVariantMap Store::registerWorktree(const QString &path, bool activate) {
     QVariantMap record;
     const bool ok = transaction([&] {
         const auto workspace = ensureWorkspace(path);
-        // Keep old sessions in History, outside the automatic archive fallback.
-        query("UPDATE sessions SET archived=1 WHERE workspace=? AND archived=0", {workspace});
+        // A previously opened subfolder is a workspace in its own right. Retire
+        // its selection too, even if the new checkout omits that subfolder.
+        const auto folders = rows("SELECT id,path FROM workspaces");
+        for (const auto &entry : folders) {
+            const auto folder = entry.toMap();
+            const auto previous = folder.value("path").toString();
+            if (!WorkspacePath::contains(path, previous))
+                continue;
+            const auto id = folder.value("id").toLongLong();
+            query("UPDATE workspaces SET selected=NULL WHERE id=?", {id});
+            query("UPDATE sessions SET archived=1 WHERE workspace=? AND archived=0", {id});
+            if (id != workspace && previous.size() == path.size()) {
+                // Consolidate old spellings without losing transcripts or drafts.
+                query("UPDATE sessions SET workspace=? WHERE workspace=?", {workspace, id});
+                query("DELETE FROM workspaces WHERE id=?", {id});
+            }
+        }
+        query("UPDATE workspaces SET name=?,path=? WHERE id=? AND path<>?",
+              {QFileInfo(path).fileName(), path, workspace, path});
         record = session(insertSession(workspace, "Codex"));
         saveSelection(record, activate);
     }, false); // The workbench reports the recovery path and retries this transaction.

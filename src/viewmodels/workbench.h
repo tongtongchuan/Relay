@@ -84,12 +84,12 @@ private:
     }
     void refresh(qint64 session);
     void refreshNavigation();
-    QVariantMap findWorkspace(const QString &key, const QVariant &value) const;
     void activate(QVariantMap snapshot, qint64 match = 0, int offset = 0);
     bool persistDraft();
     qint64 registerWorktree(const QString &path);
-    void worktreeCreated(const QString &directory);
+    void worktreeCreated(const QString &directory, const QString &sourceDirectory, bool success);
     void retryWorktrees();
+    QString pendingWorktreeFor(const QString &path) const;
     bool reportPendingWorktree(const QString &path);
     QString relativeTime(qint64 stamp) const;
     QVariantMap describe(QVariantMap row) const;

@@ -21,7 +21,7 @@ target_link_libraries(relay_agents PUBLIC relay_transport)
 
 add_library(relay_storage STATIC
     storage/store.cpp storage/store.h
-    storage/history.cpp
+    storage/history.cpp storage/workspacepath.h
 )
 target_link_libraries(relay_storage PUBLIC Qt6::Sql PRIVATE Qt6::Concurrent)
 

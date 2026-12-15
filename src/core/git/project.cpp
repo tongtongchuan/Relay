@@ -32,7 +32,7 @@ Result Project::run(const QString &directory, const Snapshot &previous, const Re
         else if (request.action == Action::Inspect)
             result.preview = project.inspect(request, previous.change(request.path));
         else
-            result.worktree = project.write(request, previous);
+            return project.write(request, previous);
     } catch (const Failure &failure) {
         result.error = failure;
     }
@@ -175,7 +175,7 @@ QString Snapshot::worktreePath(QString branch) const {
     return QDir::cleanPath(root + '-' + branch.replace('/', '-'));
 }
 
-QString Project::write(const Request &request, const Snapshot &previous) const {
+Result Project::write(const Request &request, const Snapshot &previous) const {
     const auto &root = previous.root;
     if (root.isEmpty() || rootPath() != root)
         throw Failure{QT_TRANSLATE_NOOP("Repository", "The repository changed. Refresh and try again.")};
@@ -194,8 +194,18 @@ QString Project::write(const Request &request, const Snapshot &previous) const {
             args << "--no-track" << "-b" << branch << "--" << target << "HEAD";
         else
             args << "--" << target << branch;
-        git(args, {.write = true});
-        return target;
+        Result result;
+        try {
+            git(args, {.write = true});
+        } catch (const Failure &failure) {
+            // A post-checkout hook can fail after Git has installed the linked worktree.
+            // Only inspect a target that passed the absence check and reached worktree add.
+            if (QFileInfo(target).isSymLink() || !QFileInfo(target + "/.git").isFile())
+                throw;
+            result.error = failure;
+        }
+        result.worktree = target;
+        return result;
     }
 
     if (request.action == Action::Commit) {

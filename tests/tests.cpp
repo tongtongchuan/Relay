@@ -858,10 +858,65 @@ private slots:
         checkWorkspaceBusy(false);
     }
 
+    void worktreeAliasesRollback() {
+        const auto db = workspace.filePath("aliases.sqlite");
+        Store store(db);
+        const auto root = workspace.filePath("atlas-topic");
+        const auto alias = workspace.filePath("atlas-Topic");
+        const auto child = alias + "/missing";
+        // Seed distinct saved spellings before the replacement checkout exists.
+        const auto original = store.openWorkspace(root);
+        const auto other = store.openWorkspace(alias);
+        const auto nested = store.openWorkspace(child);
+        QVERIFY(original["workspace"] != other["workspace"]);
+        QVERIFY(store.saveDraft(other["id"].toLongLong(), "preserved"));
+        QVERIFY(QDir().mkpath(root));
+        if (!QFileInfo::exists(alias)) {
+#ifdef Q_OS_UNIX
+            QVERIFY(QFile::link(root, alias));
+#else
+            QSKIP("A case-insensitive volume or directory symlinks are required");
+#endif
+        }
+        const auto cleanup = qScopeGuard([] { QSqlDatabase::removeDatabase("worktree-rollback"); });
+        auto connection = QSqlDatabase::addDatabase("QSQLITE", "worktree-rollback");
+        connection.setDatabaseName(db);
+        QVERIFY(connection.open());
+        QSqlQuery sql(connection);
+        QVERIFY(sql.exec("CREATE TRIGGER reject_session BEFORE INSERT ON sessions"
+                         " BEGIN SELECT RAISE(ABORT,'session failed'); END"));
+        QVERIFY(store.registerWorktree(root, true).isEmpty());
+        QCOMPARE(store.openSessions().size(), 3);
+        QCOMPARE(store.openWorkspace(root)["id"], original["id"]);
+        QCOMPARE(store.openWorkspace(alias)["id"], other["id"]);
+        QCOMPARE(store.openWorkspace(child)["id"], nested["id"]);
+        QVERIFY(sql.exec("DROP TRIGGER reject_session"));
+
+        const auto fresh = store.registerWorktree(root, true);
+        QCOMPARE(fresh["workspace"], original["workspace"]);
+        QCOMPARE(store.openSessions().size(), 1);
+        QCOMPARE(store.openWorkspace(alias)["id"], fresh["id"]);
+        const auto history = store.session(other["id"].toLongLong());
+        QCOMPARE(history["workspace"], fresh["workspace"]);
+        QCOMPARE(history["draft"].toString(), "preserved");
+        QVERIFY(history["archived"].toBool());
+        QVERIFY(store.session(nested["id"].toLongLong())["archived"].toBool());
+        QVERIFY(store.openWorkspace(child)["id"] != nested["id"]);
+    }
+
+    void registerWorktreeDuringTurn_data() {
+        QTest::addColumn<bool>("nested");
+        QTest::newRow("root") << false;
+        QTest::newRow("subfolder") << true;
+    }
+
     void registerWorktreeDuringTurn() {
+        QFETCH(bool, nested);
         Workbench desk(":memory:");
-        desk.openWorkspace(QUrl::fromLocalFile(workspace.path()));
-        const auto path = desk.current()["path"].toString();
+        const auto root = workspace.filePath("checkout");
+        QVERIFY(QDir().mkpath(root + "/src"));
+        const auto path = QFileInfo(root).canonicalFilePath();
+        desk.openWorkspace(QUrl::fromLocalFile(nested ? path + "/src" : path));
         const auto running = desk.current()["id"].toLongLong();
         desk.profiles()->save("Codex", fixture);
         QVERIFY(desk.send("wait"));
@@ -871,7 +926,7 @@ private slots:
         desk.configure("old model", true);
         desk.saveDraft("old draft");
         QSignalSpy finished(&desk, &Workbench::worktreeFinished);
-        desk.repository()->worktreeCreated(path, {});
+        desk.repository()->worktreeCreated(path, {}, true);
         QCOMPARE(finished.size(), 1);
         QCOMPARE(finished.first().first().toLongLong(), 0);
         QCOMPARE(desk.currentSessions().size(), 2);
@@ -894,6 +949,7 @@ private slots:
         desk.stop();
         desk.select(old);
         QTRY_COMPARE(desk.currentSessions().size(), 1);
+        QCOMPARE(desk.current()["path"].toString(), path);
         QVERIFY(desk.current()["id"].toLongLong() != old);
         QVERIFY(!desk.current()["writable"].toBool());
         QVERIFY(desk.current()["draft"].toString().isEmpty());

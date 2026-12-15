@@ -64,7 +64,7 @@ private:
     Project(const QString &directory, Stop stop);
     void scan(Snapshot &view);
     QVariantMap inspect(const Request &request, const QVariantMap &change) const;
-    QString write(const Request &request, const Snapshot &previous) const;
+    Result write(const Request &request, const Snapshot &previous) const;
 
     static constexpr qsizetype maxOutput = 16 * 1024 * 1024;
     static const QStringList diffFlags;
