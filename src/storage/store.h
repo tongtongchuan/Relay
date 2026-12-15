@@ -41,7 +41,7 @@ public:
     void search(const QString &term);
     QVariantMap session(qint64 id) const;
     qint64 initialSession() const;
-    qint64 registerWorktree(const QString &path);
+    QVariantMap registerWorktree(const QString &path, bool activate);
     // Return the committed selection, or an empty map if navigation failed.
     QVariantMap openWorkspace(const QString &path);
     QVariantMap newSession(qint64 workspace, const QString &agent);
@@ -73,6 +73,7 @@ private:
     void initialize();
     QVariantList sessions() const;
     QVariantMap changeSelection(const std::function<qint64()> &choose);
+    void saveSelection(const QVariantMap &record, bool activate);
     qint64 ensureWorkspace(const QString &path);
     qint64 insertSession(qint64 workspace, const QString &agent);
     void close();

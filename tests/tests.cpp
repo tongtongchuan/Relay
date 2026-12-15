@@ -853,6 +853,36 @@ private slots:
         checkWorkspaceBusy(false);
     }
 
+    void registerWorktreeDuringTurn() {
+        Workbench desk(":memory:");
+        desk.openWorkspace(QUrl::fromLocalFile(workspace.path()));
+        const auto path = desk.current()["path"].toString();
+        const auto running = desk.current()["id"].toLongLong();
+        desk.profiles()->save("Codex", fixture);
+        QVERIFY(desk.send("wait"));
+        QTRY_COMPARE(desk.messages()->rowCount(), 2);
+        desk.newSession(desk.current()["workspace"].toLongLong(), "Pi");
+        const auto old = desk.current()["id"].toLongLong();
+        desk.configure("old model", true);
+        desk.saveDraft("old draft");
+        QSignalSpy finished(&desk, &Workbench::worktreeFinished);
+        desk.repository()->worktreeCreated(path, {});
+        QCOMPARE(finished.size(), 1);
+        QCOMPARE(finished.first().first().toLongLong(), 0);
+        QCOMPARE(desk.currentSessions().size(), 2);
+        QVERIFY(!desk.send("old context"));
+        desk.select(running);
+        QVERIFY(desk.current()["busy"].toBool());
+        desk.stop();
+        desk.select(old);
+        QTRY_COMPARE(desk.currentSessions().size(), 1);
+        QVERIFY(desk.current()["id"].toLongLong() != old);
+        QVERIFY(!desk.current()["writable"].toBool());
+        QVERIFY(desk.current()["draft"].toString().isEmpty());
+        desk.select(old);
+        QCOMPARE(desk.current()["draft"].toString(), "old draft");
+    }
+
     void archiveLastSession() {
         Workbench desk(":memory:");
         desk.openWorkspace(QUrl::fromLocalFile(workspace.path()));

@@ -208,7 +208,14 @@ private slots:
         QCOMPARE(notices.size(), 3);
     }
 
+    void reusedWorktreePath_data() {
+        QTest::addColumn<bool>("archived");
+        QTest::newRow("archived session") << true;
+        QTest::newRow("open session") << false;
+    }
+
     void reusedWorktreePath() {
+        QFETCH(bool, archived);
         if (QStandardPaths::findExecutable("git").isEmpty())
             QSKIP("Git is not installed");
         QTemporaryDir workspace;
@@ -224,10 +231,13 @@ private slots:
         const auto obsolete = desk.current().value("id").toLongLong();
         const auto reused = desk.current().value("workspace");
         desk.configure("old model", true);
+        desk.saveDraft("old draft");
         desk.openWorkspace(QUrl::fromLocalFile(atlas));
         const auto origin = desk.current().value("workspace");
-        desk.select(obsolete);
-        desk.archive();
+        if (archived) {
+            desk.select(obsolete);
+            desk.archive();
+        }
         QTRY_VERIFY(!repo->busy());
         QCOMPARE(desk.current().value("workspace"), origin);
         QVERIFY(QDir().rename(old, workspace.filePath("moved")));
@@ -256,7 +266,16 @@ private slots:
             QCOMPARE(desk.currentSessions().size(), 1);
             desk.openWorkspace(QUrl::fromLocalFile(target));
             QCOMPARE(desk.current().value("id").toLongLong(), session);
+            if (QString(branch) == "topic") {
+                desk.archive();
+                QVERIFY(desk.current().value("id").toLongLong() != obsolete);
+                desk.openWorkspace(QUrl::fromLocalFile(target));
+                QVERIFY(!desk.current().value("writable").toBool());
+                QTRY_VERIFY(!repo->busy());
+            }
         }
+        desk.select(obsolete);
+        QCOMPARE(desk.current().value("draft").toString(), "old draft");
     }
 
     void delayedWorktree_data() {

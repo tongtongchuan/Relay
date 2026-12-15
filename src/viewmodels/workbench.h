@@ -86,6 +86,7 @@ private:
     void refreshNavigation();
     void activate(QVariantMap snapshot, qint64 match = 0, int offset = 0);
     bool persistDraft();
+    qint64 registerWorktree(const QString &path);
     void worktreeCreated(const QString &directory);
     void retryWorktrees();
     void reportPendingWorktree(const QString &path);

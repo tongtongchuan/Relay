@@ -190,8 +190,30 @@ void Workbench::openWorkspace(const QUrl &folder) {
         activate(store.openWorkspace(path));
 }
 
+qint64 Workbench::registerWorktree(const QString &path) {
+    // A checkout can reuse a path that still has live turns or a foreground draft.
+    // Keep those turns reachable until their approvals and writes have finished.
+    for (const auto &entry : workspaceList) {
+        const auto folder = entry.toMap();
+        if (folder.value("path") == path && folder.value("busy").toBool())
+            return 0;
+    }
+    const bool replacingCurrent = directory() == path;
+    if (replacingCurrent && !persistDraft())
+        return 0;
+    auto snapshot = store.registerWorktree(path, replacingCurrent);
+    const auto session = snapshot.value("id").toLongLong();
+    if (session) {
+        if (replacingCurrent)
+            activate(std::move(snapshot));
+        else
+            refreshNavigation();
+    }
+    return session;
+}
+
 void Workbench::worktreeCreated(const QString &path) {
-    const auto session = store.registerWorktree(path);
+    const auto session = registerWorktree(path);
     if (!session) {
         pendingWorktrees.insert(path);
         worktreeTimer.start();
@@ -199,7 +221,6 @@ void Workbench::worktreeCreated(const QString &path) {
         reportPendingWorktree(path);
         return;
     }
-    refreshNavigation();
     emit worktreeFinished(session);
     if (active != session)
         showNotice(QT_TR_NOOP("Added worktree %1"), QDir::toNativeSeparators(path));
@@ -211,17 +232,16 @@ void Workbench::reportPendingWorktree(const QString &path) {
 }
 
 void Workbench::retryWorktrees() {
-    // Git has already succeeded. Only retry SQLite, and never navigate
-    // from a delayed registration into a new dialog or another session.
-    while (!pendingWorktrees.isEmpty()) {
-        const auto path = *pendingWorktrees.cbegin();
-        if (!store.registerWorktree(path))
-            return;
+    // Git has already succeeded. Only retry registration, leaving other folders alone.
+    const auto paths = pendingWorktrees;
+    for (const auto &path : paths) {
+        if (!registerWorktree(path))
+            continue;
         pendingWorktrees.remove(path);
-        refreshNavigation();
         showNotice(QT_TR_NOOP("Added worktree %1"), QDir::toNativeSeparators(path));
     }
-    worktreeTimer.stop();
+    if (pendingWorktrees.isEmpty())
+        worktreeTimer.stop();
 }
 
 void Workbench::showFolder() {
@@ -293,6 +313,10 @@ bool Workbench::send(const QString &text) {
         return false;
     const auto name = info.value("agent").toString();
     const bool writable = info.value("writable").toBool();
+    if (pendingWorktrees.contains(directory())) {
+        reportPendingWorktree(directory());
+        return false;
+    }
     if (directory().isEmpty() || !QDir(directory()).exists()) {
         showNotice(QT_TR_NOOP("The workspace folder is missing. Check the path or open another folder."));
         return false;

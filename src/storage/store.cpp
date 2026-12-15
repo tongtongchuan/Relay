@@ -164,6 +164,13 @@ qint64 Store::insertSession(qint64 workspace, const QString &agent) {
     return insert.lastInsertId().toLongLong();
 }
 
+void Store::saveSelection(const QVariantMap &record, bool activate) {
+    const auto id = record.value("id");
+    query("UPDATE workspaces SET selected=? WHERE id=?", {id, record.value("workspace")});
+    if (activate)
+        query("INSERT OR REPLACE INTO state(name,value) VALUES('active',?)", {id});
+}
+
 QVariantMap Store::changeSelection(const std::function<qint64()> &choose) {
     // A failed selection must also roll back session creation or archival.
     QVariantMap record;
@@ -176,8 +183,7 @@ QVariantMap Store::changeSelection(const std::function<qint64()> &choose) {
             query("UPDATE sessions SET archived=0 WHERE id=?", {id});
             record["archived"] = false;
         }
-        query("UPDATE workspaces SET selected=? WHERE id=?", {id, record.value("workspace")});
-        query("INSERT OR REPLACE INTO state(name,value) VALUES('active',?)", {id});
+        saveSelection(record, true);
     });
     return ok ? record : QVariantMap{};
 }
@@ -192,15 +198,17 @@ QVariantMap Store::openWorkspace(const QString &path) {
     });
 }
 
-qint64 Store::registerWorktree(const QString &path) {
+QVariantMap Store::registerWorktree(const QString &path, bool activate) {
     // A freshly created checkout must never resume an agent from an earlier use of this path.
-    qint64 session = 0;
+    QVariantMap record;
     const bool ok = transaction([&] {
         const auto workspace = ensureWorkspace(path);
-        session = insertSession(workspace, "Codex");
-        query("UPDATE workspaces SET selected=? WHERE id=?", {session, workspace});
+        // Keep old sessions in History, outside the automatic archive fallback.
+        query("UPDATE sessions SET archived=1 WHERE workspace=? AND archived=0", {workspace});
+        record = session(insertSession(workspace, "Codex"));
+        saveSelection(record, activate);
     }, false); // The workbench reports the recovery path and retries this transaction.
-    return ok ? session : 0;
+    return ok ? record : QVariantMap{};
 }
 
 QVariantMap Store::newSession(qint64 workspace, const QString &agent) {
