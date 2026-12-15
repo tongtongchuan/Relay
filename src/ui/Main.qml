@@ -22,7 +22,6 @@ ApplicationWindow {
     readonly property bool hasGit: repo.isGit
     readonly property var changes: hasGit ? repo.changes : desk.changes
     property string page: "chat"
-    readonly property bool canOpenCommand: hasWorkspace && page !== "command"
     property string previewPath: ""
     property string previewMode: ""
     property var sessionDiff: ({})
@@ -127,14 +126,7 @@ ApplicationWindow {
             key: name, icon: T.agentIcon(name), label: name,
             hint: desk.profiles.get(name).available ? qsTr("Local program found") : qsTr("Configure in Settings")
         }))
-        if (canOpenCommand)
-            items.push({divider: true}, {key: "command", icon: "square-terminal", label: qsTr("Open command panel")})
-        choices(anchor, items, key => {
-            if (key === "command")
-                page = "command"
-            else
-                desk.addTab(key)
-        })
+        choices(anchor, items, agent => desk.addTab(agent))
     }
     function toast(message) {
         toastLabel.text = Qt.binding(message)
@@ -242,8 +234,6 @@ ApplicationWindow {
                     return null
                 if (root.page === "preview")
                     return {label: qsTr("Close preview"), run: root.closePreview}
-                if (root.page === "command")
-                    return {label: qsTr("Close command panel"), run: () => { root.page = "chat" }}
                 if (root.multipleTabs && !root.current.busy)
                     return {label: qsTr("Close tab"), run: () => root.desk.closeTab(root.current.id)}
                 return null
@@ -255,12 +245,6 @@ ApplicationWindow {
         CommandShortcut { sequence: "Ctrl+B"; label: qsTr("Toggle sidebar"); onActivated: root.toggleSide() },
         CommandShortcut { sequence: "Ctrl+Shift+D"; label: qsTr("Toggle file panel"); onActivated: root.toggleReview() },
         CommandShortcut { sequence: "Ctrl+L"; label: qsTr("Focus message box"); onActivated: root.focusEditor() },
-        CommandShortcut {
-            sequence: "Ctrl+`"
-            label: qsTr("Open command panel")
-            available: root.canOpenCommand
-            onActivated: root.page = "command"
-        },
         CommandShortcut { sequence: "F5"; label: qsTr("Refresh files and changes"); onActivated: root.repo.refresh() },
         CommandShortcut {
             sequence: "Escape"
@@ -288,10 +272,9 @@ ApplicationWindow {
                 StackLayout {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
-                    currentIndex: root.page === "chat" ? 0 : root.page === "preview" ? 1 : 2
+                    currentIndex: root.page === "preview" ? 1 : 0
                     Chat { shell: root }
                     Inspector { shell: root }
-                    CommandPane { shell: root }
                 }
             }
             Rectangle {

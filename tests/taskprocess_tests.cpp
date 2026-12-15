@@ -1,6 +1,7 @@
-#include "core/command.h"
 #include "agents/stdioagent.h"
+#include "transport/taskprocess.h"
 
+#include <QFileInfo>
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QSignalSpy>
@@ -69,10 +70,6 @@ class TaskProcessTests final : public QObject {
     const QString fixture = qEnvironmentVariable("RELAY_PROCESS_FIXTURE");
     QTemporaryDir directory;
 
-    QString command(const Workers &group) const {
-        return '"' + fixture + "\" " + group.name;
-    }
-
 private slots:
     void initTestCase() {
         QVERIFY(directory.isValid());
@@ -81,24 +78,23 @@ private slots:
 
     void stopAndReuse() {
         Workers stopped, parallel, restarted;
-        Command a(directory.path()), b(directory.path());
-        a.run(command(stopped));
-        b.run(command(parallel));
+        TaskProcess a, b;
+        a.start(fixture, {stopped.name});
+        b.start(fixture, {parallel.name});
         QTRY_VERIFY(stopped.connected() && parallel.connected());
-        a.stop();
-        QTRY_VERIFY(!a.busy() && stopped.closed());
-        QCOMPARE(a.state(), "stopped");
-        QVERIFY(b.busy() && parallel.connected());
-        a.run(command(restarted));
+        a.killTree();
+        QTRY_VERIFY(a.state() == QProcess::NotRunning && stopped.closed());
+        QVERIFY(b.state() == QProcess::Running && parallel.connected());
+        a.start(fixture, {restarted.name});
         QTRY_VERIFY(restarted.connected());
-        b.stop();
-        QTRY_VERIFY(!b.busy() && parallel.closed());
-        QVERIFY(a.busy() && restarted.connected());
+        b.killTree();
+        QTRY_VERIFY(b.state() == QProcess::NotRunning && parallel.closed());
+        QVERIFY(a.state() == QProcess::Running && restarted.connected());
 
         // A wrapper that exits first still leaves two workers to collect.
         QCOMPARE(restarted.launcher->write("exit"), 4);
-        QTRY_VERIFY(!a.busy() && restarted.closed());
-        QCOMPARE(a.state(), "exited");
+        QTRY_VERIFY(a.state() == QProcess::NotRunning && restarted.closed());
+        QCOMPARE(a.exitStatus(), QProcess::NormalExit);
         QCOMPARE(a.exitCode(), 0);
     }
 
@@ -115,12 +111,17 @@ private slots:
 
     void failedLaunchAndImmediateStop() {
         Workers group;
-        Command job(directory.path());
-        job.run("./missing-command.exe");
-        QTRY_COMPARE(job.state(), "failed");
-        job.run(command(group));
-        job.stop();
-        QTRY_COMPARE(job.state(), "stopped");
+        TaskProcess job;
+        QSignalSpy errors(&job, &QProcess::errorOccurred);
+        job.start(directory.filePath("missing.exe"), {});
+        QTRY_COMPARE(errors.size(), 1);
+        QCOMPARE(job.error(), QProcess::FailedToStart);
+
+        QSignalSpy done(&job, &QProcess::finished);
+        connect(&job, &QProcess::started, &job, &TaskProcess::killTree);
+        job.start(fixture, {group.name});
+        QTRY_COMPARE(done.size(), 1);
+        QCOMPARE(job.state(), QProcess::NotRunning);
     }
 
     void gracefulInterrupt() {
@@ -136,15 +137,15 @@ private slots:
     }
 
     void destroyWhileRunning() {
-        Workers commandGroup, agentGroup;
+        Workers processGroup, agentGroup;
         {
-            Command job(directory.path());
+            TaskProcess job;
             ProbeAgent agent(fixture, agentGroup.name, false);
-            job.run(command(commandGroup));
+            job.start(fixture, {processGroup.name});
             agent.start({directory.path(), {}, "wait"});
-            QTRY_VERIFY(commandGroup.connected() && agentGroup.connected());
+            QTRY_VERIFY(processGroup.connected() && agentGroup.connected());
         }
-        QTRY_VERIFY(commandGroup.closed() && agentGroup.closed());
+        QTRY_VERIFY(processGroup.closed() && agentGroup.closed());
     }
 };
 

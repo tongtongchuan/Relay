@@ -1,5 +1,4 @@
 #pragma once
-#include "core/command.h"
 #include "core/conversations.h"
 #include "core/profiles.h"
 #include "core/uitext.h"
@@ -23,7 +22,6 @@ class Workbench final : public QObject {
     Q_PROPERTY(Profiles *profiles READ profiles CONSTANT)
     Q_PROPERTY(FileTree *fileTree READ fileTree CONSTANT)
     Q_PROPERTY(Repository *repository READ repository CONSTANT)
-    Q_PROPERTY(Command *command READ command NOTIFY currentChanged)
 
 public:
     explicit Workbench(const QString &database, QObject *parent = nullptr);
@@ -36,13 +34,12 @@ public:
     bool parsing() const { return sessionDiff.busy(); }
     bool changesLimited() const { return sessionDiff.limited(); }
     Q_INVOKABLE QVariantMap sessionPreview(const QString &path) const { return sessionDiff.inspect(path); }
-    bool anyRunning() const;
+    bool anyRunning() const { return conversations.anyRunning(); }
     QString noticeText() const { return lastNotice.message(); }
     Messages *messages() { return conversations.messages(); }
     Profiles *profiles() { return &agents; }
     FileTree *fileTree() { return &tree; }
     Repository *repository() { return &repo; }
-    Command *command() { return commands.value(workspace); }
 
     Q_INVOKABLE void searchHistory(const QString &term) { store.search(term.trimmed()); }
     Q_INVOKABLE void select(qint64 session, qint64 match = 0, int offset = 0);
@@ -61,7 +58,7 @@ public:
     Q_INVOKABLE void configure(const QString &model, bool writable, const QString &effort = {});
     Q_INVOKABLE bool send(const QString &text);
     Q_INVOKABLE void stop() { conversations.stop(); }
-    Q_INVOKABLE void stopAll();
+    Q_INVOKABLE void stopAll() { conversations.stopAll(); }
     Q_INVOKABLE bool prepareClose();
     void decide(bool accepted) { conversations.decide(accepted); }
     Q_INVOKABLE void decide(bool accepted, qint64 session, quint64 revision) {
@@ -104,7 +101,6 @@ private:
     Repository repo;
     FileTree tree;
     UiText lastNotice;
-    QHash<qint64, Command *> commands;
     qint64 worktreeProject = 0;
     QMap<QString, qint64> pendingWorktrees; // Created directory -> submitting project ID.
     QTimer worktreeTimer;

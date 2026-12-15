@@ -90,17 +90,6 @@ Item {
         }
         Item { Layout.fillWidth: true }
         ActionButton {
-            objectName: "runCommand"
-            enabled: bar.shell.canOpenCommand
-            variant: "outline"
-            glyph: bar.desk.command.busy ? "square-terminal" : "play"
-            arrow: bar.wide
-            iconSize: 13
-            implicitWidth: arrow ? 49 : 34
-            tip: qsTr("Open command panel")
-            onClicked: bar.shell.page = "command"
-        }
-        ActionButton {
             variant: "outline"
             glyph: "folder-open"
             tip: qsTr("Open workspace folder")
@@ -234,14 +223,6 @@ Item {
                                 bar.shell.focusEditor()
                         }
                     }
-                }
-                Tab {
-                    objectName: "commandTab"
-                    glyph: "square-terminal"
-                    active: bar.shell.page === "command"
-                    busy: bar.desk.command.busy
-                    text: bar.desk.command.commandLine || qsTr("Command")
-                    onClicked: bar.shell.page = "command"
                 }
                 Tab {
                     visible: !!bar.shell.previewPath

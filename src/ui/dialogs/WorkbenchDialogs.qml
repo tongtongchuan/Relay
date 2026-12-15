@@ -132,7 +132,7 @@ Popup {
                 wrapMode: Text.Wrap
                 lineHeight: 1.35
                 color: T.body
-                text: confirm.quit ? qsTr("Agents or local commands are still running. Quitting stops these tasks and keeps your messages.")
+                text: confirm.quit ? qsTr("Relay will stop running agents and save your messages before quitting.")
                     : dialog.current.agent === "Pi"
                     ? qsTr("Pi can use local tools and extensions to run commands, access the network, and change files outside the project. Some actions may run without approval. Relay provides no system sandbox. Only continue if you trust the project and program.")
                     : qsTr("The external ACP program manages file, command, and network access. It may change files outside this project without asking for approval. Only continue if you trust the project and program.")

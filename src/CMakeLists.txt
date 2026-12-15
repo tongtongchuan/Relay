@@ -33,7 +33,6 @@ target_link_libraries(relay_models PUBLIC relay_storage)
 
 add_library(relay_core STATIC
     core/uitext.h
-    core/command.cpp core/command.h
     core/conversations.cpp core/conversations.h
     core/git/repository.cpp core/git/repository.h
     core/git/project.cpp core/git/project_p.h

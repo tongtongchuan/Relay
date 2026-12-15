@@ -68,14 +68,6 @@ static int piConfirmations() {
 // Mimic a stdio server on each host without shell scripts, credentials or network.
 int main(int argc, char **argv) {
     QCoreApplication app(argc, argv);
-    if (app.arguments().value(1) == "--print") {
-        std::cout << app.arguments().mid(2).join('|').toStdString() << std::endl;
-        return 0;
-    }
-    if (app.arguments().value(1) == "--pause") {
-        QThread::sleep(10);
-        return 0;
-    }
     if (app.arguments().value(1) == "--acp-location")
         return acpLocation();
     if (app.arguments().mid(1) == QStringList{"--mode", "rpc"})
