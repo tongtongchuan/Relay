@@ -1288,6 +1288,50 @@ private slots:
         QCOMPARE(ui.warnings.size(), 0);
     }
 
+    void sidebarScrollPosition() {
+        Language language(false, "en");
+        Workbench desk(":memory:");
+        qint64 first = 0;
+        QString folder, session;
+        for (int i = 0; i < 30; ++i) {
+            const auto path = workspace.filePath(QString("folder-%1").arg(i, 2, 10, QChar('0')));
+            QVERIFY(QDir().mkpath(path));
+            desk.openWorkspace(QUrl::fromLocalFile(path));
+            if (i == 0)
+                first = desk.current()["id"].toLongLong();
+            if (i == 26) {
+                folder = "workspace_" + desk.current()["workspace"].toString();
+                session = "session_" + desk.current()["id"].toString();
+            }
+        }
+        desk.select(first);
+        WorkbenchWindow ui;
+        auto *win = ui.open(desk, language, {1280, 800});
+        QVERIFY(win);
+        auto *list = findItem(win->contentItem(), "sessionList");
+        QVERIFY(list);
+        auto visible = [list](const QString &name) {
+            auto *item = findItem(list, name);
+            return item && list->boundingRect().contains(item->mapToItem(list, item->boundingRect().center()));
+        };
+        QTRY_VERIFY(list->height() > 0);
+        QVERIFY(QMetaObject::invokeMethod(list, "positionViewAtEnd"));
+        QTRY_VERIFY(visible(folder));
+        QVERIFY(click(win, folder));
+        QTRY_VERIFY(!visible(session));
+        QVERIFY(visible(folder));
+        QVERIFY(click(win, folder));
+        QTRY_VERIFY(visible(session));
+        desk.rename("Updated title");
+        QTRY_VERIFY(visible(session));
+        QVERIFY(click(win, session));
+        QCOMPARE("session_" + desk.current()["id"].toString(), session);
+        QTest::keyClick(win, Qt::Key_N, Qt::ControlModifier);
+        QTRY_COMPARE(desk.currentSessions().size(), 2);
+        QTRY_VERIFY(visible("session_" + desk.current()["id"].toString()));
+        QCOMPARE(ui.warnings.size(), 0);
+    }
+
     void shortcutsDuringGeneration() {
         Language language(false, "en");
         Workbench desk(":memory:");

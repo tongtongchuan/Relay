@@ -45,6 +45,7 @@ Rectangle {
         if (collapsed[current.workspace])
             toggle(current.workspace)
         clearFilter()
+        Qt.callLater(list.showSelection)
     }
     Connections {
         target: bar.desk
@@ -160,14 +161,35 @@ Rectangle {
         }
         ListView {
             id: list
+            objectName: "sessionList"
             Layout.leftMargin: 8
             Layout.rightMargin: 8
             Layout.fillWidth: true
             Layout.fillHeight: true
             clip: true
             boundsBehavior: Flickable.StopAtBounds
-            model: bar.entries
-            currentIndex: bar.entries.findIndex(item => item.workspace && item.id === bar.current.id)
+            currentIndex: -1
+            // Replacing the array resets the view. Only an explicit selection should scroll it.
+            function refresh() {
+                const top = contentY - originY
+                model = bar.entries
+                forceLayout()
+                contentY = originY + Math.max(0, Math.min(top, contentHeight - height))
+            }
+            function showSelection() {
+                const index = bar.entries.findIndex(item => item.workspace && item.id === bar.current.id)
+                if (index >= 0)
+                    positionViewAtIndex(index, ListView.Contain)
+            }
+            Component.onCompleted: {
+                refresh()
+                Qt.callLater(showSelection)
+            }
+            Connections {
+                target: bar
+                function onEntriesChanged() { list.refresh() }
+                function onFilterTextChanged() { list.positionViewAtBeginning() }
+            }
             ScrollBar.vertical: ScrollBar { width: 6 }
             LabelText {
                 visible: !list.count

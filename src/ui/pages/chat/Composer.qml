@@ -96,13 +96,17 @@ Rectangle {
         editor.remove(editor.cursorPosition - token.length, editor.cursorPosition)
         if (file)
             insertReference(choice.key)
-        else if (choice.key === "new")
+        else
+            runCommand(choice.key)
+    }
+    function runCommand(key) {
+        if (key === "new")
             shell.newSession()
-        else if (choice.key === "files") {
+        else if (key === "files") {
             if (!shell.reviewOpen)
                 shell.toggleReview()
         } else
-            shell.dialog(choice.key)
+            shell.dialog(key)
     }
     function permissionPicker(anchor) {
         const acp = current.agent === "ACP"
@@ -126,17 +130,9 @@ Rectangle {
         shell.choices(anchor, choices, key => {
             if (key === "agent")
                 shell.selectAgent(anchor, current.workspace)
-            else if (key === "commands") {
-                shell.choices(anchor, shortcuts, choice => {
-                    if (choice === "files") {
-                        if (!shell.reviewOpen)
-                            shell.toggleReview()
-                    } else if (choice === "new")
-                        shell.newSession()
-                    else
-                        shell.dialog(choice)
-                })
-            } else {
+            else if (key === "commands")
+                shell.choices(anchor, shortcuts, runCommand)
+            else {
                 focusEditor()
                 editor.insert(editor.cursorPosition, editor.cursorPosition === 0 ? "@" : " @")
             }
