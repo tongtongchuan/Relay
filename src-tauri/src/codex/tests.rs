@@ -42,15 +42,21 @@ fn every_connection_error_has_a_message_in_both_languages() {
     }
 }
 
-#[test]
-fn platform_names_are_normalized_for_display() {
+#[tokio::test]
+async fn handshake_formats_known_platforms_and_preserves_unknown_names() {
     for (wire, name) in [
         ("linux", "Linux"),
         ("macos", "macOS"),
         ("windows", "Windows"),
+        ("future-os", "future-os"),
     ] {
-        let platform: Platform = serde_json::from_value(json!(wire)).unwrap();
-        assert_eq!(json!(platform), name);
+        let mut message = response();
+        message["result"]["platformOs"] = json!(wire);
+        let frame = format!("{message}\n");
+        let ready = handshake(&mut Vec::new(), &mut BufReader::new(frame.as_bytes()))
+            .await
+            .unwrap();
+        assert_eq!(json!(ready)["platform"], name);
     }
 }
 
@@ -87,7 +93,7 @@ async fn rejected_or_incomplete_handshake_never_announces_readiness() {
     let mut relative = response();
     relative["result"]["codexHome"] = json!("relative");
     let mut invalid_platform = response();
-    invalid_platform["result"]["platformOs"] = json!("unexpected value");
+    invalid_platform["result"]["platformOs"] = json!("  ");
     for frame in [
         format!("{relative}\n"),
         format!("{invalid_platform}\n"),

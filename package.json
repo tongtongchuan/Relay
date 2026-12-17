@@ -10,8 +10,8 @@
     "codex:prepare": "node scripts/prepare-codex.mjs",
     "web:dev": "vite --host 127.0.0.1 --port 1420 --strictPort",
     "web:build": "tsc --noEmit && vite build",
-    "check": "tsc --noEmit && cargo fmt --manifest-path src-tauri/Cargo.toml --check && cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
-    "test": "node --test scripts/prepare-codex.test.mjs tests/connection.test.mjs && cargo test --locked --manifest-path src-tauri/Cargo.toml",
+    "check": "tsc --noEmit && tsc -p tests && cargo fmt --manifest-path src-tauri/Cargo.toml --check && cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
+    "test": "node --test scripts/prepare-codex.test.mjs tests/connection.test.ts && cargo test --locked --manifest-path src-tauri/Cargo.toml",
     "test:codex": "cargo test --locked --manifest-path src-tauri/Cargo.toml -- --ignored",
     "tauri": "tauri"
   },
@@ -22,6 +22,7 @@
   },
   "devDependencies": {
     "@tauri-apps/cli": "2.13.0",
+    "@types/node": "24.19.5",
     "@types/react": "19.3.4",
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "6.3.1",

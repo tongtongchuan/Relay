@@ -40,8 +40,9 @@ The Rust build reads that destination from the configuration.
 ## Verify an installer
 
 On Linux, run `bash scripts/check-linux-bundles.sh` after building both formats.
-It extracts each package and checks its Codex files, executable permissions
-and licenses against the prepared files.
+It extracts each package and checks that exactly one Codex package is present
+at the destination configured for that format. It also compares the files,
+executable permissions and bundled licenses with the prepared copies.
 
 1. Launch Relay on a machine without a system Codex CLI. Check that the
    reported version matches the manifest and the platform matches the host.

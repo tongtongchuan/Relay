@@ -28,7 +28,8 @@ pnpm codex:prepare
 pnpm test:codex
 ```
 
-- `pnpm check` runs TypeScript, rustfmt and Clippy.
+- `pnpm check` type-checks the app and Node tests separately, then runs
+  rustfmt and Clippy.
 - `pnpm test` covers package validation, frontend retries, connection errors
   and the initialization protocol. On Linux it also checks install paths.
 - `pnpm test:codex` starts the prepared official executable twice with an

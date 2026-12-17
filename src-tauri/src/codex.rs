@@ -24,6 +24,7 @@ pub enum ConnectionError {
     Disconnected,
 }
 
+/// Read Codex OS identifiers and send display names to the UI. Preserve new identifiers.
 #[derive(Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all(deserialize = "lowercase"))]
 pub enum Platform {
@@ -31,6 +32,8 @@ pub enum Platform {
     Windows,
     #[serde(rename(serialize = "macOS"))]
     MacOs,
+    #[serde(untagged)]
+    Other(String),
 }
 
 #[derive(Debug, Serialize)]
@@ -178,7 +181,9 @@ async fn handshake(
         }
         let result: InitializeResponse = serde_json::from_value(message["result"].take())
             .map_err(|_| ConnectionError::Protocol)?;
-        if !result.codex_home.is_absolute() {
+        if !result.codex_home.is_absolute()
+            || matches!(&result.platform_os, Platform::Other(name) if name.trim().is_empty())
+        {
             return Err(ConnectionError::Protocol);
         }
         // Only expose the version. The rest of userAgent may contain host information.
