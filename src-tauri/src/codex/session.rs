@@ -1,6 +1,6 @@
 //! One owner for the stdio stream, including request correlation and turn routing.
-use super::ConnectionError;
-use crate::profile::Target;
+use super::{ConnectionError, INITIALIZE_ID};
+use crate::profile::{Target, token_args};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -13,6 +13,9 @@ use tokio::{
     sync::mpsc,
     time::{Instant, interval},
 };
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Serialize)]
 #[serde(
@@ -50,7 +53,7 @@ pub(super) struct Submission {
     target: Target,
     thread: Option<String>,
     text: String,
-    stream: Stream,
+    sink: EventSink,
 }
 
 impl Submission {
@@ -64,14 +67,14 @@ impl Submission {
             target,
             thread,
             text,
-            stream: Stream(Some(Box::new(report))),
+            sink: EventSink(Some(Box::new(report))),
         }
     }
 }
 
-struct Stream(Option<Box<dyn Fn(Event) + Send>>);
+struct EventSink(Option<Box<dyn Fn(Event) + Send>>);
 
-impl Stream {
+impl EventSink {
     fn send(&self, event: Event) {
         if let Some(report) = &self.0 {
             report(event);
@@ -88,7 +91,7 @@ impl Stream {
     }
 }
 
-impl Drop for Stream {
+impl Drop for EventSink {
     fn drop(&mut self) {
         self.send(Event::Failed {
             reason: Failure::Offline,
@@ -135,12 +138,12 @@ struct Opening {
     route: Route,
     previous: Option<String>,
     text: String,
-    stream: Stream,
+    sink: EventSink,
     since: Instant,
 }
 
 struct Turn {
-    stream: Stream,
+    sink: EventSink,
     request: u64,
     since: Instant,
     id: Option<String>,
@@ -158,9 +161,9 @@ struct Session {
 }
 
 impl Session {
-    fn next(&mut self) -> u64 {
+    fn next_request_id(&mut self) -> u64 {
         self.sequence += 1;
-        self.sequence + 1 // initialize used id 1
+        INITIALIZE_ID + self.sequence
     }
 
     fn submit(&mut self, request: Submission, executable: &Path) -> Option<Value> {
@@ -168,10 +171,10 @@ impl Session {
             target,
             thread,
             text,
-            stream,
+            sink,
         } = request;
         if text.trim().is_empty() || text.len() > 1024 * 1024 {
-            stream.finish(Err(Failure::InvalidMessage));
+            sink.finish(Err(Failure::InvalidMessage));
             return None;
         }
         let route = Route {
@@ -181,17 +184,17 @@ impl Session {
         };
         let (method, params) = if let Some(previous) = &thread {
             let Some(bound) = self.routes.get(previous) else {
-                stream.finish(Err(Failure::ThreadUnavailable));
+                sink.finish(Err(Failure::ThreadUnavailable));
                 return None;
             };
             if bound != &route {
-                stream.finish(Err(Failure::WrongTarget));
+                sink.finish(Err(Failure::WrongTarget));
                 return None;
             }
             if self.turns.contains_key(previous)
                 || self.opening.values().any(|open| open.previous == thread)
             {
-                stream.finish(Err(Failure::Busy));
+                sink.finish(Err(Failure::Busy));
                 return None;
             }
             // Ask for the live settings without overriding a mismatched route.
@@ -200,12 +203,12 @@ impl Session {
                 json!({"threadId": previous, "excludeTurns": true}),
             )
         } else {
-            let provider = json!({
+            let provider_config = json!({
                 "name": target.provider.name, "base_url": target.provider.base_url,
                 "wire_api": "responses",
                 "auth": {
                     "command": executable, "cwd": target.auth_dir,
-                    "args": ["--relay-provider-token", target.provider.id],
+                    "args": token_args(target.provider.id),
                     "refresh_interval_ms": 1
                 }
             });
@@ -213,18 +216,18 @@ impl Session {
                 "thread/start",
                 json!({
                     "cwd": route.cwd, "modelProvider": route.provider, "model": route.model,
-                    "config": { "model_providers": { (route.provider.clone()): provider } }
+                    "config": { "model_providers": { (route.provider.clone()): provider_config } }
                 }),
             )
         };
-        let id = self.next();
+        let id = self.next_request_id();
         self.opening.insert(
             id,
             Opening {
                 route,
                 previous: thread,
                 text,
-                stream,
+                sink,
                 since: Instant::now(),
             },
         );
@@ -236,25 +239,25 @@ impl Session {
             route,
             previous,
             text,
-            stream,
+            sink,
             ..
         } = open;
         let thread = match route.validate(result, previous.as_deref()) {
             Ok(id) if previous.is_some() || !self.routes.contains_key(&id) => id,
             _ => {
-                stream.finish(Err(Failure::WrongTarget));
+                sink.finish(Err(Failure::WrongTarget));
                 return None;
             }
         };
         self.routes.insert(thread.clone(), route);
-        let request = self.next();
-        stream.send(Event::Started {
+        let request = self.next_request_id();
+        sink.send(Event::Started {
             thread_id: thread.clone(),
         });
         self.turns.insert(
             thread.clone(),
             Turn {
-                stream,
+                sink,
                 request,
                 since: Instant::now(),
                 id: None,
@@ -296,7 +299,7 @@ impl Session {
         let request = message["id"].as_u64()?;
         if let Some(open) = self.opening.remove(&request) {
             if message.get("error").is_some() {
-                open.stream.finish(Err(Failure::RequestFailed));
+                open.sink.finish(Err(Failure::RequestFailed));
                 return None;
             }
             return self.opened(open, &message["result"]);
@@ -309,7 +312,7 @@ impl Session {
             let thread = thread.clone();
             self.turns
                 .remove(&thread)?
-                .stream
+                .sink
                 .finish(Err(Failure::RequestFailed));
             return None;
         };
@@ -347,7 +350,7 @@ impl Session {
             } else {
                 Ok(())
             };
-            turn.stream.finish(result);
+            turn.sink.finish(result);
             return;
         }
         if params["turnId"] != turn_id {
@@ -360,7 +363,7 @@ impl Session {
                     (params["itemId"].as_str(), params["delta"].as_str())
                 {
                     turn.replied |= !delta.is_empty();
-                    turn.stream.send(Event::Delta {
+                    turn.sink.send(Event::Delta {
                         item_id: id.to_owned(),
                         delta: delta.to_owned(),
                     });
@@ -369,7 +372,7 @@ impl Session {
             Some("item/completed") if item["type"] == "agentMessage" => {
                 if let (Some(id), Some(text)) = (item["id"].as_str(), item["text"].as_str()) {
                     turn.replied |= !text.is_empty();
-                    turn.stream.send(Event::Message {
+                    turn.sink.send(Event::Message {
                         item_id: id.to_owned(),
                         text: text.to_owned(),
                     });
@@ -380,15 +383,17 @@ impl Session {
     }
 
     fn expire(&mut self) {
-        let timeout = Duration::from_secs(60);
-        for (_, open) in self.opening.extract_if(|_, o| o.since.elapsed() > timeout) {
-            open.stream.finish(Err(Failure::Timeout));
+        for (_, open) in self
+            .opening
+            .extract_if(|_, o| o.since.elapsed() >= REQUEST_TIMEOUT)
+        {
+            open.sink.finish(Err(Failure::Timeout));
         }
         for (_, turn) in self
             .turns
-            .extract_if(|_, t| t.id.is_none() && t.since.elapsed() > timeout)
+            .extract_if(|_, t| t.id.is_none() && t.since.elapsed() >= REQUEST_TIMEOUT)
         {
-            turn.stream.finish(Err(Failure::Timeout));
+            turn.sink.finish(Err(Failure::Timeout));
         }
     }
 }
@@ -399,13 +404,12 @@ pub(super) async fn serve(
     mut queue: mpsc::Receiver<Submission>,
     executable: &Path,
 ) -> Result<(), ConnectionError> {
-    const LIMIT: usize = 16 * 1024 * 1024;
     let mut state = Session::default();
     let mut line = Vec::new();
     let mut check = interval(Duration::from_secs(1));
     loop {
         // read_until preserves a partially read frame if another branch wins.
-        let mut limited = (&mut *output).take((LIMIT - line.len()) as u64);
+        let mut limited = (&mut *output).take((MAX_FRAME_BYTES - line.len()) as u64);
         let outgoing = tokio::select! {
             request = queue.recv() => match request {
                 Some(request) => state.submit(request, executable),

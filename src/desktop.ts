@@ -3,7 +3,7 @@ import errors from './problems.json'
 
 export type Workspace = { id: string; path: string }
 export type Provider = { id: string; name: string; baseUrl: string; models: string[] }
-export type Settings = { workspaces: Workspace[]; providers: Provider[] }
+export type Settings = { workspaces: Workspace[]; selected: string | null; providers: Provider[] }
 export type ProviderInput = Omit<Provider, 'id'> & { id?: string; key?: string }
 export type Problem = keyof typeof errors.en | 'transport'
 
@@ -29,9 +29,10 @@ type SendInput = {
 
 export const desktop = {
   settings: () => invoke<Settings>('settings'),
-  pickWorkspace: () => invoke<Workspace | null>('pick_workspace'),
-  saveProvider: (input: ProviderInput) => invoke<Provider>('save_provider', { input }),
-  removeProvider: (id: string) => invoke<void>('remove_provider', { id }),
+  pickWorkspace: () => invoke<Settings | null>('pick_workspace'),
+  selectWorkspace: (id: string) => invoke<Settings>('select_workspace', { id }),
+  saveProvider: (input: ProviderInput) => invoke<Settings>('save_provider', { input }),
+  removeProvider: (id: string) => invoke<Settings>('remove_provider', { id }),
   async send(input: SendInput, report: (event: TurnEvent) => void) {
     try {
       await invoke<void>('send_text', { input, updates: new Channel<TurnEvent>(report) })

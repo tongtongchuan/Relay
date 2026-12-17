@@ -1,11 +1,26 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { apply, blank, folderName, start, withProviders } from '../src/chats.ts'
+import { apply, blank, canSend, folderName, start, withProviders } from '../src/chats.ts'
 
 const initial = { id: 'a', name: 'A', baseUrl: 'https://example.org/v1', models: ['same', 'other'] }
 const replacement = { ...initial, id: 'b', baseUrl: 'https://example.net/v1' }
 const draft = { ...blank(1, 'workspace', initial), draft: 'two\nlines' }
 const started = apply(start(draft, 1), 1, { type: 'started', threadId: 'thread' })
+
+test('sending requires the selected model, a live connection and a nonempty idle draft', () => {
+  assert.equal(canSend(draft, [initial], true), true)
+  assert.equal(canSend(draft, [initial], false), false)
+  assert.equal(canSend(draft, [replacement], true), false)
+  assert.equal(canSend(draft, [{ ...initial, models: ['other'] }], true), false)
+  for (const chat of [
+    { ...draft, draft: '  \n' },
+    { ...draft, model: undefined },
+    { ...draft, providerId: undefined },
+    { ...started, draft: 'another message' },
+  ]) {
+    assert.equal(canSend(chat, [initial], true), false)
+  }
+})
 
 test('only one attempt can own the last exchange and finish it', () => {
   const empty = blank(1, 'workspace')
@@ -20,7 +35,9 @@ test('only one attempt can own the last exchange and finish it', () => {
   const done = apply(corrected, 1, { type: 'completed' })
   assert.deepEqual(done.exchanges, [{ text: draft.draft, items: [{ id: 'a', text: 'Okay' }] }])
   assert.equal(done.pending, undefined)
-  const next = start({ ...done, draft: 'second' }, 2)
+  const second = { ...done, draft: 'second' }
+  assert.ok(canSend(second, [initial], true))
+  const next = start(second, 2)
   assert.equal(apply(next, 1, { type: 'failed', reason: 'offline' }), next)
 })
 

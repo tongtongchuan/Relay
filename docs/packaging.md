@@ -55,9 +55,10 @@ owner, group and other execute bits on every Codex file, including new helpers.
    path contains spaces and non-ASCII characters. Select it again and confirm
    that only one workspace appears. [Configure a test provider](chat.md),
    send two messages and verify streamed replies and retained context.
-5. Quit Relay and check that the child process exits. Reopen it and verify
-   that the workspace and provider are still available. The edit form should
-   leave the key field empty.
+5. Add a second workspace, then switch back to the first. Quit Relay and
+   check that the child process exits. Reopen Relay and verify that the
+   first workspace is selected and the provider is still available. The
+   edit form should leave the key field empty.
 6. In a disposable copy of the unpacked app, move the bundled Codex directory
    aside. Launch the copy and check that Relay reports the missing executable.
 

@@ -2,11 +2,12 @@
 
 use relay::{
     codex::{Codex, ConnectionError, Event, Failure, LaunchPaths, Status},
-    profile::{self, Problem, Profile, Provider, ProviderInput, Settings, Workspace},
+    profile::{self, Problem, Profile, ProviderInput, Settings},
 };
 use serde::Deserialize;
 #[cfg(target_os = "linux")]
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::{path::PathBuf, process::ExitCode};
 use tauri::{AppHandle, Manager, RunEvent, ipc::Channel};
 use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
@@ -26,6 +27,10 @@ fn codex_package_in(resources: &Path, dev: bool) -> Result<PathBuf, ConnectionEr
     Ok(usr.join(env!("RELAY_CODEX_DIR")))
 }
 
+fn data_dir(app: &AppHandle) -> tauri::Result<PathBuf> {
+    app.path().app_local_data_dir()
+}
+
 fn launch_paths(app: &AppHandle) -> Result<LaunchPaths, ConnectionError> {
     let resources = app
         .path()
@@ -35,9 +40,7 @@ fn launch_paths(app: &AppHandle) -> Result<LaunchPaths, ConnectionError> {
     let package = codex_package_in(&resources, cfg!(dev))?;
     #[cfg(not(target_os = "linux"))]
     let package = resources.join("resources/codex");
-    let home = app
-        .path()
-        .app_local_data_dir()
+    let home = data_dir(app)
         .map_err(|_| ConnectionError::Storage)?
         .join("codex");
     let executable = std::env::current_exe().map_err(|_| ConnectionError::Launch)?;
@@ -64,10 +67,7 @@ async fn connect(app: AppHandle, updates: Channel<Status>) {
 }
 
 fn profile_for(app: &AppHandle) -> Result<Profile, Problem> {
-    let root = app
-        .path()
-        .app_local_data_dir()
-        .map_err(|_| Problem::Storage)?;
+    let root = data_dir(app).map_err(|_| Problem::Storage)?;
     Profile::open(root.join("profile"))
 }
 
@@ -77,7 +77,7 @@ async fn settings(app: AppHandle) -> Result<Settings, Problem> {
 }
 
 #[tauri::command]
-async fn pick_workspace(window: tauri::WebviewWindow) -> Result<Option<Workspace>, Problem> {
+async fn pick_workspace(window: tauri::WebviewWindow) -> Result<Option<Settings>, Problem> {
     let Some(folder) = window
         .dialog()
         .file()
@@ -93,12 +93,17 @@ async fn pick_workspace(window: tauri::WebviewWindow) -> Result<Option<Workspace
 }
 
 #[tauri::command]
-async fn save_provider(app: AppHandle, input: ProviderInput) -> Result<Provider, Problem> {
+async fn select_workspace(app: AppHandle, id: Uuid) -> Result<Settings, Problem> {
+    profile_for(&app)?.select_workspace(id)
+}
+
+#[tauri::command]
+async fn save_provider(app: AppHandle, input: ProviderInput) -> Result<Settings, Problem> {
     profile_for(&app)?.save_provider(input)
 }
 
 #[tauri::command]
-async fn remove_provider(app: AppHandle, id: Uuid) -> Result<(), Problem> {
+async fn remove_provider(app: AppHandle, id: Uuid) -> Result<Settings, Problem> {
     profile_for(&app)?.remove_provider(id)
 }
 
@@ -131,24 +136,9 @@ async fn send_text(app: AppHandle, input: SendInput, updates: Channel<Event>) {
     }
 }
 
-fn main() {
-    // Codex runs this mode with the profile as its working directory and
-    // captures stdout through a pipe. Never start a WebView in token mode.
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--relay-provider-token"))
-    {
-        use std::io::IsTerminal;
-        let mut stdout = std::io::stdout().lock();
-        let id = std::env::args_os()
-            .nth(2)
-            .and_then(|s| s.to_str()?.parse::<Uuid>().ok());
-        if !stdout.is_terminal()
-            && let Some(id) = id
-            && let Ok(root) = std::env::current_dir()
-            && profile::write_token(&root, id, &mut stdout).is_ok()
-        {
-            return;
-        }
-        std::process::exit(1);
+fn main() -> ExitCode {
+    if let Some(code) = profile::run_token_mode() {
+        return code;
     }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -157,6 +147,7 @@ fn main() {
             connect,
             settings,
             pick_workspace,
+            select_workspace,
             save_provider,
             remove_provider,
             send_text
@@ -168,6 +159,7 @@ fn main() {
                 tauri::async_runtime::block_on(app.state::<Codex>().shutdown());
             }
         });
+    ExitCode::SUCCESS
 }
 
 #[cfg(all(test, target_os = "linux"))]

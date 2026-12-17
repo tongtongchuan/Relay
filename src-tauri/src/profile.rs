@@ -3,8 +3,9 @@
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
+    process::ExitCode,
 };
 use url::Url;
 use uuid::Uuid;
@@ -72,12 +73,14 @@ pub struct Workspace {
 struct Catalog {
     providers: Vec<Entry>,
     workspaces: Vec<Workspace>,
+    selected: Option<Uuid>,
 }
 
 #[derive(Serialize)]
 pub struct Settings {
-    providers: Vec<Provider>,
-    workspaces: Vec<Workspace>,
+    pub providers: Vec<Provider>,
+    pub workspaces: Vec<Workspace>,
+    pub selected: Option<Uuid>,
 }
 
 /// A workspace and provider resolved from private settings for one submission.
@@ -108,8 +111,14 @@ impl Profile {
         })
     }
 
+    /// The window receives a complete snapshot after every successful mutation.
+    /// Older catalogs used the last added workspace as their startup selection.
     pub fn settings(self) -> Settings {
         Settings {
+            selected: self
+                .catalog
+                .selected
+                .or_else(|| self.catalog.workspaces.last().map(|w| w.id)),
             providers: self
                 .catalog
                 .providers
@@ -120,21 +129,31 @@ impl Profile {
         }
     }
 
-    pub fn add_workspace(mut self, path: &Path) -> Result<Workspace, Problem> {
+    pub fn add_workspace(mut self, path: &Path) -> Result<Settings, Problem> {
         let path = directory(path)?;
-        if let Some(existing) = self.catalog.workspaces.iter().find(|w| w.path == path) {
-            return Ok(existing.clone());
-        }
-        let workspace = Workspace {
-            id: Uuid::new_v4(),
-            path,
+        let id = match self.catalog.workspaces.iter().find(|w| w.path == path) {
+            Some(existing) => existing.id,
+            None => {
+                let id = Uuid::new_v4();
+                self.catalog.workspaces.push(Workspace { id, path });
+                id
+            }
         };
-        self.catalog.workspaces.push(workspace.clone());
-        self.commit()?;
-        Ok(workspace)
+        self.select_workspace(id)
     }
 
-    pub fn save_provider(mut self, input: ProviderInput) -> Result<Provider, Problem> {
+    pub fn select_workspace(mut self, id: Uuid) -> Result<Settings, Problem> {
+        if !self.catalog.workspaces.iter().any(|w| w.id == id) {
+            return Err(Problem::MissingWorkspace);
+        }
+        if self.catalog.selected != Some(id) {
+            self.catalog.selected = Some(id);
+            self.commit()?;
+        }
+        Ok(self.settings())
+    }
+
+    pub fn save_provider(mut self, input: ProviderInput) -> Result<Settings, Problem> {
         let name = input.name.trim();
         if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
             return Err(Problem::InvalidName);
@@ -187,7 +206,7 @@ impl Profile {
             }
         };
         let entry = Entry {
-            provider: provider.clone(),
+            provider,
             credential,
         };
         match index {
@@ -203,15 +222,15 @@ impl Profile {
         if let Some(id) = old_key.filter(|id| *id != credential) {
             self.retire(id);
         }
-        Ok(provider)
+        Ok(self.settings())
     }
 
-    pub fn remove_provider(mut self, id: Uuid) -> Result<(), Problem> {
+    pub fn remove_provider(mut self, id: Uuid) -> Result<Settings, Problem> {
         let index = self.provider_index(id)?;
         let entry = self.catalog.providers.remove(index);
         self.commit()?;
         self.retire(entry.credential);
-        Ok(())
+        Ok(self.settings())
     }
 
     pub fn target(self, workspace: Uuid, provider: Uuid, model: String) -> Result<Target, Problem> {
@@ -302,9 +321,34 @@ fn key_path(root: &Path, id: Uuid) -> PathBuf {
     root.join(format!("{id}.key"))
 }
 
-// Only the short-lived Codex auth command reads the key. No secrets are
-// included in the app-server environment, arguments or configuration.
-pub fn write_token(root: &Path, provider: Uuid, mut output: impl Write) -> Result<(), Problem> {
+const TOKEN_FLAG: &str = "--relay-provider-token";
+
+pub(crate) fn token_args(provider: Uuid) -> [String; 2] {
+    [TOKEN_FLAG.into(), provider.to_string()]
+}
+
+/// Codex runs Relay in the profile directory and captures stdout. A malformed
+/// auth invocation must exit without opening a WebView or logging key material.
+pub fn run_token_mode() -> Option<ExitCode> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next()? != TOKEN_FLAG {
+        return None;
+    }
+    let mut stdout = io::stdout().lock();
+    let id = args.next().and_then(|s| s.to_str()?.parse::<Uuid>().ok());
+    if !stdout.is_terminal()
+        && args.next().is_none()
+        && let Some(id) = id
+        && let Ok(root) = std::env::current_dir()
+        && write_token(&root, id, &mut stdout).is_ok()
+    {
+        Some(ExitCode::SUCCESS)
+    } else {
+        Some(ExitCode::FAILURE)
+    }
+}
+
+fn write_token(root: &Path, provider: Uuid, mut output: impl Write) -> Result<(), Problem> {
     #[cfg(unix)]
     check_unix(&fs::symlink_metadata(root)?, 0o700)?;
     let lock = File::open(root.join(".lock"))?;

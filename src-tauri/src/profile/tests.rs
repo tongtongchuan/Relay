@@ -12,6 +12,15 @@ impl Fixture {
         Profile::open(self.0.clone()).unwrap()
     }
 
+    fn save(&self, input: ProviderInput) -> Provider {
+        self.open()
+            .save_provider(input)
+            .unwrap()
+            .providers
+            .pop()
+            .unwrap()
+    }
+
     fn keys(&self) -> Vec<PathBuf> {
         fs::read_dir(&self.0)
             .unwrap()
@@ -46,11 +55,11 @@ fn provider() -> ProviderInput {
 #[test]
 fn settings_and_credentials_have_separate_lifetimes() {
     let f = Fixture::new();
-    let first = f.open().save_provider(provider()).unwrap();
+    let first = f.save(provider());
     let public = json!(f.open().settings());
     assert_eq!(
         public,
-        json!({"workspaces":[],"providers":[{
+        json!({"selected":null,"workspaces":[],"providers":[{
             "id":first.id, "name":"Example","models":["model-a","model-b"],"baseUrl":"https://example.org/v1"
         }]})
     );
@@ -65,17 +74,14 @@ fn settings_and_credentials_have_separate_lifetimes() {
         base_url: "https://example.org/v1".into(),
         ..provider()
     };
-    let renamed = f.open().save_provider(edit()).unwrap();
+    let renamed = f.save(edit());
     assert_eq!(renamed.id, first.id);
     assert_eq!(f.keys(), saved);
 
-    let rotated = f
-        .open()
-        .save_provider(ProviderInput {
-            key: Some("rotation".into()),
-            ..edit()
-        })
-        .unwrap();
+    let rotated = f.save(ProviderInput {
+        key: Some("rotation".into()),
+        ..edit()
+    });
     assert_eq!(rotated.id, first.id);
     assert!(!saved[0].exists());
     assert_eq!(f.token(first.id), "rotation");
@@ -88,13 +94,10 @@ fn settings_and_credentials_have_separate_lifetimes() {
         Some(Problem::InvalidKey)
     );
     assert_eq!(f.token(first.id), "rotation");
-    let replaced = f
-        .open()
-        .save_provider(ProviderInput {
-            key: Some("new-key".into()),
-            ..changed()
-        })
-        .unwrap();
+    let replaced = f.save(ProviderInput {
+        key: Some("new-key".into()),
+        ..changed()
+    });
     assert_ne!(replaced.id, first.id);
     assert_eq!(
         write_token(&f.0, first.id, io::sink()),
@@ -181,7 +184,7 @@ fn invalid_input_does_not_leave_partial_settings() {
 #[test]
 fn failed_manifest_replacement_rolls_back_the_new_key() {
     let f = Fixture::new();
-    let first = f.open().save_provider(provider()).unwrap();
+    let first = f.save(provider());
     let original = f.keys();
     let profile = f.open();
     // A directory at the destination makes the atomic rename fail on all platforms.
@@ -204,11 +207,20 @@ fn failed_manifest_replacement_rolls_back_the_new_key() {
 #[test]
 fn workspaces_are_canonical_and_checked_again_before_sending() {
     let f = Fixture::new();
-    let p = f.open().save_provider(provider()).unwrap();
+    let p = f.save(provider());
     let cwd = f.0.join("中文 folder");
     fs::create_dir(&cwd).unwrap();
-    let w = f.open().add_workspace(&cwd).unwrap();
-    assert_eq!(f.open().add_workspace(&cwd.join(".")).unwrap().id, w.id);
+    let w = f
+        .open()
+        .add_workspace(&cwd)
+        .unwrap()
+        .workspaces
+        .pop()
+        .unwrap();
+    assert_eq!(
+        f.open().add_workspace(&cwd.join(".")).unwrap().selected,
+        Some(w.id)
+    );
     assert_eq!(f.open().settings().workspaces.len(), 1);
     assert_eq!(
         f.open().add_workspace(&f.0.join("settings.json")).err(),
@@ -226,7 +238,7 @@ fn workspaces_are_canonical_and_checked_again_before_sending() {
 fn user_private_permissions_are_required_for_reads_and_writes() {
     use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new();
-    let p = f.open().save_provider(provider()).unwrap();
+    let p = f.save(provider());
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&f.0), 0o700);
     for file in fs::read_dir(&f.0).unwrap() {
@@ -238,4 +250,50 @@ fn user_private_permissions_are_required_for_reads_and_writes() {
     assert!(buf.is_empty());
     fs::set_permissions(&f.0, fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(Profile::open(f.0.clone()).err(), Some(Problem::Storage));
+}
+
+#[test]
+fn selection_survives_reopening_and_provider_changes_without_reordering_workspaces() {
+    let f = Fixture::new();
+    let root = f.open();
+    let (a, b) = (f.0.join("A"), f.0.join("B"));
+    fs::create_dir(&a).unwrap();
+    fs::create_dir(&b).unwrap();
+    let first = root.add_workspace(&a).unwrap().selected.unwrap();
+    let second = f.open().add_workspace(&b).unwrap().selected.unwrap();
+    assert_ne!(first, second);
+    assert_eq!(f.open().settings().selected, Some(second));
+    let selected = f.open().select_workspace(first).unwrap();
+    assert_eq!(selected.workspaces[1].id, second);
+    assert_eq!(selected.selected, Some(first));
+    assert_eq!(f.open().settings().selected, Some(first));
+    let saved = f.open().save_provider(provider()).unwrap();
+    assert_eq!(saved.selected, Some(first));
+    let removed = f.open().remove_provider(saved.providers[0].id).unwrap();
+    assert_eq!(removed.selected, Some(first));
+    assert!(removed.providers.is_empty());
+    assert_eq!(json!(removed), json!(f.open().settings()));
+    assert_eq!(
+        f.open().select_workspace(Uuid::new_v4()).err(),
+        Some(Problem::MissingWorkspace)
+    );
+    assert_eq!(f.open().settings().selected, Some(first));
+    let picked = f.open().add_workspace(&b).unwrap();
+    assert_eq!(picked.workspaces.len(), 2);
+    assert_eq!(picked.selected, Some(second));
+    assert_eq!(f.open().settings().selected, Some(second));
+}
+
+#[test]
+fn old_profiles_restore_the_last_added_workspace_until_the_first_selection() {
+    let f = Fixture::new();
+    let first = Uuid::new_v4();
+    let last = Uuid::new_v4();
+    drop(f.open());
+    let old =
+        json!({"providers":[], "workspaces":[{"id":first,"path":"a"},{"id":last,"path":"b"}]});
+    write_private(&f.0.join("settings.json"), old.to_string().as_bytes()).unwrap();
+    assert_eq!(f.open().settings().selected, Some(last));
+    f.open().select_workspace(first).unwrap();
+    assert_eq!(f.open().settings().selected, Some(first));
 }

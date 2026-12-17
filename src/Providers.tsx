@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState, type SubmitEvent } from 'react'
-import { desktop, problem, type Problem, type Provider } from './desktop'
+import { desktop, problem, type Problem, type Provider, type Settings } from './desktop'
 import { Icon } from './Icon'
 import { messages as m, failures } from './i18n'
 
 type Props = {
   providers: Provider[]
-  onChange: (providers: Provider[]) => void
+  onChange: (settings: Settings) => void
   onClose: () => void
 }
 
@@ -37,19 +37,17 @@ export function Providers({ providers, onChange, onClose }: Props) {
     setError(undefined)
     try {
       if (page === 'remove' && current) {
-        await desktop.removeProvider(current.id)
-        onChange(providers.filter(p => p.id !== current.id))
+        onChange(await desktop.removeProvider(current.id))
       } else {
         const data = new FormData(event.currentTarget)
         const field = (name: string) => String(data.get(name) ?? '')
-        const saved = await desktop.saveProvider({
+        onChange(await desktop.saveProvider({
           id: current?.id,
           name: field('name'),
           baseUrl: field('url'),
           models: field('models').split(','),
           key: field('key') || undefined,
-        })
-        onChange(current ? providers.map(p => p.id === current.id ? saved : p) : [...providers, saved])
+        }))
       }
       onClose()
     } catch (reason) {

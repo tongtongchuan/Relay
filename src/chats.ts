@@ -26,8 +26,24 @@ export function folderName(workspace: Workspace) {
   return workspace.path.split(/[\\/]/).at(-1) || workspace.path
 }
 
+export function selection(chat: Chat, providers: Provider[]) {
+  const provider = providers.find(p => p.id === chat.providerId)
+  const model = chat.model && provider?.models.includes(chat.model) ? chat.model : undefined
+  return { provider, model }
+}
+
+type Draft = Chat & { providerId: string; model: string }
+
+function hasDraft(chat: Chat): chat is Draft {
+  return chat.pending === undefined && !!chat.draft.trim() && !!chat.providerId && !!chat.model
+}
+
+export function canSend(chat: Chat, providers: Provider[], ready: boolean): chat is Draft {
+  return ready && hasDraft(chat) && !!selection(chat, providers).model
+}
+
 export function start(chat: Chat, attempt: number): Chat {
-  if (chat.pending || !chat.draft.trim() || !chat.providerId || !chat.model) return chat
+  if (!hasDraft(chat)) return chat
   return { ...chat, draft: '', pending: attempt, error: undefined,
     exchanges: [...chat.exchanges, { text: chat.draft, items: [] }] }
 }
@@ -57,7 +73,6 @@ export function apply(chat: Chat, attempt: number, event: TurnEvent): Chat {
 // Only unbound, untouched chats can adopt a new default automatically.
 export function withProviders(chat: Chat, providers: Provider[]): Chat {
   if (chat.threadId || chat.pending || chat.draft || chat.exchanges.length) return chat
-  const selected = providers.find(p => p.id === chat.providerId)
-  if (selected && chat.model && selected.models.includes(chat.model)) return chat
-  return blank(chat.id, chat.workspaceId, selected ?? providers[0])
+  const { provider, model } = selection(chat, providers)
+  return model ? chat : blank(chat.id, chat.workspaceId, provider ?? providers[0])
 }

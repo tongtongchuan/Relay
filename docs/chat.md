@@ -5,7 +5,8 @@
 1. Click **Choose folder** and select a local directory you trust. The folder
    becomes the working directory for Codex. Use **+** next to **Workspaces**
    to add another folder. Selecting the same folder again opens its existing
-   workspace.
+   workspace. When you reopen Relay, it starts a blank chat in the workspace
+   you last selected.
 2. Click **Add provider**. Enter a name, the base URL supplied by your
    Responses API provider, an API key and one or more model IDs separated by
    commas. For example, if the provider accepts requests at

@@ -12,6 +12,7 @@ use tokio::{
     time::timeout,
 };
 
+const INITIALIZE_ID: u64 = 1;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const EXIT_GRACE: Duration = Duration::from_millis(1500);
 
@@ -196,7 +197,7 @@ async fn handshake(
     output: &mut BufReader<impl AsyncRead + Unpin>,
 ) -> Result<Status, ConnectionError> {
     let request = json!({
-        "id": 1,
+        "id": INITIALIZE_ID,
         "method": "initialize",
         "params": { "clientInfo": {
             "name": "relay", "title": "Relay", "version": env!("CARGO_PKG_VERSION")
@@ -219,7 +220,7 @@ async fn handshake(
         }
         let mut message: Value =
             serde_json::from_slice(&line).map_err(|_| ConnectionError::Protocol)?;
-        if message.get("method").is_some() || message["id"] != 1 {
+        if message.get("method").is_some() || message["id"] != INITIALIZE_ID {
             continue;
         }
         let result: InitializeResponse = serde_json::from_value(message["result"].take())

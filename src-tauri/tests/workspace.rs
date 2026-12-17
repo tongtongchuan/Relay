@@ -119,6 +119,10 @@ fn save(root: &Path, url: &str, id: Option<Uuid>, key: &str) -> Provider {
         .unwrap()
         .save_provider(input)
         .unwrap()
+        .providers
+        .into_iter()
+        .find(|p| p.base_url == url)
+        .unwrap()
 }
 
 async fn next<T>(rx: &mut mpsc::UnboundedReceiver<T>) -> T {
@@ -182,9 +186,11 @@ async fn two_turns_preserve_context_and_key_rotation_does_not_restart_other_thre
     let root = scratch.0.join("profile");
     let cwd = scratch.0.join("项目 with spaces");
     fs::create_dir_all(&cwd).unwrap();
-    let workspace = Profile::open(root.clone())
+    let workspace_id = Profile::open(root.clone())
         .unwrap()
         .add_workspace(&cwd)
+        .unwrap()
+        .selected
         .unwrap();
     let (a, mut a_requests) = endpoint();
     let (b, mut b_requests) = endpoint();
@@ -193,7 +199,7 @@ async fn two_turns_preserve_context_and_key_rotation_does_not_restart_other_thre
     let target = |id| {
         Profile::open(root.clone())
             .unwrap()
-            .target(workspace.id, id, "relay-test".into())
+            .target(workspace_id, id, "relay-test".into())
             .unwrap()
     };
     let codex = Codex::default();

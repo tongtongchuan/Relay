@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef } from 'react'
-import type { Chat } from './chats'
+import { selection, type Chat } from './chats'
 import type { Provider } from './desktop'
 import { Icon } from './Icon'
 import { messages as m, failures } from './i18n'
@@ -8,20 +8,17 @@ import logo from './relay.svg'
 type Props = {
   chat: Chat
   providers: Provider[]
-  ready: boolean
   update: (patch: Partial<Pick<Chat, 'draft' | 'providerId' | 'model'>>) => void
-  send: () => void
+  send?: () => void
   newChat: () => void
 }
 
-export function ChatView({ chat, providers, ready, update, send, newChat }: Props) {
+export function ChatView({ chat, providers, update, send, newChat }: Props) {
   const scroll = useRef<HTMLDivElement>(null)
   const follow = useRef(true)
   const field = useRef<HTMLTextAreaElement>(null)
-  const provider = providers.find(p => p.id === chat.providerId)
-  const available = provider && chat.model && provider.models.includes(chat.model)
+  const { provider, model } = selection(chat, providers)
   const locked = Boolean(chat.threadId || chat.pending)
-  const canSend = Boolean(ready && available && !chat.pending && chat.draft.trim())
   useLayoutEffect(() => {
     const el = scroll.current
     if (el && follow.current) el.scrollTop = el.scrollHeight
@@ -60,7 +57,7 @@ export function ChatView({ chat, providers, ready, update, send, newChat }: Prop
     </div>
     <div className="bottom column">
       {chat.error && <div role="alert" className="error">{failures[chat.error]}</div>}
-      {locked && !available ? (
+      {locked && !model ? (
         <div className="notice">{m.unavailable}<button className="primary" onClick={newChat}>{m.newChat}</button></div>
       ) : (
         <div className="composer">
@@ -70,7 +67,7 @@ export function ChatView({ chat, providers, ready, update, send, newChat }: Prop
             onKeyDown={e => {
               if (e.key !== 'Enter' || e.shiftKey || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
               e.preventDefault()
-              if (canSend && !e.repeat) send()
+              if (!e.repeat) send?.()
             }} />
           <div className="tools">
             <label className="choice" title={provider?.baseUrl}>
@@ -86,16 +83,16 @@ export function ChatView({ chat, providers, ready, update, send, newChat }: Prop
               </select>
             </label>
             <label className="choice">
-              <span className="clip">{available ? chat.model : m.model}</span>
+              <span className="clip">{model ?? m.model}</span>
               {!locked && <Icon name="down" size={14} />}
-              <select aria-label={m.model} value={available ? chat.model : ''} disabled={locked || !provider}
+              <select aria-label={m.model} value={model ?? ''} disabled={locked || !provider}
                 onChange={e => update({ model: e.target.value })}>
-                {!available && <option value="" disabled>{m.model}</option>}
+                {!model && <option value="" disabled>{m.model}</option>}
                 {provider?.models.map(name => <option key={name}>{name}</option>)}
               </select>
             </label>
-            <button aria-label={m.send} title={m.send} className="primary send" disabled={!canSend}
-              onClick={() => { field.current?.focus(); send() }}><Icon name="up" size={21} /></button>
+            <button aria-label={m.send} title={m.send} className="primary send" disabled={!send}
+              onClick={() => { field.current?.focus(); send?.() }}><Icon name="up" size={21} /></button>
           </div>
         </div>
       )}
