@@ -1,7 +1,0 @@
-{
-  "cli": "codex-cli 0.177.4",
-  "command": "codex app-server generate-json-schema --out schema",
-  "bundle": "528e16aef99b3217422008d32ef19452f77746f3c3e0f31705295e4398f9dcf0",
-  "methods": "885583bf3970308fa35811fe810a847c65b89b6bb77970361686259ad3c2b918",
-  "schema": "d17a4a2b34edbdb05af7830beba9000b94354873a98895e585354732aae0409d"
-}

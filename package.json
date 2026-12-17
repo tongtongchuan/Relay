@@ -1,0 +1,31 @@
+{
+  "name": "relay",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.28.0",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "codex:prepare": "node scripts/prepare-codex.mjs",
+    "web:dev": "vite --host 127.0.0.1 --port 1420 --strictPort",
+    "web:build": "tsc --noEmit && vite build",
+    "check": "tsc --noEmit && cargo fmt --manifest-path src-tauri/Cargo.toml --check && cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
+    "test": "node --test scripts/prepare-codex.test.mjs && cargo test --locked --manifest-path src-tauri/Cargo.toml",
+    "test:codex": "cargo test --locked --manifest-path src-tauri/Cargo.toml -- --ignored",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "2.13.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.0",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "typescript": "6.0.3",
+    "vite": "8.4.2"
+  }
+}

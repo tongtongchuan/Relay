@@ -1,0 +1,11 @@
+{
+  "version": "0.178.0",
+  "targets": {
+    "aarch64-apple-darwin": "e29c972c91061059a441274febf42e372c4082f9a2e744de0dce2d31b3dcc675",
+    "x86_64-apple-darwin": "cbdca6ac3c1512861e9137cf02fc4406e97f5fd208ba5e926ca7664582dc776c",
+    "aarch64-pc-windows-msvc": "c70ff0acf3ddfd51cda6aa0c7c9bc46f488041e8cf67f545be775b0e19354dcb",
+    "x86_64-pc-windows-msvc": "340f10be484b461023ebec5a315b27a4de4a770f109efe997c1e301939911b4a",
+    "aarch64-unknown-linux-musl": "d64bf2af48f002647043cd2bf416d5ddb2c70f48eb9a6471585bea2cd58601d9",
+    "x86_64-unknown-linux-musl": "967f7be97e200ea48919747ffec0cc588083748bc1146d5d0fe388ce9a3dc586"
+  }
+}

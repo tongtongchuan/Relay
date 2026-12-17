@@ -1,0 +1,6 @@
+{
+  "identifier": "main",
+  "description": "Relay uses its own commands and private IPC channels only.",
+  "windows": ["main"],
+  "permissions": []
+}

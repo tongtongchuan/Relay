@@ -1,0 +1,86 @@
+:root {
+  color-scheme: light dark;
+  --bg: #fcfcfb;
+  --ink: #202121;
+  --muted: #686969;
+  --line: #cdcece;
+  font: 15px/1.5 system-ui, sans-serif;
+  background: var(--bg);
+  color: var(--ink);
+  -webkit-font-smoothing: antialiased;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1e1f20;
+    --ink: #f3f4f4;
+    --muted: #adafb2;
+    --line: #57585a;
+  }
+  header img { filter: invert(1); }
+}
+
+body { margin: 0; }
+
+#root {
+  min-height: 100vh;
+  display: grid;
+  grid-template-rows: auto 1fr;
+}
+
+header {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 20px 24px;
+  font-weight: 650;
+  font-size: 19px;
+  letter-spacing: -.5px;
+}
+
+small { color: var(--muted); font-size: 12px; font-weight: 450; letter-spacing: 0; }
+
+main {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 0 30px min(10vh, 70px);
+  text-align: center;
+}
+
+.illustration { width: clamp(190px, 38vh, 280px); margin-bottom: 20px; }
+.paper { fill: var(--bg); }
+.prompt, .indicator { stroke: var(--bg); }
+.wire { stroke: var(--muted); }
+.indicator { fill: #18b17e; }
+[data-state="failed"] .indicator { fill: #e96547; }
+[data-state="connecting"] .indicator { fill: #e7ac4d; }
+
+h1 { font-size: clamp(25px, 4.5vh, 32px); line-height: 1.25; letter-spacing: -.04em; font-weight: 600; margin: 0; }
+p { margin: 10px auto 28px; color: var(--muted); max-width: 390px; white-space: pre-wrap; }
+
+button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 18px;
+  border: 1px solid var(--line);
+  border-radius: 24px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font: 500 14px/1.5 system-ui, sans-serif;
+}
+
+button:hover:enabled { background: color-mix(in srgb, currentColor 5%, transparent); }
+button:active:enabled { background: color-mix(in srgb, currentColor 10%, transparent); }
+button:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+button:disabled { cursor: wait; opacity: .6; }
+
+@media (prefers-reduced-motion: no-preference) {
+  button:disabled svg { animation: spin 1s linear infinite; }
+  [data-state="connecting"] .wire { animation: travel 1s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @keyframes travel { to { stroke-dashoffset: -18; } }
+}

@@ -1,8 +1,8 @@
-/build*/
-/CMakeUserPresets.json
-/.qtcreator/
-*.user
-/.qmlls.ini
-
-/tests/protocol/.venv/
-__pycache__/
+/node_modules/
+/dist/
+/src-tauri/target/
+/src-tauri/gen/
+/src-tauri/resources/codex/
+/.cache/
+*.log
+.DS_Store
