@@ -40,9 +40,10 @@ The Rust build reads that destination from the configuration.
 ## Verify an installer
 
 On Linux, run `bash scripts/check-linux-bundles.sh` after building both formats.
-It extracts each package and checks that exactly one Codex package is present
-at the destination configured for that format. It also compares the files,
-executable permissions and bundled licenses with the prepared copies.
+It locates the Codex manifest in each extracted package and verifies that the
+actual directory maps to `resources/codex` in that format's Tauri configuration.
+It compares the files and licenses with the prepared copies and checks the
+owner, group and other execute bits on every Codex file, including new helpers.
 
 1. Launch Relay on a machine without a system Codex CLI. Check that the
    reported version matches the manifest and the platform matches the host.

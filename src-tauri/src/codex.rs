@@ -24,16 +24,25 @@ pub enum ConnectionError {
     Disconnected,
 }
 
-/// Read Codex OS identifiers and send display names to the UI. Preserve new identifiers.
-#[derive(Debug, Deserialize, Serialize, PartialEq)]
-#[serde(rename_all(deserialize = "lowercase"))]
-pub enum Platform {
-    Linux,
-    Windows,
-    #[serde(rename(serialize = "macOS"))]
-    MacOs,
-    #[serde(untagged)]
-    Other(String),
+/// Equality and serialization use the same normalized display name.
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(try_from = "String")]
+pub struct Platform(String);
+
+impl TryFrom<String> for Platform {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        let name = value.trim();
+        let display = match name.to_ascii_lowercase().as_str() {
+            "" => return Err("Empty Codex platform name"),
+            "linux" => "Linux",
+            "windows" => "Windows",
+            "macos" => "macOS",
+            _ => name,
+        };
+        Ok(Self(display.to_owned()))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -181,9 +190,7 @@ async fn handshake(
         }
         let result: InitializeResponse = serde_json::from_value(message["result"].take())
             .map_err(|_| ConnectionError::Protocol)?;
-        if !result.codex_home.is_absolute()
-            || matches!(&result.platform_os, Platform::Other(name) if name.trim().is_empty())
-        {
+        if !result.codex_home.is_absolute() {
             return Err(ConnectionError::Protocol);
         }
         // Only expose the version. The rest of userAgent may contain host information.

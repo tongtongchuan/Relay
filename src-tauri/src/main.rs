@@ -73,18 +73,10 @@ mod tests {
 
     #[test]
     fn installed_codex_stays_under_the_bundle_prefix() {
-        let config: serde_json::Value =
-            serde_json::from_str(include_str!("../tauri.linux.conf.json")).unwrap();
         for root in [Path::new("/"), Path::new("/tmp/Relay 测试")] {
             let resources = root.join("usr/lib/Relay");
             let path = codex_package_in(&resources, false).unwrap();
-            let destination = Path::new("/").join(path.strip_prefix(root).unwrap());
-            for format in ["deb", "appimage"] {
-                assert_eq!(
-                    config["bundle"]["linux"][format]["files"][destination.to_str().unwrap()],
-                    "resources/codex"
-                );
-            }
+            assert_eq!(path, root.join("usr").join(env!("RELAY_CODEX_DIR")));
         }
     }
 

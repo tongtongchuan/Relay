@@ -21,24 +21,32 @@ unique_parent() {
 }
 
 check_bundle() {
-  local format=$1 root=$2 runtime expected licenses file
+  local format=$1 root=$2 runtime destination source licenses
   runtime=$(unique_parent "$root" codex-package.json)
-  expected=$(node -p '
+  destination=${runtime#"$root"}
+  # Verify the observed destination independently of the launcher's lookup.
+  source=$(node -p '
+    const [format, destination] = process.argv.slice(1)
     const { linux } = require("./src-tauri/tauri.linux.conf.json").bundle
-    const files = linux[process.argv[1]].files
-    Object.keys(files).find(path => files[path] === "resources/codex")
-  ' "$format")
-  if [[ "$runtime" != "$root$expected" ]]; then
-    echo "Unexpected Codex path in $format. Expected $expected, found ${runtime#"$root"}" >&2
+    linux[format]?.files?.[destination] ?? ""
+  ' "$format" "$destination")
+  if [[ "$source" != "resources/codex" ]]; then
+    echo "Unexpected Codex path in $format. No mapping from $destination to resources/codex in tauri.linux.conf.json" >&2
     return 1
   fi
   licenses=$(unique_parent "$root" codex-LICENSE)
-  diff -qr src-tauri/resources/codex "$runtime"
+  local prepared="src-tauri/$source"
+  diff -qr "$prepared" "$runtime"
   diff -qr src-tauri/resources/licenses "$licenses"
-  for file in "$runtime"/bin/* "$runtime"/codex-resources/bwrap "$runtime"/codex-path/rg; do
-    if [[ ! -x "$file" ]]; then
-      echo "Missing execute permission on $file" >&2
-      exit 1
+
+  # Compare owner, group and other execute bits, including future helpers.
+  local file before after
+  find "$prepared" -type f -printf '%P\0' | while IFS= read -r -d '' file; do
+    before=$(stat -c %a "$prepared/$file")
+    after=$(stat -c %a "$runtime/$file")
+    if (( (8#$before & 0111) != (8#$after & 0111) )); then
+      echo "Execute permissions changed in $format for $file ($before -> $after)" >&2
+      return 1
     fi
   done
 }

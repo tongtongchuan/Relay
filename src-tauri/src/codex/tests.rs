@@ -42,31 +42,32 @@ fn every_connection_error_has_a_message_in_both_languages() {
     }
 }
 
-#[tokio::test]
-async fn handshake_formats_known_platforms_and_preserves_unknown_names() {
+#[test]
+fn platform_comparison_and_display_use_the_same_name() {
     for (wire, name) in [
         ("linux", "Linux"),
-        ("macos", "macOS"),
-        ("windows", "Windows"),
-        ("future-os", "future-os"),
+        (" MACOS ", "macOS"),
+        ("wInDoWs", "Windows"),
+        (" Future-OS ", "Future-OS"),
     ] {
-        let mut message = response();
-        message["result"]["platformOs"] = json!(wire);
-        let frame = format!("{message}\n");
-        let ready = handshake(&mut Vec::new(), &mut BufReader::new(frame.as_bytes()))
-            .await
-            .unwrap();
-        assert_eq!(json!(ready)["platform"], name);
+        let platform = serde_json::from_value::<Platform>(json!(wire)).unwrap();
+        assert_eq!(json!(platform), name);
+        assert_eq!(
+            platform,
+            serde_json::from_value::<Platform>(json!(name)).unwrap()
+        );
     }
+    assert!(serde_json::from_value::<Platform>(json!(" \t ")).is_err());
 }
 
 #[tokio::test]
 async fn handshake_correlates_response_and_acknowledges_only_once() {
+    let mut reply = response();
+    reply["result"]["platformOs"] = json!("Future-OS");
     let incoming = format!(
-        "{}\n{}\n{}\r\n",
+        "{}\n{}\n{reply}\r\n",
         json!({"method": "configWarning", "params": {}}),
         json!({"id": 2, "result": {}}),
-        response()
     );
     let mut sent = Vec::new();
     let ready = handshake(&mut sent, &mut BufReader::new(incoming.as_bytes()))
@@ -84,7 +85,7 @@ async fn handshake_correlates_response_and_acknowledges_only_once() {
     assert_eq!(frames[1], json!({"method": "initialized"}));
     assert_eq!(
         json!(ready),
-        json!({"state":"ready","version":"1.2.3","platform":"Linux"})
+        json!({"state":"ready","version":"1.2.3","platform":"Future-OS"})
     );
 }
 
