@@ -1,0 +1,5 @@
+{
+  "baseline": "codex-cli 0.177.4",
+  "difference": "Insert a future item type before the answer. Keep the slot and discard its payload.",
+  "unknown": {"type": "futureItem", "id": "future", "text": "private future body"}
+}

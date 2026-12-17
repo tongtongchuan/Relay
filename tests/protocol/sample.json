@@ -1,0 +1,46 @@
+{
+  "initialize": {
+    "userAgent": "relay/0.177.4", "platformFamily": "unix", "platformOs": "linux",
+    "codexHome": "$home"
+  },
+  "configWarning": {"method": "configWarning", "params": {"summary": "private warning"}},
+  "account": {
+    "requiresOpenaiAuth": true,
+    "account": {"type": "chatgpt", "planType": "plus", "email": "test@example.invalid"}
+  },
+  "thread": {
+    "approvalPolicy": "never", "approvalsReviewer": "user",
+    "cwd": "$cwd", "modelProvider": "test-provider", "model": "$model",
+    "sandbox": {"type": "readOnly", "networkAccess": false},
+    "thread": {
+      "id": "$thread", "sessionId": "$thread", "cwd": "$cwd", "preview": "", "projectId": null,
+      "createdAt": 1, "updatedAt": 1, "cliVersion": "0.177.4", "source": "appServer",
+      "modelProvider": "test-provider", "ephemeral": false, "status": {"type": "idle"}, "turns": []
+    }
+  },
+  "turn": {"id": "$turn", "status": "inProgress", "items": [], "itemsView": "notLoaded"},
+  "agent": {"type": "agentMessage", "id": "reply", "text": "$answer"},
+  "user": {"type": "userMessage", "id": "prompt", "content": [{"type": "text", "text": "$prompt", "text_elements": []}]},
+  "started": {"method": "turn/started", "params": {"threadId": "$thread", "turn": "$progress"}},
+  "ack": {"id": "$id", "result": {"turn": "$progress"}},
+  "delta": {"method": "item/agentMessage/delta", "emittedAtMs": 3, "params": {"threadId": "$thread", "turnId": "$turn", "itemId": "reply", "delta": "$chunk"}},
+  "itemCompleted": {"method": "item/completed", "params": {"threadId": "$thread", "turnId": "$turn", "item": "$agent", "completedAtMs": 4}},
+  "completed": {"method": "turn/completed", "params": {"threadId": "$thread", "turn": {"id": "$turn", "status": "completed", "items": "$items", "itemsView": "$view"}}},
+  "userStarted": {"method": "item/started", "params": {"threadId": "$thread", "turnId": "$turn", "item": "$user", "startedAtMs": 1}},
+  "userCompleted": {"method": "item/completed", "params": {"threadId": "$thread", "turnId": "$turn", "item": "$user", "completedAtMs": 2, "contentTokenCount": null}},
+  "agentStarted": {"method": "item/started", "params": {"threadId": "$thread", "turnId": "$turn", "item": {"type": "agentMessage", "id": "reply", "text": ""}, "startedAtMs": 3}},
+  "recorded": ["ack", "started", "userStarted", "userCompleted", "agentStarted", "delta", "itemCompleted", "completed"],
+  "synthetic": ["started", "approval", "denial", "agentStarted", "delta", "ack", "itemCompleted", "completed"],
+  "denial": {"id": "$id", "result": {"decision": "decline"}},
+  "approval": {
+    "method": "item/commandExecution/requestApproval", "id": "$id",
+    "params": {"threadId": "$thread", "turnId": "$turn", "itemId": "cmd", "startedAtMs": 2, "command": "pwd"}
+  },
+  "mixed": [
+    "$user",
+    {"type": "commandExecution", "id": "cmd", "command": "pwd", "cwd": "$cwd",
+     "commandActions": [], "status": "declined"},
+    {"type": "functionCallOutput", "id": "tool", "name": "shell", "output": "declined"},
+    "$agent"
+  ]
+}

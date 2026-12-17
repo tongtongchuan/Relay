@@ -1,6 +1,8 @@
-/.local/
 /build*/
-/out/
-CMakeUserPresets.json
+/CMakeUserPresets.json
+/.qtcreator/
 *.user
-.DS_Store
+/.qmlls.ini
+
+/tests/protocol/.venv/
+__pycache__/
