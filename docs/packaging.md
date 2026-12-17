@@ -45,13 +45,20 @@ actual directory maps to `resources/codex` in that format's Tauri configuration.
 It compares the files and licenses with the prepared copies and checks the
 owner, group and other execute bits on every Codex file, including new helpers.
 
-1. Launch Relay on a machine without a system Codex CLI. Check that the
-   reported version matches the manifest and the platform matches the host.
-2. Click **Reconnect**. Confirm that the old process exits and a new one starts.
+1. Launch Relay on a machine without a system Codex CLI. Check the version
+   in the sidebar against the manifest. Hover over it to see the platform.
+2. Before sending a message, click **Reconnect** next to the version. Confirm
+   that the old process exits and a new one starts.
 3. Stop the bundled Codex process. Verify that Relay explains the interruption
    and **Try again** reconnects.
-4. Quit Relay and check that the child process exits.
-5. In a disposable copy of the unpacked app, move the bundled Codex directory
+4. Cancel the folder picker once. Then choose a disposable folder whose
+   path contains spaces and non-ASCII characters. Select it again and confirm
+   that only one workspace appears. [Configure a test provider](chat.md),
+   send two messages and verify streamed replies and retained context.
+5. Quit Relay and check that the child process exits. Reopen it and verify
+   that the workspace and provider are still available. The edit form should
+   leave the key field empty.
+6. In a disposable copy of the unpacked app, move the bundled Codex directory
    aside. Launch the copy and check that Relay reports the missing executable.
 
 ## Update the Codex version

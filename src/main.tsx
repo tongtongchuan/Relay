@@ -1,65 +1,203 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
+import { apply, blank, folderName, start, withProviders, type Chat } from './chats'
+import { ChatView } from './ChatView'
 import { connect, type Connection } from './connection'
-import { language, messages } from './i18n'
+import { desktop, problem, type Settings, type Problem, type Provider } from './desktop'
+import { Icon } from './Icon'
+import { language, messages as m, failures } from './i18n'
+import { Providers } from './Providers'
 import logo from './relay.svg'
-import { version } from '../package.json'
 import './style.css'
 
 document.documentElement.lang = language
+const narrow = window.matchMedia('(max-width: 720px)')
 
-function description(connection: Connection): string {
-  if (connection.state === 'connecting') return messages.waiting
-  if (connection.state === 'failed') return messages[connection.reason]
-  return `${messages.builtIn} ${connection.version}  ·  ${connection.platform}`
-}
-
-function Illustration() {
+function Welcome({ workspace, choose, disabled }: { workspace: boolean; choose: () => void; disabled: boolean }) {
   return (
-    <svg className="illustration" viewBox="0 0 280 132" fill="none" aria-hidden="true">
-      <g stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
-        <path className="wire" d="M121 48h32q18 0 18 18v8M100 83v5q0 17 17 17h51" strokeDasharray="3 6"/>
-        <g transform="rotate(-8 88 59)">
-          <path className="paper" d="M62 29h49q13 0 13 13v29q0 13-13 13H82L65 96V84h-3q-13 0-13-13V42q0-13 13-13Z"/>
-          <path d="M67 57h.1m19 0h.1m19 0h.1" strokeWidth="6"/>
+    <section className="welcome">
+      <svg width="184" viewBox="0 0 184 126" fill="none" aria-hidden="true">
+        <g stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <g transform="rotate(-8 85 69)">
+            <path fill="var(--accent)" d="M39 92V43q0-7 7-7h22l10 10h41q7 0 7 7v40q0 7-7 7H46q-7 0-7-8Z" />
+            <path fill="var(--paper)" d="M48 89V57q0-5 5-5h58q5 0 5 5v32Z" />
+            <path fill="var(--accent)" d="M40 94l10-29q1-4 6-4h72q8 0 5 8l-10 26q-2 5-8 5H47q-8 0-7-6Z" />
+          </g>
+          <g transform="rotate(9 123 42)">
+            <path fill="currentColor" d="M104 20h37q10 0 10 10v22q0 10-10 10h-18l-14 11V62h-5q-10 0-10-10V30q0-10 10-10Z" />
+            <path stroke="var(--paper)" strokeWidth="5" d="M111 41h.1m11 0h.1m11 0h.1" />
+          </g>
+          <path d="M21 64h9m-4.5-4.5v9M72 13v12m-6-6h12m69 65h9m-4.5-4.5v9" />
         </g>
-        <g transform="rotate(7 192 78)">
-          <rect x="151" y="46" width="81" height="60" rx="13" fill="currentColor"/>
-          <path className="prompt" d="m170 66 11 10-11 10m21-1h16" strokeWidth="3.6"/>
-          <circle className="indicator" cx="226" cy="49" r="10" strokeWidth="4"/>
-        </g>
-        <path d="M179 13v14m-7-7h14M35 78v8m-4-4h8m203-6h8m-4-4v8" />
-      </g>
-    </svg>
+      </svg>
+      <h1>{workspace ? m.setup : m.welcome}</h1>
+      <p>{workspace ? m.setupHint : m.workspaceHint}</p>
+      <button className="primary" disabled={disabled} onClick={choose}>
+        <Icon name={workspace ? 'plus' : 'folder'} />{workspace ? m.add : m.choose}
+      </button>
+    </section>
   )
 }
 
 function App() {
+  const [settings, setSettings] = useState<Settings>()
+  const [loadingError, setLoadingError] = useState<Problem>()
+  const [folderError, setFolderError] = useState<Problem>()
+  const [picking, setPicking] = useState(false)
+  const [managing, setManaging] = useState(false)
+  const [sidebar, setSidebar] = useState(!narrow.matches)
   const [attempt, setAttempt] = useState(0)
   const [connection, setConnection] = useState<Connection>({ state: 'connecting' })
+  const [chats, setChats] = useState<Chat[]>([])
+  const [active, setActive] = useState(0)
+  const sequence = useRef(0)
+  const chat = chats.find(c => c.id === active)
+  const workspace = settings?.workspaces.find(w => w.id === chat?.workspaceId)
   useEffect(() => connect(setConnection), [attempt])
+  useEffect(() => { void loadSettings() }, [])
 
-  function retry() {
+  function reconnect() {
     setConnection({ state: 'connecting' })
     setAttempt(value => value + 1)
   }
 
+  async function loadSettings() {
+    setLoadingError(undefined)
+    try {
+      const saved = await desktop.settings()
+      setSettings(saved)
+      const last = saved.workspaces.at(-1)
+      if (last) newChat(last.id, saved.providers[0])
+    } catch (reason) {
+      setLoadingError(problem(reason))
+    }
+  }
+
+  function focusChat(id: number) {
+    setActive(id)
+    setFolderError(undefined)
+    if (narrow.matches) setSidebar(false)
+  }
+
+  function newChat(workspaceId: string, provider = settings?.providers[0]) {
+    const next = blank(++sequence.current, workspaceId, provider)
+    setChats(list => [next, ...list])
+    focusChat(next.id)
+  }
+
+  function openFolder(id: string) {
+    const existing = chats.find(c => c.workspaceId === id)
+    if (existing) focusChat(existing.id)
+    else newChat(id)
+  }
+
+  async function pick() {
+    setPicking(true)
+    setFolderError(undefined)
+    try {
+      const folder = await desktop.pickWorkspace()
+      if (!folder) return
+      setSettings(s => s && !s.workspaces.some(w => w.id === folder.id)
+        ? { ...s, workspaces: [...s.workspaces, folder] } : s)
+      openFolder(folder.id)
+    } catch (reason) {
+      setFolderError(problem(reason))
+    } finally {
+      setPicking(false)
+    }
+  }
+
+  function updateProviders(providers: Provider[]) {
+    setSettings(s => s && { ...s, providers })
+    setChats(list => list.map(c => withProviders(c, providers)))
+  }
+
+  function change(id: number, update: (chat: Chat) => Chat) {
+    setChats(list => list.map(c => c.id === id ? update(c) : c))
+  }
+
+  function send() {
+    if (!chat?.providerId || !chat.model || connection.state !== 'ready') return
+    const attempt = ++sequence.current
+    const next = start(chat, attempt)
+    if (next === chat) return
+    change(chat.id, () => next)
+    void desktop.send({
+      workspaceId: chat.workspaceId, providerId: chat.providerId,
+      model: chat.model, threadId: chat.threadId, text: chat.draft,
+    }, event => change(chat.id, c => apply(c, attempt, event)))
+  }
+
+  const toggle = <button className="icon" aria-expanded={sidebar} aria-label={m.toggleSidebar}
+    title={m.toggleSidebar} onClick={() => setSidebar(!sidebar)}><Icon name="panel" size={20} /></button>
+  const manage = () => setManaging(true)
   return (
     <>
-      <header><img src={logo} width="30" height="30" alt="" />Relay <small>v{version}</small></header>
-      <main data-state={connection.state}>
-        <Illustration />
-        <div role="status" aria-live="polite">
-          <h1>{messages[connection.state]}</h1>
-          <p>{description(connection)}</p>
-        </div>
-        <button onClick={retry} disabled={connection.state === 'connecting'}>
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <path d="M20 11a8 8 0 1 0-2 6M20 5v6h-6"/>
-          </svg>
-          {connection.state === 'failed' ? messages.retry : messages.reconnect}
-        </button>
+      {sidebar && <>
+        <button className="backdrop" aria-label={m.close} onClick={() => setSidebar(false)} />
+        <aside>
+          <header><img src={logo} alt="" width="26" height="26" />Relay{toggle}</header>
+          <button className="row create" onClick={() => workspace && newChat(workspace.id)} disabled={!workspace}>
+            <Icon name="compose" />{m.newChat}
+          </button>
+          <nav>
+            <div className="section-heading">{m.workspaces}
+              <button className="icon" title={m.addWorkspace} aria-label={m.addWorkspace}
+                onClick={pick} disabled={!settings || picking}><Icon name="plus" size={17} /></button>
+            </div>
+            {settings?.workspaces.map(w => (
+              <section className="folder" key={w.id}>
+                <div className="folder-row">
+                  <button className="row" title={w.path} onClick={() => openFolder(w.id)}>
+                    <Icon name="folder" /><span className="clip">{folderName(w)}</span>
+                  </button>
+                  <button className="icon" title={m.newChat} aria-label={m.newChat + ' · ' + folderName(w)}
+                    onClick={() => newChat(w.id)}><Icon name="plus" size={16} /></button>
+                </div>
+                {chats.filter(c => c.workspaceId === w.id).map(c =>
+                  <button key={c.id} className="row chat" aria-current={active === c.id}
+                    onClick={() => focusChat(c.id)}>
+                    <span className="clip">{c.exchanges[0]?.text.trim() || m.newChat}</span>
+                  </button>
+                )}
+              </section>
+            ))}
+          </nav>
+          <footer>
+            <button className="row" onClick={manage} disabled={!settings}><Icon name="sliders" />{m.providers}</button>
+            <div className="status" role="status" data-state={connection.state}
+              title={connection.state === 'ready' ? m.ready + ' · ' + connection.platform : undefined}>
+              {connection.state === 'ready' ? 'Codex ' + connection.version : m[connection.state]}
+              {connection.state === 'ready' && !chats.some(c => c.pending || c.threadId) &&
+                <button className="icon" aria-label={m.reconnect} title={m.reconnect} onClick={reconnect}>
+                  <Icon name="refresh" size={15} />
+                </button>}
+            </div>
+          </footer>
+        </aside>
+      </>}
+      <main>
+        <header>
+          {!sidebar && toggle}
+          {workspace ? <><Icon name="folder" size={17} /><span className="clip" title={workspace.path}>{folderName(workspace)}</span></> : !sidebar && 'Relay'}
+          {!sidebar && <button className="icon" aria-label={m.providers} title={m.providers}
+            disabled={!settings} onClick={manage}><Icon name="sliders" /></button>}
+        </header>
+        {connection.state === 'failed' && <div className="notice" role="alert">{m[connection.reason]}
+          <button onClick={reconnect}>{m.retry}</button>
+        </div>}
+        {loadingError && connection.state !== 'failed' &&
+          <div className="notice" role="alert">{failures[loadingError]}<button onClick={loadSettings}>{m.retry}</button></div>}
+        {folderError &&
+          <div className="notice" role="alert">{failures[folderError]}<button onClick={pick}>{m.choose}</button></div>}
+        {settings && (!chat || (!settings.providers.length && !chat.threadId && !chat.pending)
+          ? <Welcome workspace={!!chat} choose={chat ? manage : pick} disabled={picking} />
+          : <ChatView key={chat.id} chat={chat} providers={settings.providers} ready={connection.state === 'ready'}
+              update={patch => change(chat.id, c => ({ ...c, ...patch, error: undefined }))}
+              send={send} newChat={() => newChat(chat.workspaceId)} />)}
       </main>
+      {managing && settings &&
+        <Providers providers={settings.providers} onChange={updateProviders} onClose={() => setManaging(false)} />}
     </>
   )
 }

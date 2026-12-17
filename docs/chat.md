@@ -1,0 +1,54 @@
+# Chat in a workspace
+
+## Start a conversation
+
+1. Click **Choose folder** and select a local directory you trust. The folder
+   becomes the working directory for Codex. Use **+** next to **Workspaces**
+   to add another folder. Selecting the same folder again opens its existing
+   workspace.
+2. Click **Add provider**. Enter a name, the base URL supplied by your
+   Responses API provider, an API key and one or more model IDs separated by
+   commas. For example, if the provider accepts requests at
+   `https://api.example.com/v1/responses`, enter `https://api.example.com/v1`.
+   Use HTTPS for remote providers. HTTP exposes your key and messages in
+   transit.
+3. Select the provider and model below the text field. Press **Enter** to
+   send or **Shift+Enter** to insert a line break. The first message binds
+   the chat to the selected workspace, provider and model.
+4. Use **New chat** to choose another provider or model. An existing chat
+   keeps its original destination. A new chat starts with an empty history.
+
+Codex can read files or run tools according to the permissions in Relay's
+own Codex configuration. Your messages and context gathered by Codex can go
+to the selected provider. The current build declines requests that require
+interactive approval. Operations already allowed by Codex can still run.
+
+## Manage providers
+
+Open **Providers** in the sidebar and select an entry. Leave the key blank
+to keep it when editing the name or models. A replacement key applies to the
+next turn without restarting Codex. Changing the base URL requires a new key
+and creates a new provider identity. Chats bound to the previous address
+remain visible in the current window and cannot send to the new address.
+
+Relay stores keys in **plain text** in separate local files. Processes running
+as your user can read them. Only enter keys in the provider form. **Remove
+provider** removes the local key and disables sending in that provider's chats.
+Revoke a key at the provider if you need to invalidate it.
+
+## Local data and recovery
+
+The [application data location](packaging.md#build-installers) contains two
+sibling directories.
+
+- `profile` contains `settings.json` with workspace paths, provider details
+  and references to separate `.key` files. Relay uses directory mode `0700`
+  and file mode `0600` on Unix, and a current-user access control list on
+  Windows. The settings returned to the window omit keys and key references.
+- `codex` is the bundled process's `CODEX_HOME`. Codex manages its configuration
+  and conversation records there. Relay currently keeps the sidebar's chat
+  list and unsent drafts in memory. They disappear when the window closes.
+
+If a folder becomes unavailable, restore it at its original path or choose
+another workspace. If the bundled process exits, click **Try again** and
+start a new chat. Relay never automatically resends a failed message.

@@ -16,8 +16,9 @@ pnpm dev
 ```
 
 Tauri runs `pnpm codex:prepare` before starting Vite and the desktop app.
-Wait for the window to report the bundled version. Opening the Vite URL in a
-browser only shows the desktop connection prompt.
+The sidebar reports the bundled version. Use the desktop window for
+[workspace and provider setup](docs/chat.md). A standalone browser has no
+connection to the Rust process.
 
 ## Test a change
 
@@ -30,12 +31,15 @@ pnpm test:codex
 
 - `pnpm check` type-checks the app and Node tests separately, then runs
   rustfmt and Clippy.
-- `pnpm test` covers package validation, frontend retries, connection errors
-  and the initialization protocol. On Linux it also checks install paths.
-- `pnpm test:codex` starts the prepared official executable twice with an
-  isolated data directory. It checks the handshake, reconnection and shutdown
-  without provider credentials. Skip the preparation step if you already ran
-  `pnpm dev` with the current Codex version.
+- `pnpm test` covers package validation, connection retries, chat updates,
+  settings, file permissions, request routing and error translations. On
+  Linux it also checks install paths.
+- `pnpm test:codex` starts the bundled executable with fresh data directories.
+  It checks the handshake, reconnection and shutdown. The workspace test
+  runs two loopback Responses endpoints with synthetic keys. It holds one
+  reply open while rotating the other provider's key, then checks the next
+  request's credentials and context. No provider account is needed. You can
+  skip preparation if you already ran `pnpm dev` with the pinned version.
 
 For installer changes, follow the [packaging checks](docs/packaging.md#verify-an-installer)
 on the target OS.

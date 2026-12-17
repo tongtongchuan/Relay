@@ -1,0 +1,38 @@
+{
+  "en": {
+    "storage": "Couldn’t access Relay’s private files. Check the folder permissions and available space.",
+    "invalidName": "Enter a provider name.",
+    "invalidUrl": "Enter an HTTP or HTTPS base URL without credentials, query parameters or fragments.",
+    "invalidModel": "Enter one or more model IDs, separated by commas. Model IDs cannot contain spaces.",
+    "invalidKey": "Enter a valid API key. Changing the base URL requires a new key.",
+    "missingProvider": "This provider is unavailable. Select a configured provider in a new chat.",
+    "missingWorkspace": "The workspace is unavailable. Check the folder or choose another one.",
+    "offline": "Codex disconnected. Check the connection before sending again.",
+    "busy": "This chat already has a reply in progress.",
+    "invalidMessage": "Enter a message of up to 1 MB.",
+    "wrongTarget": "The folder, provider or model does not match this chat. Nothing was sent.",
+    "threadUnavailable": "The previous connection has ended. Start a new chat to continue.",
+    "requestFailed": "The request failed. Check the provider URL, model and API key.",
+    "approvalRequired": "A request for permission was declined. Interactive approvals are not available yet.",
+    "noReply": "Codex finished without a text reply.",
+    "timeout": "Codex did not respond in time. Check the conversation before sending again."
+  },
+  "zh": {
+    "storage": "无法访问 Relay 的私有文件，请检查文件夹权限和可用空间。",
+    "invalidName": "请输入供应商名称。",
+    "invalidUrl": "请输入 HTTP 或 HTTPS 基础地址，不包含凭据、查询参数或片段。",
+    "invalidModel": "请输入一个或多个模型 ID，用英文逗号分隔。模型 ID 不能含空格。",
+    "invalidKey": "请输入有效的 API 密钥。更换基础地址时需要重新输入密钥。",
+    "missingProvider": "此供应商不可用，请在新对话中选择已配置的供应商。",
+    "missingWorkspace": "工作区不可用，请检查文件夹或选择其他文件夹。",
+    "offline": "Codex 已断开，请检查连接后再发送。",
+    "busy": "该对话正在生成回复。",
+    "invalidMessage": "请输入不超过 1 MB 的消息。",
+    "wrongTarget": "文件夹、供应商或模型与此对话不匹配，未发送消息。",
+    "threadUnavailable": "之前的连接已结束，请新建对话继续。",
+    "requestFailed": "请求失败，请检查供应商地址、模型和 API 密钥。",
+    "approvalRequired": "需要权限的操作已被拒绝，暂未开放交互式审批。",
+    "noReply": "Codex 已结束本轮处理，未返回文字。",
+    "timeout": "Codex 响应超时，请在再次发送前检查对话。"
+  }
+}

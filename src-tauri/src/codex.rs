@@ -1,10 +1,13 @@
+mod session;
+use crate::profile::Target;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+pub use session::{Event, Failure};
 use std::{io, path::PathBuf, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     process::Command,
-    sync::{Mutex, oneshot},
+    sync::{Mutex, mpsc, oneshot},
     task::JoinHandle,
     time::timeout,
 };
@@ -55,12 +58,14 @@ pub enum Status {
 pub struct LaunchPaths {
     pub package: PathBuf,
     pub home: PathBuf,
+    pub executable: PathBuf,
 }
 
 #[derive(Default)]
 pub struct Codex(Mutex<Option<ProcessHandle>>);
 
 struct ProcessHandle {
+    queue: mpsc::Sender<session::Submission>,
     stop: oneshot::Sender<()>,
     task: JoinHandle<()>,
 }
@@ -87,12 +92,38 @@ impl Codex {
         }
 
         let (stop, stopped) = oneshot::channel();
+        let (queue, incoming) = mpsc::channel(32);
         let task = tokio::spawn(async move {
-            if let Err(reason) = run(paths, stopped, &report).await {
+            if let Err(reason) = run(paths, stopped, incoming, &report).await {
                 report(Status::Failed { reason });
             }
         });
-        *active = Some(ProcessHandle { stop, task });
+        *active = Some(ProcessHandle { queue, stop, task });
+    }
+
+    /// A turn has its own ordered stream, terminated by Completed or Failed.
+    pub async fn send(
+        &self,
+        target: Target,
+        thread: Option<String>,
+        text: String,
+        report: impl Fn(Event) + Send + 'static,
+    ) {
+        let queue = self
+            .0
+            .lock()
+            .await
+            .as_ref()
+            .map(|handle| handle.queue.clone());
+        if let Some(queue) = queue {
+            let _ = queue
+                .send(session::Submission::new(target, thread, text, report))
+                .await;
+        } else {
+            report(Event::Failed {
+                reason: Failure::Offline,
+            });
+        }
     }
 
     pub async fn shutdown(&self) {
@@ -103,8 +134,13 @@ impl Codex {
 }
 
 async fn run(
-    LaunchPaths { package, home }: LaunchPaths,
+    LaunchPaths {
+        package,
+        home,
+        executable,
+    }: LaunchPaths,
     stopped: oneshot::Receiver<()>,
+    incoming: mpsc::Receiver<session::Submission>,
     report: &impl Fn(Status),
 ) -> Result<(), ConnectionError> {
     let program = package
@@ -137,9 +173,7 @@ async fn run(
             let ready = timeout(HANDSHAKE_TIMEOUT, handshake(&mut input, &mut output))
                 .await.map_err(|_| ConnectionError::Timeout)??;
             report(ready);
-            // Keep draining notifications even while no conversations are open.
-            let _ = tokio::io::copy(&mut output, &mut tokio::io::sink()).await;
-            Err(ConnectionError::Disconnected)
+            session::serve(&mut input, &mut output, incoming, &executable).await
         } => result,
     };
     drop(input);

@@ -16,12 +16,29 @@ fn response() -> Value {
 
 #[test]
 fn every_connection_error_has_a_message_in_both_languages() {
-    let messages: Value =
-        serde_json::from_str(include_str!("../../../src/connection-errors.json")).unwrap();
     let reasons = schemars::schema_for!(ConnectionError)
         .schema
         .enum_values
         .unwrap();
+    check_translations(include_str!("../../../src/connection-errors.json"), reasons);
+}
+
+#[test]
+fn every_session_and_profile_error_has_a_message_in_both_languages() {
+    use crate::profile::Problem;
+    let mut reasons = schemars::schema_for!(Failure).schema.enum_values.unwrap();
+    reasons.extend(schemars::schema_for!(Problem).schema.enum_values.unwrap());
+    check_translations(include_str!("../../../src/problems.json"), reasons);
+    assert_eq!(
+        json!(Event::Failed {
+            reason: Failure::Profile(Problem::MissingWorkspace)
+        }),
+        json!({"type":"failed", "reason":"missingWorkspace"})
+    );
+}
+
+fn check_translations(source: &str, reasons: Vec<Value>) {
+    let messages: Value = serde_json::from_str(source).unwrap();
     for language in ["en", "zh"] {
         let translations = messages[language].as_object().unwrap();
         for reason in &reasons {
@@ -118,6 +135,7 @@ async fn rejected_or_incomplete_handshake_never_announces_readiness() {
 #[tokio::test]
 async fn missing_resource_does_not_fall_back_to_path() {
     let paths = LaunchPaths {
+        executable: std::env::current_exe().unwrap(),
         package: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/absent"),
         home: std::env::temp_dir().join("relay-unused-home"),
     };
@@ -148,6 +166,7 @@ async fn bundled_codex_reconnects_and_shuts_down() {
     for _ in 0..2 {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let paths = LaunchPaths {
+            executable: std::env::current_exe().unwrap(),
             package: resources.join("resources/codex"),
             home: home.clone(),
         };
