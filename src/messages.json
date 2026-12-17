@@ -1,0 +1,24 @@
+{
+  "zh": {
+    "connecting": "正在连接 Codex",
+    "ready": "Codex 已连接",
+    "failed": "无法连接 Codex",
+    "waiting": "正在启动内置的 Codex…",
+    "builtIn": "内置 Codex",
+    "reconnect": "重新连接",
+    "retry": "重试",
+    "transport": "无法与 Relay 桌面应用通信。请重试或重新启动应用。",
+    "desktop": "请在 Relay 桌面应用中连接 Codex。"
+  },
+  "en": {
+    "connecting": "Connecting to Codex",
+    "ready": "Codex is connected",
+    "failed": "Couldn’t connect to Codex",
+    "waiting": "Starting the built-in Codex process…",
+    "builtIn": "Built-in Codex",
+    "reconnect": "Reconnect",
+    "retry": "Try again",
+    "transport": "Couldn’t reach the Relay desktop app. Try again or restart Relay.",
+    "desktop": "Open the Relay desktop app to connect to Codex."
+  }
+}

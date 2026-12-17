@@ -1,37 +1,12 @@
 import { useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { connect, type Connection } from './connection'
-import errors from './connection-errors.json'
+import { language, messages } from './i18n'
 import logo from './relay.svg'
 import { version } from '../package.json'
 import './style.css'
 
-const zh = navigator.language.startsWith('zh')
-document.documentElement.lang = zh ? 'zh-CN' : 'en'
-
-const messages = zh ? {
-  connecting: '正在连接 Codex',
-  ready: 'Codex 已连接',
-  failed: '无法连接 Codex',
-  waiting: '正在启动内置的 Codex…',
-  builtIn: '内置 Codex',
-  reconnect: '重新连接',
-  retry: '重试',
-  ...errors.zh,
-  transport: '无法与 Relay 桌面应用通信。请重试或重新启动应用。',
-  desktop: '请在 Relay 桌面应用中连接 Codex。',
-} : {
-  connecting: 'Connecting to Codex',
-  ready: 'Codex is connected',
-  failed: 'Couldn’t connect to Codex',
-  waiting: 'Starting the built-in Codex process…',
-  builtIn: 'Built-in Codex',
-  reconnect: 'Reconnect',
-  retry: 'Try again',
-  ...errors.en,
-  transport: 'Couldn’t reach the Relay desktop app. Try again or restart Relay.',
-  desktop: 'Open the Relay desktop app to connect to Codex.',
-}
+document.documentElement.lang = language
 
 function description(connection: Connection): string {
   if (connection.state === 'connecting') return messages.waiting
