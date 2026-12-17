@@ -1,11 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    io,
-    path::{Path, PathBuf},
-    process::Stdio,
-    time::Duration,
-};
+use std::{io, path::PathBuf, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     process::Command,
@@ -18,8 +13,9 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const EXIT_GRACE: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Serialize, PartialEq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub enum Problem {
+pub enum ConnectionError {
     Missing,
     Storage,
     Launch,
@@ -28,22 +24,36 @@ pub enum Problem {
     Disconnected,
 }
 
+#[derive(Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all(deserialize = "lowercase"))]
+pub enum Platform {
+    Linux,
+    Windows,
+    #[serde(rename(serialize = "macOS"))]
+    MacOs,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum Status {
-    Ready { version: String, platform: String },
-    Failed { reason: Problem },
+    Ready { version: String, platform: Platform },
+    Failed { reason: ConnectionError },
+}
+
+pub struct LaunchPaths {
+    pub package: PathBuf,
+    pub home: PathBuf,
 }
 
 #[derive(Default)]
-pub struct Codex(Mutex<Option<Connection>>);
+pub struct Codex(Mutex<Option<ProcessHandle>>);
 
-struct Connection {
+struct ProcessHandle {
     stop: oneshot::Sender<()>,
     task: JoinHandle<()>,
 }
 
-impl Connection {
+impl ProcessHandle {
     async fn shutdown(self) {
         let _ = self.stop.send(());
         let _ = self.task.await;
@@ -51,64 +61,26 @@ impl Connection {
 }
 
 impl Codex {
+    /// Replaces the previous process. Only `report` signals readiness or failure.
+    /// Each attempt emits at most one Ready, then at most one terminal Failed.
+    /// Explicit shutdown and replacement end the stream silently.
     pub async fn connect(
         &self,
-        package: &Path,
-        home: &Path,
+        paths: LaunchPaths,
         report: impl Fn(Status) + Send + Sync + 'static,
-    ) -> Result<(), Problem> {
-        // Serialize replacements so two processes never share the same home during a retry.
+    ) {
         let mut active = self.0.lock().await;
         if let Some(previous) = active.take() {
             previous.shutdown().await;
         }
 
-        let program = package
-            .join("bin")
-            .join(format!("codex-app-server{}", std::env::consts::EXE_SUFFIX));
-        if !program.is_file() {
-            return Err(Problem::Missing);
-        }
-        std::fs::create_dir_all(home).map_err(|_| Problem::Storage)?;
-        let mut command = Command::new(program);
-        command
-            .args(["--listen", "stdio://"])
-            .env("CODEX_HOME", home)
-            .current_dir(home)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-
-        let mut child = command.spawn().map_err(|_| Problem::Launch)?;
-        let mut input = child.stdin.take().ok_or(Problem::Launch)?;
-        let output = child.stdout.take().ok_or(Problem::Launch)?;
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(async move {
-            let mut output = BufReader::new(output);
-            let result = tokio::select! {
-                _ = stopped => Ok(()),
-                result = async {
-                    let ready = timeout(HANDSHAKE_TIMEOUT, handshake(&mut input, &mut output))
-                        .await.map_err(|_| Problem::Timeout)??;
-                    report(ready);
-                    // Keep draining notifications even while no conversations are open.
-                    let _ = tokio::io::copy(&mut output, &mut tokio::io::sink()).await;
-                    Err(Problem::Disconnected)
-                } => result,
-            };
-            drop(input);
-            if timeout(EXIT_GRACE, child.wait()).await.is_err() {
-                let _ = child.kill().await;
-            }
-            if let Err(reason) = result {
+            if let Err(reason) = run(paths, stopped, &report).await {
                 report(Status::Failed { reason });
             }
         });
-        *active = Some(Connection { stop, task });
-        Ok(())
+        *active = Some(ProcessHandle { stop, task });
     }
 
     pub async fn shutdown(&self) {
@@ -118,18 +90,65 @@ impl Codex {
     }
 }
 
+async fn run(
+    LaunchPaths { package, home }: LaunchPaths,
+    stopped: oneshot::Receiver<()>,
+    report: &impl Fn(Status),
+) -> Result<(), ConnectionError> {
+    let program = package
+        .join("bin")
+        .join(format!("codex-app-server{}", std::env::consts::EXE_SUFFIX));
+    if !program.is_file() {
+        return Err(ConnectionError::Missing);
+    }
+    std::fs::create_dir_all(&home).map_err(|_| ConnectionError::Storage)?;
+    let mut command = Command::new(program);
+    command
+        .args(["--listen", "stdio://"])
+        .env("CODEX_HOME", &home)
+        .current_dir(home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+
+    let mut child = command.spawn().map_err(|_| ConnectionError::Launch)?;
+    let mut input = child.stdin.take().ok_or(ConnectionError::Launch)?;
+    let output = child.stdout.take().ok_or(ConnectionError::Launch)?;
+    let mut output = BufReader::new(output);
+    let result = tokio::select! {
+        biased;
+        _ = stopped => Ok(()),
+        result = async {
+            let ready = timeout(HANDSHAKE_TIMEOUT, handshake(&mut input, &mut output))
+                .await.map_err(|_| ConnectionError::Timeout)??;
+            report(ready);
+            // Keep draining notifications even while no conversations are open.
+            let _ = tokio::io::copy(&mut output, &mut tokio::io::sink()).await;
+            Err(ConnectionError::Disconnected)
+        } => result,
+    };
+    drop(input);
+    if timeout(EXIT_GRACE, child.wait()).await.is_err() {
+        let _ = child.kill().await;
+    }
+    result
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct InitializeResponse {
     user_agent: String,
     codex_home: PathBuf,
-    platform_os: String,
+    platform_os: Platform,
 }
 
 async fn handshake(
     input: &mut (impl AsyncWrite + Unpin),
     output: &mut BufReader<impl AsyncRead + Unpin>,
-) -> Result<Status, Problem> {
+) -> Result<Status, ConnectionError> {
     let request = json!({
         "id": 1,
         "method": "initialize",
@@ -147,19 +166,20 @@ async fn handshake(
             .read_until(b'\n', &mut line)
             .await?;
         if count == 0 {
-            return Err(Problem::Disconnected);
+            return Err(ConnectionError::Disconnected);
         }
         if line.last() != Some(&b'\n') {
-            return Err(Problem::Protocol);
+            return Err(ConnectionError::Protocol);
         }
-        let mut message: Value = serde_json::from_slice(&line).map_err(|_| Problem::Protocol)?;
+        let mut message: Value =
+            serde_json::from_slice(&line).map_err(|_| ConnectionError::Protocol)?;
         if message.get("method").is_some() || message["id"] != 1 {
             continue;
         }
-        let result: InitializeResponse =
-            serde_json::from_value(message["result"].take()).map_err(|_| Problem::Protocol)?;
-        if !result.codex_home.is_absolute() || result.platform_os.is_empty() {
-            return Err(Problem::Protocol);
+        let result: InitializeResponse = serde_json::from_value(message["result"].take())
+            .map_err(|_| ConnectionError::Protocol)?;
+        if !result.codex_home.is_absolute() {
+            return Err(ConnectionError::Protocol);
         }
         // Only expose the version. The rest of userAgent may contain host information.
         let version = result
@@ -177,7 +197,7 @@ async fn handshake(
     }
 }
 
-impl From<io::Error> for Problem {
+impl From<io::Error> for ConnectionError {
     fn from(_: io::Error) -> Self {
         Self::Disconnected
     }

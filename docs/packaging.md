@@ -1,0 +1,76 @@
+# Desktop packages
+
+## Prepare Codex
+
+Follow the [development setup](../CONTRIBUTING.md#run-the-desktop-app) on the
+target OS. Both `pnpm dev` and `pnpm build` prepare the official standalone
+Codex package. Run `pnpm codex:prepare` to check the package on its own.
+
+The [release manifest](../scripts/codex-release.json) pins a version, asset
+name and SHA-256 digest for each target. Linux uses the musl archive even when
+Relay is built with the GNU toolchain. Preparation checks
+`.cache/codex/<version>/<asset>` before downloading with `gh release download`.
+To prepare Codex offline, put the matching archive at that path.
+
+Preparation checks the licenses, verifies the archive before extraction, then
+checks the package metadata and executable helpers. It replaces
+`src-tauri/resources/codex/` only after validation. If a cached archive fails
+verification, check the pin and replace that archive with the official file.
+
+## Build installers
+
+Run `pnpm build` on the target OS. Find the output under
+`src-tauri/target/release/bundle/`. The manual
+[Build desktop installers workflow](../.github/workflows/desktop.yml) can
+also build on each OS and store the results as workflow artifacts.
+
+| Platform | Output | Relay's private Codex home |
+| --- | --- | --- |
+| Windows | NSIS installer | `%LOCALAPPDATA%\io.github.tongtongchuan.relay\codex` |
+| macOS | App and DMG | `~/Library/Application Support/io.github.tongtongchuan.relay/codex` |
+| Linux | Debian package and AppImage | `$XDG_DATA_HOME/io.github.tongtongchuan.relay/codex`, typically under `~/.local/share` |
+
+Linux builds need `patchelf`. On a host without FUSE, you can run
+`NO_STRIP=1 APPIMAGE_EXTRACT_AND_RUN=1 pnpm build`. The
+[Linux bundle configuration](../src-tauri/tauri.linux.conf.json) places Codex
+outside `usr/lib` because linuxdeploy changes ELF files there and invalidates
+the digest of the bundled `bwrap`. Both formats must use the same destination.
+The Rust build reads that destination from the configuration.
+
+## Verify an installer
+
+On Linux, run `bash scripts/check-linux-bundles.sh` after building both formats.
+It extracts each package and checks its Codex files, executable permissions
+and licenses against the prepared files.
+
+1. Launch Relay on a machine without a system Codex CLI. Check that the
+   reported version matches the manifest and the platform matches the host.
+2. Click **Reconnect**. Confirm that the old process exits and a new one starts.
+3. Stop the bundled Codex process. Verify that Relay explains the interruption
+   and **Try again** reconnects.
+4. Quit Relay and check that the child process exits.
+5. In a disposable copy of the unpacked app, move the bundled Codex directory
+   aside. Launch the copy and check that Relay reports the missing executable.
+
+## Update the Codex version
+
+1. Select a [Codex release](https://github.com/openai/codex/releases). Replace
+   the tag in the command below with the new tag. Set the manifest's
+   `version` to the release number. For each target, record the asset name
+   and the 64 hex digits following `sha256:`.
+
+   ```sh
+   gh api repos/openai/codex/releases/tags/rust-v0.178.0 \
+     --jq '.assets[] | select(.name | startswith("codex-app-server-package-")) | [.name, .digest] | @tsv'
+   ```
+
+2. Compare the server and helper layout with the checks in
+   [prepare-codex.mjs](../scripts/prepare-codex.mjs). Keep the directory
+   structure and executable permissions intact.
+3. Review upstream licenses and notices for Codex and the bundled helpers.
+   Update the [license files](../src-tauri/resources/licenses) and
+   `licenses.sha256` entries as needed, then set `licenses.reviewedFor` to the
+   reviewed version. Preparation detects stale versions and changed files.
+   Checking upstream terms remains a manual step.
+4. Run the [automated checks](../CONTRIBUTING.md#test-a-change), rebuild the
+   packages and repeat the installer checks.

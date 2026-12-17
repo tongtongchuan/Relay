@@ -1,26 +1,34 @@
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core'
+import type errors from './connection-errors.json'
 
-type Problem = 'missing' | 'storage' | 'launch' | 'timeout' | 'protocol' | 'disconnected'
+type CodexStatus =
+  | { state: 'ready'; platform: string; version: string }
+  | { state: 'failed'; reason: keyof typeof errors.en }
 
 export type Connection =
   | { state: 'connecting' }
-  | { state: 'ready'; platform: string; version: string }
-  | { state: 'failed'; reason: Problem | 'desktop' }
+  | CodexStatus
+  | { state: 'failed'; reason: 'desktop' | 'transport' }
 
-export function connect(update: (value: Connection) => void) {
+type Listener = (status: Connection) => void
+
+async function openDesktopConnection(receive: Listener) {
   if (!isTauri()) {
-    update({ state: 'failed', reason: 'desktop' })
+    receive({ state: 'failed', reason: 'desktop' })
     return
   }
+  await invoke<void>('connect', { updates: new Channel<CodexStatus>(receive) })
+}
 
-  // Each attempt has its own channel. A delayed exit from the previous one is harmless.
+// The command starts an attempt. Only its channel reports Codex outcomes.
+// Disposing a subscription silences late messages and rejections from that attempt.
+export function connect(update: Listener, open = openDesktopConnection) {
   let active = true
-  const updates = new Channel<Connection>()
-  updates.onmessage = message => {
-    if (active) update(message)
+  const receive = (status: Connection) => {
+    if (!active) return
+    if (status.state === 'failed') active = false
+    update(status)
   }
-  void invoke('connect', { updates }).catch(reason => {
-    if (active) update({ state: 'failed', reason })
-  })
+  void open(receive).catch(() => receive({ state: 'failed', reason: 'transport' }))
   return () => { active = false }
 }

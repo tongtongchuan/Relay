@@ -13,18 +13,23 @@ export function packageFor(triple) {
   if (!Object.hasOwn(release.targets, target)) {
     throw new Error(`No pinned Codex package for ${triple}`)
   }
-  return {
-    target,
-    file: `codex-app-server-package-${target}.tar.gz`,
-    digest: release.targets[target],
-  }
+  return { target, ...release.targets[target] }
 }
 
 export async function verify(file, expected) {
   const hash = createHash('sha256')
   for await (const chunk of createReadStream(file)) hash.update(chunk)
   if (hash.digest('hex') !== expected) {
-    throw new Error(`Codex SHA-256 mismatch. Remove ${file} and retry.`)
+    throw new Error(`Codex SHA-256 mismatch for ${file}`)
+  }
+}
+
+export async function checkLicenses(dir, version) {
+  if (release.licenses.reviewedFor !== version) {
+    throw new Error(`Review bundled licenses for Codex ${version} before updating licenses.reviewedFor`)
+  }
+  for (const [file, sha256] of Object.entries(release.licenses.sha256)) {
+    await verify(join(dir, file), sha256)
   }
 }
 
@@ -45,20 +50,22 @@ export async function checkLayout(dir, target) {
 async function prepare() {
   const triple = process.env.TAURI_ENV_TARGET_TRIPLE ??
     execFileSync('rustc', ['-vV'], { encoding: 'utf8' }).match(/^host: (.+)$/m)[1]
-  const { target, file, digest } = packageFor(triple)
+  const { target, asset, sha256 } = packageFor(triple)
   const cache = join(root, '.cache', 'codex', release.version)
-  const archive = join(cache, file)
-  const destination = join(root, 'src-tauri', 'resources', 'codex')
+  const archive = join(cache, asset)
+  const resources = join(root, 'src-tauri', 'resources')
+  const destination = join(resources, 'codex')
+  await checkLicenses(join(resources, 'licenses'), release.version)
   await mkdir(cache, { recursive: true })
   const temp = await mkdtemp(join(cache, 'prepare-'))
   try {
     const cached = existsSync(archive)
-    const source = cached ? archive : join(temp, file)
+    const source = cached ? archive : join(temp, asset)
     if (!cached) {
       execFileSync('gh', ['release', 'download', `rust-v${release.version}`, '--repo', 'openai/codex',
-        '--pattern', file, '--output', source], { stdio: 'inherit' })
+        '--pattern', asset, '--output', source], { stdio: 'inherit' })
     }
-    await verify(source, digest)
+    await verify(source, sha256)
     if (!cached) await rename(source, archive)
     execFileSync('tar', ['-xzf', archive, '-C', temp], { stdio: 'inherit' })
     await checkLayout(temp, target)

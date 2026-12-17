@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { connect, type Connection } from './connection'
+import errors from './connection-errors.json'
 import logo from './relay.svg'
 import { version } from '../package.json'
 import './style.css'
@@ -16,12 +17,8 @@ const messages = zh ? {
   builtIn: '内置 Codex',
   reconnect: '重新连接',
   retry: '重试',
-  missing: '未找到内置的 Codex。请重新安装 Relay 以恢复缺少的文件。',
-  storage: '无法打开 Relay 的数据目录。请检查文件夹的写入权限。',
-  launch: '无法启动内置的 Codex。请检查应用的运行权限。',
-  timeout: 'Codex 启动超时。请重试。',
-  protocol: 'Codex 返回了无效的启动信息。请检查安装包是否完整。',
-  disconnected: '内置的 Codex 进程已退出。请重新连接。',
+  ...errors.zh,
+  transport: '无法与 Relay 桌面应用通信。请重试或重新启动应用。',
   desktop: '请在 Relay 桌面应用中连接 Codex。',
 } : {
   connecting: 'Connecting to Codex',
@@ -31,20 +28,15 @@ const messages = zh ? {
   builtIn: 'Built-in Codex',
   reconnect: 'Reconnect',
   retry: 'Try again',
-  missing: 'The built-in Codex executable is missing. Reinstall Relay to restore it.',
-  storage: 'Relay can’t open its data folder. Check that you have write access.',
-  launch: 'Codex couldn’t start. Check that your system allows Relay to run it.',
-  timeout: 'Codex took too long to start. Try connecting again.',
-  protocol: 'Unexpected response from Codex. Check that Relay was installed correctly.',
-  disconnected: 'The built-in Codex process stopped. Reconnect to start it again.',
+  ...errors.en,
+  transport: 'Couldn’t reach the Relay desktop app. Try again or restart Relay.',
   desktop: 'Open the Relay desktop app to connect to Codex.',
 }
 
-function description(connection: Connection) {
+function description(connection: Connection): string {
   if (connection.state === 'connecting') return messages.waiting
-  if (connection.state === 'failed') return messages[connection.reason] ?? messages.launch
-  const names: Record<string, string> = { windows: 'Windows', linux: 'Linux', macos: 'macOS' }
-  return `${messages.builtIn} ${connection.version}  ·  ${names[connection.platform] ?? connection.platform}`
+  if (connection.state === 'failed') return messages[connection.reason]
+  return `${messages.builtIn} ${connection.version}  ·  ${connection.platform}`
 }
 
 function Illustration() {

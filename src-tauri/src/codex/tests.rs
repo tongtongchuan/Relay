@@ -1,5 +1,5 @@
 use super::*;
-use std::fs;
+use std::{fs, path::Path};
 use tokio::sync::mpsc;
 
 fn response() -> Value {
@@ -12,6 +12,46 @@ fn response() -> Value {
             "platformFamily": "unix",
         }
     })
+}
+
+#[test]
+fn every_connection_error_has_a_message_in_both_languages() {
+    let messages: Value =
+        serde_json::from_str(include_str!("../../../src/connection-errors.json")).unwrap();
+    let reasons = schemars::schema_for!(ConnectionError)
+        .schema
+        .enum_values
+        .unwrap();
+    for language in ["en", "zh"] {
+        let translations = messages[language].as_object().unwrap();
+        for reason in &reasons {
+            let key = reason.as_str().unwrap();
+            assert!(
+                translations
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty()),
+                "Missing {language} translation for {key}"
+            );
+        }
+        assert_eq!(
+            translations.len(),
+            reasons.len(),
+            "Stale {language} translations"
+        );
+    }
+}
+
+#[test]
+fn platform_names_are_normalized_for_display() {
+    for (wire, name) in [
+        ("linux", "Linux"),
+        ("macos", "macOS"),
+        ("windows", "Windows"),
+    ] {
+        let platform: Platform = serde_json::from_value(json!(wire)).unwrap();
+        assert_eq!(json!(platform), name);
+    }
 }
 
 #[tokio::test]
@@ -38,7 +78,7 @@ async fn handshake_correlates_response_and_acknowledges_only_once() {
     assert_eq!(frames[1], json!({"method": "initialized"}));
     assert_eq!(
         json!(ready),
-        json!({"state":"ready","version":"1.2.3","platform":"linux"})
+        json!({"state":"ready","version":"1.2.3","platform":"Linux"})
     );
 }
 
@@ -46,8 +86,11 @@ async fn handshake_correlates_response_and_acknowledges_only_once() {
 async fn rejected_or_incomplete_handshake_never_announces_readiness() {
     let mut relative = response();
     relative["result"]["codexHome"] = json!("relative");
+    let mut invalid_platform = response();
+    invalid_platform["result"]["platformOs"] = json!("unexpected value");
     for frame in [
         format!("{relative}\n"),
+        format!("{invalid_platform}\n"),
         format!(
             "{}\n",
             json!({"id":1, "error":{"code":-32600, "message":"private"}})
@@ -60,18 +103,29 @@ async fn rejected_or_incomplete_handshake_never_announces_readiness() {
         let error = handshake(&mut sent, &mut BufReader::new(frame.as_bytes()))
             .await
             .unwrap_err();
-        assert_eq!(error, Problem::Protocol);
+        assert_eq!(error, ConnectionError::Protocol);
         assert_eq!(sent.iter().filter(|&&b| b == b'\n').count(), 1);
     }
 }
 
 #[tokio::test]
 async fn missing_resource_does_not_fall_back_to_path() {
-    let absent = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/absent");
-    let error = Codex::default()
-        .connect(&absent, &absent, |_| unreachable!())
+    let paths = LaunchPaths {
+        package: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/absent"),
+        home: std::env::temp_dir().join("relay-unused-home"),
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let codex = Codex::default();
+    codex
+        .connect(paths, move |status| tx.send(status).unwrap())
         .await;
-    assert_eq!(error, Err(Problem::Missing));
+    let status = timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(json!(status), json!({"state":"failed", "reason":"missing"}));
+    codex.shutdown().await;
+    assert!(rx.recv().await.is_none());
 }
 
 #[tokio::test]
@@ -86,12 +140,13 @@ async fn bundled_codex_reconnects_and_shuts_down() {
     let mut previous: Option<mpsc::UnboundedReceiver<Status>> = None;
     for _ in 0..2 {
         let (tx, mut rx) = mpsc::unbounded_channel();
+        let paths = LaunchPaths {
+            package: resources.join("resources/codex"),
+            home: home.clone(),
+        };
         codex
-            .connect(&resources.join("resources/codex"), &home, move |message| {
-                tx.send(message).unwrap()
-            })
-            .await
-            .unwrap();
+            .connect(paths, move |status| tx.send(status).unwrap())
+            .await;
         if let Some(mut old) = previous.take() {
             assert!(old.recv().await.is_none());
         }
@@ -105,7 +160,8 @@ async fn bundled_codex_reconnects_and_shuts_down() {
                     serde_json::from_str(include_str!("../../../scripts/codex-release.json"))
                         .unwrap();
                 assert_eq!(version, pin["version"]);
-                assert_eq!(platform, std::env::consts::OS);
+                let host: Platform = serde_json::from_value(json!(std::env::consts::OS)).unwrap();
+                assert_eq!(platform, host);
             }
             other => panic!("unexpected connection status {other:?}"),
         }

@@ -11,7 +11,7 @@
     "web:dev": "vite --host 127.0.0.1 --port 1420 --strictPort",
     "web:build": "tsc --noEmit && vite build",
     "check": "tsc --noEmit && cargo fmt --manifest-path src-tauri/Cargo.toml --check && cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
-    "test": "node --test scripts/prepare-codex.test.mjs && cargo test --locked --manifest-path src-tauri/Cargo.toml",
+    "test": "node --test scripts/prepare-codex.test.mjs tests/connection.test.mjs && cargo test --locked --manifest-path src-tauri/Cargo.toml",
     "test:codex": "cargo test --locked --manifest-path src-tauri/Cargo.toml -- --ignored",
     "tauri": "tauri"
   },
