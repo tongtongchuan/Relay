@@ -1,3 +1,5 @@
+import { useEffect, useEffectEvent } from 'react'
+
 type Key = Pick<KeyboardEvent, 'key' | 'isComposing' | 'keyCode' | 'shiftKey' | 'ctrlKey' | 'metaKey' | 'altKey' | 'repeat'>
 
 export function composing(e: Key) {
@@ -6,6 +8,7 @@ export function composing(e: Key) {
 
 export function shortcut(e: Key, mac: boolean) {
   if (composing(e) || e.repeat || e.altKey) return
+  if (e.key === 'Escape') return 'escape'
   const primary = mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey
   if (!primary) return
   const key = e.key.toLowerCase()
@@ -14,6 +17,26 @@ export function shortcut(e: Key, mac: boolean) {
   if (key === 'o') return 'folder'
   if (key === ',') return 'settings'
   if (key === 'l') return 'composer'
+}
+
+type Commands = Record<NonNullable<ReturnType<typeof shortcut>>, (() => void) | undefined>
+
+export function useShortcuts(mac: boolean, commands: Commands) {
+  const handleKey = useEffectEvent((event: KeyboardEvent) => {
+    if (event.defaultPrevented || document.querySelector('dialog[open]')) return
+    const key = shortcut(event, mac)
+    if (!key || (key === 'escape' && event.target instanceof HTMLSelectElement)) return
+    const command = commands[key]
+    if (command) {
+      event.preventDefault()
+      command()
+    }
+  })
+  useEffect(() => {
+    const listener = (event: KeyboardEvent) => handleKey(event)
+    window.addEventListener('keydown', listener)
+    return () => window.removeEventListener('keydown', listener)
+  }, [])
 }
 
 export function sendOnEnter(e: Key) {

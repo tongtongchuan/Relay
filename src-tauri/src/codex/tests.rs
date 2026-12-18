@@ -57,6 +57,30 @@ fn approval_headings_match_the_prompt_kinds() {
 }
 
 #[test]
+fn forwarded_codex_policies_have_labels_in_both_languages() {
+    // Keep upstream codes open on the wire so an unfamiliar policy can still be shown.
+    // on-failure is retained for compatibility with older configurations.
+    let messages = include_str!("../../../src/messages.json");
+    let sandboxes = [
+        "readOnly",
+        "workspaceWrite",
+        "dangerFullAccess",
+        "externalSandbox",
+    ];
+    let policies = ["untrusted", "on-request", "on-failure", "never", "granular"];
+    check_translations(
+        messages,
+        "/policy/sandbox",
+        sandboxes.map(Value::from).into(),
+    );
+    check_translations(
+        messages,
+        "/policy/approval",
+        policies.map(Value::from).into(),
+    );
+}
+
+#[test]
 fn only_an_active_thread_reports_progress_and_only_a_finished_turn_has_an_outcome() {
     for kind in ["notLoaded", "idle", "unknown"] {
         assert_eq!(Activity::from_status(&json!({"type":kind})), None);

@@ -133,16 +133,20 @@
       "sandboxLabel": "Sandbox",
       "approvalLabel": "Approval policy",
       "reviewerLabel": "Reviewer",
-      "readOnly": "Read only",
-      "workspaceWrite": "Workspace write",
-      "dangerFullAccess": "Full access",
-      "externalSandbox": "External sandbox",
       "details": "Full policy",
-      "onRequest": "On request",
-      "untrusted": "Untrusted actions",
-      "never": "Never ask",
-      "onFailure": "On failure",
-      "granular": "Custom rules"
+      "sandbox": {
+        "readOnly": "Read only",
+        "workspaceWrite": "Workspace write",
+        "dangerFullAccess": "Full access",
+        "externalSandbox": "External sandbox"
+      },
+      "approval": {
+        "on-request": "On request",
+        "on-failure": "On failure",
+        "untrusted": "Untrusted actions",
+        "never": "Never ask",
+        "granular": "Custom rules"
+      }
     },
     "images": {
       "attach": "Add images",
@@ -153,7 +157,7 @@
       "unavailable": "Image unavailable",
       "unknownSupportHint": "Image support is unknown for this model. The provider may reject the message.",
       "dropHint": "Drop images here",
-      "limitsHint": "PNG, JPEG or WebP · up to 4 images · 2 MiB each"
+      "limitsHint": "PNG, JPEG or WebP · up to {maxImages} images · {maxMiB} MiB each"
     },
     "transcript": {
       "copyReply": "Copy reply",
@@ -303,16 +307,20 @@
       "sandboxLabel": "沙箱",
       "approvalLabel": "审批策略",
       "reviewerLabel": "审批方",
-      "readOnly": "只读",
-      "workspaceWrite": "工作区可写",
-      "dangerFullAccess": "完全访问",
-      "externalSandbox": "外部沙箱",
       "details": "完整策略",
-      "onRequest": "按需审批",
-      "untrusted": "审批不受信任的操作",
-      "never": "从不询问",
-      "onFailure": "失败时审批",
-      "granular": "自定义规则"
+      "sandbox": {
+        "readOnly": "只读",
+        "workspaceWrite": "工作区可写",
+        "dangerFullAccess": "完全访问",
+        "externalSandbox": "外部沙箱"
+      },
+      "approval": {
+        "on-request": "按需审批",
+        "on-failure": "失败时审批",
+        "untrusted": "审批不受信任的操作",
+        "never": "从不询问",
+        "granular": "自定义规则"
+      }
     },
     "images": {
       "attach": "添加图片",
@@ -323,7 +331,7 @@
       "unavailable": "图片不可用",
       "unknownSupportHint": "此模型的图片支持情况未知，供应商可能拒绝这条消息。",
       "dropHint": "将图片拖放到此处",
-      "limitsHint": "PNG、JPEG 或 WebP · 最多 4 张 · 每张不超过 2 MiB"
+      "limitsHint": "PNG、JPEG 或 WebP · 最多 {maxImages} 张 · 每张不超过 {maxMiB} MiB"
     },
     "transcript": {
       "copyReply": "复制回复",

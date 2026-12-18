@@ -1,37 +1,41 @@
 import { useRef, useState } from 'react'
 import { problem, type Policy, type Prompt, type Problem, type desktop } from './desktop'
+import { Dialog } from './Dialog'
 import { Icon } from './Icon'
 import { useTranslations } from './i18n'
 
+function policyLabel(labels: Record<string, string>, code: string) {
+  return Object.hasOwn(labels, code) ? labels[code] : code
+}
+
 export function PermissionStatus({ policy }: { policy?: Policy }) {
   const { messages: { actions, policy: text } } = useTranslations()
-  const dialog = useRef<HTMLDialogElement>(null)
+  const [open, setOpen] = useState(false)
+  const close = () => setOpen(false)
   const sandbox = policy?.sandbox.type
-  const summary = sandbox === 'readOnly' || sandbox === 'workspaceWrite' ||
-    sandbox === 'dangerFullAccess' || sandbox === 'externalSandbox' ? text[sandbox] : sandbox ?? text.pending
+  const summary = sandbox ? policyLabel(text.sandbox, sandbox) : text.pending
   const rule = policy?.approvalPolicy
-  const label = rule === 'on-request' ? text.onRequest : rule === 'never' ? text.never :
-    rule === 'on-failure' ? text.onFailure : rule === 'untrusted' ? text.untrusted :
-    typeof rule === 'string' ? rule : text.granular
+  // Codex sends simple policies as strings and configurable policies as tagged objects.
+  const code = typeof rule === 'string' ? rule : Object.keys(rule ?? {})[0]
   return <>
-    <button className="permission-status" title={text.title} onClick={() => dialog.current?.showModal()}
+    <button className="permission-status" title={text.title} onClick={() => setOpen(true)}
       aria-label={text.title + ' · ' + summary}>
       <Icon name="shield" size={16} /><span className="clip">{summary}</span>
     </button>
-    <dialog className="policy" ref={dialog} aria-labelledby="policy-heading">
+    {open && <Dialog className="policy" aria-labelledby="policy-heading" onDismiss={close}>
       <header>
         <h2 id="policy-heading">{text.title}</h2>
-        <button className="icon" aria-label={actions.close} onClick={() => dialog.current?.close()}><Icon name="close" /></button>
+        <button className="icon" aria-label={actions.close} onClick={close}><Icon name="close" /></button>
       </header>
       {policy ? <>
         <dl>
           <div><dt>{text.sandboxLabel}</dt><dd>{summary}</dd></div>
-          <div><dt>{text.approvalLabel}</dt><dd>{label}</dd></div>
+          <div><dt>{text.approvalLabel}</dt><dd>{code ? policyLabel(text.approval, code) : text.pending}</dd></div>
           {policy.reviewer && <div><dt>{text.reviewerLabel}</dt><dd>{policy.reviewer}</dd></div>}
         </dl>
         <details><summary>{text.details}</summary><pre>{JSON.stringify(policy, null, 2)}</pre></details>
       </> : <p>{text.pendingHint}</p>}
-    </dialog>
+    </Dialog>}
   </>
 }
 

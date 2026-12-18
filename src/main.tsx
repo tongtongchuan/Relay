@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { folderName, opensNewChat, status, type Chat } from './chats'
 import { ChatView } from './ChatView'
@@ -9,13 +9,12 @@ import { Icon } from './Icon'
 import { Language, useTranslations } from './i18n'
 import { mac, PreferencesDialog, usePreferences } from './Preferences'
 import { PermissionStatus } from './Approvals'
-import { composing, shortcut } from './shortcuts'
+import { useShortcuts } from './shortcuts'
+import { useWorkspaceLayout } from './useWorkspaceLayout'
 import { Providers } from './Providers'
 import logo from './relay.svg'
 import './style.css'
 import './markdown.css'
-
-const narrow = window.matchMedia('(max-width: 720px)')
 
 function Welcome({ workspace, choose, disabled }: { workspace: boolean; choose: () => void; disabled: boolean }) {
   const { messages: { welcome, providerSettings, navigation } } = useTranslations()
@@ -73,86 +72,27 @@ function App() {
   return <Language value={options.locale}><Workspace options={options} /></Language>
 }
 
-function focusComposer() {
-  document.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus({ preventScroll: true })
-}
-
 function Workspace({ options }: { options: ReturnType<typeof usePreferences> }) {
   const { messages, connectionErrors, failures } = useTranslations()
   const { actions, navigation, providerSettings, preferences } = messages
   const [unsupported, setUnsupported] = useState(false)
-  const [modal, setModal] = useState<'providers' | 'settings'>()
-  const [compact, setCompact] = useState(narrow.matches)
-  const previousFocus = useRef<HTMLElement | null>(null)
-  const [sidebar, setSidebar] = useState(!narrow.matches)
+  const { sidebar, drawer, toggleSidebar, focusChat, modal, show, close } = useWorkspaceLayout()
   const [attempt, setAttempt] = useState(0)
   const [connection, setConnection] = useState<Connection>({ state: 'connecting' })
   const {
     settings, accept, workspace, chats, chat, composer, history, storage,
     navigation: { error, switching, reload, pick, select },
-  } = useWorkspaceChats(connection.state === 'ready', () => {
-    if (narrow.matches) setSidebar(false)
-    requestAnimationFrame(focusComposer)
-  })
+  } = useWorkspaceChats(connection.state === 'ready', focusChat)
   useEffect(() => connect(setConnection, undefined, () => setUnsupported(true)), [attempt])
-  useEffect(() => {
-    const resize = () => {
-      setCompact(narrow.matches)
-      setSidebar(!narrow.matches)
-    }
-    narrow.addEventListener('change', resize)
-    return () => narrow.removeEventListener('change', resize)
-  }, [])
-
-  function show(page: 'providers' | 'settings') {
-    previousFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
-    setModal(page)
-  }
-
-  function close() {
-    setModal(undefined)
-    requestAnimationFrame(() => {
-      const previous = previousFocus.current
-      if (previous?.isConnected && previous !== document.body) previous.focus({ preventScroll: true })
-      else focusComposer()
-    })
-  }
-
-  function toggleSidebar() {
-    setSidebar(!sidebar)
-    requestAnimationFrame(() => {
-      if (!sidebar && compact) document.querySelector<HTMLElement>('aside header button')?.focus()
-      else if (!document.activeElement || document.activeElement === document.body) {
-        if (chat) focusComposer()
-        else document.querySelector<HTMLElement>('main button, aside header button')?.focus()
-      }
-    })
-  }
-
-  const handleKey = useEffectEvent((e: KeyboardEvent) => {
-    if (e.defaultPrevented || composing(e) || modal || document.querySelector('dialog[open]')) return
-    if (e.key === 'Escape' && !e.repeat) {
-      if (compact && sidebar) toggleSidebar()
-      else if (chat?.sync.kind === 'turn' && !(e.target instanceof HTMLSelectElement)) void composer.stop()
-      return
-    }
-    const action = shortcut(e, mac)
-    if (!action) return
-    e.preventDefault()
-    if (action === 'sidebar') toggleSidebar()
-    if (action === 'newChat' && workspace) newChat(workspace.id)
-    if (action === 'folder' && settings) void pick()
-    if (action === 'settings') show('settings')
-    if (action === 'composer') {
-      if (compact) setSidebar(false)
-      requestAnimationFrame(focusComposer)
-    }
+  const newChat = (workspaceId: string) => select({ kind: 'new', workspaceId })
+  useShortcuts(mac, {
+    sidebar: toggleSidebar,
+    composer: focusChat,
+    settings: () => show('settings'),
+    newChat: workspace ? () => newChat(workspace.id) : undefined,
+    folder: settings ? pick : undefined,
+    escape: drawer ? toggleSidebar : chat?.sync.kind === 'turn' ? composer.stop : undefined,
   })
-  useEffect(() => {
-    const listener = (e: KeyboardEvent) => handleKey(e)
-    window.addEventListener('keydown', listener)
-    return () => window.removeEventListener('keydown', listener)
-  }, [])
 
   function reconnect() {
     setConnection({ state: 'connecting' })
@@ -164,7 +104,6 @@ function Workspace({ options }: { options: ReturnType<typeof usePreferences> }) 
   const manage = () => show('providers')
   const settingsButton = <button className="icon settings-button" aria-label={preferences.title}
     title={preferences.title} onClick={() => show('settings')}><Icon name="settings" size={19} /></button>
-  const newChat = (workspaceId: string) => select({ kind: 'new', workspaceId })
   return (
     <>
       {sidebar && <>
@@ -216,7 +155,7 @@ function Workspace({ options }: { options: ReturnType<typeof usePreferences> }) 
           </footer>
         </aside>
       </>}
-      <main inert={compact && sidebar}>
+      <main inert={drawer}>
         <header>
           {!sidebar && toggle}
           {workspace ? <><Icon name="folder" size={17} /><span className="clip" title={workspace.path}>{folderName(workspace)}</span></> : !sidebar && 'Relay'}

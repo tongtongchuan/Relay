@@ -2,6 +2,7 @@ import { lazy, memo, Suspense, useDeferredValue, useRef, useState, type ReactNod
 import Markdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { desktop } from './desktop'
+import { Dialog } from './Dialog'
 import { Icon } from './Icon'
 import { useTranslations } from './i18n'
 import { webAddress } from './links'
@@ -25,27 +26,28 @@ export function Copy({ text, code }: { text: string; code?: boolean }) {
 }
 
 function Link({ address, children }: { address?: string; children: ReactNode }) {
-  const dialog = useRef<HTMLDialogElement>(null)
+  const [destination, setDestination] = useState<string>()
+  const close = () => setDestination(undefined)
   const [failed, setFailed] = useState(false)
   const { messages: { transcript: text, actions } } = useTranslations()
   if (!address) return <>{children}</>
   return <>
     <button className="external" title={address} onClick={() => {
       setFailed(false)
-      dialog.current?.showModal()
+      setDestination(address)
     }}>{children}<Icon name="external" size={13} /></button>
-    <dialog ref={dialog} className="open-link" aria-label={text.openLinkTitle}>
+    {destination && <Dialog className="open-link" aria-label={text.openLinkTitle} onDismiss={close}>
       <h2>{text.openLinkTitle}</h2>
       <p>{text.openLinkWarning}</p>
-      <code dir="ltr">{address}</code>
+      <code dir="ltr">{destination}</code>
       {failed && <p role="alert" className="error">{text.openError}</p>}
       <footer>
-        <button onClick={() => dialog.current?.close()}>{actions.cancel}</button>
+        <button onClick={close}>{actions.cancel}</button>
         <button className="primary" onClick={() => {
-          void desktop.openLink(address).then(() => dialog.current?.close(), () => setFailed(true))
+          void desktop.openLink(destination).then(close, () => setFailed(true))
         }}>{text.openLink}</button>
       </footer>
-    </dialog>
+    </Dialog>}
   </>
 }
 

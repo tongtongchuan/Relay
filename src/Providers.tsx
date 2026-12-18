@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState, type SubmitEvent } from 'react'
+import { useState, type SubmitEvent } from 'react'
 import { desktop, problem, type Problem, type Provider, type Settings } from './desktop'
+import { Dialog } from './Dialog'
 import { Icon } from './Icon'
 import { useTranslations } from './i18n'
 
@@ -12,12 +13,10 @@ type Props = {
 export function Providers({ providers, onChange, onClose }: Props) {
   const { failures, messages: { actions, providerSettings, providerForm } } = useTranslations()
   const [models, setModels] = useState('')
-  const dialog = useRef<HTMLDialogElement>(null)
   const [page, setPage] = useState<'list' | 'form' | 'remove'>(providers.length ? 'list' : 'form')
   const [current, setCurrent] = useState<Provider>()
   const [error, setError] = useState<Problem>()
   const [busy, setBusy] = useState(false)
-  useEffect(() => { dialog.current?.showModal() }, [])
 
   function edit(provider?: Provider) {
     setCurrent(provider)
@@ -76,10 +75,7 @@ export function Providers({ providers, onChange, onClose }: Props) {
     : page === 'remove' ? providerSettings.removeProvider
     : current ? providerSettings.editProvider : providerSettings.addProvider
   return (
-    <dialog ref={dialog} aria-labelledby="dialog-title" onCancel={e => {
-      e.preventDefault()
-      if (!busy) onClose()
-    }}>
+    <Dialog aria-labelledby="dialog-title" onDismiss={() => { if (!busy) onClose() }}>
       <header>
         {page !== 'list' && providers.length > 0 &&
           <button className="icon" aria-label={actions.back} onClick={back} disabled={busy}><Icon name="back" /></button>}
@@ -148,6 +144,6 @@ export function Providers({ providers, onChange, onClose }: Props) {
           </footer>
         </form>
       )}
-    </dialog>
+    </Dialog>
   )
 }

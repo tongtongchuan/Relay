@@ -1,7 +1,6 @@
 //! The OS supplies drop paths. The window can consume the current drop once
 //! but cannot ask the desktop to read an arbitrary local path.
 use crate::profile_for;
-use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 use relay::profile::Problem;
 use std::{path::PathBuf, sync::Mutex};
 use tauri::{AppHandle, DragDropEvent, Emitter, Manager, Window, WindowEvent};
@@ -49,19 +48,8 @@ pub async fn paste_image(app: AppHandle) -> Result<Vec<Uuid>, Problem> {
         let Ok(image) = app.clipboard().read_image() else {
             return Ok(vec![]);
         };
-        if image.width() > 8192 || image.height() > 8192 || image.rgba().len() > 96 * 1024 * 1024 {
-            return Err(Problem::InvalidImage);
-        }
-        let mut bytes = vec![];
-        PngEncoder::new(&mut bytes)
-            .write_image(
-                image.rgba(),
-                image.width(),
-                image.height(),
-                ExtendedColorType::Rgba8,
-            )
-            .map_err(|_| Problem::InvalidImage)?;
-        Ok(vec![profile_for(&app)?.store_bytes(&bytes)?])
+        let id = profile_for(&app)?.store_rgba(image.width(), image.height(), image.rgba())?;
+        Ok(vec![id])
     })
     .await
     .map_err(|_| Problem::Storage)?

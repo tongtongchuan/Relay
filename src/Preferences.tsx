@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useState } from 'react'
+import { Dialog } from './Dialog'
 import { Icon } from './Icon'
 import { useTranslations, type Locale } from './i18n'
 
@@ -64,11 +65,9 @@ export const mac = /Mac/i.test(navigator.platform)
 type Props = { options: ReturnType<typeof usePreferences>; close: () => void }
 
 export function PreferencesDialog({ options: { preferences, change, failed }, close }: Props) {
-  const dialog = useRef<HTMLDialogElement>(null)
   const { messages: { preferences: text, actions, navigation, chat, composer } } = useTranslations()
-  useEffect(() => { dialog.current?.showModal() }, [])
   const primary = mac ? '⌘' : 'Ctrl'
-  return <dialog className="preferences" aria-labelledby="settings-title" ref={dialog} onCancel={close}>
+  return <Dialog className="preferences" aria-labelledby="settings-title" onDismiss={close}>
     <header>
       <h2 id="settings-title">{text.title}</h2>
       <button className="icon" aria-label={actions.close} onClick={close}><Icon name="close" /></button>
@@ -92,5 +91,5 @@ export function PreferencesDialog({ options: { preferences, change, failed }, cl
       [navigation.toggleSidebar, primary + '+Shift+S'], [text.title, primary + '+,'],
       [text.focusComposer, primary + '+L'], [text.newLine, 'Shift+Enter'], [composer.stopReply, 'Esc'],
     ].map(([label, shortcut]) => <div key={label}><dt>{label}</dt><dd><kbd>{shortcut}</kbd></dd></div>)}</dl>
-  </dialog>
+  </Dialog>
 }

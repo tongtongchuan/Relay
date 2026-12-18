@@ -59,8 +59,9 @@ the field, `providerForm.namePlaceholder` shows an example, and
 Use `actions` for shared commands such as `actions.cancel`.
 
 Keep the same key paths in English and Chinese. For labels looked up by
-status or error code, keep the serialized code as the final key. Rust tests
-check those keys against the corresponding enums.
+code, keep the serialized code as the final key, including hyphens in
+Codex policies such as `policy.approval.on-request`. Rust tests check
+these keys against Relay enums and the supported Codex policy codes.
 
 ## Submit a change
 

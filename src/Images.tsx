@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { desktop } from './desktop'
+import { Dialog } from './Dialog'
 import { Icon } from './Icon'
 import { useTranslations } from './i18n'
 import { imageTypes } from './imageInput'
@@ -22,7 +23,8 @@ export function ImagePicker({ disabled, attach, textOnly }: { disabled: boolean;
 function Thumbnail({ id, position, remove }: { id: string; position: number; remove?: () => void }) {
   const { messages: { images, actions } } = useTranslations()
   const [url, setUrl] = useState<string | null>()
-  const preview = useRef<HTMLDialogElement>(null)
+  const [preview, setPreview] = useState(false)
+  const close = () => setPreview(false)
   useEffect(() => {
     let active = true
     void desktop.previewImage(id).then(value => {
@@ -33,13 +35,13 @@ function Thumbnail({ id, position, remove }: { id: string; position: number; rem
   const alt = images.imageLabel + ' ' + position
   return <div className="thumbnail">
     {url ? <>
-      <button aria-label={images.preview + ' ' + position} onClick={() => preview.current?.showModal()}>
+      <button aria-label={images.preview + ' ' + position} onClick={() => setPreview(true)}>
         <img src={url} alt={alt} onError={() => setUrl(null)} />
       </button>
-      <dialog className="preview" ref={preview} aria-label={alt} onClick={() => preview.current?.close()}>
+      {preview && <Dialog className="preview" aria-label={alt} onClick={close} onDismiss={close}>
         <button className="icon" aria-label={actions.close}><Icon name="close" /></button>
         <img src={url} alt={alt} />
-      </dialog>
+      </Dialog>}
     </> : <span role="status">{url === null ? images.unavailable : '…'}</span>}
     {remove && <button className="remove-image" aria-label={images.removeImage + ' ' + position}
       onClick={remove}><Icon name="close" size={14} /></button>}

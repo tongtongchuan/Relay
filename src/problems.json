@@ -16,8 +16,8 @@
     "noReply": "Codex finished without a text reply.",
     "timeout": "Codex did not respond in time. Check the conversation before sending again.",
     "expiredApproval": "This request is no longer awaiting approval.",
-    "invalidImage": "Use a valid PNG, JPEG or WebP image up to 8192 pixels per side.",
-    "imageLimit": "Attach up to four images, each at most 2 MiB.",
+    "invalidImage": "Use a valid PNG, JPEG or WebP image up to {maxSide} pixels per side.",
+    "imageLimit": "Attach up to {maxImages} images, each at most {maxMiB} MiB.",
     "missingImage": "An image is missing. Remove it or attach it again.",
     "textOnlyModel": "This model takes text only. Remove the images or choose another model."
   },
@@ -38,8 +38,8 @@
     "noReply": "Codex 已结束本轮处理，未返回文字。",
     "timeout": "Codex 响应超时，请在再次发送前检查对话。",
     "expiredApproval": "此审批请求已失效。",
-    "invalidImage": "请使用有效的 PNG、JPEG 或 WebP 图片，宽高均不超过 8192 像素。",
-    "imageLimit": "最多可添加 4 张图片，每张不超过 2 MiB。",
+    "invalidImage": "请使用有效的 PNG、JPEG 或 WebP 图片，宽高均不超过 {maxSide} 像素。",
+    "imageLimit": "最多可添加 {maxImages} 张图片，每张不超过 {maxMiB} MiB。",
     "missingImage": "图片丢失，请移除或重新添加。",
     "textOnlyModel": "此模型仅支持文字。请移除图片或选择其他模型。"
   }

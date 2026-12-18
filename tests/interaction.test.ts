@@ -5,6 +5,8 @@ import { sendOnEnter, shortcut } from '../src/shortcuts.ts'
 import { apply, blank, canSend, edit, opensNewChat, retryInput, start } from '../src/chats.ts'
 import { restore, snapshot } from '../src/chatIndex.ts'
 import { reconcile } from '../src/history.ts'
+import { importImages } from '../src/imageInput.ts'
+import limits from '../src/image-limits.json' with { type: 'json' }
 
 const event = { key: 'Enter', keyCode: 13, shiftKey: false, isComposing: false,
   metaKey: false, ctrlKey: false, altKey: false, repeat: false }
@@ -29,6 +31,18 @@ test('links must be absolute HTTP(S) destinations without credentials', () => {
     '//example.org', 'https://user:pass@example.org', 'https://bad name/', 'mailto:a@example.org']) {
     assert.equal(webAddress(unsafe), '')
   }
+})
+
+test('image imports count the current draft and reject oversized files before reading', async () => {
+  const host = {
+    storeImage: async () => assert.fail('unexpected image import'),
+    nativeImages: async () => ['photo'],
+  }
+  const full = limits.maxImages
+  const file = new File([new Uint8Array(limits.maxMiB * 1024 * 1024 + 1)], 'large.png', { type: 'image/png' })
+  assert.deepEqual(await importImages([file], 0, host), { images: [], error: 'imageLimit' })
+  assert.deepEqual(await importImages('clipboard', full - 1, host), { images: ['photo'] })
+  assert.deepEqual(await importImages({ token: 'drop' }, full, host), { images: [], error: 'imageLimit' })
 })
 
 test('a failed image-only message is editable, survives restart and never matches a different photo', () => {

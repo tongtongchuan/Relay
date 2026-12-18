@@ -339,6 +339,31 @@ fn old_profiles_restore_the_last_added_workspace_until_the_first_selection() {
 const PICTURE: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
 #[test]
+fn clipboard_images_check_dimensions_and_buffer_length_before_encoding() {
+    let f = Fixture::new();
+    let profile = f.open();
+    let limits: serde_json::Value =
+        serde_json::from_str(include_str!("../../../src/image-limits.json")).unwrap();
+    let side = limits["maxSide"].as_u64().unwrap() as u32;
+    let row = vec![0; side as usize * 4];
+    let id = profile.store_rgba(side, 1, &row).unwrap();
+    let png = profile.image(id).unwrap();
+    assert!(png.starts_with("data:image/png;base64,"));
+    assert_eq!(profile.store_image(&png).unwrap(), id);
+    for (width, height) in [(side + 1, 1), (1, side + 1), (0, 1)] {
+        let pixels = vec![0; (width * height * 4) as usize];
+        assert_eq!(
+            profile.store_rgba(width, height, &pixels),
+            Err(Problem::InvalidImage)
+        );
+    }
+    assert_eq!(
+        profile.store_rgba(1, 1, &[0; 3]),
+        Err(Problem::InvalidImage)
+    );
+}
+
+#[test]
 fn validated_images_survive_restart_until_the_draft_or_recovery_is_cleared() {
     let f = Fixture::new();
     let workspace = f.open().add_workspace(&f.0).unwrap().selected.unwrap();

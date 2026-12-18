@@ -2,13 +2,32 @@
 //! conversation history is ever opened. Codex receives only inline images.
 use super::{Problem, Profile, private_dir, write_private};
 use base64::prelude::{BASE64_STANDARD, Engine};
-use image::{ImageFormat, ImageReader, Limits};
+use image::{
+    ExtendedColorType, ImageEncoder, ImageFormat, ImageReader, Limits, codecs::png::PngEncoder,
+};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, fs, io::Cursor, path::PathBuf};
+use std::{collections::HashSet, fs, io::Cursor, path::PathBuf, sync::LazyLock};
 use uuid::Uuid;
 
-const MAX_BYTES: usize = 2 * 1024 * 1024;
-const MAX_IMAGES: usize = 4;
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageLimits {
+    max_images: usize,
+    #[serde(rename = "maxMiB")]
+    max_mib: usize,
+    max_side: u32,
+}
+
+static LIMITS: LazyLock<ImageLimits> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../../src/image-limits.json"))
+        .expect("Invalid bundled image limits")
+});
+const MAX_DECODED_BYTES: usize = 96 * 1024 * 1024;
+
+fn max_bytes() -> usize {
+    LIMITS.max_mib * 1024 * 1024
+}
 
 fn image_id(data: &[u8]) -> Uuid {
     let digest = Sha256::digest(data);
@@ -25,9 +44,9 @@ fn format(data: &[u8]) -> Result<ImageFormat, Problem> {
 fn validate(bytes: &[u8]) -> Result<(), Problem> {
     let format = format(bytes)?;
     let mut limits = Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(96 * 1024 * 1024);
+    limits.max_image_width = Some(LIMITS.max_side);
+    limits.max_image_height = Some(LIMITS.max_side);
+    limits.max_alloc = Some(MAX_DECODED_BYTES as u64);
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     reader.limits(limits);
     reader.decode().map_err(|_| Problem::InvalidImage)?;
@@ -46,7 +65,7 @@ impl Profile {
             .strip_prefix("data:")
             .and_then(|s| s.split_once(";base64,"))
             .ok_or(Problem::InvalidImage)?;
-        if encoded.len() > MAX_BYTES.div_ceil(3) * 4 {
+        if encoded.len() > max_bytes().div_ceil(3) * 4 {
             return Err(Problem::ImageLimit);
         }
         let data = BASE64_STANDARD
@@ -59,7 +78,7 @@ impl Profile {
     }
 
     pub fn import_drop(&self, paths: &[PathBuf]) -> Result<Vec<Uuid>, Problem> {
-        if paths.len() > MAX_IMAGES {
+        if paths.len() > LIMITS.max_images {
             return Err(Problem::ImageLimit);
         }
         paths
@@ -69,7 +88,7 @@ impl Profile {
                 if !meta.is_file() {
                     return Err(Problem::InvalidImage);
                 }
-                if meta.len() > MAX_BYTES as u64 {
+                if meta.len() > max_bytes() as u64 {
                     return Err(Problem::ImageLimit);
                 }
                 let bytes = fs::read(path).map_err(|_| Problem::MissingImage)?;
@@ -78,8 +97,24 @@ impl Profile {
             .collect()
     }
 
-    pub fn store_bytes(&self, data: &[u8]) -> Result<Uuid, Problem> {
-        if data.len() > MAX_BYTES {
+    pub fn store_rgba(&self, width: u32, height: u32, rgba: &[u8]) -> Result<Uuid, Problem> {
+        let sides = 1..=LIMITS.max_side;
+        if !sides.contains(&width)
+            || !sides.contains(&height)
+            || rgba.len() > MAX_DECODED_BYTES
+            || rgba.len() != width as usize * height as usize * 4
+        {
+            return Err(Problem::InvalidImage);
+        }
+        let mut bytes = vec![];
+        PngEncoder::new(&mut bytes)
+            .write_image(rgba, width, height, ExtendedColorType::Rgba8)
+            .map_err(|_| Problem::InvalidImage)?;
+        self.store_bytes(&bytes)
+    }
+
+    pub(super) fn store_bytes(&self, data: &[u8]) -> Result<Uuid, Problem> {
+        if data.len() > max_bytes() {
             return Err(Problem::ImageLimit);
         }
         validate(data)?;
@@ -101,7 +136,7 @@ impl Profile {
     pub fn image(&self, id: Uuid) -> Result<String, Problem> {
         let path = self.image_dir()?.join(id.to_string());
         let meta = fs::symlink_metadata(&path).map_err(|_| Problem::MissingImage)?;
-        if !meta.is_file() || meta.len() > MAX_BYTES as u64 {
+        if !meta.is_file() || meta.len() > max_bytes() as u64 {
             return Err(Problem::InvalidImage);
         }
         let data = fs::read(&path).map_err(|_| Problem::MissingImage)?;
@@ -116,7 +151,7 @@ impl Profile {
     }
 
     pub(crate) fn attachments(&self, ids: &[Uuid]) -> Result<Vec<String>, Problem> {
-        if ids.len() > MAX_IMAGES {
+        if ids.len() > LIMITS.max_images {
             return Err(Problem::ImageLimit);
         }
         ids.iter().map(|id| self.image(*id)).collect()

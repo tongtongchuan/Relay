@@ -1,8 +1,9 @@
 import { createContext, useContext } from 'react'
-import connectionErrorsByLocale from './connection-errors.json'
-import messagesByLocale from './messages.json'
-import outcomes from './outcomes.json'
-import problems from './problems.json'
+import connectionErrorsByLocale from './connection-errors.json' with { type: 'json' }
+import limits from './image-limits.json' with { type: 'json' }
+import messagesByLocale from './messages.json' with { type: 'json' }
+import outcomes from './outcomes.json' with { type: 'json' }
+import problems from './problems.json' with { type: 'json' }
 
 export type Locale = keyof typeof messagesByLocale
 type Copy = typeof messagesByLocale.en
@@ -14,8 +15,16 @@ const translatedOutcomes: Record<Locale, typeof outcomes.en> = outcomes
 
 export const Language = createContext<Locale>('en')
 
+function imageHint(template: string) {
+  return template.replaceAll('{maxImages}', String(limits.maxImages))
+    .replaceAll('{maxMiB}', String(limits.maxMiB))
+    .replaceAll('{maxSide}', String(limits.maxSide))
+}
+
 function translations(locale: Locale) {
-  const messages = copies[locale]
+  const copy = copies[locale]
+  const messages = { ...copy, images: { ...copy.images, limitsHint: imageHint(copy.images.limitsHint) } }
+  const errors = translatedProblems[locale]
   const transport = messages.connection.communicationError
   return {
     messages,
@@ -24,7 +33,7 @@ function translations(locale: Locale) {
       desktop: messages.connection.desktopRequiredError,
       transport,
     },
-    failures: { ...translatedProblems[locale], transport },
+    failures: { ...errors, transport, imageLimit: imageHint(errors.imageLimit), invalidImage: imageHint(errors.invalidImage) },
     chatStatus: { ...messages.chat.activity, ...messages.chat.status, ...translatedOutcomes[locale] },
   }
 }
