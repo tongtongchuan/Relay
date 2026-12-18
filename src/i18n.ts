@@ -15,23 +15,22 @@ const translatedOutcomes: Record<Locale, typeof outcomes.en> = outcomes
 
 export const Language = createContext<Locale>('en')
 
-type MessageGroup = { [key: string]: string | MessageGroup }
+type MessageGroup = { readonly [key: string]: string | MessageGroup }
 const placeholders = new Map(Object.entries(limits).map(([key, value]) => [`{${key}}`, String(value)]))
 
-function fill(group: MessageGroup) {
-  for (const [key, value] of Object.entries(group)) {
-    if (typeof value === 'string') {
-      group[key] = value.replace(/\{\w+\}/g, token => placeholders.get(token) ?? token)
-    } else {
-      fill(value)
-    }
-  }
+function fillPlaceholders<T extends MessageGroup>(group: T): T {
+  return Object.fromEntries(Object.entries(group).map(([key, value]) => [
+    key,
+    typeof value === 'string'
+      ? value.replace(/\{\w+\}/g, token => placeholders.get(token) ?? token)
+      : fillPlaceholders(value),
+  ])) as T
 }
 
 function translations(locale: Locale) {
   const messages = copies[locale]
   const transport = messages.connection.communicationError
-  const copy = structuredClone({
+  return fillPlaceholders({
     messages,
     connectionErrors: {
       ...connectionErrorsByLocale[locale],
@@ -41,8 +40,6 @@ function translations(locale: Locale) {
     failures: { ...translatedProblems[locale], transport },
     chatStatus: { ...messages.chat.activity, ...messages.chat.status, ...translatedOutcomes[locale] },
   })
-  fill(copy)
-  return copy
 }
 
 const languages = { en: translations('en'), zh: translations('zh') }

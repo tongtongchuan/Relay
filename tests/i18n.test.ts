@@ -24,6 +24,13 @@ test('English and Chinese UI messages share the same grouped keys and have nonem
   assert.deepEqual(messagePaths(messages.zh).sort(), messagePaths(messages.en).sort())
 })
 
+test('loading translations preserves the original templates in both languages', () => {
+  for (const { images } of Object.values(messages)) {
+    assert.match(images.limitsHint, /\{maxImages\}/)
+    assert.match(images.limitsHint, /\{maxMiB\}/)
+  }
+})
+
 test('all translation groups resolve placeholders and show the configured image limits', () => {
   function Hints() {
     const translations = useTranslations()
