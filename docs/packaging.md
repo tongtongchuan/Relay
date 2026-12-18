@@ -19,16 +19,21 @@ verification, check the pin and replace that archive with the official file.
 
 ## Build installers
 
-Run `pnpm build` on the target OS. Find the output under
-`src-tauri/target/release/bundle/`. The manual
-[Build desktop installers workflow](../.github/workflows/desktop.yml) can
-also build on each OS and store the results as workflow artifacts.
+Run `pnpm build` on the target OS. To build a test package from a Git
+checkout, follow [the acceptance guide](acceptance.md). Its
+`pnpm package:test` command also writes `build-info.json` beside the format
+directories under `src-tauri/target/release/bundle/`. If the
+[manual workflow](../.github/workflows/desktop.yml) is available on your
+default branch, it can run the same build and store the record with its
+artifacts.
 
-| Platform | Output | Relay's private Codex home |
-| --- | --- | --- |
-| Windows | NSIS installer | `%LOCALAPPDATA%\io.github.tongtongchuan.relay\codex` |
-| macOS | App and DMG | `~/Library/Application Support/io.github.tongtongchuan.relay/codex` |
-| Linux | Debian package and AppImage | `$XDG_DATA_HOME/io.github.tongtongchuan.relay/codex`, typically under `~/.local/share` |
+| Platform | Output directories |
+| --- | --- |
+| Windows | `nsis` |
+| macOS | `macos` and `dmg` |
+| Linux | `deb` and `appimage` |
+
+See [local files](install.md#local-files) for the data folder on each system.
 
 Linux builds need `patchelf`. On a host without FUSE, you can run
 `NO_STRIP=1 APPIMAGE_EXTRACT_AND_RUN=1 pnpm build`. The
@@ -106,3 +111,56 @@ ID. Give A a second model ID. Use synthetic keys and a test workspace.
    Checking upstream terms remains a manual step.
 4. Run the [automated checks](../CONTRIBUTING.md#test-a-change), rebuild the
    packages and repeat the installer checks.
+
+## Third-party notices
+
+The package contains a `resources/licenses` folder. Look under the
+installation directory on Windows, the app's `Contents/Resources` on macOS
+or the product directory under `usr/lib` in the Linux package. Keep this
+folder with the executable.
+
+- The [Codex notices](../src-tauri/resources/licenses) cover Codex and its
+  bundled helpers. The release manifest pins the reviewed files.
+- [Notice preparation](../scripts/prepare-notices.mjs) builds
+  `Relay-licenses.txt` before bundling. It includes the Relay license,
+  Vite's notices for the shipped frontend and the normal Cargo dependency
+  graph for that target. It groups identical license texts and includes
+  versioned crate links. Build tools and test fixtures have separate graphs.
+- Some crates omit workspace files from their published archives. The
+  [reviewed copies](../scripts/licenses) include
+  [dlopen2](https://github.com/OpenByteDev/dlopen2/blob/cc80e4a0a90d499b677fdf7743699b4b3a43a989/LICENSE),
+  [webview2-rs](https://github.com/wravery/webview2-rs/blob/edc2caf886175ccaebe86078c9cfe1ae2a187328/LICENSE),
+  [clipboard-win](https://github.com/DoumanAsh/clipboard-win/blob/a71229f8eab05000491982a0e6b4b3e66b3e0c6c/LICENSE),
+  [objc2](https://github.com/madsmtm/objc2/blob/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md)
+  and the [Mozilla Public License 2.0](https://www.mozilla.org/MPL/2.0/)
+  used by `selectors`. The two `libappindicator` crates share license files.
+  The `alloc-stdlib` workspace license matches the copy in `alloc-no-stdlib`.
+
+When updating dependencies, review missing or changed notices against the
+versions in the lockfiles. Check the final package for additional libraries
+introduced by platform bundling tools and review their distribution terms
+before publishing.
+
+## Release verification
+
+Record OS signing results separately from Git signatures and checksums.
+The test workflow requests no release credentials.
+
+- For Windows, configure [Tauri Windows signing](https://v2.tauri.app/distribute/sign/windows/)
+  with the publisher's certificate and timestamp service. Run
+  [Get-AuthenticodeSignature](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.security/get-authenticodesignature)
+  on the installer and installed Relay executable. Check for a valid signature
+  and the expected publisher.
+- For macOS, follow [Tauri macOS signing](https://v2.tauri.app/distribute/sign/macos/)
+  and [Apple's notarization process](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution).
+  A direct distribution build needs the appropriate Developer ID identity
+  and separate notarization credentials. Verify each bundled executable,
+  including the Codex helpers. Run `codesign --verify --deep --strict --verbose=2`
+  on the app, `spctl --assess --type execute --verbose` on the installed app
+  and `xcrun stapler validate` on the stapled artifact.
+- For Linux, record how the distributor authenticates the final files. The
+  SHA-256 file hashes alone do not establish a publisher's identity.
+
+Keep credentials outside the repository. Regenerate the build record after
+any step that changes installer bytes. Keep unsigned or unverified packages
+identified as test builds.

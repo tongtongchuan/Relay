@@ -8,7 +8,9 @@ Send text and images, review Codex requests in the chat that made them and
 keep other conversations running. Relay restores your chats and drafts when
 you reopen the app.
 
+- [Install, update or remove Relay](docs/install.md)
 - [Set up a workspace and provider](docs/chat.md)
 - [Run Relay from source and test a change](CONTRIBUTING.md)
 - [Build and verify desktop packages](docs/packaging.md)
-- [Relay license](LICENSE) and [bundled third-party notices](src-tauri/resources/licenses)
+- [Test a desktop build](docs/acceptance.md)
+- [Relay license](LICENSE) and [bundled third-party notices](docs/packaging.md#third-party-notices)

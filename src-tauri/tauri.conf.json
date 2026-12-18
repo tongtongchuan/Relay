@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "pnpm codex:prepare && pnpm web:dev",
     "devUrl": "http://127.0.0.1:1420",
-    "beforeBuildCommand": "pnpm codex:prepare && pnpm web:build",
+    "beforeBuildCommand": "pnpm codex:prepare && pnpm web:build && node scripts/prepare-notices.mjs",
     "frontendDist": "../dist"
   },
   "app": {

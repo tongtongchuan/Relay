@@ -3,6 +3,7 @@ import react from '@vitejs/plugin-react'
 
 export default defineConfig({
   plugins: [react()],
+  build: { license: { fileName: 'frontend-licenses.md' } },
   clearScreen: false,
   server: { watch: { ignored: ['**/src-tauri/**', '**/.cache/**'] } },
 })

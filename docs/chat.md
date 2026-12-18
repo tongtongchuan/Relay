@@ -125,8 +125,8 @@ Pressing Enter to confirm an input method suggestion keeps the draft open.
 
 ## Local data and recovery
 
-The [application data location](packaging.md#build-installers) contains two
-sibling directories.
+The [application data folder](install.md#local-files) contains the following
+Relay and Codex data.
 
 - `profile` contains `settings.json` with workspace paths, provider details
   and references to separate `.key` files. Relay uses directory mode `0700`

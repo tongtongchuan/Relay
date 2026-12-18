@@ -7,6 +7,11 @@ import release from './codex-release.json' with { type: 'json' }
 
 const root = resolve(import.meta.dirname, '..')
 
+export function buildTarget() {
+  return process.env.TAURI_ENV_TARGET_TRIPLE ??
+    execFileSync('rustc', ['-vV'], { encoding: 'utf8' }).match(/^host: (.+)$/m)[1]
+}
+
 export function packageFor(triple) {
   // Codex distributes static musl executables for both Linux hosts.
   const target = triple.replace(/-unknown-linux-gnu$/, '-unknown-linux-musl')
@@ -16,10 +21,14 @@ export function packageFor(triple) {
   return { target, ...release.targets[target] }
 }
 
-export async function verify(file, expected) {
+export async function sha256(file) {
   const hash = createHash('sha256')
   for await (const chunk of createReadStream(file)) hash.update(chunk)
-  if (hash.digest('hex') !== expected) {
+  return hash.digest('hex')
+}
+
+export async function verify(file, expected) {
+  if (await sha256(file) !== expected) {
     throw new Error(`Codex SHA-256 mismatch for ${file}`)
   }
 }
@@ -48,9 +57,7 @@ export async function checkLayout(dir, target) {
 }
 
 async function prepare() {
-  const triple = process.env.TAURI_ENV_TARGET_TRIPLE ??
-    execFileSync('rustc', ['-vV'], { encoding: 'utf8' }).match(/^host: (.+)$/m)[1]
-  const { target, asset, sha256 } = packageFor(triple)
+  const { target, asset, sha256: digest } = packageFor(buildTarget())
   const cache = join(root, '.cache', 'codex', release.version)
   const archive = join(cache, asset)
   const resources = join(root, 'src-tauri', 'resources')
@@ -65,7 +72,7 @@ async function prepare() {
       execFileSync('gh', ['release', 'download', `rust-v${release.version}`, '--repo', 'openai/codex',
         '--pattern', asset, '--output', source], { stdio: 'inherit' })
     }
-    await verify(source, sha256)
+    await verify(source, digest)
     if (!cached) await rename(source, archive)
     execFileSync('tar', ['-xzf', archive, '-C', temp], { stdio: 'inherit' })
     await checkLayout(temp, target)

@@ -35,5 +35,11 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 tokio = { version = "1", features = ["test-util"] }
 schemars = "0.8"
 
+# The stdio test launches a second copy of itself as a mock app-server.
+# Keep the test harness from writing its own output to the protocol pipe.
+[[test]]
+name = "stdio"
+harness = false
+
 [profile.release]
 strip = "symbols"

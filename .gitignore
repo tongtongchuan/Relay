@@ -3,6 +3,7 @@
 /src-tauri/target/
 /src-tauri/gen/
 /src-tauri/resources/codex/
+/src-tauri/resources/licenses/Relay-licenses.txt
 /.cache/
 *.log
 .DS_Store

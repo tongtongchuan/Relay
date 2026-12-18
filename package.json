@@ -7,11 +7,14 @@
   "scripts": {
     "dev": "tauri dev",
     "build": "tauri build",
+    "package:test": "pnpm build && node scripts/record-build.mjs",
     "codex:prepare": "node scripts/prepare-codex.mjs",
     "web:dev": "vite --host 127.0.0.1 --port 1420 --strictPort",
     "web:build": "tsc --noEmit && vite build",
     "check": "tsc --noEmit && tsc -p tests && cargo fmt --manifest-path src-tauri/Cargo.toml --check && cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
-    "test": "node --test scripts/prepare-codex.test.mjs tests/*.test.ts && cargo test --locked --manifest-path src-tauri/Cargo.toml",
+    "test": "node --test scripts/*.test.mjs tests/*.test.ts && cargo test --locked --manifest-path src-tauri/Cargo.toml",
+    "test:providers": "node scripts/test-providers.mjs",
+    "test:ui": "playwright test --config tests/browser/playwright.config.ts",
     "test:codex": "cargo test --locked --manifest-path src-tauri/Cargo.toml -- --ignored",
     "tauri": "tauri"
   },
@@ -24,6 +27,7 @@
     "remark-gfm": "4.0.1"
   },
   "devDependencies": {
+    "@playwright/test": "1.66.1",
     "@tauri-apps/cli": "2.13.0",
     "@types/node": "24.19.5",
     "@types/react": "19.3.4",
