@@ -4,6 +4,8 @@ import { Window } from 'happy-dom'
 import { act, createElement } from 'react'
 import { createRoot } from 'react-dom/client'
 import { status } from '../src/chats.ts'
+import type { ChatIndex } from '../src/chatIndex.ts'
+import index from './chat-index.json' with { type: 'json' }
 import type { HistoryPage, Settings } from '../src/desktop.ts'
 import { useWorkspaceChats, type WorkspaceDesktop } from '../src/useWorkspaceChats.ts'
 
@@ -120,6 +122,65 @@ const beta = { ...alpha, id: 'beta', name: 'B', baseUrl: 'https://b.example/v1' 
 const configured = async () => ({ ...saved('a'), providers: [alpha, beta] })
 type Send = WorkspaceDesktop['send']
 
+test('a stopped draft survives reopening, loading a prior turn and saving the index again', async t => {
+  const [first] = index.chats
+  const workspace = { id: first.workspaceId, path: '/A' }
+  const provider = { ...alpha, id: first.providerId! }
+  let stored: ChatIndex | undefined
+  const { view } = await mount(t, {
+    settings: async () => ({ selected: workspace.id, workspaces: [workspace], providers: [provider] }),
+    loadChats: async () => structuredClone(index) as ChatIndex,
+    history: async () => ({
+      turns: [{ turnId: 'earlier', outcome: 'completed', items: [], text: 'only in Codex' }], nextCursor: null,
+    }),
+    saveChats: async value => { stored = value },
+  })
+  assert.equal(view().chat?.exchanges[0].text, 'only in Codex')
+  assert.equal(view().chat?.draft, first.draft)
+  assert.equal(status(view().chat!), 'stopped')
+  assert.ok(view().retry)
+  await act(async () => { await view().storage.save() })
+  assert.deepEqual(JSON.parse(JSON.stringify(stored)), index)
+})
+
+test('a whitespace-only draft can switch providers in place', async t => {
+  const { view } = await mount(t, { settings: configured })
+  const original = view().chat!.id
+  await act(() => view().update({ draft: ' \t\n　' }))
+  await act(async () => view().chooseProvider(beta.id))
+  assert.equal(view().chat?.id, original)
+  assert.equal(view().chat?.providerId, beta.id)
+  assert.equal(view().send, undefined)
+  assert.equal(view().chats.length, 1)
+})
+
+test('stopping before acknowledgement restores a retryable draft until it is edited', async t => {
+  const sends: Parameters<Send>[] = []
+  const { view } = await mount(t, {
+    settings: configured,
+    send: async (input, report) => { sends.push([input, report]) },
+    stop: async attempt => {
+      const [input, report] = sends.at(-1)!
+      assert.equal(attempt, input.attempt)
+      report({ type: 'stopped' })
+    },
+  })
+  await act(() => view().update({ draft: 'original input' }))
+  await act(async () => view().send!())
+  await act(() => view().stop())
+  assert.equal(sends.length, 1)
+  assert.equal(view().chat?.draft, 'original input')
+  assert.deepEqual(view().chat?.exchanges, [])
+  assert.equal(typeof view().retry, 'function')
+  await act(async () => view().retry!())
+  assert.equal(sends[1][0].text, 'original input')
+  assert.notEqual(sends[1][0].attempt, sends[0][0].attempt)
+  await act(() => view().stop())
+  await act(() => view().update({ draft: 'new input' }))
+  assert.equal(view().retry, undefined)
+  assert.ok(view().send)
+})
+
 test('a provider change keeps an unsent draft private and reuses a truly blank chat', async t => {
   const { view } = await mount(t, { settings: configured })
   const original = view().chat!.id
@@ -139,10 +200,10 @@ test('thread discovery follows cursors and late history cannot replace a newer s
   const a = { threadId: 'A', providerId: alpha.id, model: 'shared', preview: 'First', cwd: '/A' }
   const b = { ...a, threadId: 'B', providerId: beta.id, preview: 'Other' }
   const listThreads = t.mock.fn(async (cursor?: string) => cursor
-    ? { threads: [b, { ...b, cwd: '/unknown', threadId: 'unrelated' }], nextCursor: null }
+    ? { threads: [b, b, { ...b, cwd: '/unknown', threadId: 'unrelated' }], nextCursor: null }
     : { threads: [a], nextCursor: 'page-2' })
   const page = (text: string) => ({
-    turns: [{ turnId: text, status: 'completed', items: [], text }], nextCursor: null,
+    turns: [{ turnId: text, outcome: 'completed' as const, items: [], text }], nextCursor: null,
   })
   const { view } = await mount(t, {
     settings: configured, listThreads,
@@ -235,7 +296,7 @@ test('reconnection checks history before retry and ignores the previous channel'
   assert.equal(view().send, undefined)
   assert.equal(view().chat?.exchanges[0].items[0].text, 'partial')
   await act(async () => page.resolve({
-    turns: [{ turnId: 'turn', text: 'question', status: 'interrupted', items: [] }], nextCursor: null,
+    turns: [{ turnId: 'turn', text: 'question', outcome: 'stopped' as const, items: [] }], nextCursor: null,
   }))
   assert.equal(sends.length, 1)
   await act(async () => view().retry!())
@@ -254,7 +315,7 @@ test('a retired provider remains readable and another provider opens an empty si
       { id: 19, workspaceId: 'a', providerId: 'retired', model: 'shared', draft: 'private', threadId: 't', title: 'old' },
     ] }),
     history: async () => ({
-      turns: [{ turnId: 'old', text: 'private history', items: [], status: 'completed' }], nextCursor: null,
+      turns: [{ turnId: 'old', text: 'private history', items: [], outcome: 'completed' as const }], nextCursor: null,
     }),
   })
   assert.equal(view().chat?.id, 19)

@@ -1,8 +1,8 @@
 //! One owner for the stdio stream, including request correlation and turn routing.
-use super::{ConnectionError, INITIALIZE_ID};
+use super::{ConnectionError, INITIALIZE_ID, turn_outcome};
 mod route;
-use crate::profile::Target;
-use route::Route;
+use crate::{Outcome, profile::Target};
+use route::{Next, Route};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -127,8 +127,6 @@ impl Drop for EventSink {
 struct Opening {
     attempt: u64,
     route: Route,
-    previous: Option<String>,
-    resume: Option<Value>,
     text: String,
     sink: EventSink,
     since: Instant,
@@ -215,11 +213,9 @@ impl Session {
             sink.finish(Err(Failure::InvalidMessage));
             return None;
         }
-        if self
-            .opening
-            .values()
-            .any(|o| o.attempt == attempt || thread.is_some() && o.previous == thread)
-            || self.turns.values().any(|t| t.attempt == attempt)
+        if self.opening.values().any(|o| {
+            o.attempt == attempt || thread.is_some() && o.route.previous() == thread.as_deref()
+        }) || self.turns.values().any(|t| t.attempt == attempt)
             || thread
                 .as_ref()
                 .is_some_and(|id| self.turns.contains_key(id))
@@ -227,57 +223,52 @@ impl Session {
             sink.finish(Err(Failure::Busy));
             return None;
         }
-        let (route, mut config) = Route::prepare(target, executable);
-        let (method, params, resume) = if let Some(previous) = &thread {
-            // Inspect the saved route before applying any overrides on a cold connection.
-            config["threadId"] = json!(previous);
-            config["excludeTurns"] = json!(true);
-            ("thread/read", json!({"threadId":previous}), Some(config))
-        } else {
-            ("thread/start", config, None)
-        };
         let id = self.next_request_id();
+        let (route, frame) = Route::prepare(target, executable, thread, id);
         self.opening.insert(
             id,
             Opening {
                 attempt,
                 route,
-                previous: thread,
-                resume,
                 text,
                 sink,
                 since: Instant::now(),
             },
         );
-        Some(json!({"id":id, "method":method, "params":params}))
+        Some(frame)
     }
 
-    fn opened(&mut self, mut open: Opening, result: &Value) -> Option<Value> {
-        if let (Some(params), Some(previous)) = (open.resume.take(), open.previous.as_deref()) {
-            if let Err(reason) = open.route.inspect(&result["thread"], previous) {
+    fn opened(&mut self, open: Opening, response: &Value) -> Option<Value> {
+        let new_thread = open.route.previous().is_none();
+        let (thread, model) = match open.route.receive(response) {
+            Err(reason) => {
                 open.sink.finish(Err(reason));
                 return None;
             }
-            let id = self.next_request_id();
-            open.since = Instant::now();
-            self.opening.insert(id, open);
-            return Some(json!({"method":"thread/resume", "id":id, "params":params}));
-        }
+            Ok(Next::Resume { route, params }) => {
+                let id = self.next_request_id();
+                self.opening.insert(
+                    id,
+                    Opening {
+                        route,
+                        since: Instant::now(),
+                        ..open
+                    },
+                );
+                return Some(json!({"method":"thread/resume", "id":id, "params":params}));
+            }
+            Ok(Next::Ready { thread, model }) => (thread, model),
+        };
         let Opening {
             attempt,
-            route,
-            previous,
             text,
             sink,
             ..
         } = open;
-        let thread = match route.validate(result, previous.as_deref()) {
-            Ok(id) if previous.is_some() || !self.known_threads.contains(&id) => id,
-            _ => {
-                sink.finish(Err(Failure::WrongTarget));
-                return None;
-            }
-        };
+        if new_thread && self.known_threads.contains(&thread) {
+            sink.finish(Err(Failure::WrongTarget));
+            return None;
+        }
         self.known_threads.insert(thread.clone());
         let request = self.next_request_id();
         sink.send(Event::Started {
@@ -300,7 +291,7 @@ impl Session {
             },
         );
         Some(json!({"method":"turn/start", "id":request, "params":{
-            "threadId":thread, "model":route.model, "input":[{"type":"text","text":text}]
+            "threadId":thread, "model":model, "input":[{"type":"text","text":text}]
         }}))
     }
 
@@ -368,15 +359,7 @@ impl Session {
             return None;
         }
         if let Some(open) = self.opening.remove(&request) {
-            if message.get("error").is_some() {
-                open.sink.finish(Err(if open.resume.is_some() {
-                    Failure::ThreadUnavailable
-                } else {
-                    Failure::RequestFailed
-                }));
-                return None;
-            }
-            return self.opened(open, &message["result"]);
+            return self.opened(open, &message);
         }
         let (thread, turn) = self
             .turns
@@ -431,13 +414,14 @@ impl Session {
                     turn.message(item);
                 }
             }
-            if params["turn"]["status"] == "interrupted" {
+            let outcome = params["turn"]["status"].as_str().and_then(turn_outcome);
+            if outcome == Some(Outcome::Stopped) {
                 turn.sink.end(Event::Stopped);
                 return;
             }
             let result = if turn.declined {
                 Err(Failure::ApprovalRequired)
-            } else if params["turn"]["status"] != "completed" {
+            } else if outcome != Some(Outcome::Completed) {
                 Err(Failure::RequestFailed)
             } else if !turn.replied {
                 Err(Failure::NoReply)

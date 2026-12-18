@@ -1,5 +1,6 @@
 import connectionErrors from './connection-errors.json'
 import messagesByLocale from './messages.json'
+import outcomes from './outcomes.json'
 import problems from './problems.json'
 
 type Locale = keyof typeof messagesByLocale
@@ -18,3 +19,6 @@ export const messages = { ...copies[locale], ...connectionErrors[locale] }
 
 const translatedProblems: Record<Locale, typeof problems.en> = problems
 export const failures = { ...translatedProblems[locale], transport: messages.transport }
+
+const translatedOutcomes: Record<Locale, typeof outcomes.en> = outcomes
+export const chatStatus = { ...messages.progress, ...translatedOutcomes[locale] }

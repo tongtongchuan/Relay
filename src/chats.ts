@@ -1,4 +1,4 @@
-import type { Message, Problem, Provider, TurnEvent, Workspace } from './desktop.ts'
+import type { Message, Outcome, Problem, Provider, TurnEvent, Workspace } from './desktop.ts'
 
 export type Exchange = {
   turnId?: string
@@ -10,20 +10,18 @@ export type Exchange = {
 
 export type Recovery = Pick<Exchange, 'turnId' | 'text' | 'items'> & { previousId?: string }
 
-export type SavedChat = {
+export type Chat = {
   id: number
   workspaceId: string
   providerId?: string
   model?: string
   threadId?: string
   draft: string
+  draftRestored?: boolean
   title: string
-  outcome?: 'completed' | 'failed' | 'stopped'
+  outcome?: Outcome
   recovery?: Recovery
   fragments?: Record<string, Message[]>
-}
-
-export type Chat = SavedChat & {
   exchanges: Exchange[]
   pending?: number
   stopping?: boolean
@@ -49,8 +47,12 @@ export function selection(chat: Chat, providers: Provider[]) {
   return { provider, model }
 }
 
+function hasText(chat: Chat) {
+  return chat.draft.trim().length > 0
+}
+
 export function opensNewChat(chat: Chat) {
-  return !!(chat.threadId || chat.pending !== undefined || chat.exchanges.length || (chat.providerId && chat.draft))
+  return !!(chat.threadId || chat.pending !== undefined || chat.exchanges.length || (chat.providerId && hasText(chat)))
 }
 
 export function status(chat: Chat) {
@@ -64,7 +66,7 @@ export function status(chat: Chat) {
 type Draft = Chat & { providerId: string; model: string }
 
 function hasDraft(chat: Chat): chat is Draft {
-  return chat.pending === undefined && !chat.needsHistory && !!chat.draft.trim() && !!chat.providerId && !!chat.model
+  return chat.pending === undefined && !chat.needsHistory && hasText(chat) && !!chat.providerId && !!chat.model
 }
 
 export function canSend(chat: Chat, providers: Provider[], ready: boolean): chat is Draft {
@@ -77,7 +79,7 @@ export function start(chat: Chat, attempt: number): Chat {
   const fragments = recovery?.turnId && recovery.items.length
     ? { ...chat.fragments, [recovery.turnId]: recovery.items }
     : chat.fragments
-  return { ...chat, fragments, draft: '', pending: attempt, error: undefined, outcome: undefined,
+  return { ...chat, fragments, draft: '', draftRestored: undefined, pending: attempt, error: undefined, outcome: undefined,
     stopFailed: false, recovery: undefined,
     exchanges: [...chat.exchanges, { text: chat.draft, items: [] }] }
 }
@@ -115,7 +117,7 @@ export function apply(chat: Chat, attempt: number, event: TurnEvent): Chat {
       if (uncertain || last.items.length || last.turnId) done.recovery = unfinished(chat)
       if (uncertain) done.needsHistory = true
       if (!last.items.length && !last.turnId) {
-        return { ...done, draft: last.text, exchanges: previous, error }
+        return { ...done, draft: last.text, draftRestored: true, exchanges: previous, error }
       }
       const exchange = error ? { ...last, error } : { ...last, stopped: true }
       return { ...done, exchanges: [...previous, exchange] }
@@ -131,14 +133,14 @@ export function apply(chat: Chat, attempt: number, event: TurnEvent): Chat {
 export function retryText(chat: Chat) {
   if (chat.needsHistory || chat.pending !== undefined) return
   if (chat.outcome !== 'failed' && chat.outcome !== 'stopped') return
-  if (chat.draft) return chat.error ? chat.draft : undefined
+  if (chat.draft) return chat.draftRestored ? chat.draft : undefined
   const last = chat.exchanges.at(-1)
   return last?.error || last?.stopped ? last.text : undefined
 }
 
 // Only unbound, untouched chats can adopt a new default automatically.
 export function withProviders(chat: Chat, providers: Provider[]): Chat {
-  if (opensNewChat(chat) || chat.draft) return chat
+  if (opensNewChat(chat) || hasText(chat)) return chat
   const { provider, model } = selection(chat, providers)
   return model ? chat : blank(chat.id, chat.workspaceId, provider ?? providers[0])
 }

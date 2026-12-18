@@ -26,12 +26,15 @@ interactive approval. Operations already allowed by Codex can still run.
   reply at a time. Switch to another chat to send a message while the first
   reply continues. The sidebar shows progress for each chat.
 - **Stop reply** interrupts only the selected chat. The text received so
-  far stays visible. Use **Retry message** to send the same input again.
+  far stays visible. If you stop before Codex starts the turn, Relay puts
+  your input back in the composer. Click **Retry message** to send the same
+  input again, or edit it and send a new message.
 - Choose another model from the same provider between replies. The next
   message uses that model and keeps the conversation context.
-- You can change providers in an empty chat. If the chat has a draft, a
-  pending reply or history, choosing another provider starts an empty chat
-  in the same folder. The original chat keeps its draft and history.
+- You can change providers in an empty chat. Spaces and line breaks alone
+  count as empty. If the chat has a draft, a pending reply or history,
+  choosing another provider starts an empty chat in the same folder. The
+  original chat keeps its draft and history.
 - Select a past chat to load its latest messages. Click **Load earlier
   messages** at the top of the conversation to read more.
 

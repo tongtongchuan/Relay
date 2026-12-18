@@ -1,6 +1,6 @@
 mod history;
 mod session;
-use crate::profile::Target;
+use crate::{Outcome, profile::Target};
 pub use history::{HistoryPage, ThreadPage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -18,6 +18,16 @@ use tokio::{
 const INITIALIZE_ID: u64 = 1;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const EXIT_GRACE: Duration = Duration::from_millis(1500);
+
+// An in-progress or unrecognized status has no confirmed terminal outcome.
+fn turn_outcome(status: &str) -> Option<Outcome> {
+    match status {
+        "completed" => Some(Outcome::Completed),
+        "interrupted" => Some(Outcome::Stopped),
+        "failed" => Some(Outcome::Failed),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Serialize, PartialEq)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]

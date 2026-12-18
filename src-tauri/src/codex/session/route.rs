@@ -8,18 +8,35 @@ use std::path::{Path, PathBuf};
 pub(super) struct Route {
     cwd: PathBuf,
     provider: String,
-    pub(super) model: String,
-    live_model: Option<String>,
+    model: String,
+    pending: Pending,
+}
+
+enum Pending {
+    Start,
+    Read {
+        thread: String,
+        config: Value,
+    },
+    Resume {
+        thread: String,
+        live_model: Option<String>,
+    },
+}
+
+pub(super) enum Next {
+    Resume { route: Route, params: Value },
+    Ready { thread: String, model: String },
 }
 
 impl Route {
-    pub(super) fn prepare(target: Target, executable: &Path) -> (Self, Value) {
-        let route = Self {
-            cwd: target.cwd,
-            provider: target.provider.codex_id(),
-            model: target.model,
-            live_model: None,
-        };
+    pub(super) fn prepare(
+        target: Target,
+        executable: &Path,
+        previous: Option<String>,
+        id: u64,
+    ) -> (Self, Value) {
+        let provider = target.provider.codex_id();
         // A 1 ms cache lets the next turn pick up a rotated key. Codex may spawn Relay once per request.
         let provider_config = json!({
             "name": target.provider.name, "base_url": target.provider.base_url,
@@ -31,23 +48,92 @@ impl Route {
             }
         });
         let config = json!({
-            "cwd": route.cwd, "modelProvider": route.provider, "model": route.model,
-            "config": { "model_providers": { (route.provider.clone()): provider_config } }
+            "cwd": target.cwd, "modelProvider": provider, "model": target.model,
+            "config": { "model_providers": { (provider.clone()): provider_config } }
         });
-        (route, config)
+        let (pending, frame) = if let Some(thread) = previous {
+            let read = json!({"id":id,"method":"thread/read","params":{"threadId":thread}});
+            (Pending::Read { thread, config }, read)
+        } else {
+            (
+                Pending::Start,
+                json!({"id":id,"method":"thread/start","params":config}),
+            )
+        };
+        (
+            Self {
+                cwd: target.cwd,
+                provider,
+                model: target.model,
+                pending,
+            },
+            frame,
+        )
     }
 
-    pub(super) fn inspect(&mut self, saved: &Value, previous: &str) -> Result<(), Failure> {
-        if !self.matches_thread(saved, Some(previous)) {
+    pub(super) fn previous(&self) -> Option<&str> {
+        match &self.pending {
+            Pending::Start => None,
+            Pending::Read { thread, .. } | Pending::Resume { thread, .. } => Some(thread),
+        }
+    }
+
+    // Consume each request once. Only a verified read can produce a resume request.
+    pub(super) fn receive(self, response: &Value) -> Result<Next, Failure> {
+        if response.get("error").is_some() {
+            return Err(match self.pending {
+                Pending::Read { .. } => Failure::ThreadUnavailable,
+                _ => Failure::RequestFailed,
+            });
+        }
+        let result = &response["result"];
+        let saved = &result["thread"];
+        let id = saved["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(Failure::WrongTarget)?;
+        if self.previous().is_some_and(|previous| previous != id)
+            || !self.matches_folder(&saved["cwd"])
+            || saved["modelProvider"] != self.provider
+        {
             return Err(Failure::WrongTarget);
         }
-        match saved["status"]["type"].as_str() {
-            Some("active") => return Err(Failure::Busy),
-            Some("idle") => self.live_model = saved["model"].as_str().map(str::to_owned),
-            Some("notLoaded") => (),
-            _ => return Err(Failure::ThreadUnavailable),
+        let live_model = match self.pending {
+            Pending::Read { thread, mut config } => {
+                let live_model = match saved["status"]["type"].as_str() {
+                    Some("active") => return Err(Failure::Busy),
+                    Some("idle") => saved["model"].as_str().map(str::to_owned),
+                    Some("notLoaded") => None,
+                    _ => return Err(Failure::ThreadUnavailable),
+                };
+                config["threadId"] = json!(thread);
+                config["excludeTurns"] = json!(true);
+                let route = Self {
+                    pending: Pending::Resume { thread, live_model },
+                    ..self
+                };
+                return Ok(Next::Resume {
+                    route,
+                    params: config,
+                });
+            }
+            Pending::Start => None,
+            Pending::Resume { ref live_model, .. } => live_model.as_deref(),
+        };
+
+        // A live thread may keep its verified model until the next turn.
+        if !self.matches_folder(&result["cwd"])
+            || result["modelProvider"] != self.provider
+            || saved["model"] != result["model"]
+            || (result["model"] != self.model
+                && !live_model.is_some_and(|model| result["model"] == model))
+        {
+            return Err(Failure::WrongTarget);
         }
-        Ok(())
+        Ok(Next::Ready {
+            thread: id.to_owned(),
+            model: self.model,
+        })
     }
 
     fn matches_folder(&self, value: &Value) -> bool {
@@ -56,36 +142,5 @@ impl Route {
             .and_then(|s| dunce::canonicalize(s).ok())
             .as_ref()
             == Some(&self.cwd)
-    }
-
-    fn matches_thread(&self, thread: &Value, previous: Option<&str>) -> bool {
-        thread["id"]
-            .as_str()
-            .is_some_and(|id| !id.is_empty() && previous.is_none_or(|old| old == id))
-            && self.matches_folder(&thread["cwd"])
-            && thread["modelProvider"] == self.provider
-    }
-
-    // An already loaded thread can ignore resume overrides. Only its verified
-    // current model or the requested model is valid before the turn override.
-    pub(super) fn validate(
-        &self,
-        result: &Value,
-        previous: Option<&str>,
-    ) -> Result<String, Failure> {
-        let thread = &result["thread"];
-        if !self.matches_thread(thread, previous)
-            || !self.matches_folder(&result["cwd"])
-            || result["modelProvider"] != self.provider
-            || thread["model"] != result["model"]
-            || (result["model"] != self.model
-                && !self
-                    .live_model
-                    .as_ref()
-                    .is_some_and(|model| result["model"] == *model))
-        {
-            return Err(Failure::WrongTarget);
-        }
-        Ok(thread["id"].as_str().unwrap().to_owned())
     }
 }

@@ -4,8 +4,18 @@ pub mod profile;
 
 use codex::{Codex, Event, Failure};
 use profile::{Problem, Profile};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+/// A terminal result shared by the chat index and history pages.
+#[derive(Debug, PartialEq, Deserialize, Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum Outcome {
+    Completed,
+    Stopped,
+    Failed,
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

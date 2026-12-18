@@ -1,5 +1,6 @@
 //! Read-only app-server requests never resume a thread or contact its provider.
-use super::{Codex, Failure, SessionCommand};
+use super::{Codex, Failure, SessionCommand, turn_outcome};
+use crate::Outcome;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -36,7 +37,7 @@ pub struct HistoryTurn {
     pub turn_id: String,
     pub text: String,
     pub items: Vec<Message>,
-    pub status: String,
+    pub outcome: Option<Outcome>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -162,7 +163,7 @@ fn history_turn(turn: Value) -> Result<HistoryTurn, Failure> {
     }
     Ok(HistoryTurn {
         turn_id: required("id")?,
-        status: required("status")?,
+        outcome: turn_outcome(turn["status"].as_str().ok_or(Failure::RequestFailed)?),
         text: text.join("\n"),
         items,
     })

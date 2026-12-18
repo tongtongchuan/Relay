@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { apply, blank, canSend, start, retryText } from '../src/chats.ts'
-import { indexWriter, prepend, reconcile, restore, snapshot, type ChatIndex } from '../src/history.ts'
+import { indexWriter, restore, snapshot, type ChatIndex } from '../src/chatIndex.ts'
+import { prepend, reconcile } from '../src/history.ts'
 
 const provider = { id: 'p', name: 'Provider', baseUrl: 'https://example.org/v1', models: ['model'] }
 const initial = { ...blank(1, 'w', provider), draft: 'question' }
 const sent = apply(start(initial, 1), 1, { type: 'started', threadId: 'thread' })
 const acknowledged = apply(sent, 1, { type: 'turn', turnId: 'one' })
 const partial = apply(acknowledged, 1, { type: 'delta', itemId: 'item', delta: 'partial' })
-const completed = { turnId: 'one', text: 'question', items: [{ id: 'item', text: 'final reply' }], status: 'completed' }
+const completed = { turnId: 'one', text: 'question', items: [{ id: 'item', text: 'final reply' }], outcome: 'completed' as const }
 
 test('a recovered attempt must check history before retrying, and a final answer supersedes local text', () => {
   const interrupted = restore(snapshot([partial], 1).chats[0])
@@ -43,7 +44,7 @@ test('interrupted items survive later turns and pagination without overwriting s
   const restored = restore(snapshot([later], 1).chats[0])
   const newest = { ...completed, text: 'another', turnId: 'later' }
   const current = reconcile(restored, { turns: [newest], nextCursor: 'cursor' })
-  const first = { ...completed, status: 'interrupted', items: [] }
+  const first = { ...completed, outcome: 'stopped' as const, items: [] }
   const both = prepend(current, { turns: [first, newest], nextCursor: null })
   assert.equal(both.exchanges.length, 2)
   assert.equal(both.exchanges[0].items[0].text, 'partial')
@@ -56,7 +57,7 @@ test('interrupted items survive later turns and pagination without overwriting s
 test('reloading a stopped turn keeps a deliberately repeated draft', () => {
   const stopped = { ...apply(partial, 1, { type: 'stopped' }), draft: initial.draft }
   const current = restore(snapshot([stopped]).chats[0])
-  const page = { turns: [{ ...completed, status: 'interrupted', items: [] }], nextCursor: null }
+  const page = { turns: [{ ...completed, outcome: 'stopped' as const, items: [] }], nextCursor: null }
   const checked = reconcile(current, page)
   assert.equal(checked.draft, initial.draft)
   assert.equal(checked.exchanges[0].items[0].text, 'partial')

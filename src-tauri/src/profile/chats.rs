@@ -1,6 +1,7 @@
 //! Save drafts, one pending submission per chat and interrupted output that
 //! Codex may omit. Completed messages are read from Codex on demand.
 use super::{Problem, Profile};
+use crate::Outcome;
 use serde::{Deserialize, Serialize};
 use std::{fs, io};
 use uuid::Uuid;
@@ -25,6 +26,8 @@ struct SavedChat {
     #[serde(skip_serializing_if = "Option::is_none")]
     thread_id: Option<String>,
     draft: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    draft_restored: Option<bool>,
     #[serde(default)]
     title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -33,14 +36,6 @@ struct SavedChat {
     recovery: Option<Recovery>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     fragments: std::collections::BTreeMap<String, Vec<PartialMessage>>,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-enum Outcome {
-    Completed,
-    Stopped,
-    Failed,
 }
 
 #[derive(Deserialize, Serialize)]

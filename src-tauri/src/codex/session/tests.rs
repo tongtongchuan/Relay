@@ -299,3 +299,50 @@ fn a_cold_resume_checks_the_saved_destination_before_sending_overrides() {
         })
     ));
 }
+
+#[test]
+fn only_a_verified_live_model_can_differ_from_the_requested_model_on_resume() {
+    for (status, returned_model, accepted) in [
+        ("idle", "previous", true),
+        ("idle", "unrelated", false),
+        ("notLoaded", "previous", false),
+        ("notLoaded", "model", true),
+    ] {
+        let mut session = Session::default();
+        let (mut request, mut rx) = submission();
+        request.thread = Some("thread".into());
+        let cwd = request.target.cwd.clone();
+        let provider = request.target.provider.codex_id();
+        let read = session.submit(request, Path::new("relay")).unwrap();
+        let saved = json!({
+            "id":"thread", "cwd":cwd, "modelProvider":provider, "model":"previous",
+            "status":{"type":status}
+        });
+        let resume = session
+            .receive(json!({
+                "id":read["id"], "result":{"thread":saved}
+            }))
+            .unwrap();
+        assert_eq!(resume["method"], "thread/resume");
+        assert_eq!(resume["params"]["threadId"], "thread");
+        assert!(rx.is_empty());
+        let result = json!({
+            "cwd":cwd, "modelProvider":provider, "model":returned_model,
+            "thread":{"id":"thread","cwd":cwd,"modelProvider":provider,"model":returned_model}
+        });
+        let turn = session.receive(json!({"id":resume["id"], "result":result}));
+        if accepted {
+            let frame = turn.unwrap();
+            assert_eq!(frame["method"], "turn/start");
+            assert_eq!(frame["params"]["model"], "model");
+        } else {
+            assert!(turn.is_none());
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Event::Failed {
+                    reason: Failure::WrongTarget
+                })
+            ));
+        }
+    }
+}

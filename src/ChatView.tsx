@@ -2,8 +2,8 @@ import { useLayoutEffect, useRef } from 'react'
 import { opensNewChat, selection, type Chat } from './chats'
 import type { Provider } from './desktop'
 import { Icon } from './Icon'
-import { messages as m, failures } from './i18n'
-import type { useHistory } from './useHistory'
+import { chatStatus, messages as m, failures } from './i18n'
+import type { useWorkspaceChats } from './useWorkspaceChats'
 import logo from './relay.svg'
 
 type Props = {
@@ -14,7 +14,7 @@ type Props = {
   send?: () => void
   stop: () => void
   retry?: () => void
-  history: ReturnType<typeof useHistory>
+  history: ReturnType<typeof useWorkspaceChats>['history']
   newChat: () => void
 }
 
@@ -67,7 +67,7 @@ function Transcript({ chat, history }: Pick<Props, 'chat' | 'history'>) {
                   {items.map(item => <div key={item.id}>{item.text}</div>)}
                   {chat.pending && i === chat.exchanges.length - 1 &&
                     <span className="pending" role="status" aria-label={m.pending}>•••</span>}
-                  {stopped && <p className="stopped">{m.stopped}</p>}
+                  {stopped && <p className="stopped">{chatStatus.stopped}</p>}
                   {error && <p role="alert" className="error">{failures[error]}</p>}
                 </div>
               </div>
@@ -134,7 +134,7 @@ export function ChatView({ chat, providers, update, chooseProvider, send, stop, 
             </select>
           </label>
           {chat.pending ? <>
-            {chat.stopping && <span className="stopped" role="status">{m.stopping}</span>}
+            {chat.stopping && <span className="stopped" role="status">{chatStatus.stopping}</span>}
             <button className="primary send stop" disabled={chat.stopping} title={m.stop}
               aria-label={m.stop} onClick={stop}><Icon name="stop" size={18} /></button>
           </> : <button className="primary send" title={m.send} aria-label={m.send} disabled={!send}

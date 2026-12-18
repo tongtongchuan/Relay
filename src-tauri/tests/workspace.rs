@@ -1,5 +1,6 @@
 //! Exercise the actual desktop token command and the pinned Codex executable.
 use relay::{
+    Outcome,
     codex::{Codex, Event, Failure, LaunchPaths, Status},
     profile::{Problem, Profile, Provider},
 };
@@ -395,6 +396,11 @@ async fn interrupt_is_local_and_nondefault_threads_resume_after_restart() {
             .any(|t| t.thread_id == thread_b && t.provider_id == b)
     );
     let page = codex.history(&thread_b, None, 1).await.unwrap();
+    assert_eq!(page.turns[0].outcome, Some(Outcome::Completed));
+    assert_eq!(
+        codex.history(&thread_a, None, 1).await.unwrap().turns[0].outcome,
+        Some(Outcome::Stopped)
+    );
     assert_eq!(page.turns[0].text, "model changed");
     assert!(page.next_cursor.is_some());
     let older = codex.history(&thread_b, page.next_cursor, 1).await.unwrap();

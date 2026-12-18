@@ -43,13 +43,7 @@
     "save": "Save",
     "back": "Back",
     "stop": "Stop reply",
-    "stopping": "Stopping…",
-    "stopped": "Stopped",
     "stopFailed": "Couldn’t stop this reply. Try again.",
-    "generating": "Replying",
-    "approval": "Waiting for approval",
-    "completed": "Completed",
-    "turnFailed": "Failed",
     "retryTurn": "Retry message",
     "retryHistory": "Retry loading",
     "newWithProvider": "New chat with",
@@ -64,7 +58,12 @@
     "missingModel": "This model is unavailable. Choose another model to continue.",
     "retired": "Unavailable provider",
     "newProviderHint": "Choosing a different provider opens an empty chat.",
-    "closeAnyway": "Close without saving"
+    "closeAnyway": "Close without saving",
+    "progress": {
+      "generating": "Replying",
+      "approval": "Waiting for approval",
+      "stopping": "Stopping…"
+    }
   },
   "zh": {
     "connecting": "正在连接 Codex…",
@@ -110,13 +109,7 @@
     "save": "保存",
     "back": "返回",
     "stop": "停止回复",
-    "stopping": "正在停止…",
-    "stopped": "已停止",
     "stopFailed": "停止回复失败，请重试。",
-    "generating": "正在回复",
-    "approval": "等待审批",
-    "completed": "已完成",
-    "turnFailed": "失败",
     "retryTurn": "重试消息",
     "retryHistory": "重新加载",
     "newWithProvider": "新对话 ·",
@@ -131,6 +124,11 @@
     "missingModel": "此模型已不可用，请选择其他模型继续。",
     "retired": "供应商已失效",
     "newProviderHint": "切换供应商会新建空白对话。",
-    "closeAnyway": "放弃保存并关闭"
+    "closeAnyway": "放弃保存并关闭",
+    "progress": {
+      "generating": "正在回复",
+      "approval": "等待审批",
+      "stopping": "正在停止…"
+    }
   }
 }

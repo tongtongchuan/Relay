@@ -24,6 +24,12 @@ fn every_connection_error_has_a_message_in_both_languages() {
 }
 
 #[test]
+fn saved_and_historical_outcomes_match_the_desktop_labels() {
+    let outcomes = schemars::schema_for!(Outcome).schema.enum_values.unwrap();
+    check_translations(include_str!("../../../src/outcomes.json"), outcomes);
+}
+
+#[test]
 fn every_session_and_profile_error_has_a_message_in_both_languages() {
     use crate::profile::Problem;
     let mut reasons = schemars::schema_for!(Failure).schema.enum_values.unwrap();

@@ -1,6 +1,7 @@
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import type { ChatIndex } from './history.ts'
+import type { ChatIndex } from './chatIndex.ts'
+import type outcomes from './outcomes.json'
 import errors from './problems.json' with { type: 'json' }
 
 export type Workspace = { id: string; path: string }
@@ -34,7 +35,8 @@ export type ThreadSummary = {
 }
 export type ThreadPage = { threads: ThreadSummary[]; nextCursor: string | null }
 export type Message = { id: string; text: string }
-export type HistoryTurn = { turnId: string; text: string; items: Message[]; status: string }
+export type Outcome = keyof typeof outcomes.en
+export type HistoryTurn = { turnId: string; text: string; items: Message[]; outcome: Outcome | null }
 export type HistoryPage = { turns: HistoryTurn[]; nextCursor: string | null }
 
 type SendInput = {

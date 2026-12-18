@@ -57,11 +57,11 @@ fn chat_index_only_keeps_recovery_data_and_rejects_unknown_workspaces() {
     let f = Fixture::new();
     assert_eq!(json!(f.open().chats().unwrap())["chats"], json!([]));
     let workspace = f.open().add_workspace(&f.0).unwrap().selected.unwrap();
-    let mut index = json!({"active":7,"chats":[{
-        "id":7, "workspaceId":workspace, "threadId":"thread", "title":"Chat",
-        "draft":"draft 🌱", "fragments":{"first":[{"id":"a","text":"partial"}]},
-        "recovery":{"previousId":"first","text":"next","items":[]}
-    }]});
+    let mut index: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/chat-index.json")).unwrap();
+    for chat in index["chats"].as_array_mut().unwrap() {
+        chat["workspaceId"] = json!(workspace);
+    }
     let mut input = index.clone();
     input["chats"][0]["exchanges"] = json!([{"text":"completed message"}]);
     f.open()

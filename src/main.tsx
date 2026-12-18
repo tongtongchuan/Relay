@@ -6,7 +6,7 @@ import { connect, type Connection } from './connection'
 import { desktop } from './desktop'
 import { useWorkspaceChats } from './useWorkspaceChats'
 import { Icon } from './Icon'
-import { language, messages as m, failures } from './i18n'
+import { chatStatus, language, messages as m, failures } from './i18n'
 import { Providers } from './Providers'
 import logo from './relay.svg'
 import './style.css'
@@ -48,7 +48,7 @@ function ChatRow({ chat, provider, selected, select }: {
   chat: Chat; provider?: string; selected: boolean; select: () => void
 }) {
   const state = status(chat)
-  const label = state && m[state === 'failed' ? 'turnFailed' : state]
+  const label = state && chatStatus[state]
   return (
     <button className="row chat" aria-current={selected} onClick={select}>
       <span className="clip">
@@ -69,7 +69,7 @@ function App() {
   const [connection, setConnection] = useState<Connection>({ state: 'connecting' })
   const {
     settings, accept, error, switching, workspace, chats, chat, send, update,
-    reload, pick, select, stop, retry, chooseProvider, history,
+    reload, pick, select, stop, retry, chooseProvider, history, storage,
   } = useWorkspaceChats(connection.state === 'ready', () => {
     if (narrow.matches) setSidebar(false)
   })
@@ -139,11 +139,11 @@ function App() {
           <Notice message={m[connection.reason]} label={m.retry} action={reconnect} />}
         {error && (settings || connection.state !== 'failed') &&
           <Notice message={failures[error]} label={settings ? m.choose : m.retry} action={settings ? pick : reload} />}
-        {history.saveError && <div className="notice" role="alert">{m.saveError}
-          <button onClick={history.save}>{m.retry}</button>
+        {storage.saveError && <div className="notice" role="alert">{m.saveError}
+          <button onClick={storage.save}>{m.retry}</button>
           <button onClick={desktop.discardAndClose}>{m.closeAnyway}</button>
         </div>}
-        {history.listError && connection.state === 'ready' &&
+        {storage.listError && connection.state === 'ready' &&
           <Notice message={m.listError} label={m.retryHistory} action={history.reloadHistory} />}
         {settings && (!chat || (!settings.providers.length && !opensNewChat(chat))
           ? <Welcome workspace={!!chat} choose={chat ? manage : pick} disabled={switching} />
