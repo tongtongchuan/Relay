@@ -45,6 +45,7 @@ impl Drop for Fixture {
 fn provider() -> ProviderInput {
     ProviderInput {
         id: None,
+        text_only_models: vec![],
         name: " Example ".into(),
         base_url: "HTTPS://Example.org/v1/".into(),
         key: Some("synthetic-secret".into()),
@@ -333,4 +334,66 @@ fn old_profiles_restore_the_last_added_workspace_until_the_first_selection() {
     assert_eq!(f.open().settings().selected, Some(last));
     f.open().select_workspace(first).unwrap();
     assert_eq!(f.open().settings().selected, Some(first));
+}
+
+const PICTURE: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+#[test]
+fn validated_images_survive_restart_until_the_draft_or_recovery_is_cleared() {
+    let f = Fixture::new();
+    let workspace = f.open().add_workspace(&f.0).unwrap().selected.unwrap();
+    let id = f.open().store_image(PICTURE).unwrap();
+    assert_eq!(f.open().image(id).unwrap(), PICTURE);
+    let path = f.0.join("images").join(id.to_string());
+    assert_eq!(
+        f.open().import_drop(std::slice::from_ref(&path)).unwrap(),
+        vec![id]
+    );
+    assert_eq!(f.open().attachments(&[id; 5]), Err(Problem::ImageLimit));
+    for field in [
+        json!({"images":[id]}),
+        json!({"recovery":{"images":[id],"text":"","items":[]}}),
+    ] {
+        let mut chat = json!({"workspaceId":workspace,"id":1,"draft":""});
+        chat.as_object_mut()
+            .unwrap()
+            .extend(field.as_object().unwrap().clone());
+        let index = json!({"active":1,"chats":[chat]});
+        f.open()
+            .save_chats(serde_json::from_value(index).unwrap())
+            .unwrap();
+        let _ = f.open().chats().unwrap();
+        assert_eq!(f.open().image(id).unwrap(), PICTURE);
+        assert!(
+            !fs::read_to_string(f.0.join("chats.json"))
+                .unwrap()
+                .contains("base64")
+        );
+    }
+    f.open().save_chats(ChatIndex::default()).unwrap();
+    f.open().chats().unwrap();
+    assert_eq!(f.open().image(id), Err(Problem::MissingImage));
+}
+
+#[test]
+fn invalid_or_changed_images_cannot_be_sent() {
+    let f = Fixture::new();
+    for input in [
+        "file:///tmp/example",
+        "https://example.org",
+        "data:image/png;base64,AAAA",
+        &PICTURE.replace("png", "jpeg"),
+        "data:image/svg+xml;base64,PHN2Zz4=",
+    ] {
+        assert_eq!(f.open().store_image(input), Err(Problem::InvalidImage));
+    }
+    assert_eq!(
+        f.open().store_bytes(&vec![0; 2 * 1024 * 1024 + 1]),
+        Err(Problem::ImageLimit)
+    );
+    let id = f.open().store_image(PICTURE).unwrap();
+    let path = f.0.join("images").join(id.to_string());
+    fs::write(path, b"replaced").unwrap();
+    assert_eq!(f.open().attachments(&[id]), Err(Problem::InvalidImage));
+    assert_eq!(f.open().store_image(PICTURE).unwrap(), id);
 }

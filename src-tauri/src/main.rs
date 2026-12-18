@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod attachments;
+
 use relay::{
     SendInput,
     codex::{
@@ -141,7 +143,17 @@ async fn history(
     thread_id: String,
     cursor: Option<String>,
 ) -> Result<HistoryPage, Failure> {
-    app.state::<Codex>().history(&thread_id, cursor, 20).await
+    let mut page = app.state::<Codex>().history(&thread_id, cursor, 20).await?;
+    if page.turns.iter().all(|turn| turn.images.is_empty()) {
+        return Ok(page);
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let profile = profile_for(&app).map_err(Failure::Profile)?;
+        page.cache_images(&profile);
+        Ok(page)
+    })
+    .await
+    .map_err(|_| Failure::Offline)?
 }
 
 #[tauri::command]
@@ -150,9 +162,52 @@ async fn stop_turn(app: AppHandle, attempt: u64) -> Result<(), Failure> {
 }
 
 #[tauri::command]
-async fn send_text(app: AppHandle, input: SendInput, updates: Channel<Event>) {
+async fn decide(app: AppHandle, attempt: u64, token: Uuid, allow: bool) -> Result<(), Failure> {
+    app.state::<Codex>().decide(attempt, token, allow).await
+}
+
+#[tauri::command]
+async fn image_support(
+    app: AppHandle,
+) -> Result<std::collections::BTreeMap<String, bool>, Failure> {
+    app.state::<Codex>().image_support().await
+}
+
+#[tauri::command]
+async fn store_image(app: AppHandle, url: String) -> Result<Uuid, Problem> {
+    tauri::async_runtime::spawn_blocking(move || profile_for(&app)?.store_image(&url))
+        .await
+        .map_err(|_| Problem::Storage)?
+}
+
+#[tauri::command]
+async fn preview_image(app: AppHandle, id: Uuid) -> Result<String, Problem> {
+    profile_for(&app)?.image(id)
+}
+
+fn web_address(address: &str) -> Result<url::Url, ()> {
+    let url = url::Url::parse(address).map_err(|_| ())?;
+    if matches!(url.scheme(), "http" | "https")
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none()
+    {
+        Ok(url)
+    } else {
+        Err(())
+    }
+}
+
+#[tauri::command]
+async fn open_link(address: String) -> Result<(), ()> {
+    let url = web_address(&address)?;
+    open::that_detached(url.as_str()).map_err(|_| ())
+}
+
+#[tauri::command]
+async fn send_message(app: AppHandle, input: SendInput, updates: Channel<Event>) {
     let codex = app.state::<Codex>();
-    relay::send_text(&codex, profile_for(&app), input, move |event| {
+    relay::send_message(&codex, profile_for(&app), input, move |event| {
         let _ = updates.send(event);
     })
     .await;
@@ -164,6 +219,9 @@ fn main() -> ExitCode {
     }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .manage(attachments::DropSlot::default())
+        .on_window_event(attachments::on_window_event)
         .manage(Codex::default())
         .invoke_handler(tauri::generate_handler![
             connect,
@@ -179,7 +237,15 @@ fn main() -> ExitCode {
             latest_turn,
             history,
             stop_turn,
-            send_text
+            decide,
+            attachments::dropped_images,
+            attachments::paste_image,
+            attachments::copy_text,
+            store_image,
+            preview_image,
+            image_support,
+            open_link,
+            send_message
         ])
         .build(tauri::generate_context!())
         .expect("could not start Relay")

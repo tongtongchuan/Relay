@@ -1,12 +1,13 @@
-import { useLayoutEffect, useRef } from 'react'
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react'
 import { opensNewChat, selection, type Chat } from './chats'
-import type { Provider } from './desktop'
+import { desktop, type Provider } from './desktop'
 import { Icon } from './Icon'
-import { chatStatus, failures, messages } from './i18n'
+import { useTranslations } from './i18n'
+import { Approval } from './Approvals'
+import { ImagePicker, Images } from './Images'
+import { Transcript } from './Transcript'
+import { sendOnEnter } from './shortcuts'
 import type { useWorkspaceChats } from './useWorkspaceChats'
-import logo from './relay.svg'
-
-const composerText = messages.composer
 
 type Props = {
   chat: Chat
@@ -16,75 +17,33 @@ type Props = {
   newChat: () => void
 }
 
-function Transcript({ chat, history }: Pick<Props, 'chat' | 'history'>) {
-  const scroll = useRef<HTMLDivElement>(null)
-  const follow = useRef(true)
-  const anchor = useRef<{ height: number; first?: string } | null>(null)
-  useLayoutEffect(() => {
-    const el = scroll.current
-    if (!el) return
-    const first = chat.exchanges[0]?.turnId
-    if (anchor.current && first !== anchor.current.first) {
-      el.scrollTop += el.scrollHeight - anchor.current.height
-      anchor.current = null
-    } else if (follow.current) {
-      el.scrollTop = el.scrollHeight
-    }
-  }, [chat.exchanges, chat.sync.kind, history.loadingOlder])
-
-  function earlier() {
-    if (scroll.current) {
-      anchor.current = { height: scroll.current.scrollHeight, first: chat.exchanges[0]?.turnId }
-      follow.current = false
-    }
-    history.loadOlder()
-  }
-
-  return (
-    <div className="messages" ref={scroll} onScroll={e => {
-      const el = e.currentTarget
-      follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48
-    }}>
-      {chat.sync.kind === 'history' && !chat.sync.error && !chat.exchanges.length &&
-        <p className="loading" role="status">{messages.history.loadingConversation}</p>}
-      {chat.sync.kind === 'ready' && !chat.exchanges.length && <h1>{messages.chat.emptyGreeting}</h1>}
-      {!!chat.exchanges.length && (
-        <div className="history column" role="log">
-          {chat.olderCursor && <div className="earlier">
-            {history.olderError && <span role="alert">{messages.history.loadEarlierMessagesError}</span>}
-            <button className="text-button" disabled={history.loadingOlder} onClick={earlier}>
-              {history.loadingOlder ? messages.history.loadingConversation : messages.history.loadEarlierMessages}
-            </button>
-          </div>}
-          {chat.exchanges.map(({ turnId, text, items, error, stopped }, i) => (
-            <article key={turnId ?? i}>
-              <div className="user">{text}</div>
-              <div className="reply">
-                <img src={logo} alt="" width="26" height="26" />
-                <div>
-                  {items.map(item => <div key={item.id}>{item.text}</div>)}
-                  {chat.sync.kind === 'turn' && i === chat.exchanges.length - 1 &&
-                    <span className="pending" role="status" aria-label={messages.chat.waitingForReply}>•••</span>}
-                  {stopped && <p className="stopped">{chatStatus.stopped}</p>}
-                  {error && <p role="alert" className="error">{failures[error]}</p>}
-                </div>
-              </div>
-            </article>
-          ))}
-        </div>
-      )}
-    </div>
-  )
-}
-
 export function ChatView({ chat, providers, composer, history, newChat }: Props) {
-  const { update, chooseProvider, send, stop, retry } = composer
+  const { messages, failures, chatStatus } = useTranslations()
+  const composerText = messages.composer
+  const { update, chooseProvider, send, stop, retry, attach, support } = composer
+  const [dragging, setDragging] = useState(false)
   const field = useRef<HTMLTextAreaElement>(null)
   const { provider, model } = selection(chat, providers)
   const bound = opensNewChat(chat)
   const providerFallback = bound ? messages.providerSettings.unavailableProviderLabel : composerText.providerLabel
   const turn = chat.sync.kind === 'turn' ? chat.sync : undefined
   const stopping = turn?.stop === 'requested'
+  const prompt = !stopping && turn?.prompts?.[0]
+  const paste = useRef<ReturnType<typeof setTimeout>>(undefined)
+  const drop = useEffectEvent((value: string) => {
+    const allowed = !turn && !document.querySelector('dialog[open], main[inert]')
+    setDragging(allowed && value === 'enter')
+    if (allowed && value !== 'enter' && value !== 'leave') attach({ token: value })
+  })
+  useEffect(() => {
+    let active = true
+    const listener = desktop.onDrop(value => { if (active) drop(value) })
+    return () => {
+      active = false
+      clearTimeout(paste.current)
+      void listener.then(dispose => dispose())
+    }
+  }, [])
   useLayoutEffect(() => {
     const el = field.current
     if (el) {
@@ -92,10 +51,18 @@ export function ChatView({ chat, providers, composer, history, newChat }: Props)
       el.style.height = el.scrollHeight + 'px'
     }
   }, [chat.draft])
+  useLayoutEffect(() => {
+    if (turn) clearTimeout(paste.current)
+    if (document.activeElement === document.body && !document.querySelector('dialog[open], main[inert]')) {
+      field.current?.focus({ preventScroll: true })
+    }
+  }, [turn?.attempt, prompt])
 
   return <>
+    {dragging && <div className="drop-target"><Icon name="image" size={32} />{messages.images.dropHint}</div>}
     <Transcript chat={chat} history={history} />
     <div className="bottom column">
+      {turn && prompt && <Approval key={prompt.token} attempt={turn.attempt} prompt={prompt} decide={composer.decide} />}
       {chat.sync.kind === 'history' && chat.sync.error && <div className="notice" role="alert">
         {messages.history.loadConversationError}<button onClick={history.reloadHistory}>{messages.history.retryLoading}</button>
       </div>}
@@ -112,16 +79,42 @@ export function ChatView({ chat, providers, composer, history, newChat }: Props)
         {composerText.providerUnavailableHint}<button onClick={newChat}>{messages.chat.newChat}</button>
       </div>}
       {provider && !model && <div className="notice">{composerText.modelUnavailableHint}</div>}
+      {chat.pendingImages && <p role="status" className="image-hint">{messages.images.loading}</p>}
+      {!!chat.images?.length && support !== true &&
+        <p className={support === false ? 'error' : 'image-hint'} role="status">
+          {support === false ? failures.textOnlyModel : messages.images.unknownSupportHint}
+        </p>}
       <div className="composer">
+        <Images ids={chat.images} remove={index => {
+          update({ images: chat.images?.filter((_, i) => i !== index) })
+          field.current?.focus()
+        }} />
         <textarea ref={field} value={chat.draft} readOnly={Boolean(turn)}
           autoFocus aria-label={composerText.messagePlaceholder} placeholder={composerText.messagePlaceholder} rows={1}
           onChange={e => update({ draft: e.target.value })}
+          onPaste={e => {
+            clearTimeout(paste.current)
+            const files = Array.from(e.clipboardData.files)
+            if (files.length) {
+              e.preventDefault()
+              attach(files)
+            } else if (!e.clipboardData.types.includes('text/plain')) {
+              attach('clipboard')
+            }
+          }}
           onKeyDown={e => {
-            if (e.key !== 'Enter' || e.shiftKey || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
+            // WebKitGTK may omit the paste event entirely for a bitmap.
+            if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'v' && !e.repeat && !turn) {
+              clearTimeout(paste.current)
+              paste.current = setTimeout(() => attach('clipboard'), 100)
+            }
+            if (!sendOnEnter(e.nativeEvent)) return
             e.preventDefault()
             if (!e.repeat) send?.()
           }} />
         <div className="tools">
+          <ImagePicker disabled={!!turn || !!chat.pendingImages || support === false}
+            textOnly={support === false} attach={attach} />
           <label className="choice" title={bound ? composerText.switchProviderHint : provider?.baseUrl}>
             <Icon name="layers" size={16} />
             <span className="clip">{provider?.name ?? providerFallback}</span>

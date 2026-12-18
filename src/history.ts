@@ -30,11 +30,12 @@ export function watchHistory(read: () => Promise<HistoryPage>, update: (change: 
 
 function exchange(chat: Chat, turn: HistoryTurn): Exchange {
   const { turnId, text, outcome } = turn
-  if (outcome === 'completed') return { turnId, text, items: turn.items }
+  const input = { turnId, text, ...(turn.images?.length && { images: turn.images }) }
+  if (outcome === 'completed') return { ...input, items: turn.items }
   const items = supplement(turn.items, chat.fragments?.[turnId])
-  if (outcome === 'stopped') return { turnId, text, items, stopped: true }
-  if (outcome === 'failed') return { turnId, text, items, error: 'requestFailed' }
-  return { turnId, text, items }
+  if (outcome === 'stopped') return { ...input, items, stopped: true }
+  if (outcome === 'failed') return { ...input, items, error: 'requestFailed' }
+  return { ...input, items }
 }
 
 // Codex can omit streamed items that never received item/completed.
@@ -61,11 +62,19 @@ export function reconcile(chat: Chat, page: HistoryPage): Chat {
 
   const index = recovery.turnId
     ? page.turns.findIndex(t => t.turnId === recovery.turnId)
-    : latest && latest.turnId !== recovery.previousId && latest.text === recovery.text ? exchanges.length - 1 : -1
+    : latest && latest.turnId !== recovery.previousId && latest.text === recovery.text &&
+        (latest.images ?? []).join() === (recovery.images ?? []).join() ? exchanges.length - 1 : -1
   const match = page.turns[index]
   if (match) {
-    if (next.draftRestored && !recovery.turnId && next.draft === recovery.text) next.draft = ''
-    next.draftRestored = undefined
+    const restored = next.draftRestored && next.draft === recovery.text
+    // A disconnect can restore an image draft even after turn/start succeeded.
+    // Keep it editable until Codex confirms whether the turn finished.
+    const finished = match.outcome === 'completed' || match.outcome === 'stopped'
+    if (restored && finished) {
+      next.draft = ''
+      next.images = undefined
+    }
+    next.draftRestored = restored && !finished ? true : undefined
     next.error = undefined
     if (match.outcome === 'completed') {
       next.recovery = undefined
@@ -77,10 +86,10 @@ export function reconcile(chat: Chat, page: HistoryPage): Chat {
     if (next.sync.kind === 'ready') next.outcome = chat.outcome
     const last = chat.exchanges.at(-1)
     const error = chat.error ?? (last?.turnId === recovery.turnId ? last?.error : undefined)
-    if (recovery.items.length || next.draft && !next.draftRestored) {
+    if (recovery.items.length || (next.draft || next.images?.length) && !next.draftRestored) {
       exchanges.push(next.outcome === 'stopped' ? { ...recovery, stopped: true } : { ...recovery, error })
     } else {
-      return restoreDraft({ ...next, recovery: undefined }, recovery.text, error)
+      return restoreDraft({ ...next, recovery: undefined }, recovery.text, error, recovery.images)
     }
   }
   return next

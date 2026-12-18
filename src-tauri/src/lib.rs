@@ -26,21 +26,36 @@ pub struct SendInput {
     model: String,
     thread_id: Option<String>,
     text: String,
+    #[serde(default)]
+    images: Vec<Uuid>,
 }
 
 /// Resolve each submission against the current profile. Even failures to open
 /// the profile terminate the same event stream as a failed Codex turn.
-pub async fn send_text(
+pub async fn send_message(
     codex: &Codex,
     profile: Result<Profile, Problem>,
     input: SendInput,
     report: impl Fn(Event) + Send + 'static,
 ) {
-    let target = profile.and_then(|p| p.target(input.workspace_id, input.provider_id, input.model));
+    let target = profile.and_then(|p| {
+        let target = p.target(input.workspace_id, input.provider_id, input.model)?;
+        if !input.images.is_empty() && target.provider.text_only_models.contains(&target.model) {
+            return Err(Problem::TextOnlyModel);
+        }
+        Ok((target, p.attachments(&input.images)?))
+    });
     match target {
-        Ok(target) => {
+        Ok((target, images)) => {
             codex
-                .send(target, input.attempt, input.thread_id, input.text, report)
+                .send(
+                    target,
+                    input.attempt,
+                    input.thread_id,
+                    input.text,
+                    images,
+                    report,
+                )
                 .await
         }
         Err(error) => report(Event::Failed {

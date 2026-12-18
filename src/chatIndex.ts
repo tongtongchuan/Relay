@@ -10,6 +10,7 @@ function savedChat(chat: Chat) {
     providerId: chat.providerId,
     model: chat.model,
     draft: chat.draft,
+    images: chat.images,
     draftRestored: chat.draftRestored,
     title: chat.title,
     outcome: chat.outcome,
@@ -35,7 +36,7 @@ export function restore(saved: SavedChat): Chat {
   const chat: Chat = { ...saved, exchanges: [], sync: saved.threadId ? { kind: 'history' } : { kind: 'ready' } }
   if (!recovery) return chat
   if (!saved.threadId) {
-    return restoreDraft({ ...chat, recovery: undefined, outcome: 'failed' }, saved.draft || recovery.text, 'offline')
+    return restoreDraft({ ...chat, recovery: undefined, outcome: 'failed' }, saved.draft || recovery.text, 'offline', saved.images ?? recovery.images)
   }
   chat.exchanges = [chat.outcome === 'stopped' ? { ...recovery, stopped: true } : recovery]
   return chat

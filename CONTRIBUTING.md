@@ -34,14 +34,17 @@ pnpm test:codex
 - `pnpm test` covers package validation, connection retries, chat updates,
   settings, file permissions, request routing and error translations. It
   mounts the workspace hook in a test DOM to check selection, parallel turns,
-  draft recovery and paginated history. It also runs the Relay token command
-  with synthetic credentials. On Linux it checks install paths.
+  approval routing, image drafts and paginated history. It checks shortcut
+  handling during text composition, link filtering and expired requests.
+  It also runs the Relay token command with synthetic credentials. On Linux
+  it checks install paths.
 - `pnpm test:codex` starts the bundled executable with fresh data directories.
   It checks the handshake, reconnection and shutdown. The workspace tests
   use two loopback Responses endpoints and synthetic keys. They inspect the
   actual requests after a key rotation, an interrupt, a model change and a
-  restart with a different default provider. They also check history cursors
-  and retired providers. No provider account is needed. You can skip
+  restart with a different default provider. They also check history cursors,
+  retired providers and recovery of an image-only message after clearing the
+  image cache. No provider account is needed. You can skip
   preparation if you already ran `pnpm dev` with the pinned version.
 
 For installer changes, follow the [packaging checks](docs/packaging.md#verify-an-installer)

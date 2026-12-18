@@ -89,6 +89,7 @@ impl TryFrom<String> for Platform {
 #[derive(Debug, Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum Status {
+    Unsupported,
     Ready { version: String, platform: Platform },
     Failed { reason: ConnectionError },
 }
@@ -147,15 +148,33 @@ impl Codex {
         attempt: u64,
         thread: Option<String>,
         text: String,
+        images: Vec<String>,
         report: impl Fn(Event) + Send + 'static,
     ) {
-        let request = session::Submission::new(target, attempt, thread, text, report);
+        let request = session::Submission::new(target, attempt, thread, text, images, report);
         // Dropping a submission also terminates its stream when the queue has closed.
-        let _ = self.enqueue(SessionCommand::Send(request)).await;
+        let _ = self.enqueue(SessionCommand::Send(Box::new(request))).await;
     }
 
     pub async fn stop(&self, attempt: u64) -> Result<(), Failure> {
         self.enqueue(SessionCommand::Stop(attempt)).await
+    }
+
+    pub async fn decide(
+        &self,
+        attempt: u64,
+        token: uuid::Uuid,
+        allow: bool,
+    ) -> Result<(), Failure> {
+        let (reply, result) = oneshot::channel();
+        self.enqueue(SessionCommand::Decide {
+            attempt,
+            token,
+            allow,
+            reply,
+        })
+        .await?;
+        result.await.map_err(|_| Failure::Offline)?
     }
 
     async fn enqueue(&self, command: SessionCommand) -> Result<(), Failure> {
@@ -217,7 +236,7 @@ async fn run(
             let ready = timeout(HANDSHAKE_TIMEOUT, handshake(&mut input, &mut output))
                 .await.map_err(|_| ConnectionError::HandshakeTimeout)??;
             report(ready);
-            session::serve(&mut input, &mut output, incoming, &executable).await
+            session::serve(&mut input, &mut output, incoming, &executable, || report(Status::Unsupported)).await
         } => result,
     };
     drop(input);

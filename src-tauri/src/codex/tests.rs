@@ -44,6 +44,19 @@ fn activities_match_the_desktop_progress_labels() {
 }
 
 #[test]
+fn approval_headings_match_the_prompt_kinds() {
+    let kinds = schemars::schema_for!(session::PromptKind)
+        .schema
+        .enum_values
+        .unwrap();
+    check_translations(
+        include_str!("../../../src/messages.json"),
+        "/approvals/headings",
+        kinds,
+    );
+}
+
+#[test]
 fn only_an_active_thread_reports_progress_and_only_a_finished_turn_has_an_outcome() {
     for kind in ["notLoaded", "idle", "unknown"] {
         assert_eq!(Activity::from_status(&json!({"type":kind})), None);

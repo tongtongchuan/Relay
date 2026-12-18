@@ -9,13 +9,17 @@
     "missingWorkspace": "The workspace is unavailable. Check the folder or choose another one.",
     "offline": "Codex disconnected. Check the connection before sending again.",
     "busy": "This chat already has a reply in progress.",
-    "invalidMessage": "Enter a message of up to 1 MB.",
+    "invalidMessage": "Enter up to 1 MB of text or attach an image.",
     "wrongTarget": "The folder, provider or model does not match this chat. Nothing was sent.",
     "threadUnavailable": "Codex couldn’t open this conversation. Reload it or start a new chat.",
     "requestFailed": "The request failed. Check the provider URL, model and API key.",
-    "approvalRequired": "A request for permission was declined. Interactive approvals are not available yet.",
     "noReply": "Codex finished without a text reply.",
-    "timeout": "Codex did not respond in time. Check the conversation before sending again."
+    "timeout": "Codex did not respond in time. Check the conversation before sending again.",
+    "expiredApproval": "This request is no longer awaiting approval.",
+    "invalidImage": "Use a valid PNG, JPEG or WebP image up to 8192 pixels per side.",
+    "imageLimit": "Attach up to four images, each at most 2 MiB.",
+    "missingImage": "An image is missing. Remove it or attach it again.",
+    "textOnlyModel": "This model takes text only. Remove the images or choose another model."
   },
   "zh": {
     "storage": "无法访问 Relay 的私有文件，请检查文件夹权限和可用空间。",
@@ -27,12 +31,16 @@
     "missingWorkspace": "工作区不可用，请检查文件夹或选择其他文件夹。",
     "offline": "Codex 已断开，请检查连接后再发送。",
     "busy": "该对话正在生成回复。",
-    "invalidMessage": "请输入不超过 1 MB 的消息。",
+    "invalidMessage": "请输入不超过 1 MB 的文字或添加图片。",
     "wrongTarget": "文件夹、供应商或模型与此对话不匹配，未发送消息。",
     "threadUnavailable": "Codex 无法打开此对话，请重新加载或新建对话。",
     "requestFailed": "请求失败，请检查供应商地址、模型和 API 密钥。",
-    "approvalRequired": "需要权限的操作已被拒绝，暂未开放交互式审批。",
     "noReply": "Codex 已结束本轮处理，未返回文字。",
-    "timeout": "Codex 响应超时，请在再次发送前检查对话。"
+    "timeout": "Codex 响应超时，请在再次发送前检查对话。",
+    "expiredApproval": "此审批请求已失效。",
+    "invalidImage": "请使用有效的 PNG、JPEG 或 WebP 图片，宽高均不超过 8192 像素。",
+    "imageLimit": "最多可添加 4 张图片，每张不超过 2 MiB。",
+    "missingImage": "图片丢失，请移除或重新添加。",
+    "textOnlyModel": "此模型仅支持文字。请移除图片或选择其他模型。"
   }
 }

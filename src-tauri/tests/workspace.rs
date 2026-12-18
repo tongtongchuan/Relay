@@ -146,7 +146,7 @@ async fn next<T>(rx: &mut mpsc::UnboundedReceiver<T>) -> T {
 
 async fn send(codex: &Codex, root: &Path, input: Value) -> mpsc::UnboundedReceiver<Event> {
     let (tx, rx) = mpsc::unbounded_channel();
-    relay::send_text(
+    relay::send_message(
         codex,
         Profile::open(root.to_owned()),
         serde_json::from_value(input).unwrap(),
@@ -208,7 +208,7 @@ async fn token_command_requires_one_known_provider_and_keeps_failures_silent() {
 
 async fn partial(events: &mut mpsc::UnboundedReceiver<Event>) -> String {
     let event = next(events).await;
-    let Event::Started { thread_id } = event else {
+    let Event::Started { thread_id, .. } = event else {
         panic!("Expected thread, got {event:?}")
     };
     let mut event = next(events).await;
@@ -486,5 +486,71 @@ async fn interrupt_is_local_and_nondefault_threads_resume_after_restart() {
         "A draft"
     );
     assert!(requests_b.try_recv().is_err());
+    codex.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires pnpm codex:prepare"]
+async fn image_only_messages_reach_the_endpoint_and_return_in_codex_history() {
+    let scratch = Scratch::new();
+    let root = scratch.0.join("profile");
+    let path = scratch.0.join("Images");
+    fs::create_dir_all(&path).unwrap();
+    let profile = || Profile::open(root.clone()).unwrap();
+    let workspace = profile().add_workspace(&path).unwrap().selected.unwrap();
+    let (url, mut requests) = endpoint();
+    let provider = save(&root, &url, None, "synthetic-images");
+    let data = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let id = profile().store_image(data).unwrap();
+    let codex = Codex::default();
+    connect(&codex, &scratch).await;
+    let input = json!({"attempt":1,"workspaceId":workspace,"providerId":provider.id,
+        "model":"relay-test","text":"","images":[id]});
+    let mut events = send(&codex, &root, input.clone()).await;
+    let thread = partial(&mut events).await;
+    let request = next(&mut requests).await;
+    let part = request.body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .unwrap();
+    assert!(
+        part["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["type"] == "input_image" && p["image_url"] == data)
+    );
+    assert!(!part.to_string().contains("profile/images"));
+    finish(request, &mut events).await;
+    codex.shutdown().await;
+    connect(&codex, &scratch).await;
+    let mut page = codex.history(&thread, None, 20).await.unwrap();
+    assert_eq!(page.turns[0].images, vec![data]);
+    fs::remove_file(root.join("images").join(id.to_string())).unwrap();
+    page.cache_images(&profile());
+    assert_eq!(page.turns[0].images, vec![id.to_string()]);
+    assert_eq!(profile().image(id).unwrap(), data);
+    fs::remove_file(root.join("images").join(id.to_string())).unwrap();
+    let mut failed = send(&codex, &root, input.clone()).await;
+    assert!(matches!(
+        next(&mut failed).await,
+        Event::Failed {
+            reason: Failure::Profile(Problem::MissingImage)
+        }
+    ));
+    profile().save_provider(serde_json::from_value(json!({
+        "id":provider.id,"name":"example","models":provider.models,"baseUrl":url,"textOnlyModels":["relay-test"]
+    })).unwrap()).unwrap();
+    let mut blocked = send(&codex, &root, input).await;
+    assert!(matches!(
+        next(&mut blocked).await,
+        Event::Failed {
+            reason: Failure::Profile(Problem::TextOnlyModel)
+        }
+    ));
+    assert!(requests.try_recv().is_err());
     codex.shutdown().await;
 }

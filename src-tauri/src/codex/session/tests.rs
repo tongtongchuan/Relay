@@ -13,14 +13,22 @@ fn submission() -> (Submission, mpsc::UnboundedReceiver<Event>) {
             id: Uuid::new_v4(),
             name: "Test".into(),
             base_url: "https://example.org/v1".into(),
+            text_only_models: vec![],
             models: vec!["model".into()],
         },
         model: "model".into(),
     };
     let (tx, rx) = mpsc::unbounded_channel();
-    let request = Submission::new(target, 1, None, "private message".into(), move |event| {
-        let _ = tx.send(event);
-    });
+    let request = Submission::new(
+        target,
+        1,
+        None,
+        "private message".into(),
+        vec![],
+        move |event| {
+            let _ = tx.send(event);
+        },
+    );
     (request, rx)
 }
 
@@ -115,13 +123,10 @@ fn a_permission_request_cannot_silently_grant_access() {
     session.receive(json!({"method":"turn/completed","params":{
         "threadId":"thread", "turn":{"id":"current","status":"completed"}
     }}));
-    assert!(matches!(
-        rx.try_recv(),
-        Ok(Event::Waiting { waiting: true })
-    ));
+    assert!(matches!(rx.try_recv(), Ok(Event::Unsupported)));
     assert_eq!(
         json!(rx.try_recv().unwrap()),
-        json!({"type":"failed","reason":"approvalRequired"})
+        json!({"type":"failed","reason":"noReply"})
     );
 }
 
@@ -140,6 +145,7 @@ async fn serve_preserves_partial_frames_across_ticks_and_expires_unanswered_requ
                 &mut BufReader::new(read),
                 rx,
                 Path::new("relay"),
+                || {},
             ),
         )
         .await
@@ -148,8 +154,8 @@ async fn serve_preserves_partial_frames_across_ticks_and_expires_unanswered_requ
     let (open, opening) = submission();
     let (mut turn, mut starting) = submission();
     turn.attempt = 2;
-    tx.send(Command::Send(open)).await.unwrap();
-    tx.send(Command::Send(turn)).await.unwrap();
+    tx.send(Command::Send(Box::new(open))).await.unwrap();
+    tx.send(Command::Send(Box::new(turn))).await.unwrap();
     let mut next = async || {
         let line = lines.next_line().await.unwrap().unwrap();
         serde_json::from_str::<Value>(&line).unwrap()
@@ -198,6 +204,7 @@ async fn serve_rejects_invalid_truncated_and_oversize_frames() {
             &mut BufReader::new(bytes),
             rx,
             Path::new("relay"),
+            || {},
         )
         .await
         .unwrap_err()
@@ -467,4 +474,218 @@ fn only_a_verified_live_model_can_differ_from_the_requested_model_on_resume() {
             ));
         }
     }
+}
+
+fn active() -> (Session, mpsc::UnboundedReceiver<Event>) {
+    let (mut session, mut result, mut rx) = begin();
+    result["result"]["sandbox"] = json!({"type":"workspaceWrite","writableRoots":["/demo"]});
+    result["result"]["approvalPolicy"] = json!("on-request");
+    let start = session.receive(result).unwrap();
+    let event = json!(rx.try_recv().unwrap());
+    assert_eq!(event["policy"]["sandbox"]["type"], "workspaceWrite");
+    assert_eq!(event["policy"]["approvalPolicy"], "on-request");
+    session.receive(json!({"id":start["id"],"result":{"turn":{"id":"current"}}}));
+    assert!(matches!(rx.try_recv(), Ok(Event::Turn { .. })));
+    (session, rx)
+}
+
+fn command_prompt() -> Value {
+    json!({"id":0, "method":"item/commandExecution/requestApproval", "params":{
+        "threadId":"thread","turnId":"current","itemId":"command",
+        "command":"printf test","cwd":"/demo","reason":"Print a word",
+        "availableDecisions":["accept","decline"]
+    }})
+}
+
+fn answer(session: &mut Session, attempt: u64, prompt: &Value, allow: bool) -> Option<Value> {
+    let (reply, mut rx) = oneshot::channel();
+    let decision = Command::Decide {
+        attempt,
+        token: serde_json::from_value(prompt["token"].clone()).unwrap(),
+        allow,
+        reply,
+    };
+    let frame = session.command(decision, Path::new("relay"));
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        frame.as_ref().map(|_| ()).ok_or(Failure::ExpiredApproval)
+    );
+    frame
+}
+
+#[test]
+fn decisions_use_the_original_callback_id_exactly_once_even_when_an_item_is_reused() {
+    let (mut session, mut events) = active();
+    let request = command_prompt();
+    let mut second = request.clone();
+    second["id"] = json!("second");
+    second["params"]["approvalId"] = json!("subcommand");
+    for req in [request.clone(), request.clone(), second] {
+        assert!(session.receive(req).is_none());
+    }
+    let first = json!(events.try_recv().unwrap())["prompt"].clone();
+    let other = json!(events.try_recv().unwrap())["prompt"].clone();
+    assert_eq!(first["details"], "printf test");
+    assert_eq!(first["cwd"], "/demo");
+    assert_ne!(first["token"], other["token"]);
+    assert!(events.is_empty());
+    assert_eq!(answer(&mut session, 2, &first, true), None);
+    assert_eq!(
+        answer(&mut session, 1, &other, false),
+        Some(json!({"id":"second","result":{"decision":"decline"}}))
+    );
+    assert_eq!(
+        answer(&mut session, 1, &first, true),
+        Some(json!({"id":0,"result":{"decision":"accept"}}))
+    );
+    assert_eq!(answer(&mut session, 1, &first, true), None);
+    assert_eq!(session.receive(request), None);
+    for request in [other, first] {
+        assert_eq!(
+            json!(events.try_recv().unwrap()),
+            json!({"type":"resolved","token":request["token"]})
+        );
+    }
+    assert!(events.is_empty());
+}
+
+#[test]
+fn resolution_stop_completed_item_and_process_replacement_revoke_approval() {
+    for end in ["server", "stop", "item", "turn", "disconnect"] {
+        let (mut session, mut events) = active();
+        session.receive(command_prompt());
+        let prompt = json!(events.try_recv().unwrap())["prompt"].clone();
+        match end {
+            "server" => {
+                session.receive(json!({"method":"serverRequest/resolved","params":{"threadId":"thread","requestId":0}}));
+            }
+            "stop" => {
+                session.stop(1);
+            }
+            "item" => {
+                session.receive(json!({"method":"item/completed","params":{"threadId":"thread","turnId":"current","item":{"type":"commandExecution","id":"command"}}}));
+            }
+            "turn" => {
+                session.receive(json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"current","status":"interrupted"}}}));
+            }
+            _ => {
+                (session, _) = active();
+                session.receive(command_prompt());
+            }
+        }
+        assert_eq!(answer(&mut session, 1, &prompt, true), None);
+        if matches!(end, "server" | "stop" | "item") {
+            assert_eq!(json!(events.try_recv().unwrap())["token"], prompt["token"]);
+        }
+    }
+}
+
+#[test]
+fn resolved_callbacks_and_incomplete_grants_cannot_open_a_prompt() {
+    let (mut session, mut events) = active();
+    session.receive(
+        json!({"method":"serverRequest/resolved","params":{"threadId":"thread","requestId":0}}),
+    );
+    assert_eq!(session.receive(command_prompt()), None);
+    assert!(events.is_empty());
+
+    let response = session.receive(
+        json!({"id":1,"method":"item/permissions/requestApproval","params":{
+            "threadId":"thread","turnId":"current","itemId":"access",
+            "permissions":{"fileSystem":{"write":["relative/path"]}}
+        }}),
+    );
+    assert_eq!(
+        response.unwrap()["result"],
+        json!({"permissions":{},"scope":"turn"})
+    );
+    assert!(matches!(events.try_recv(), Ok(Event::Unsupported)));
+}
+
+#[test]
+fn file_prompts_include_the_exact_diff_and_extra_grants_are_limited_to_one_turn() {
+    let (mut session, mut events) = active();
+    session.receive(
+        json!({"method":"item/started","params":{"threadId":"thread","turnId":"current",
+        "item":{"id":"patch","type":"fileChange","changes":[
+            {"path":"/demo/note","kind":{"type":"update"},"diff":"-old\n+new"}
+        ]}}}),
+    );
+    assert!(
+        session
+            .receive(
+                json!({"method":"item/fileChange/requestApproval","id":"patch-id","params":{
+                    "threadId":"thread","turnId":"current","itemId":"patch","grantRoot":"/demo"
+                }})
+            )
+            .is_none()
+    );
+    let prompt = json!(events.try_recv().unwrap())["prompt"].clone();
+    assert!(prompt["details"].as_str().unwrap().contains("/demo/note"));
+    assert!(prompt["details"].as_str().unwrap().contains("-old\n+new"));
+    assert_eq!(prompt["grantRoot"], "/demo");
+    assert_eq!(
+        answer(&mut session, 1, &prompt, true),
+        Some(json!({"id":"patch-id","result":{"decision":"accept"}}))
+    );
+    events.try_recv().unwrap();
+    for allow in [true, false] {
+        let permissions = json!({"network":{"enabled":true},"fileSystem":{"read":["/demo"]}});
+        let id = if allow { 2 } else { 3 };
+        let req = json!({"id":id,"method":"item/permissions/requestApproval","params":{
+            "threadId":"thread","turnId":"current","itemId":"access","cwd":"/demo",
+            "permissions":permissions
+        }});
+        assert_eq!(session.receive(req), None);
+        let prompt = json!(events.try_recv().unwrap())["prompt"].clone();
+        assert_eq!(prompt["kind"], "permissions");
+        let expected = if allow { permissions } else { json!({}) };
+        assert_eq!(
+            answer(&mut session, 1, &prompt, allow),
+            Some(json!({"id":id,"result":{"permissions":expected,"scope":"turn"}}))
+        );
+        events.try_recv().unwrap();
+    }
+}
+
+#[test]
+fn stale_requests_do_not_offer_approval_and_unsupported_calls_receive_an_error() {
+    let (mut session, mut events) = active();
+    let mut stale = command_prompt();
+    stale["params"]["turnId"] = json!("past");
+    assert_eq!(
+        session.receive(stale).unwrap()["result"]["decision"],
+        "decline"
+    );
+    assert!(events.is_empty());
+    let answer = session
+        .receive(
+            json!({"method":"item/tool/requestUserInput","id":"question","params":{
+                "threadId":"thread","turnId":"current","itemId":"ask"
+            }}),
+        )
+        .unwrap();
+    assert_eq!(answer["error"]["code"], -32601);
+    assert!(matches!(events.try_recv(), Ok(Event::Unsupported)));
+}
+
+#[test]
+fn early_prompts_wait_for_the_right_turn_and_respect_cancel_only_rejection() {
+    let (mut session, result, mut rx) = begin();
+    let start = session.receive(result).unwrap();
+    rx.try_recv().unwrap();
+    let mut req = command_prompt();
+    req["params"]["availableDecisions"] = json!(["accept", "cancel"]);
+    req["params"]["additionalPermissions"] = json!({"network":{"enabled":true}});
+    assert!(session.receive(req).is_none());
+    assert!(rx.is_empty());
+    session.receive(json!({"id":start["id"],"result":{"turn":{"id":"current"}}}));
+    assert!(matches!(rx.try_recv(), Ok(Event::Turn { .. })));
+    let offered = json!(rx.try_recv().unwrap())["prompt"].clone();
+    assert_eq!(offered["cancelTurn"], true);
+    assert!(offered["details"].as_str().unwrap().contains("network"));
+    assert_eq!(
+        answer(&mut session, 1, &offered, false),
+        Some(json!({"id":0,"result":{"decision":"cancel"}}))
+    );
 }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useEffectEvent, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { folderName, opensNewChat, status, type Chat } from './chats'
 import { ChatView } from './ChatView'
@@ -6,17 +6,19 @@ import { connect, type Connection } from './connection'
 import { desktop } from './desktop'
 import { useWorkspaceChats } from './useWorkspaceChats'
 import { Icon } from './Icon'
-import { chatStatus, connectionErrors, failures, language, messages } from './i18n'
+import { Language, useTranslations } from './i18n'
+import { mac, PreferencesDialog, usePreferences } from './Preferences'
+import { PermissionStatus } from './Approvals'
+import { composing, shortcut } from './shortcuts'
 import { Providers } from './Providers'
 import logo from './relay.svg'
 import './style.css'
+import './markdown.css'
 
-const { actions, navigation, providerSettings, welcome } = messages
-
-document.documentElement.lang = language
 const narrow = window.matchMedia('(max-width: 720px)')
 
 function Welcome({ workspace, choose, disabled }: { workspace: boolean; choose: () => void; disabled: boolean }) {
+  const { messages: { welcome, providerSettings, navigation } } = useTranslations()
   return (
     <section className="welcome">
       <svg width="184" viewBox="0 0 184 126" fill="none" aria-hidden="true">
@@ -49,12 +51,14 @@ function Notice({ message, label, action }: { message: string; label: string; ac
 function ChatRow({ chat, provider, selected, select }: {
   chat: Chat; provider?: string; selected: boolean; select: () => void
 }) {
+  const { messages, chatStatus } = useTranslations()
   const state = status(chat)
   const label = state && chatStatus[state]
   return (
     <button className="row chat" aria-current={selected} onClick={select}>
       <span className="clip">
-        <span className="clip">{chat.title || chat.exchanges[0]?.text.trim() || messages.chat.newChat}</span>
+        <span className="clip">{chat.title || chat.exchanges[0]?.text.trim() ||
+          (chat.exchanges[0]?.images?.length || chat.images?.length ? messages.images.imageLabel : messages.chat.newChat)}</span>
         {(provider || label) && <small>
           {provider && <span className="clip">{provider}</span>}
           {label && <span className="chat-state" data-status={state}>{label}</span>}
@@ -65,7 +69,21 @@ function ChatRow({ chat, provider, selected, select }: {
 }
 
 function App() {
-  const [managing, setManaging] = useState(false)
+  const options = usePreferences()
+  return <Language value={options.locale}><Workspace options={options} /></Language>
+}
+
+function focusComposer() {
+  document.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus({ preventScroll: true })
+}
+
+function Workspace({ options }: { options: ReturnType<typeof usePreferences> }) {
+  const { messages, connectionErrors, failures } = useTranslations()
+  const { actions, navigation, providerSettings, preferences } = messages
+  const [unsupported, setUnsupported] = useState(false)
+  const [modal, setModal] = useState<'providers' | 'settings'>()
+  const [compact, setCompact] = useState(narrow.matches)
+  const previousFocus = useRef<HTMLElement | null>(null)
   const [sidebar, setSidebar] = useState(!narrow.matches)
   const [attempt, setAttempt] = useState(0)
   const [connection, setConnection] = useState<Connection>({ state: 'connecting' })
@@ -74,8 +92,67 @@ function App() {
     navigation: { error, switching, reload, pick, select },
   } = useWorkspaceChats(connection.state === 'ready', () => {
     if (narrow.matches) setSidebar(false)
+    requestAnimationFrame(focusComposer)
   })
-  useEffect(() => connect(setConnection), [attempt])
+  useEffect(() => connect(setConnection, undefined, () => setUnsupported(true)), [attempt])
+  useEffect(() => {
+    const resize = () => {
+      setCompact(narrow.matches)
+      setSidebar(!narrow.matches)
+    }
+    narrow.addEventListener('change', resize)
+    return () => narrow.removeEventListener('change', resize)
+  }, [])
+
+  function show(page: 'providers' | 'settings') {
+    previousFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    setModal(page)
+  }
+
+  function close() {
+    setModal(undefined)
+    requestAnimationFrame(() => {
+      const previous = previousFocus.current
+      if (previous?.isConnected && previous !== document.body) previous.focus({ preventScroll: true })
+      else focusComposer()
+    })
+  }
+
+  function toggleSidebar() {
+    setSidebar(!sidebar)
+    requestAnimationFrame(() => {
+      if (!sidebar && compact) document.querySelector<HTMLElement>('aside header button')?.focus()
+      else if (!document.activeElement || document.activeElement === document.body) {
+        if (chat) focusComposer()
+        else document.querySelector<HTMLElement>('main button, aside header button')?.focus()
+      }
+    })
+  }
+
+  const handleKey = useEffectEvent((e: KeyboardEvent) => {
+    if (e.defaultPrevented || composing(e) || modal || document.querySelector('dialog[open]')) return
+    if (e.key === 'Escape' && !e.repeat) {
+      if (compact && sidebar) toggleSidebar()
+      else if (chat?.sync.kind === 'turn' && !(e.target instanceof HTMLSelectElement)) void composer.stop()
+      return
+    }
+    const action = shortcut(e, mac)
+    if (!action) return
+    e.preventDefault()
+    if (action === 'sidebar') toggleSidebar()
+    if (action === 'newChat' && workspace) newChat(workspace.id)
+    if (action === 'folder' && settings) void pick()
+    if (action === 'settings') show('settings')
+    if (action === 'composer') {
+      if (compact) setSidebar(false)
+      requestAnimationFrame(focusComposer)
+    }
+  })
+  useEffect(() => {
+    const listener = (e: KeyboardEvent) => handleKey(e)
+    window.addEventListener('keydown', listener)
+    return () => window.removeEventListener('keydown', listener)
+  }, [])
 
   function reconnect() {
     setConnection({ state: 'connecting' })
@@ -83,13 +160,15 @@ function App() {
   }
 
   const toggle = <button className="icon" aria-expanded={sidebar} aria-label={navigation.toggleSidebar}
-    title={navigation.toggleSidebar} onClick={() => setSidebar(!sidebar)}><Icon name="panel" size={20} /></button>
-  const manage = () => setManaging(true)
+    title={navigation.toggleSidebar} onClick={toggleSidebar}><Icon name="panel" size={20} /></button>
+  const manage = () => show('providers')
+  const settingsButton = <button className="icon settings-button" aria-label={preferences.title}
+    title={preferences.title} onClick={() => show('settings')}><Icon name="settings" size={19} /></button>
   const newChat = (workspaceId: string) => select({ kind: 'new', workspaceId })
   return (
     <>
       {sidebar && <>
-        <button className="backdrop" aria-label={actions.close} onClick={() => setSidebar(false)} />
+        <button className="backdrop" tabIndex={-1} aria-label={actions.close} onClick={toggleSidebar} />
         <aside>
           <header><img src={logo} alt="" width="26" height="26" />Relay{toggle}</header>
           <button className="row create" onClick={() => workspace && newChat(workspace.id)} disabled={!workspace || switching}>
@@ -119,7 +198,12 @@ function App() {
             ))}
           </nav>
           <footer>
-            <button className="row" onClick={manage} disabled={!settings || switching}><Icon name="sliders" />{providerSettings.title}</button>
+            <div className="side-controls">
+              <button className="row" onClick={manage} disabled={!settings || switching}>
+                <Icon name="layers" />{providerSettings.title}
+              </button>
+              {settingsButton}
+            </div>
             <div className="status" role="status" data-state={connection.state}
               title={connection.state === 'ready' ? messages.connection.status.ready + ' · ' + connection.platform : undefined}>
               {connection.state === 'ready' ? 'Codex ' + connection.version : messages.connection.status[connection.state]}
@@ -132,13 +216,19 @@ function App() {
           </footer>
         </aside>
       </>}
-      <main>
+      <main inert={compact && sidebar}>
         <header>
           {!sidebar && toggle}
           {workspace ? <><Icon name="folder" size={17} /><span className="clip" title={workspace.path}>{folderName(workspace)}</span></> : !sidebar && 'Relay'}
-          {!sidebar && <button className="icon" aria-label={providerSettings.title} title={providerSettings.title}
-            disabled={!settings || switching} onClick={manage}><Icon name="sliders" /></button>}
+          <div className="header-actions">
+            {chat && <PermissionStatus policy={connection.state === 'ready' ? chat.policy : undefined} />}
+            {!sidebar && <button className="icon" aria-label={providerSettings.title} title={providerSettings.title}
+              disabled={!settings || switching} onClick={manage}><Icon name="layers" /></button>}
+            {!sidebar && settingsButton}
+          </div>
         </header>
+        {unsupported && <Notice message={messages.approvals.unsupportedRequest}
+          label={actions.close} action={() => setUnsupported(false)} />}
         {connection.state === 'failed' &&
           <Notice message={connectionErrors[connection.reason]} label={actions.retry} action={reconnect} />}
         {error && (settings || connection.state !== 'failed') &&
@@ -154,8 +244,9 @@ function App() {
           : <ChatView key={chat.id} chat={chat} providers={settings.providers}
               composer={composer} history={history} newChat={() => newChat(chat.workspaceId)} />)}
       </main>
-      {managing && settings &&
-        <Providers providers={settings.providers} onChange={accept} onClose={() => setManaging(false)} />}
+      {modal === 'providers' && settings &&
+        <Providers providers={settings.providers} onChange={accept} onClose={close} />}
+      {modal === 'settings' && <PreferencesDialog options={options} close={close} />}
     </>
   )
 }

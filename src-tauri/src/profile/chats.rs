@@ -26,6 +26,8 @@ struct SavedChat {
     #[serde(skip_serializing_if = "Option::is_none")]
     thread_id: Option<String>,
     draft: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    images: Vec<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     draft_restored: Option<bool>,
     #[serde(default)]
@@ -42,6 +44,8 @@ struct SavedChat {
 #[serde(rename_all = "camelCase")]
 struct Recovery {
     text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    images: Vec<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     turn_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -57,11 +61,24 @@ struct PartialMessage {
 
 impl Profile {
     pub fn chats(self) -> Result<ChatIndex, Problem> {
-        match fs::read(self.root.join(FILE)) {
+        let index: ChatIndex = match fs::read(self.root.join(FILE)) {
             Ok(data) => serde_json::from_slice(&data).map_err(|_| Problem::Storage),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(ChatIndex::default()),
             Err(err) => Err(err.into()),
-        }
+        }?;
+        self.prune_images(
+            index
+                .chats
+                .iter()
+                .flat_map(|chat| {
+                    chat.images
+                        .iter()
+                        .chain(chat.recovery.iter().flat_map(|r| &r.images))
+                        .copied()
+                })
+                .collect(),
+        );
+        Ok(index)
     }
 
     pub fn save_chats(self, index: ChatIndex) -> Result<(), Problem> {

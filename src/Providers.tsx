@@ -1,9 +1,7 @@
 import { useEffect, useRef, useState, type SubmitEvent } from 'react'
 import { desktop, problem, type Problem, type Provider, type Settings } from './desktop'
 import { Icon } from './Icon'
-import { failures, messages } from './i18n'
-
-const { actions, providerSettings, providerForm } = messages
+import { useTranslations } from './i18n'
 
 type Props = {
   providers: Provider[]
@@ -12,6 +10,8 @@ type Props = {
 }
 
 export function Providers({ providers, onChange, onClose }: Props) {
+  const { failures, messages: { actions, providerSettings, providerForm } } = useTranslations()
+  const [models, setModels] = useState('')
   const dialog = useRef<HTMLDialogElement>(null)
   const [page, setPage] = useState<'list' | 'form' | 'remove'>(providers.length ? 'list' : 'form')
   const [current, setCurrent] = useState<Provider>()
@@ -21,6 +21,7 @@ export function Providers({ providers, onChange, onClose }: Props) {
 
   function edit(provider?: Provider) {
     setCurrent(provider)
+    setModels(provider?.models.join(', ') ?? '')
     setPage('form')
     setError(undefined)
   }
@@ -59,7 +60,8 @@ export function Providers({ providers, onChange, onClose }: Props) {
           id: current?.id,
           name: field('name'),
           baseUrl: field('url'),
-          models: field('models').split(','),
+          models: models.split(','),
+          textOnlyModels: data.getAll('textOnly').map(String),
           key: field('key') || undefined,
         }))
       }
@@ -123,9 +125,16 @@ export function Providers({ providers, onChange, onClose }: Props) {
             </label>
             <label>{providerForm.modelIdsLabel}
               <input name="models" required spellCheck={false} placeholder="gpt-5, gpt-5-mini"
-                defaultValue={current?.models.join(', ')} />
+                value={models} onChange={e => setModels(e.target.value)} />
               <small>{providerForm.modelIdsHint}</small>
             </label>
+            {models.trim() && <details className="text-models">
+              <summary>{providerForm.textOnlyModelsLabel}</summary>
+              <small>{providerForm.textOnlyModelsHint}</small>
+              {[...new Set(models.split(',').map(id => id.trim()).filter(Boolean))].map(id =>
+                <label key={id}><input type="checkbox" name="textOnly" value={id}
+                  defaultChecked={current?.textOnlyModels?.includes(id)} />{id}</label>)}
+            </details>}
           </>}
           {error && <div className="error" role="alert">{failures[error]}</div>}
           <footer>

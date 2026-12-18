@@ -1,5 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type Dispatch } from 'react'
-import { canSend, retryText, type Chat } from './chats.ts'
+import { flushSync } from 'react-dom'
+import { acceptsImages, canSend, retryInput, type Chat, type DraftEdit } from './chats.ts'
+import { importImages, type ImageSource } from './imageInput.ts'
 import { watchHistory } from './history.ts'
 import { sidebarReader } from './sidebar.ts'
 import { indexWriter, snapshot } from './chatIndex.ts'
@@ -8,6 +10,7 @@ import { desktop, problem, type Problem, type Settings } from './desktop.ts'
 
 export type WorkspaceDesktop = Pick<typeof desktop,
   'settings' | 'loadChats' | 'pickWorkspace' | 'selectWorkspace' | 'send' | 'stop'
+  | 'storeImage' | 'nativeImages' | 'imageSupport' | 'decide'
   | 'saveChats' | 'beforeClose' | 'listThreads' | 'latestTurn' | 'history'>
 
 // Persistence and read effects share the store's lifetime. Only workspace
@@ -19,6 +22,7 @@ function useHistory(host: WorkspaceDesktop, state: State, ready: boolean, dispat
   const [listError, setListError] = useState(false)
   const [listRefresh, setListRefresh] = useState(0)
   const [refresh, setRefresh] = useState(0)
+  const [uploads] = useState(() => new Map<number, Promise<void>>())
   const [writer] = useState(() => indexWriter(host.saveChats, setSaveError))
   const [older, setOlder] = useState<number>()
   const [olderError, setOlderError] = useState<number>()
@@ -30,12 +34,15 @@ function useHistory(host: WorkspaceDesktop, state: State, ready: boolean, dispat
   }, [writer, state, active])
 
   useEffect(() => {
-    const listener = host.beforeClose(writer.flush)
+    const listener = host.beforeClose(async () => {
+      if (uploads.size) await Promise.all(uploads.values())
+      return writer.flush()
+    })
     return () => {
       void listener.then(unlisten => unlisten())
       void writer.flush()
     }
-  }, [writer, host])
+  }, [writer, host, uploads])
 
   useEffect(() => {
     if (!available) return
@@ -88,7 +95,7 @@ function useHistory(host: WorkspaceDesktop, state: State, ready: boolean, dispat
   }, [available, thread, older, active, chat?.olderCursor, host])
 
   return {
-    chat,
+    chat, uploads,
     storage: { saveError, listError, save: writer.flush, reloadList: () => setListRefresh(n => n + 1) },
     history: {
       reloadHistory: () => setRefresh(n => n + 1),
@@ -101,13 +108,20 @@ function useHistory(host: WorkspaceDesktop, state: State, ready: boolean, dispat
 export function useWorkspaceChats(ready: boolean, onFocus: () => void, host: WorkspaceDesktop = desktop) {
   const [state, dispatch] = useReducer(reduceChats, initial)
   const { settings, chats } = state
-  const { chat, history, storage } = useHistory(host, state, ready, dispatch)
+  const { chat, uploads, history, storage } = useHistory(host, state, ready, dispatch)
   const [error, setError] = useState<Problem>()
   const [switching, setSwitching] = useState(false)
   const sequence = useRef(0)
   const selecting = useRef(false)
   const sending = useRef(new Map<number, Promise<void>>())
   const busy = useRef(new Set<number>())
+  const [catalog, setCatalog] = useState<Record<string, boolean>>({})
+  useEffect(() => {
+    if (!ready) return
+    let active = true
+    void host.imageSupport().then(models => { if (active) setCatalog(models) }).catch(() => {})
+    return () => { active = false }
+  }, [ready, host])
   const workspace = settings?.workspaces.find(w => w.id === chat?.workspaceId)
 
   // Do not move focus until the desktop confirms the requested workspace.
@@ -154,15 +168,27 @@ export function useWorkspaceChats(ready: boolean, onFocus: () => void, host: Wor
     if (provider && !selecting.current) dispatch({ type: 'provider', provider })
   }
 
+  function attach(source: ImageSource) {
+    if (!chat || chat.sync.kind === 'turn' || uploads.has(chat.id) || busy.current.has(chat.id)) return
+    const { id } = chat
+    dispatch({ type: 'attaching', id })
+    const pending = importImages(source, chat.images?.length ?? 0, host).then(result => {
+      // Let the index writer observe the updated draft before a pending close can flush.
+      flushSync(() => dispatch({ type: 'attached', id, ...result }))
+      uploads.delete(id)
+    })
+    uploads.set(id, pending)
+  }
+
   function submit(draft: Chat) {
-    if (!settings || !canSend(draft, settings.providers, ready && !switching)) return
-    if (busy.current.has(draft.id)) return
+    if (!settings || !canSend(draft, settings.providers, ready && !switching, catalog)) return
+    if (busy.current.has(draft.id) || uploads.has(draft.id)) return
     busy.current.add(draft.id)
     const attempt = ++sequence.current
-    dispatch({ type: 'send', id: draft.id, attempt, text: draft.draft })
+    dispatch({ type: 'send', id: draft.id, attempt, text: draft.draft, images: draft.images })
     const queued = host.send({
       attempt, workspaceId: draft.workspaceId, providerId: draft.providerId,
-      model: draft.model, threadId: draft.threadId, text: draft.draft,
+      model: draft.model, threadId: draft.threadId, text: draft.draft, images: draft.images,
     }, event => dispatch({ type: 'event', id: draft.id, attempt, event }))
     sending.current.set(attempt, queued)
     void queued.finally(() => {
@@ -184,11 +210,12 @@ export function useWorkspaceChats(ready: boolean, onFocus: () => void, host: Wor
     }
   }
 
-  const retryDraft = chat && retryText(chat)
-  const send = chat && settings && canSend(chat, settings.providers, ready && !switching)
-    ? () => submit(chat) : undefined
-  const retry = chat && retryDraft && settings && canSend({ ...chat, draft: retryDraft }, settings.providers, ready && !switching)
-    ? () => submit({ ...chat, draft: retryDraft }) : undefined
+  function sender(draft?: Chat) {
+    return draft && settings && canSend(draft, settings.providers, ready && !switching, catalog)
+      ? () => submit(draft) : undefined
+  }
+
+  const support = chat && settings ? acceptsImages(chat, settings.providers, catalog) : undefined
 
   return {
     settings, workspace, chats, chat, history, storage,
@@ -200,8 +227,9 @@ export function useWorkspaceChats(ready: boolean, onFocus: () => void, host: Wor
       select: (destination: Destination) => navigate(destination),
     },
     composer: {
-      send, stop, retry, chooseProvider,
-      update: (patch: Partial<Pick<Chat, 'draft' | 'model'>>) => dispatch({ type: 'edit', patch }),
+      send: sender(chat), retry: sender(chat && retryInput(chat)), stop, chooseProvider,
+      attach, support, decide: host.decide,
+      update: (patch: DraftEdit) => dispatch({ type: 'edit', patch }),
     },
   }
 }

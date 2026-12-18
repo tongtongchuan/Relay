@@ -1,6 +1,6 @@
-import { apply, blank, edit, opensNewChat, requestStop, start, withProviders, type Chat } from './chats.ts'
+import { apply, blank, edit, opensNewChat, requestStop, start, withProviders, type Chat, type DraftEdit } from './chats.ts'
 import { fromThread, restore, type ChatIndex } from './chatIndex.ts'
-import type { HistoryPage, Provider, Settings, ThreadPage, TurnEvent } from './desktop.ts'
+import type { HistoryPage, Problem, Provider, Settings, ThreadPage, TurnEvent } from './desktop.ts'
 import { prepend } from './history.ts'
 import { summarize, type SummaryResult } from './sidebar.ts'
 
@@ -18,8 +18,10 @@ export type Action =
   | { type: 'open'; settings: Settings; target: OpenTarget }
   | { type: 'settings'; settings: Settings }
   | { type: 'provider'; provider: Provider }
-  | { type: 'edit'; patch: Partial<Pick<Chat, 'draft' | 'model'>> }
-  | { type: 'send'; id: number; attempt: number; text: string }
+  | { type: 'attaching'; id: number }
+  | { type: 'attached'; id: number; images: string[]; error?: Problem }
+  | { type: 'edit'; patch: DraftEdit }
+  | { type: 'send'; id: number; attempt: number; text: string; images?: string[] }
   | { type: 'stop'; id: number; attempt: number }
   | { type: 'event'; id: number; attempt: number; event: TurnEvent }
   | { type: 'disconnected' }
@@ -101,17 +103,24 @@ export function reduceChats(state: State, action: Action): State {
       if (opensNewChat(chat)) return create(state, chat.workspaceId, provider)
       return change(chat.id, c => ({ ...c, providerId: provider.id, model: provider.models[0], error: undefined }))
     }
+    case 'attaching':
+      return change(action.id, c => ({ ...c, pendingImages: true, error: undefined }))
+    case 'attached':
+      return change(action.id, c => ({ ...c, pendingImages: false, draftRestored: undefined,
+        error: action.error, images: [...c.images ?? [], ...action.images] }))
     case 'edit':
       return change(state.active, c => edit(c, action.patch))
     case 'send':
-      return change(action.id, c => start({ ...c, draft: action.text }, action.attempt))
+      return change(action.id, c => start({ ...c, draft: action.text, images: action.images }, action.attempt))
     case 'stop':
       return change(action.id, c => requestStop(c, action.attempt))
     case 'event':
       return change(action.id, c => apply(c, action.attempt, action.event))
     case 'disconnected':
-      return { ...state, chats: state.chats.map(c => c.sync.kind === 'turn'
-        ? apply(c, c.sync.attempt, { type: 'failed', reason: 'offline' }) : c) }
+      return { ...state, chats: state.chats.map(c => {
+        const chat = c.sync.kind === 'turn' ? apply(c, c.sync.attempt, { type: 'failed', reason: 'offline' }) : c
+        return chat.policy ? { ...chat, policy: undefined } : chat
+      }) }
     case 'discover':
       return discover(state, action.page)
     case 'summary':

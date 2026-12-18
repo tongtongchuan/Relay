@@ -1,12 +1,16 @@
 //! One owner for the stdio stream, including request correlation and turn routing.
 use super::{Activity, ConnectionError, INITIALIZE_ID, turn_outcome};
+mod approval;
 mod route;
 use crate::{Outcome, profile::Target};
+#[cfg(test)]
+pub(super) use approval::PromptKind;
+use approval::{Approvals, Policy, Prompt};
 use route::{Next, Route};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::Path,
     time::Duration,
 };
@@ -15,6 +19,7 @@ use tokio::{
     sync::{mpsc, oneshot},
     time::{Instant, interval},
 };
+use uuid::Uuid;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 // Acknowledgement and turn/completed are independent. Allow the notification
@@ -29,16 +34,39 @@ const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
     rename_all_fields = "camelCase"
 )]
 pub enum Event {
-    Started { thread_id: String },
-    Turn { turn_id: String },
-    Waiting { waiting: bool },
+    Started {
+        thread_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        policy: Option<Policy>,
+    },
+    Approval {
+        prompt: Prompt,
+    },
+    Resolved {
+        token: Uuid,
+    },
+    Unsupported,
+    Turn {
+        turn_id: String,
+    },
+    Waiting {
+        waiting: bool,
+    },
     StopFailed,
     CheckHistory,
     Stopped,
-    Delta { item_id: String, delta: String },
-    Message { item_id: String, text: String },
+    Delta {
+        item_id: String,
+        delta: String,
+    },
+    Message {
+        item_id: String,
+        text: String,
+    },
     Completed,
-    Failed { reason: Failure },
+    Failed {
+        reason: Failure,
+    },
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -51,7 +79,7 @@ pub enum Failure {
     WrongTarget,
     ThreadUnavailable,
     RequestFailed,
-    ApprovalRequired,
+    ExpiredApproval,
     NoReply,
     Timeout,
     #[serde(untagged)]
@@ -62,8 +90,14 @@ pub enum Failure {
 type Reply = oneshot::Sender<Result<Value, Failure>>;
 
 pub(super) enum Command {
-    Send(Submission),
+    Send(Box<Submission>),
     Stop(u64),
+    Decide {
+        attempt: u64,
+        token: Uuid,
+        allow: bool,
+        reply: oneshot::Sender<Result<(), Failure>>,
+    },
     Read {
         method: &'static str,
         params: Value,
@@ -76,6 +110,7 @@ pub(super) struct Submission {
     target: Target,
     thread: Option<String>,
     text: String,
+    images: Vec<String>,
     sink: EventSink,
 }
 
@@ -85,6 +120,7 @@ impl Submission {
         attempt: u64,
         thread: Option<String>,
         text: String,
+        images: Vec<String>,
         report: impl Fn(Event) + Send + 'static,
     ) -> Self {
         Self {
@@ -92,6 +128,7 @@ impl Submission {
             attempt,
             thread,
             text,
+            images,
             sink: EventSink(Some(Box::new(report))),
         }
     }
@@ -132,6 +169,7 @@ struct Opening {
     attempt: u64,
     route: Route,
     text: String,
+    images: Vec<String>,
     sink: EventSink,
     since: Instant,
 }
@@ -151,7 +189,7 @@ struct Turn {
     id: Option<String>,
     early: Vec<Value>,
     replied: bool,
-    declined: bool,
+    approvals: Approvals,
     finalized: HashMap<String, String>,
     interrupt: Interrupt,
 }
@@ -186,6 +224,9 @@ struct Session {
     opening: HashMap<u64, Opening>,
     cancelled_starts: HashMap<u64, (Instant, Route)>,
     turns: HashMap<String, Turn>,
+    server_requests: HashSet<String>,
+    outbox: VecDeque<Value>,
+    unsupported: bool,
     reads: HashMap<u64, (Instant, Reply)>,
 }
 
@@ -197,8 +238,24 @@ impl Session {
 
     fn command(&mut self, command: Command, executable: &Path) -> Option<Value> {
         match command {
-            Command::Send(request) => self.submit(request, executable),
+            Command::Send(request) => self.submit(*request, executable),
             Command::Stop(attempt) => self.stop(attempt),
+            Command::Decide {
+                attempt,
+                token,
+                allow,
+                reply,
+            } => {
+                let frame = self
+                    .turns
+                    .values_mut()
+                    .find(|turn| {
+                        turn.attempt == attempt && matches!(turn.interrupt, Interrupt::None)
+                    })
+                    .and_then(|turn| turn.approvals.decide(token, allow, &turn.sink));
+                let _ = reply.send(frame.as_ref().map(|_| ()).ok_or(Failure::ExpiredApproval));
+                frame
+            }
             Command::Read {
                 method,
                 params,
@@ -217,9 +274,10 @@ impl Session {
             attempt,
             thread,
             text,
+            images,
             sink,
         } = request;
-        if text.trim().is_empty() || text.len() > 1024 * 1024 {
+        if (text.trim().is_empty() && images.is_empty()) || text.len() > 1024 * 1024 {
             sink.finish(Err(Failure::InvalidMessage));
             return None;
         }
@@ -241,6 +299,7 @@ impl Session {
                 attempt,
                 route,
                 text,
+                images,
                 sink,
                 since: Instant::now(),
             },
@@ -272,6 +331,7 @@ impl Session {
         let Opening {
             attempt,
             text,
+            images,
             sink,
             ..
         } = open;
@@ -283,6 +343,7 @@ impl Session {
         let request = self.next_request_id();
         sink.send(Event::Started {
             thread_id: thread.clone(),
+            policy: Policy::from_response(response),
         });
         self.turns.insert(
             thread.clone(),
@@ -294,13 +355,22 @@ impl Session {
                 id: None,
                 early: Vec::new(),
                 replied: false,
-                declined: false,
+                approvals: Approvals::default(),
                 finalized: HashMap::new(),
                 interrupt: Interrupt::None,
             },
         );
+        let mut input = Vec::new();
+        if !text.is_empty() {
+            input.push(json!({"type":"text","text":text}));
+        }
+        input.extend(
+            images
+                .into_iter()
+                .map(|url| json!({"type":"image","url":url})),
+        );
         Some(json!({"method":"turn/start", "id":request, "params":{
-            "threadId":thread, "model":model, "input":[{"type":"text","text":text}]
+            "threadId":thread, "model":model, "input":input
         }}))
     }
 
@@ -319,6 +389,7 @@ impl Session {
         if !matches!(turn.interrupt, Interrupt::None) {
             return None;
         }
+        self.outbox.extend(turn.approvals.cancel(&turn.sink));
         turn.interrupt = Interrupt::WaitingForTurn;
         let thread = thread.clone();
         self.interrupt(&thread)
@@ -341,23 +412,14 @@ impl Session {
     }
 
     fn receive(&mut self, mut message: Value) -> Option<Value> {
-        if let Some(method) = message["method"].as_str() {
-            if let Some(id) = message.get("id") {
-                // Never auto-grant permissions. Keep the server unblocked until
-                // the interactive approval UI can handle these requests.
-                self.notification(message.clone());
-                return Some(match method {
-                    "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
-                        json!({"id":id,"result":{"decision":"decline"}})
-                    }
-                    "item/permissions/requestApproval" => {
-                        json!({"id":id,"result":{"permissions":{},"scope":"turn"}})
-                    }
-                    _ => json!({"id":id,"error":{"code":-32601,"message":"Unsupported request"}}),
-                });
+        if message.get("method").is_some() {
+            if let Some(id) = message.get("id")
+                && !self.server_requests.insert(id.to_string())
+            {
+                return None;
             }
             self.notification(message);
-            return None;
+            return self.outbox.pop_front();
         }
         let request = message["id"].as_u64()?;
         if let Some((_, reply)) = self.reads.remove(&request) {
@@ -420,26 +482,60 @@ impl Session {
         for event in std::mem::take(&mut turn.early) {
             self.notification(event);
         }
-        self.interrupt(&thread)
+        self.interrupt(&thread).or_else(|| self.outbox.pop_front())
     }
 
     fn notification(&mut self, event: Value) {
         let params = &event["params"];
-        let Some(thread) = params["threadId"].as_str() else {
-            return;
-        };
+        let thread = params["threadId"].as_str().unwrap_or_default();
+        let request = event.get("id").is_some();
+        let resolved = event["method"] == "serverRequest/resolved" && !request;
+        if resolved {
+            // A delayed request cannot reopen a callback that Codex already closed.
+            self.server_requests.insert(params["requestId"].to_string());
+        }
         let Some(turn) = self.turns.get_mut(thread) else {
+            if request {
+                self.unsupported = true;
+                self.outbox.push_back(approval::reject(&event));
+            }
             return;
         };
-        if event["method"] == "thread/status/changed" {
+        if resolved {
+            let id = &params["requestId"];
+            turn.early.retain(|event| event.get("id") != Some(id));
+            turn.approvals.resolved(id, &turn.sink);
+            return;
+        }
+        if event["method"] == "thread/status/changed" && !request {
             let waiting = Activity::from_status(&params["status"]) == Some(Activity::Approval);
             turn.sink.send(Event::Waiting { waiting });
             return;
         }
         let Some(turn_id) = turn.id.as_deref() else {
-            turn.early.push(event);
+            if request && params["turnId"].is_null() {
+                turn.sink.send(Event::Unsupported);
+                self.outbox.push_back(approval::reject(&event));
+            } else {
+                turn.early.push(event);
+            }
             return;
         };
+        if request {
+            if (params["turnId"] == turn_id || params["turnId"].is_null())
+                && matches!(turn.interrupt, Interrupt::None)
+            {
+                if params["turnId"] == turn_id
+                    && let Some(prompt) = turn.approvals.offer(&event)
+                {
+                    turn.sink.send(Event::Approval { prompt });
+                    return;
+                }
+                turn.sink.send(Event::Unsupported);
+            }
+            self.outbox.push_back(approval::reject(&event));
+            return;
+        }
         let method = event["method"].as_str();
         if method == Some("turn/completed") {
             if params["turn"]["id"] != turn_id {
@@ -456,9 +552,7 @@ impl Session {
                 turn.sink.end(Event::Stopped);
                 return;
             }
-            let result = if turn.declined {
-                Err(Failure::ApprovalRequired)
-            } else if outcome != Some(Outcome::Completed) {
+            let result = if outcome != Some(Outcome::Completed) {
                 Err(Failure::RequestFailed)
             } else if !turn.replied {
                 Err(Failure::NoReply)
@@ -469,11 +563,6 @@ impl Session {
             return;
         }
         if params["turnId"] != turn_id {
-            return;
-        }
-        if event.get("id").is_some() && method.is_some_and(|m| m.ends_with("/requestApproval")) {
-            turn.declined = true;
-            turn.sink.send(Event::Waiting { waiting: true });
             return;
         }
         let item = &params["item"];
@@ -490,7 +579,11 @@ impl Session {
                     });
                 }
             }
-            Some("item/completed") => turn.message(item),
+            Some("item/started") => turn.approvals.started(item),
+            Some("item/completed") => {
+                turn.approvals.completed(item, &turn.sink);
+                turn.message(item);
+            }
             _ => {}
         }
     }
@@ -534,6 +627,7 @@ pub(super) async fn serve(
     output: &mut BufReader<impl AsyncRead + Unpin>,
     mut queue: mpsc::Receiver<Command>,
     executable: &Path,
+    unsupported: impl Fn(),
 ) -> Result<(), ConnectionError> {
     let mut state = Session::default();
     let mut line = Vec::new();
@@ -555,7 +649,10 @@ pub(super) async fn serve(
             }
             _ = check.tick() => { state.expire(); None }
         };
-        if let Some(frame) = outgoing {
+        if std::mem::take(&mut state.unsupported) {
+            unsupported();
+        }
+        for frame in outgoing.into_iter().chain(state.outbox.drain(..)) {
             input.write_all(format!("{frame}\n").as_bytes()).await?;
         }
     }

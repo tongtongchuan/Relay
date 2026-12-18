@@ -90,7 +90,83 @@
       "apiKeyStorageHint": "Relay saves the key in a plain text file accessible only to your user account.",
       "existingApiKeyPlaceholder": "Leave blank to keep the current key",
       "modelIdsLabel": "Model IDs",
-      "modelIdsHint": "Separate model IDs with commas."
+      "modelIdsHint": "Separate model IDs with commas.",
+      "textOnlyModelsLabel": "Text-only models",
+      "textOnlyModelsHint": "Select models that cannot receive images. For the others Relay checks the Codex catalog."
+    },
+    "preferences": {
+      "title": "Settings",
+      "themeLabel": "Appearance",
+      "languageLabel": "Language",
+      "system": "System",
+      "light": "Light",
+      "dark": "Dark",
+      "shortcutsHeading": "Keyboard shortcuts",
+      "focusComposer": "Focus message field",
+      "newLine": "Insert a line break",
+      "saveError": "Settings could not be saved on this device."
+    },
+    "approvals": {
+      "headings": {
+        "command": "Run this command?",
+        "stdin": "Send input to this process?",
+        "files": "Allow these file changes?",
+        "permissions": "Grant these permissions?"
+      },
+      "allowOnce": "Allow once",
+      "allowTurn": "Allow for this turn",
+      "decline": "Decline",
+      "folderLabel": "Working folder",
+      "grantRootWarning": "This request may grant write access for the session under this folder.",
+      "allowRoot": "Allow folder access",
+      "unsupportedRequest": "Relay declined an unsupported or incomplete Codex request. No permission was granted.",
+      "submitting": "Sending decision…",
+      "turnHint": "Access expires at the end of this turn.",
+      "commandHint": "This action may run outside the sandbox. Review the full command.",
+      "cancelTurn": "Cancel turn",
+      "environmentLabel": "Environment"
+    },
+    "policy": {
+      "title": "Codex permissions",
+      "pending": "Codex settings",
+      "pendingHint": "Codex reports the effective settings when a conversation starts or resumes.",
+      "sandboxLabel": "Sandbox",
+      "approvalLabel": "Approval policy",
+      "reviewerLabel": "Reviewer",
+      "readOnly": "Read only",
+      "workspaceWrite": "Workspace write",
+      "dangerFullAccess": "Full access",
+      "externalSandbox": "External sandbox",
+      "details": "Full policy",
+      "onRequest": "On request",
+      "untrusted": "Untrusted actions",
+      "never": "Never ask",
+      "onFailure": "On failure",
+      "granular": "Custom rules"
+    },
+    "images": {
+      "attach": "Add images",
+      "imageLabel": "Image",
+      "removeImage": "Remove image",
+      "preview": "Preview image",
+      "loading": "Preparing images…",
+      "unavailable": "Image unavailable",
+      "unknownSupportHint": "Image support is unknown for this model. The provider may reject the message.",
+      "dropHint": "Drop images here",
+      "limitsHint": "PNG, JPEG or WebP · up to 4 images · 2 MiB each"
+    },
+    "transcript": {
+      "copyReply": "Copy reply",
+      "copyCode": "Copy code",
+      "copied": "Copied",
+      "copyError": "Copy failed",
+      "jumpToBottom": "Jump to latest message",
+      "codeLabel": "Code",
+      "openLinkTitle": "Open external link?",
+      "openLinkWarning": "Check the address before opening it in your browser.",
+      "openLink": "Open in browser",
+      "openError": "Couldn’t open the browser.",
+      "messagesLabel": "Conversation"
     }
   },
   "zh": {
@@ -184,7 +260,83 @@
       "apiKeyStorageHint": "Relay 将密钥明文保存在仅当前用户可读写的本地文件中。",
       "existingApiKeyPlaceholder": "留空以保留当前密钥",
       "modelIdsLabel": "模型 ID",
-      "modelIdsHint": "多个模型 ID 请用英文逗号分隔。"
+      "modelIdsHint": "多个模型 ID 请用英文逗号分隔。",
+      "textOnlyModelsLabel": "仅支持文字的模型",
+      "textOnlyModelsHint": "勾选不支持图片的模型。其他模型会参考 Codex 提供的能力信息。"
+    },
+    "preferences": {
+      "title": "设置",
+      "themeLabel": "外观",
+      "languageLabel": "语言",
+      "system": "跟随系统",
+      "light": "浅色",
+      "dark": "深色",
+      "shortcutsHeading": "键盘快捷键",
+      "focusComposer": "聚焦输入框",
+      "newLine": "换行",
+      "saveError": "无法在此设备上保存设置。"
+    },
+    "approvals": {
+      "headings": {
+        "command": "允许运行此命令？",
+        "stdin": "允许向进程发送输入？",
+        "files": "允许修改这些文件？",
+        "permissions": "授予这些权限？"
+      },
+      "allowOnce": "仅允许这次",
+      "allowTurn": "本轮允许",
+      "decline": "拒绝",
+      "folderLabel": "工作目录",
+      "grantRootWarning": "此请求可能在本次会话期间授予以下目录的写入权限。",
+      "allowRoot": "允许访问目录",
+      "unsupportedRequest": "Relay 已拒绝不支持或信息不完整的 Codex 请求，未授予权限。",
+      "submitting": "正在提交决定…",
+      "turnHint": "权限将在本轮对话结束时失效。",
+      "commandHint": "此操作可能在沙箱外执行，请核对完整命令。",
+      "cancelTurn": "取消本轮",
+      "environmentLabel": "运行环境"
+    },
+    "policy": {
+      "title": "Codex 权限",
+      "pending": "Codex 配置",
+      "pendingHint": "开始或恢复对话时，Codex 会返回实际权限设置。",
+      "sandboxLabel": "沙箱",
+      "approvalLabel": "审批策略",
+      "reviewerLabel": "审批方",
+      "readOnly": "只读",
+      "workspaceWrite": "工作区可写",
+      "dangerFullAccess": "完全访问",
+      "externalSandbox": "外部沙箱",
+      "details": "完整策略",
+      "onRequest": "按需审批",
+      "untrusted": "审批不受信任的操作",
+      "never": "从不询问",
+      "onFailure": "失败时审批",
+      "granular": "自定义规则"
+    },
+    "images": {
+      "attach": "添加图片",
+      "imageLabel": "图片",
+      "removeImage": "移除图片",
+      "preview": "预览图片",
+      "loading": "正在处理图片…",
+      "unavailable": "图片不可用",
+      "unknownSupportHint": "此模型的图片支持情况未知，供应商可能拒绝这条消息。",
+      "dropHint": "将图片拖放到此处",
+      "limitsHint": "PNG、JPEG 或 WebP · 最多 4 张 · 每张不超过 2 MiB"
+    },
+    "transcript": {
+      "copyReply": "复制回复",
+      "copyCode": "复制代码",
+      "copied": "已复制",
+      "copyError": "复制失败",
+      "jumpToBottom": "回到最新消息",
+      "codeLabel": "代码",
+      "openLinkTitle": "打开外部链接？",
+      "openLinkWarning": "请核对地址后再用浏览器打开。",
+      "openLink": "在浏览器中打开",
+      "openError": "无法打开浏览器。",
+      "messagesLabel": "对话内容"
     }
   }
 }

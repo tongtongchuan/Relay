@@ -11,6 +11,7 @@ use url::Url;
 use uuid::Uuid;
 
 mod chats;
+mod images;
 #[cfg(windows)]
 mod windows;
 pub use chats::ChatIndex;
@@ -24,6 +25,10 @@ pub enum Problem {
     InvalidUrl,
     InvalidModel,
     InvalidKey,
+    ImageLimit,
+    InvalidImage,
+    MissingImage,
+    TextOnlyModel,
     MissingProvider,
     MissingWorkspace,
 }
@@ -41,6 +46,8 @@ pub struct Provider {
     pub name: String,
     pub base_url: String,
     pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub text_only_models: Vec<String>,
 }
 
 impl Provider {
@@ -56,6 +63,8 @@ pub struct ProviderInput {
     name: String,
     base_url: String,
     models: Vec<String>,
+    #[serde(default)]
+    text_only_models: Vec<String>,
     key: Option<String>,
 }
 
@@ -90,8 +99,14 @@ impl ProviderInput {
         }) {
             return Err(Problem::InvalidKey);
         }
+        let text_only_models = models
+            .iter()
+            .filter(|id| self.text_only_models.contains(id))
+            .cloned()
+            .collect();
         Ok(Self {
             id: self.id,
+            text_only_models,
             name: name.to_owned(),
             base_url,
             models,
@@ -207,6 +222,7 @@ impl Profile {
             name: input.name,
             base_url: input.base_url,
             models: input.models,
+            text_only_models: input.text_only_models,
         };
         let old_key = previous.map(|e| e.credential);
         let credential = match input.key {
@@ -258,7 +274,7 @@ impl Profile {
     }
 
     pub(crate) fn target(
-        self,
+        &self,
         workspace: Uuid,
         provider: Uuid,
         model: String,
@@ -283,7 +299,7 @@ impl Profile {
             provider: entry.provider.clone(),
             model,
             cwd,
-            auth_dir: self.root,
+            auth_dir: self.root.clone(),
         })
     }
 

@@ -33,6 +33,19 @@ pub struct HistoryPage {
     pub next_cursor: Option<String>,
 }
 
+impl HistoryPage {
+    /// Materialize only inline images. An invalid image must not prevent
+    /// reading the rest of the conversation or expose an external path.
+    pub fn cache_images(&mut self, profile: &crate::profile::Profile) {
+        for image in self.turns.iter_mut().flat_map(|turn| &mut turn.images) {
+            *image = profile
+                .store_image(image)
+                .unwrap_or(Uuid::nil())
+                .to_string();
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryTurn {
@@ -40,6 +53,8 @@ pub struct HistoryTurn {
     pub summary: TurnSummary,
     pub text: String,
     pub items: Vec<Message>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -92,6 +107,28 @@ impl Codex {
 
     async fn page(&self, method: &'static str, params: Value) -> Result<Page, Failure> {
         serde_json::from_value(self.read(method, params).await?).map_err(|_| Failure::RequestFailed)
+    }
+
+    pub async fn image_support(&self) -> Result<std::collections::BTreeMap<String, bool>, Failure> {
+        let mut models = std::collections::BTreeMap::new();
+        let mut cursor = None;
+        loop {
+            let page = self
+                .page("model/list", json!({"includeHidden":true,"cursor":cursor}))
+                .await?;
+            for model in page.data {
+                if let (Some(id), Some(modes)) =
+                    (model["id"].as_str(), model["inputModalities"].as_array())
+                {
+                    models.insert(id.to_owned(), modes.iter().any(|v| v == "image"));
+                }
+            }
+            if page.next_cursor.is_none() || cursor == page.next_cursor {
+                break;
+            }
+            cursor = page.next_cursor;
+        }
+        Ok(models)
     }
 
     pub async fn threads(&self, cursor: Option<String>) -> Result<ThreadPage, Failure> {
@@ -174,36 +211,48 @@ impl Codex {
         cursor: Option<String>,
         limit: u8,
     ) -> Result<HistoryPage, Failure> {
-        let page = self
-            .page(
-                "thread/turns/list",
-                json!({
-                    "threadId": thread, "cursor": cursor, "limit": limit.clamp(1, 50),
-                    "sortDirection": "desc", "itemsView": "full"
-                }),
-            )
-            .await?;
-        let mut turns = page
-            .data
-            .into_iter()
-            .rev()
-            .map(history_turn)
-            .collect::<Result<Vec<_>, _>>()?;
+        // A single turn can contain up to 8 MiB of image data before base64.
+        // Keep each frame below the stdio limit and bound the size of a page.
+        let mut turns = vec![];
+        let mut next_cursor = cursor.clone();
+        let mut bytes = 0;
+        for _ in 0..limit.clamp(1, 50) {
+            let page = self
+                .page(
+                    "thread/turns/list",
+                    json!({
+                        "threadId":thread,"cursor":next_cursor,"limit":1,
+                        "sortDirection":"desc","itemsView":"full"
+                    }),
+                )
+                .await?;
+            if next_cursor.is_some() && page.next_cursor == next_cursor {
+                return Err(Failure::RequestFailed);
+            }
+            next_cursor = page.next_cursor;
+            for item in page.data {
+                let turn = history_turn(item)?;
+                bytes += turn.images.iter().map(String::len).sum::<usize>();
+                turns.push(turn);
+            }
+            if bytes >= 4 * 1024 * 1024 || next_cursor.is_none() {
+                break;
+            }
+        }
+        turns.reverse();
         if cursor.is_none()
             && let Some(last) = turns.last_mut()
         {
             self.check_activity(thread, &mut last.summary).await?;
         }
-        Ok(HistoryPage {
-            turns,
-            next_cursor: page.next_cursor,
-        })
+        Ok(HistoryPage { turns, next_cursor })
     }
 }
 
 fn history_turn(turn: Value) -> Result<HistoryTurn, Failure> {
     let mut text = Vec::new();
     let mut items = Vec::new();
+    let mut images = Vec::new();
     for item in turn["items"].as_array().ok_or(Failure::RequestFailed)? {
         match item["type"].as_str() {
             Some("userMessage") => {
@@ -212,6 +261,8 @@ fn history_turn(turn: Value) -> Result<HistoryTurn, Failure> {
                         && let Some(value) = part["text"].as_str()
                     {
                         text.push(value);
+                    } else if part["type"] == "image" || part["type"] == "localImage" {
+                        images.push(part["url"].as_str().unwrap_or_default().to_owned());
                     }
                 }
             }
@@ -226,6 +277,7 @@ fn history_turn(turn: Value) -> Result<HistoryTurn, Failure> {
     Ok(HistoryTurn {
         summary: TurnSummary::parse(&turn)?,
         text: text.join("\n"),
+        images,
         items,
     })
 }

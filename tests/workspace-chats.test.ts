@@ -28,6 +28,10 @@ async function mount(t: TestContext, overrides: Partial<WorkspaceDesktop>) {
     latestTurn: async () => null,
     beforeClose: async () => () => {},
     stop: async () => {},
+    imageSupport: async () => ({}),
+    nativeImages: async () => [],
+    storeImage: async () => assert.fail('unexpected image'),
+    decide: async () => assert.fail('unexpected approval'),
     send: async () => assert.fail('unexpected send'),
     ...overrides,
   }
@@ -588,4 +592,94 @@ test('a retired provider remains readable and another provider opens an empty si
   assert.equal(view().chat?.threadId, undefined)
   assert.equal(view().chat?.providerId, beta.id)
   assert.equal(view().chats.find(c => c.id === 19)?.draft, 'private')
+})
+
+test('approval in A survives an image-only send in B and cannot transfer to another attempt', async t => {
+  const sends: Parameters<Send>[] = []
+  const decide = t.mock.fn(async (_attempt: number, _token: string, _allow: boolean) => {})
+  let stored: ChatIndex | undefined
+  const { view, connect } = await mount(t, {
+    settings: configured, decide, nativeImages: async () => ['photo'],
+    saveChats: async index => { stored = index },
+    send: async (input, report) => { sends.push([input, report]) },
+  })
+  await act(() => view().composer.update({ draft: 'only-A' }))
+  await act(async () => view().composer.send!())
+  const [first, reportA] = sends[0]
+  const prompt = { token: 'unique', kind: 'command' as const, details: 'printf example' }
+  await act(() => {
+    reportA({ type: 'started', threadId: 'thread-A' })
+    reportA({ type: 'turn', turnId: 'first' })
+    reportA({ type: 'approval', prompt })
+    reportA({ type: 'approval', prompt })
+    reportA({ type: 'waiting', waiting: false })
+  })
+  const a = view().chat!
+  await act(() => view().composer.chooseProvider(beta.id))
+  await act(async () => view().composer.attach('clipboard'))
+  assert.deepEqual(view().chat?.images, ['photo'])
+  await act(async () => view().composer.send!())
+  assert.equal(sends.length, 2)
+  assert.equal(sends[1][0].providerId, beta.id)
+  assert.deepEqual(sends[1][0].images, ['photo'])
+  assert.equal(sends[1][0].text, '')
+  assert.equal(sends[1][0].threadId, undefined)
+  assert.equal(status(view().chat!), 'generating')
+  await act(() => view().navigation.select({ kind: 'chat', chat: a }))
+  assert.equal(status(view().chat!), 'approval')
+  const turn = view().chat!.sync
+  assert.ok(turn.kind === 'turn')
+  assert.deepEqual(turn.prompts, [prompt])
+  await act(async () => { await view().storage.save() })
+  assert.ok(!JSON.stringify(stored).includes(prompt.token))
+  await view().composer.decide(turn.attempt, prompt.token, false)
+  assert.deepEqual(decide.mock.calls[0].arguments, [first.attempt, prompt.token, false])
+  await act(() => reportA({ type: 'resolved', token: prompt.token }))
+  assert.equal(status(view().chat!), 'generating')
+  await connect(false)
+  await act(() => reportA({ type: 'approval', prompt }))
+  assert.notEqual(status(view().chat!), 'approval')
+})
+
+test('a pending drop belongs to its original chat and a text-only model keeps the draft editable', async t => {
+  const drop = Promise.withResolvers<string[]>()
+  const { view } = await mount(t, {
+    settings: configured, nativeImages: () => drop.promise,
+    imageSupport: async () => ({ shared: false, second: true }),
+  })
+  await act(() => view().composer.update({ draft: 'image prompt' }))
+  const a = view().chat!
+  await act(() => view().composer.attach({ token: 'drop' }))
+  assert.equal(view().composer.send, undefined)
+  await act(() => view().navigation.select({ kind: 'new', workspaceId: 'a' }))
+  await act(async () => drop.resolve(['file']))
+  assert.equal(view().chat?.images, undefined)
+  await act(() => view().navigation.select({ kind: 'chat', chat: a }))
+  assert.equal(view().chat?.draft, 'image prompt')
+  assert.deepEqual(view().chat?.images, ['file'])
+  assert.equal(view().composer.support, false)
+  assert.equal(view().composer.send, undefined)
+  await act(() => view().composer.update({ model: 'second' }))
+  assert.ok(view().composer.send)
+  await act(() => view().composer.update({ model: 'shared', images: [] }))
+  assert.ok(view().composer.send)
+})
+
+test('closing during image import flushes the completed attachment before allowing exit', async t => {
+  const reading = Promise.withResolvers<string[]>()
+  let flush!: () => Promise<boolean>
+  let stored: ChatIndex | undefined
+  const { view } = await mount(t, {
+    settings: configured,
+    nativeImages: () => reading.promise,
+    beforeClose: async callback => { flush = callback; return () => {} },
+    saveChats: async index => { stored = index },
+  })
+  await act(() => view().composer.attach('clipboard'))
+  const closing = flush()
+  await act(async () => {
+    reading.resolve(['cached'])
+    assert.ok(await closing)
+    assert.deepEqual(stored?.chats[0].images, ['cached'])
+  })
 })

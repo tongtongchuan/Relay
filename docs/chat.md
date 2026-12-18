@@ -17,8 +17,49 @@
 
 Codex can read files or run tools according to the permissions in Relay's
 own Codex configuration. Your messages and context gathered by Codex can go
-to the selected provider. The current build declines requests that require
-interactive approval. Operations already allowed by Codex can still run.
+to the selected provider. Operations already allowed by Codex can run
+without a prompt.
+
+## Review an action
+
+Click the shield in a chat to see its sandbox, approval policy and full
+settings. Codex reports these when it starts or resumes the conversation.
+When the sidebar shows **Waiting for approval**, open that chat and review
+the request. You can work in other chats while you decide.
+
+- Check the full command, working folder and any extra access requested.
+  A command may run outside the sandbox. For process input, review what
+  Codex wants to send.
+- For file changes, review the paths and edits. **Allow folder access**
+  may allow writes under the named folder for the rest of the session.
+- **Allow once** applies to the displayed action. **Allow for this turn**
+  grants the displayed extra permissions until the turn ends.
+- Choose **Decline** to refuse the request. If Codex offers cancellation
+  instead, **Cancel turn** ends the reply.
+
+Relay sends a decision only to the original request. Stopping a reply,
+disconnecting or resolving the request invalidates the prompt. Relay
+declines unsupported or incomplete requests and shows a notice.
+
+## Send images and read replies
+
+Use **Add images**, drop files on the chat or paste an image into the
+message field. Send up to four PNG, JPEG or WebP images per message, each
+at most 2 MiB and 8,192 pixels on either side. You can send an image
+without text. Select a thumbnail to preview it or **Remove image** to
+remove it from the draft.
+
+Relay checks the Codex model catalog. For custom models, you can also
+mark **Text-only models** in the provider form. If support is unknown,
+Relay warns you before sending. A text-only model cannot receive images.
+Change models or remove the images to continue. If an image is missing
+or damaged, remove it and add it again.
+
+Replies stream as Markdown. Scroll up to pause automatic scrolling. Choose
+**Jump to latest message** to follow the reply again. **Copy reply** copies
+the Markdown source. **Copy code** copies just that code block. Relay skips
+raw HTML and remote images. When you click a web link, check the displayed
+HTTP or HTTPS address before opening it in your browser.
 
 ## Switch between chats
 
@@ -63,6 +104,25 @@ as your user can read them. Only enter keys in the provider form. **Remove
 provider** removes the local key and disables sending in that provider's chats.
 Revoke a key at the provider if you need to invalidate it.
 
+## Appearance and shortcuts
+
+Open **Settings** to choose English or Simplified Chinese and a light or
+dark appearance. **System** follows your device. Relay remembers these
+choices in the window's local storage.
+
+| Action | Windows and Linux | macOS |
+| --- | --- | --- |
+| New chat | Ctrl+N | ⌘+N |
+| Choose folder | Ctrl+O | ⌘+O |
+| Toggle sidebar | Ctrl+Shift+S | ⌘+Shift+S |
+| Focus message field | Ctrl+L | ⌘+L |
+| Open settings | Ctrl+, | ⌘+, |
+| Insert a line break | Shift+Enter | Shift+Enter |
+| Stop the current reply | Esc | Esc |
+
+Esc closes an open dialog or the sidebar in a narrow window first.
+Pressing Enter to confirm an input method suggestion keeps the draft open.
+
 ## Local data and recovery
 
 The [application data location](packaging.md#build-installers) contains two
@@ -76,6 +136,9 @@ sibling directories.
   the active chat, titles, provider and model selections, drafts, last
   outcomes and recovery data. This can include a pending message and partial
   replies that Codex may omit after an interruption.
+- `profile/images` holds local image copies. Drafts reference those copies
+  so you can move the original files. Relay clears unused copies on startup
+  and can rebuild sent images from Codex history.
 - `codex` is the bundled process's `CODEX_HOME`. Codex manages its configuration
   and conversation records there. Relay reads completed messages from Codex.
 
