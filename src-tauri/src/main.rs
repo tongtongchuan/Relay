@@ -1,10 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use relay::{
-    codex::{Codex, ConnectionError, Event, Failure, LaunchPaths, Status},
+    SendInput,
+    codex::{Codex, ConnectionError, Event, LaunchPaths, Status},
     profile::{self, Problem, Profile, ProviderInput, Settings},
 };
-use serde::Deserialize;
 #[cfg(target_os = "linux")]
 use std::path::Path;
 use std::{path::PathBuf, process::ExitCode};
@@ -41,7 +41,7 @@ fn launch_paths(app: &AppHandle) -> Result<LaunchPaths, ConnectionError> {
     #[cfg(not(target_os = "linux"))]
     let package = resources.join("resources/codex");
     let home = data_dir(app)
-        .map_err(|_| ConnectionError::Storage)?
+        .map_err(|_| ConnectionError::CodexStorage)?
         .join("codex");
     let executable = std::env::current_exe().map_err(|_| ConnectionError::Launch)?;
     Ok(LaunchPaths {
@@ -107,33 +107,13 @@ async fn remove_provider(app: AppHandle, id: Uuid) -> Result<Settings, Problem> 
     profile_for(&app)?.remove_provider(id)
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SendInput {
-    workspace_id: Uuid,
-    provider_id: Uuid,
-    model: String,
-    thread_id: Option<String>,
-    text: String,
-}
-
 #[tauri::command]
 async fn send_text(app: AppHandle, input: SendInput, updates: Channel<Event>) {
-    let target = profile_for(&app)
-        .and_then(|profile| profile.target(input.workspace_id, input.provider_id, input.model));
-    let report = move |event| {
+    let codex = app.state::<Codex>();
+    relay::send_text(&codex, profile_for(&app), input, move |event| {
         let _ = updates.send(event);
-    };
-    match target {
-        Ok(target) => {
-            app.state::<Codex>()
-                .send(target, input.thread_id, input.text, report)
-                .await
-        }
-        Err(error) => report(Event::Failed {
-            reason: Failure::Profile(error),
-        }),
-    }
+    })
+    .await;
 }
 
 fn main() -> ExitCode {

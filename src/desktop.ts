@@ -1,5 +1,5 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
-import errors from './problems.json'
+import errors from './problems.json' with { type: 'json' }
 
 export type Workspace = { id: string; path: string }
 export type Provider = { id: string; name: string; baseUrl: string; models: string[] }

@@ -1,7 +1,7 @@
 //! Exercise the actual desktop token command and the pinned Codex executable.
 use relay::{
     codex::{Codex, Event, Failure, LaunchPaths, Status},
-    profile::{Profile, Provider, Target},
+    profile::{Problem, Profile, Provider},
 };
 use serde_json::{Value, json};
 use std::{
@@ -17,6 +17,17 @@ use tokio::{sync::mpsc, time::timeout};
 use uuid::Uuid;
 
 struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        Self(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join(format!("workspace-test-{}", Uuid::new_v4())),
+        )
+    }
+}
+
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -132,19 +143,66 @@ async fn next<T>(rx: &mut mpsc::UnboundedReceiver<T>) -> T {
         .expect("channel closed")
 }
 
-async fn send(
-    codex: &Codex,
-    target: Target,
-    previous: Option<String>,
-    text: &str,
-) -> mpsc::UnboundedReceiver<Event> {
+async fn send(codex: &Codex, root: &Path, input: Value) -> mpsc::UnboundedReceiver<Event> {
     let (tx, rx) = mpsc::unbounded_channel();
-    codex
-        .send(target, previous, text.to_owned(), move |event| {
+    relay::send_text(
+        codex,
+        Profile::open(root.to_owned()),
+        serde_json::from_value(input).unwrap(),
+        move |event| {
             let _ = tx.send(event);
-        })
-        .await;
+        },
+    )
+    .await;
     rx
+}
+
+#[tokio::test]
+async fn profile_failures_end_the_send_stream_before_codex_is_contacted() {
+    let scratch = Scratch::new();
+    let codex = Codex::default();
+    let input = json!({
+        "workspaceId":Uuid::new_v4(), "providerId":Uuid::new_v4(),
+        "model":"relay-test", "text":"must not send"
+    });
+    let expect_failure = async |expected| {
+        let mut events = send(&codex, &scratch.0, input.clone()).await;
+        let event = next(&mut events).await;
+        assert!(matches!(event, Event::Failed { reason: Failure::Profile(p) } if p == expected));
+        assert!(events.is_closed() && events.is_empty());
+    };
+    expect_failure(Problem::MissingWorkspace).await;
+    fs::write(scratch.0.join("settings.json"), b"broken").unwrap();
+    expect_failure(Problem::Storage).await;
+}
+
+#[tokio::test]
+async fn token_command_requires_one_known_provider_and_keeps_failures_silent() {
+    let scratch = Scratch::new();
+    let provider = save(&scratch.0, "https://example.org/v1", None, "synthetic-key");
+    let id = provider.id.to_string();
+    let run = async |args: &[&str]| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_relay"));
+        command
+            .current_dir(&scratch.0)
+            .arg("--relay-provider-token")
+            .args(args)
+            .kill_on_drop(true);
+        timeout(Duration::from_secs(5), command.output())
+            .await
+            .expect("token mode did not exit")
+            .unwrap()
+    };
+    let valid = run(&[&id]).await;
+    assert!(valid.status.success());
+    assert_eq!(valid.stdout, b"synthetic-key");
+    assert!(valid.stderr.is_empty());
+    let unknown = Uuid::new_v4().to_string();
+    for args in [&[][..], &["invalid"], &[&id, "extra"], &[&unknown]] {
+        let invalid = run(args).await;
+        assert_eq!(invalid.status.code(), Some(1));
+        assert!(invalid.stdout.is_empty() && invalid.stderr.is_empty());
+    }
 }
 
 async fn partial(events: &mut mpsc::UnboundedReceiver<Event>) -> String {
@@ -178,11 +236,7 @@ async fn finish(request: Request, events: &mut mpsc::UnboundedReceiver<Event>) {
 #[ignore = "requires pnpm codex:prepare"]
 async fn two_turns_preserve_context_and_key_rotation_does_not_restart_other_threads() {
     let package = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let scratch = Scratch(
-        package
-            .join("target")
-            .join(format!("workspace-test-{}", Uuid::new_v4())),
-    );
+    let scratch = Scratch::new();
     let root = scratch.0.join("profile");
     let cwd = scratch.0.join("项目 with spaces");
     fs::create_dir_all(&cwd).unwrap();
@@ -196,13 +250,17 @@ async fn two_turns_preserve_context_and_key_rotation_does_not_restart_other_thre
     let (b, mut b_requests) = endpoint();
     let first = save(&root, &a, None, "synthetic-A");
     let second = save(&root, &b, None, "synthetic-B");
-    let target = |id| {
-        Profile::open(root.clone())
-            .unwrap()
-            .target(workspace_id, id, "relay-test".into())
-            .unwrap()
-    };
     let codex = Codex::default();
+    let submit = |provider: Uuid, thread: Option<&str>, text: &str| {
+        send(
+            &codex,
+            &root,
+            json!({
+                "workspaceId": workspace_id, "providerId": provider,
+                "model": "relay-test", "threadId": thread, "text": text
+            }),
+        )
+    };
     let (tx, mut statuses) = mpsc::unbounded_channel();
     codex
         .connect(
@@ -216,20 +274,14 @@ async fn two_turns_preserve_context_and_key_rotation_does_not_restart_other_thre
         .await;
     assert!(matches!(next(&mut statuses).await, Status::Ready { .. }));
 
-    let mut events = send(&codex, target(first.id), None, "first relay marker").await;
+    let mut events = submit(first.id, None, "first relay marker").await;
     let thread = partial(&mut events).await;
     let one = next(&mut a_requests).await;
     assert_eq!(one.auth, "Bearer synthetic-A");
     assert_eq!(one.body["model"], "relay-test");
     finish(one, &mut events).await;
 
-    let mut wrong = send(
-        &codex,
-        target(second.id),
-        Some(thread.clone()),
-        "must not send",
-    )
-    .await;
+    let mut wrong = submit(second.id, Some(&thread), "must not send").await;
     assert!(matches!(
         next(&mut wrong).await,
         Event::Failed {
@@ -238,20 +290,14 @@ async fn two_turns_preserve_context_and_key_rotation_does_not_restart_other_thre
     ));
     assert!(b_requests.try_recv().is_err());
 
-    let mut other = send(&codex, target(second.id), None, "independent message").await;
+    let mut other = submit(second.id, None, "independent message").await;
     partial(&mut other).await;
     let independent = next(&mut b_requests).await;
     assert_eq!(independent.auth, "Bearer synthetic-B");
     assert!(!independent.body.to_string().contains("first relay marker"));
     let edited = save(&root, &a, Some(first.id), "synthetic-rotated");
     assert_eq!(edited.id, first.id);
-    let mut events = send(
-        &codex,
-        target(first.id),
-        Some(thread.clone()),
-        "second relay marker",
-    )
-    .await;
+    let mut events = submit(first.id, Some(&thread), "second relay marker").await;
     assert_eq!(partial(&mut events).await, thread);
     let two = next(&mut a_requests).await;
     assert_eq!(two.auth, "Bearer synthetic-rotated");

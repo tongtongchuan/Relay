@@ -79,7 +79,7 @@ fn settings_and_credentials_have_separate_lifetimes() {
     assert_eq!(f.keys(), saved);
 
     let rotated = f.save(ProviderInput {
-        key: Some("rotation".into()),
+        key: Some(" rotation ".into()),
         ..edit()
     });
     assert_eq!(rotated.id, first.id);

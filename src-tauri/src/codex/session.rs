@@ -203,6 +203,7 @@ impl Session {
                 json!({"threadId": previous, "excludeTurns": true}),
             )
         } else {
+            // A 1 ms cache lets the next turn pick up a rotated key. Codex may spawn Relay once per request.
             let provider_config = json!({
                 "name": target.provider.name, "base_url": target.provider.base_url,
                 "wire_api": "responses",

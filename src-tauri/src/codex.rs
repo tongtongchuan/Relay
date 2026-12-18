@@ -21,9 +21,9 @@ const EXIT_GRACE: Duration = Duration::from_millis(1500);
 #[serde(rename_all = "camelCase")]
 pub enum ConnectionError {
     Missing,
-    Storage,
+    CodexStorage,
     Launch,
-    Timeout,
+    HandshakeTimeout,
     Protocol,
     Disconnected,
 }
@@ -103,7 +103,7 @@ impl Codex {
     }
 
     /// A turn has its own ordered stream, terminated by Completed or Failed.
-    pub async fn send(
+    pub(crate) async fn send(
         &self,
         target: Target,
         thread: Option<String>,
@@ -150,7 +150,7 @@ async fn run(
     if !program.is_file() {
         return Err(ConnectionError::Missing);
     }
-    std::fs::create_dir_all(&home).map_err(|_| ConnectionError::Storage)?;
+    std::fs::create_dir_all(&home).map_err(|_| ConnectionError::CodexStorage)?;
     let mut command = Command::new(program);
     command
         .args(["--listen", "stdio://"])
@@ -172,7 +172,7 @@ async fn run(
         _ = stopped => Ok(()),
         result = async {
             let ready = timeout(HANDSHAKE_TIMEOUT, handshake(&mut input, &mut output))
-                .await.map_err(|_| ConnectionError::Timeout)??;
+                .await.map_err(|_| ConnectionError::HandshakeTimeout)??;
             report(ready);
             session::serve(&mut input, &mut output, incoming, &executable).await
         } => result,

@@ -2,8 +2,7 @@
   "extends": "../tsconfig.json",
   "compilerOptions": {
     "types": ["node"],
-    "lib": ["ES2024", "DOM", "DOM.Iterable"],
-    "allowImportingTsExtensions": true
+    "lib": ["ES2024", "DOM", "DOM.Iterable"]
   },
   "include": ["**/*.ts"]
 }

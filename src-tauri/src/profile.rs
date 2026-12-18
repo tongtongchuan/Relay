@@ -57,6 +57,47 @@ pub struct ProviderInput {
     key: Option<String>,
 }
 
+impl ProviderInput {
+    fn normalize(self) -> Result<Self, Problem> {
+        let name = self.name.trim();
+        if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+            return Err(Problem::InvalidName);
+        }
+        let base_url = normalize_url(self.base_url.trim())?;
+        let mut models = Vec::new();
+        for raw in self.models {
+            let model = raw.trim();
+            if model.is_empty()
+                || model.len() > 256
+                || model
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || c == ',')
+            {
+                return Err(Problem::InvalidModel);
+            }
+            if !models.iter().any(|m| m == model) {
+                models.push(model.to_owned());
+            }
+        }
+        if models.is_empty() {
+            return Err(Problem::InvalidModel);
+        }
+        let key = self.key.as_deref().map(str::trim);
+        if key.is_some_and(|k| {
+            k.is_empty() || k.len() > 8192 || !k.bytes().all(|b| b.is_ascii_graphic())
+        }) {
+            return Err(Problem::InvalidKey);
+        }
+        Ok(Self {
+            id: self.id,
+            name: name.to_owned(),
+            base_url,
+            models,
+            key: key.map(str::to_owned),
+        })
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 struct Entry {
     provider: Provider,
@@ -84,7 +125,7 @@ pub struct Settings {
 }
 
 /// A workspace and provider resolved from private settings for one submission.
-pub struct Target {
+pub(crate) struct Target {
     pub(crate) provider: Provider,
     pub(crate) model: String,
     pub(crate) cwd: PathBuf,
@@ -154,47 +195,20 @@ impl Profile {
     }
 
     pub fn save_provider(mut self, input: ProviderInput) -> Result<Settings, Problem> {
-        let name = input.name.trim();
-        if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
-            return Err(Problem::InvalidName);
-        }
-        let base_url = normalize_url(input.base_url.trim())?;
-        let mut models = Vec::new();
-        for raw in input.models {
-            let model = raw.trim();
-            if model.is_empty()
-                || model.len() > 256
-                || model
-                    .chars()
-                    .any(|c| c.is_whitespace() || c.is_control() || c == ',')
-            {
-                return Err(Problem::InvalidModel);
-            }
-            if !models.iter().any(|m| m == model) {
-                models.push(model.to_owned());
-            }
-        }
-        if models.is_empty() {
-            return Err(Problem::InvalidModel);
-        }
+        let input = input.normalize()?;
         let index = input.id.map(|id| self.provider_index(id)).transpose()?;
         let previous = index.map(|i| &self.catalog.providers[i]);
         // An existing thread can never follow an edit to another endpoint.
-        let same = previous.filter(|p| p.provider.base_url == base_url);
+        let same = previous.filter(|p| p.provider.base_url == input.base_url);
         let provider = Provider {
             id: same.map_or_else(Uuid::new_v4, |e| e.provider.id),
-            name: name.to_owned(),
-            base_url,
-            models,
+            name: input.name,
+            base_url: input.base_url,
+            models: input.models,
         };
         let old_key = previous.map(|e| e.credential);
         let credential = match input.key {
             Some(key) => {
-                let key = key.trim();
-                if key.is_empty() || key.len() > 8192 || !key.bytes().all(|b| b.is_ascii_graphic())
-                {
-                    return Err(Problem::InvalidKey);
-                }
                 let id = Uuid::new_v4();
                 write_private(&key_path(&self.root, id), key.as_bytes())?;
                 id
@@ -233,7 +247,12 @@ impl Profile {
         Ok(self.settings())
     }
 
-    pub fn target(self, workspace: Uuid, provider: Uuid, model: String) -> Result<Target, Problem> {
+    pub(crate) fn target(
+        self,
+        workspace: Uuid,
+        provider: Uuid,
+        model: String,
+    ) -> Result<Target, Problem> {
         let path = &self
             .catalog
             .workspaces

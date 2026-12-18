@@ -50,7 +50,7 @@ function App() {
   const [connection, setConnection] = useState<Connection>({ state: 'connecting' })
   const {
     settings, accept, error, switching, workspace, chats, chat, send, update,
-    reload, pick, openFolder, newChat, focusChat,
+    reload, pick, select,
   } = useWorkspaceChats(connection.state === 'ready', () => {
     if (narrow.matches) setSidebar(false)
   })
@@ -64,6 +64,7 @@ function App() {
   const toggle = <button className="icon" aria-expanded={sidebar} aria-label={m.toggleSidebar}
     title={m.toggleSidebar} onClick={() => setSidebar(!sidebar)}><Icon name="panel" size={20} /></button>
   const manage = () => setManaging(true)
+  const newChat = (workspaceId: string) => select({ kind: 'new', workspaceId })
   return (
     <>
       {sidebar && <>
@@ -81,7 +82,7 @@ function App() {
             {settings?.workspaces.map(w => (
               <section className="folder" key={w.id}>
                 <div className="folder-row">
-                  <button className="row" title={w.path} onClick={() => openFolder(w.id)}>
+                  <button className="row" title={w.path} onClick={() => select({ kind: 'workspace', workspaceId: w.id })}>
                     <Icon name="folder" /><span className="clip">{folderName(w)}</span>
                   </button>
                   <button className="icon" title={m.newChat} aria-label={m.newChat + ' · ' + folderName(w)}
@@ -89,7 +90,7 @@ function App() {
                 </div>
                 {chats.filter(c => c.workspaceId === w.id).map(c =>
                   <button key={c.id} className="row chat" aria-current={chat?.id === c.id}
-                    onClick={() => focusChat(c)}>
+                    onClick={() => select({ kind: 'chat', chat: c })}>
                     <span className="clip">{c.exchanges[0]?.text.trim() || m.newChat}</span>
                   </button>
                 )}

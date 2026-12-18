@@ -32,8 +32,10 @@ pnpm test:codex
 - `pnpm check` type-checks the app and Node tests separately, then runs
   rustfmt and Clippy.
 - `pnpm test` covers package validation, connection retries, chat updates,
-  settings, file permissions, request routing and error translations. On
-  Linux it also checks install paths.
+  settings, file permissions, request routing and error translations. It
+  mounts the workspace hook in a test DOM to check selection and recovery,
+  and runs the Relay token command with synthetic credentials. On Linux it
+  also checks install paths.
 - `pnpm test:codex` starts the bundled executable with fresh data directories.
   It checks the handshake, reconnection and shutdown. The workspace test
   runs two loopback Responses endpoints with synthetic keys. It holds one
