@@ -343,8 +343,10 @@ async fn stopping_before_ack_uses_the_confirmed_turn_and_can_retry_an_interrupt_
     assert!(matches!(rx.try_recv(), Ok(Event::StopFailed)));
     let second = session.stop(1).unwrap();
     assert_ne!(second["id"], stop["id"]);
+    advance(REQUEST_TIMEOUT - Duration::from_secs(1)).await;
     session.receive(json!({"id":second["id"],"result":{}}));
-    advance(REQUEST_TIMEOUT * 2).await;
+    // Crossing the original request deadline must not report StopFailed.
+    advance(Duration::from_secs(2)).await;
     session.expire();
     assert!(session.stop(1).is_none());
     assert!(rx.is_empty());
@@ -353,6 +355,31 @@ async fn stopping_before_ack_uses_the_confirmed_turn_and_can_retry_an_interrupt_
     }}));
     assert!(matches!(rx.try_recv(), Ok(Event::Stopped)));
     assert!(rx.is_closed() && rx.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn accepted_stop_without_completion_releases_the_turn_for_history_recovery() {
+    let (mut session, result, mut rx) = begin();
+    let start = session.receive(result).unwrap();
+    session.receive(json!({"id":start["id"],"result":{"turn":{"id":"late"}}}));
+    let stop = session.stop(1).unwrap();
+    session.receive(json!({"id":stop["id"],"result":{}}));
+    advance(INTERRUPT_COMPLETION_GRACE).await;
+    session.expire();
+    assert!(matches!(rx.try_recv(), Ok(Event::Started { .. })));
+    assert!(matches!(rx.try_recv(), Ok(Event::Turn { .. })));
+    assert!(matches!(rx.try_recv(), Ok(Event::CheckHistory)));
+    assert!(rx.is_closed() && rx.is_empty());
+
+    let (mut next, _events) = submission();
+    next.attempt = 2;
+    next.thread = Some("thread".into());
+    let read = session.submit(next, Path::new("relay")).unwrap();
+    assert_eq!(read["method"], "thread/read");
+    session.receive(json!({"method":"turn/completed","params":{
+        "threadId":"thread","turn":{"id":"late","status":"interrupted"}
+    }}));
+    assert!(rx.is_empty());
 }
 
 #[tokio::test(start_paused = true)]

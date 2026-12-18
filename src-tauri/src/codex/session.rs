@@ -1,5 +1,5 @@
 //! One owner for the stdio stream, including request correlation and turn routing.
-use super::{ConnectionError, INITIALIZE_ID, turn_outcome};
+use super::{Activity, ConnectionError, INITIALIZE_ID, turn_outcome};
 mod route;
 use crate::{Outcome, profile::Target};
 use route::{Next, Route};
@@ -17,6 +17,9 @@ use tokio::{
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+// Acknowledgement and turn/completed are independent. Allow the notification
+// to arrive before falling back to the read-only history path.
+const INTERRUPT_COMPLETION_GRACE: Duration = Duration::from_secs(15);
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Serialize)]
@@ -30,6 +33,7 @@ pub enum Event {
     Turn { turn_id: String },
     Waiting { waiting: bool },
     StopFailed,
+    CheckHistory,
     Stopped,
     Delta { item_id: String, delta: String },
     Message { item_id: String, text: String },
@@ -136,7 +140,7 @@ enum Interrupt {
     None,
     WaitingForTurn,
     Sent { request: u64, since: Instant },
-    Accepted,
+    Accepted { since: Instant },
 }
 
 struct Turn {
@@ -387,8 +391,9 @@ impl Session {
             if message.get("error").is_some() || message.get("result").is_none() {
                 turn.stop_failed();
             } else {
-                // Only turn/completed determines the terminal outcome.
-                turn.interrupt = Interrupt::Accepted;
+                turn.interrupt = Interrupt::Accepted {
+                    since: Instant::now(),
+                };
             }
             return None;
         }
@@ -427,9 +432,7 @@ impl Session {
             return;
         };
         if event["method"] == "thread/status/changed" {
-            let waiting = params["status"]["activeFlags"]
-                .as_array()
-                .is_some_and(|flags| flags.iter().any(|flag| flag == "waitingOnApproval"));
+            let waiting = Activity::from_status(&params["status"]) == Some(Activity::Approval);
             turn.sink.send(Event::Waiting { waiting });
             return;
         }
@@ -513,11 +516,15 @@ impl Session {
         {
             open.sink.finish(Err(Failure::Timeout));
         }
-        for (_, turn) in self
-            .turns
-            .extract_if(|_, t| t.id.is_none() && t.since.elapsed() >= REQUEST_TIMEOUT)
-        {
-            turn.sink.finish(Err(Failure::Timeout));
+        for (_, turn) in self.turns.extract_if(|_, t| match t.interrupt {
+            Interrupt::Accepted { since } => since.elapsed() >= INTERRUPT_COMPLETION_GRACE,
+            _ => t.id.is_none() && t.since.elapsed() >= REQUEST_TIMEOUT,
+        }) {
+            if matches!(turn.interrupt, Interrupt::Accepted { .. }) {
+                turn.sink.end(Event::CheckHistory);
+            } else {
+                turn.sink.finish(Err(Failure::Timeout));
+            }
         }
     }
 }

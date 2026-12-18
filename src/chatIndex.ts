@@ -27,7 +27,7 @@ export function snapshot(chats: Chat[], active?: number): ChatIndex {
 
 export function fromThread(id: number, workspaceId: string, thread: ThreadSummary): Chat {
   return { ...blank(id, workspaceId), threadId: thread.threadId, providerId: thread.providerId,
-    model: thread.model, title: thread.preview, sync: { kind: 'history' } }
+    model: thread.model, title: thread.preview, sync: { kind: 'history', activity: thread.activity } }
 }
 
 export function restore(saved: SavedChat): Chat {
@@ -37,8 +37,7 @@ export function restore(saved: SavedChat): Chat {
   if (!saved.threadId) {
     return restoreDraft({ ...chat, recovery: undefined, outcome: 'failed' }, saved.draft || recovery.text, 'offline')
   }
-  if (!saved.outcome) chat.outcome = 'failed'
-  chat.exchanges = [chat.outcome === 'stopped' ? { ...recovery, stopped: true } : { ...recovery, error: 'offline' }]
+  chat.exchanges = [chat.outcome === 'stopped' ? { ...recovery, stopped: true } : recovery]
   return chat
 }
 

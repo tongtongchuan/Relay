@@ -30,6 +30,21 @@ fn saved_and_historical_outcomes_match_the_desktop_labels() {
 }
 
 #[test]
+fn only_an_active_thread_reports_progress_and_only_a_finished_turn_has_an_outcome() {
+    for kind in ["notLoaded", "idle", "unknown"] {
+        assert_eq!(Activity::from_status(&json!({"type":kind})), None);
+    }
+    let waiting = json!({"type":"active","activeFlags":["waitingOnApproval"]});
+    assert_eq!(json!(Activity::from_status(&waiting)), "approval");
+    assert_eq!(
+        json!(Activity::from_status(&json!({"type":"active"}))),
+        "generating"
+    );
+    assert_eq!(turn_outcome("inProgress"), None);
+    assert_eq!(turn_outcome("unknown"), None);
+}
+
+#[test]
 fn every_session_and_profile_error_has_a_message_in_both_languages() {
     use crate::profile::Problem;
     let mut reasons = schemars::schema_for!(Failure).schema.enum_values.unwrap();

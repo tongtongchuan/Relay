@@ -29,6 +29,10 @@ interactive approval. Operations already allowed by Codex can still run.
   far stays visible. If you stop before Codex starts the turn, Relay puts
   your input back in the composer. Click **Retry message** to send the same
   input again, or edit it and send a new message.
+- If Codex accepts a stop but the final notification never arrives, Relay
+  checks the conversation history. You can edit the draft while Relay
+  checks. When Codex still reports a reply in progress, Relay checks again
+  while the chat is open. If the status is unknown, click **Check again**.
 - Choose another model from the same provider between replies. The next
   message uses that model and keeps the conversation context.
 - You can change providers in an empty chat. Spaces and line breaks alone

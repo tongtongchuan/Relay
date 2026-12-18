@@ -46,6 +46,8 @@
     "stopFailed": "Couldn’t stop this reply. Try again.",
     "retryTurn": "Retry message",
     "retryHistory": "Retry loading",
+    "checkAgain": "Check again",
+    "unconfirmed": "Codex hasn't confirmed the last reply's status. Check again before sending another message.",
     "newWithProvider": "New chat with",
     "defaultProvider": "Default",
     "makeDefault": "Set as default",
@@ -63,6 +65,7 @@
       "generating": "Replying",
       "approval": "Waiting for approval",
       "historyUnavailable": "History unavailable",
+      "unconfirmed": "Status unknown",
       "stopping": "Stopping…"
     }
   },
@@ -113,6 +116,8 @@
     "stopFailed": "停止回复失败，请重试。",
     "retryTurn": "重试消息",
     "retryHistory": "重新加载",
+    "checkAgain": "重新检查",
+    "unconfirmed": "Codex 尚未确认上一条回复的状态。发送下一条消息前，请重新检查。",
     "newWithProvider": "新对话 ·",
     "defaultProvider": "默认",
     "makeDefault": "设为默认",
@@ -130,6 +135,7 @@
       "generating": "正在回复",
       "approval": "等待审批",
       "historyUnavailable": "历史加载失败",
+      "unconfirmed": "状态待确认",
       "stopping": "正在停止…"
     }
   }

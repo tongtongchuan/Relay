@@ -68,8 +68,8 @@ function App() {
   const [attempt, setAttempt] = useState(0)
   const [connection, setConnection] = useState<Connection>({ state: 'connecting' })
   const {
-    settings, accept, error, switching, workspace, chats, chat, send, update,
-    reload, pick, select, stop, retry, chooseProvider, history, storage,
+    settings, accept, workspace, chats, chat, composer, history, storage,
+    navigation: { error, switching, reload, pick, select },
   } = useWorkspaceChats(connection.state === 'ready', () => {
     if (narrow.matches) setSidebar(false)
   })
@@ -144,12 +144,11 @@ function App() {
           <button onClick={desktop.discardAndClose}>{m.closeAnyway}</button>
         </div>}
         {storage.listError && connection.state === 'ready' &&
-          <Notice message={m.listError} label={m.retryHistory} action={history.reloadHistory} />}
+          <Notice message={m.listError} label={m.retryHistory} action={storage.reloadList} />}
         {settings && (!chat || (!settings.providers.length && !opensNewChat(chat))
           ? <Welcome workspace={!!chat} choose={chat ? manage : pick} disabled={switching} />
           : <ChatView key={chat.id} chat={chat} providers={settings.providers}
-              update={update} chooseProvider={chooseProvider} history={history} stop={stop} retry={retry}
-              send={send} newChat={() => newChat(chat.workspaceId)} />)}
+              composer={composer} history={history} newChat={() => newChat(chat.workspaceId)} />)}
       </main>
       {managing && settings &&
         <Providers providers={settings.providers} onChange={accept} onClose={() => setManaging(false)} />}

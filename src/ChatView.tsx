@@ -9,11 +9,7 @@ import logo from './relay.svg'
 type Props = {
   chat: Chat
   providers: Provider[]
-  update: (patch: Partial<Pick<Chat, 'draft' | 'model'>>) => void
-  chooseProvider: (id: string) => void
-  send?: () => void
-  stop: () => void
-  retry?: () => void
+  composer: ReturnType<typeof useWorkspaceChats>['composer']
   history: ReturnType<typeof useWorkspaceChats>['history']
   newChat: () => void
 }
@@ -79,7 +75,8 @@ function Transcript({ chat, history }: Pick<Props, 'chat' | 'history'>) {
   )
 }
 
-export function ChatView({ chat, providers, update, chooseProvider, send, stop, retry, history, newChat }: Props) {
+export function ChatView({ chat, providers, composer, history, newChat }: Props) {
+  const { update, chooseProvider, send, stop, retry } = composer
   const field = useRef<HTMLTextAreaElement>(null)
   const { provider, model } = selection(chat, providers)
   const bound = opensNewChat(chat)
@@ -98,6 +95,10 @@ export function ChatView({ chat, providers, update, chooseProvider, send, stop, 
     <div className="bottom column">
       {chat.sync.kind === 'history' && chat.sync.error && <div className="notice" role="alert">
         {m.historyError}<button onClick={history.reloadHistory}>{m.retryHistory}</button>
+      </div>}
+      {chat.sync.kind === 'history' && chat.sync.activity && <div className="notice" role="status">
+        {chat.sync.activity === 'unconfirmed' ? m.unconfirmed : chatStatus[chat.sync.activity]}
+        <button onClick={history.reloadHistory}>{m.checkAgain}</button>
       </div>}
       {turn?.stop === 'failed' && <p className="error" role="alert">{m.stopFailed}</p>}
       {chat.error && <p className="error" role="alert">{failures[chat.error]}</p>}

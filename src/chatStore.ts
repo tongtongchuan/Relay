@@ -1,7 +1,7 @@
 import { apply, blank, edit, opensNewChat, requestStop, start, withProviders, type Chat } from './chats.ts'
 import { fromThread, restore, type ChatIndex } from './chatIndex.ts'
-import type { HistoryPage, Problem, Provider, Settings, ThreadPage, TurnEvent } from './desktop.ts'
-import { prepend, reconcile } from './history.ts'
+import type { HistoryPage, Outcome, Provider, Settings, ThreadPage, TurnEvent } from './desktop.ts'
+import { prepend } from './history.ts'
 
 export type State = { settings?: Settings; chats: Chat[]; active?: number; nextId: number }
 export const initial: State = { chats: [], nextId: 1 }
@@ -23,8 +23,14 @@ export type Action =
   | { type: 'event'; id: number; attempt: number; event: TurnEvent }
   | { type: 'disconnected' }
   | { type: 'discover'; page: ThreadPage }
-  | { type: 'history'; id: number; page: HistoryPage; cursor?: string }
-  | { type: 'historyError'; id: number; error?: Problem }
+  | { type: 'summary'; id: number; outcome: Outcome | null }
+  | { type: 'history'; id: number; change: (chat: Chat) => Chat }
+  | { type: 'older'; id: number; page: HistoryPage; cursor: string }
+
+export function needsSummary(chat: Chat) {
+  return !!chat.threadId && !chat.outcome && !chat.recovery && !chat.draftRestored && chat.sync.kind === 'history'
+    && !chat.sync.activity && !chat.sync.error
+}
 
 function configure(state: State, settings: Settings): State {
   if (state.settings === settings) return state
@@ -101,13 +107,17 @@ export function reduceChats(state: State, action: Action): State {
         ? apply(c, c.sync.attempt, { type: 'failed', reason: 'offline' }) : c) }
     case 'discover':
       return discover(state, action.page)
-    case 'history':
+    case 'summary':
+      if (action.id === state.active) return state
       return change(action.id, c => {
-        if (action.cursor) return c.olderCursor === action.cursor ? prepend(c, action.page) : c
-        return c.sync.kind === 'history' ? reconcile(c, action.page) : c
+        if (!needsSummary(c)) return c
+        return action.outcome ? { ...c, outcome: action.outcome }
+          : { ...c, sync: { kind: 'history', activity: 'unconfirmed' } }
       })
-    case 'historyError':
-      return change(action.id, c => c.sync.kind === 'history'
-        ? { ...c, sync: { kind: 'history', error: action.error } } : c)
+    case 'older':
+      return change(action.id, c => c.olderCursor === action.cursor ? prepend(c, action.page) : c)
+    case 'history':
+      if (action.id !== state.active) return state
+      return change(action.id, c => c.sync.kind === 'history' ? action.change(c) : c)
   }
 }

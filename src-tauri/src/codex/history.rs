@@ -1,5 +1,5 @@
 //! Read-only app-server requests never resume a thread or contact its provider.
-use super::{Codex, Failure, SessionCommand, turn_outcome};
+use super::{Activity, Codex, Failure, SessionCommand, turn_outcome};
 use crate::Outcome;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -15,6 +15,8 @@ pub struct ThreadSummary {
     pub provider_id: Uuid,
     pub model: String,
     pub preview: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<Activity>,
 }
 
 #[derive(Debug, Serialize)]
@@ -38,6 +40,8 @@ pub struct HistoryTurn {
     pub text: String,
     pub items: Vec<Message>,
     pub outcome: Option<Outcome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<Activity>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -89,6 +93,7 @@ impl Codex {
                     cwd: thread["cwd"].as_str()?.into(),
                     provider_id: id.parse().ok()?,
                     model: thread["model"].as_str()?.to_owned(),
+                    activity: Activity::from_status(&thread["status"]),
                     preview: thread["preview"]
                         .as_str()
                         .unwrap_or_default()
@@ -102,6 +107,19 @@ impl Codex {
             threads,
             next_cursor: page.next_cursor,
         })
+    }
+
+    /// Idle and unloaded threads have no turn results in thread/list. Fetch
+    /// only the last result for a sidebar row missing from the local index.
+    pub async fn latest_outcome(&self, thread: &str) -> Result<Option<Outcome>, Failure> {
+        let page = self.page("thread/turns/list", json!({
+            "threadId": thread, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"
+        })).await?;
+        Ok(page
+            .data
+            .first()
+            .and_then(|turn| turn["status"].as_str())
+            .and_then(turn_outcome))
     }
 
     /// Each page is chronological. The cursor points to the next older page.
@@ -161,9 +179,11 @@ fn history_turn(turn: Value) -> Result<HistoryTurn, Failure> {
             _ => (),
         }
     }
+    let status = turn["status"].as_str().ok_or(Failure::RequestFailed)?;
     Ok(HistoryTurn {
         turn_id: required("id")?,
-        outcome: turn_outcome(turn["status"].as_str().ok_or(Failure::RequestFailed)?),
+        outcome: turn_outcome(status),
+        activity: (status == "inProgress").then_some(Activity::Generating),
         text: text.join("\n"),
         items,
     })

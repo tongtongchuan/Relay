@@ -25,6 +25,7 @@ async function mount(t: TestContext, overrides: Partial<WorkspaceDesktop>) {
     saveChats: async () => {},
     listThreads: async () => ({ threads: [], nextCursor: null }),
     history: async () => ({ turns: [], nextCursor: null }),
+    latestOutcome: async () => null,
     beforeClose: async () => () => {},
     stop: async () => {},
     send: async () => assert.fail('unexpected send'),
@@ -48,11 +49,11 @@ test('a failed startup can retry and restore the saved workspace', async t => {
   const settings = t.mock.fn(async () => saved('a'))
   settings.mock.mockImplementationOnce(() => Promise.reject('storage'))
   const { view, focus } = await mount(t, { settings })
-  assert.equal(view().error, 'storage')
+  assert.equal(view().navigation.error, 'storage')
   assert.equal(view().chat, undefined)
   assert.equal(focus.mock.callCount(), 0)
-  await act(() => view().reload())
-  assert.equal(view().error, undefined)
+  await act(() => view().navigation.reload())
+  assert.equal(view().navigation.error, undefined)
   assert.equal(view().workspace?.id, 'a')
   assert.equal(focus.mock.callCount(), 1)
 })
@@ -62,17 +63,17 @@ test('restore follows the saved selection and cancellation keeps the active draf
   const { view, focus } = await mount(t, { selectWorkspace })
   assert.equal(view().workspace?.id, 'a')
   assert.equal(view().chat?.workspaceId, 'a')
-  await act(() => view().update({ draft: 'keep this' }))
+  await act(() => view().composer.update({ draft: 'keep this' }))
   const first = view().chat!
-  await act(() => view().pick())
+  await act(() => view().navigation.pick())
   assert.equal(view().chat, first)
   assert.equal(focus.mock.callCount(), 1)
-  await act(() => view().select({ kind: 'new', workspaceId: 'a' }))
+  await act(() => view().navigation.select({ kind: 'new', workspaceId: 'a' }))
   assert.equal(view().chat?.draft, '')
   assert.notEqual(view().chat?.id, first.id)
   assert.equal(selectWorkspace.mock.callCount(), 0)
-  await act(() => view().select({ kind: 'workspace', workspaceId: 'b' }))
-  await act(() => view().select({ kind: 'chat', chat: first }))
+  await act(() => view().navigation.select({ kind: 'workspace', workspaceId: 'b' }))
+  await act(() => view().navigation.select({ kind: 'chat', chat: first }))
   assert.deepEqual(selectWorkspace.mock.calls.map(c => c.arguments[0]), ['b', 'a'])
   assert.equal(view().chat?.draft, 'keep this')
   assert.equal(view().chats.length, 3)
@@ -84,18 +85,18 @@ test('only a committed workspace change takes focus, even with overlapping actio
   const pickWorkspace = t.mock.fn(async () => null)
   const { view, focus } = await mount(t, { selectWorkspace, pickWorkspace })
   await act(() => {
-    void view().select({ kind: 'new', workspaceId: 'b' })
-    void view().select({ kind: 'new', workspaceId: 'a' })
-    void view().pick()
+    void view().navigation.select({ kind: 'new', workspaceId: 'b' })
+    void view().navigation.select({ kind: 'new', workspaceId: 'a' })
+    void view().navigation.pick()
   })
-  assert.equal(view().switching, true)
+  assert.equal(view().navigation.switching, true)
   assert.equal(view().workspace?.id, 'a')
   assert.equal(view().chats.length, 1)
   assert.equal(selectWorkspace.mock.callCount(), 1)
   assert.equal(pickWorkspace.mock.callCount(), 0)
   assert.equal(focus.mock.callCount(), 1)
   await act(async () => pending.resolve(saved('b')))
-  assert.equal(view().switching, false)
+  assert.equal(view().navigation.switching, false)
   assert.equal(view().workspace?.id, 'b')
   assert.equal(view().chats.length, 2)
   assert.equal(focus.mock.callCount(), 2)
@@ -107,22 +108,22 @@ test('a rejected selection keeps the original chat and allows another pick', asy
     pickWorkspace: async () => saved('b'),
   })
   const first = view().chat
-  await act(() => view().select({ kind: 'workspace', workspaceId: 'b' }))
-  assert.equal(view().error, 'missingWorkspace')
-  assert.equal(view().switching, false)
+  await act(() => view().navigation.select({ kind: 'workspace', workspaceId: 'b' }))
+  assert.equal(view().navigation.error, 'missingWorkspace')
+  assert.equal(view().navigation.switching, false)
   assert.equal(view().chat, first)
   assert.equal(focus.mock.callCount(), 1)
-  await act(() => view().pick())
-  assert.equal(view().error, undefined)
+  await act(() => view().navigation.pick())
+  assert.equal(view().navigation.error, undefined)
   assert.equal(view().workspace?.id, 'b')
 })
 
 test('a mismatched workspace response cannot take focus or replace a draft', async t => {
   const { view, focus } = await mount(t, { selectWorkspace: async () => saved('a') })
-  await act(() => view().update({ draft: 'keep this' }))
+  await act(() => view().composer.update({ draft: 'keep this' }))
   const original = view().chat
-  await act(() => view().select({ kind: 'new', workspaceId: 'b' }))
-  assert.equal(view().error, 'missingWorkspace')
+  await act(() => view().navigation.select({ kind: 'new', workspaceId: 'b' }))
+  assert.equal(view().navigation.error, 'missingWorkspace')
   assert.equal(view().chat, original)
   assert.equal(view().chats.length, 1)
   assert.equal(focus.mock.callCount(), 1)
@@ -149,7 +150,7 @@ test('a stopped draft survives reopening, loading a prior turn and saving the in
   assert.equal(view().chat?.exchanges[0].text, 'only in Codex')
   assert.equal(view().chat?.draft, first.draft)
   assert.equal(status(view().chat!), 'stopped')
-  assert.ok(view().retry)
+  assert.ok(view().composer.retry)
   await act(async () => { await view().storage.save() })
   assert.deepEqual(JSON.parse(JSON.stringify(stored)), index)
 })
@@ -157,11 +158,11 @@ test('a stopped draft survives reopening, loading a prior turn and saving the in
 test('a whitespace-only draft can switch providers in place', async t => {
   const { view } = await mount(t, { settings: configured })
   const original = view().chat!.id
-  await act(() => view().update({ draft: ' \t\n　' }))
-  await act(async () => view().chooseProvider(beta.id))
+  await act(() => view().composer.update({ draft: ' \t\n　' }))
+  await act(async () => view().composer.chooseProvider(beta.id))
   assert.equal(view().chat?.id, original)
   assert.equal(view().chat?.providerId, beta.id)
-  assert.equal(view().send, undefined)
+  assert.equal(view().composer.send, undefined)
   assert.equal(view().chats.length, 1)
 })
 
@@ -180,13 +181,13 @@ test('a history outage keeps the saved outcome and blocks sends until reloaded',
   })
   assert.equal(status(view().chat!), 'historyUnavailable')
   assert.equal(view().chat?.outcome, 'completed')
-  assert.equal(view().send, undefined)
-  assert.equal(view().retry, undefined)
+  assert.equal(view().composer.send, undefined)
+  assert.equal(view().composer.retry, undefined)
   await act(async () => view().history.reloadHistory())
   assert.equal(status(view().chat!), 'completed')
   assert.equal(view().chat?.draft, 'continue')
-  assert.ok(view().send)
-  assert.equal(view().retry, undefined)
+  assert.ok(view().composer.send)
+  assert.equal(view().composer.retry, undefined)
 })
 
 test('stopping before acknowledgement restores a retryable draft until it is edited', async t => {
@@ -200,29 +201,29 @@ test('stopping before acknowledgement restores a retryable draft until it is edi
       report({ type: 'stopped' })
     },
   })
-  await act(() => view().update({ draft: 'original input' }))
-  await act(async () => view().send!())
-  await act(() => view().stop())
+  await act(() => view().composer.update({ draft: 'original input' }))
+  await act(async () => view().composer.send!())
+  await act(() => view().composer.stop())
   assert.equal(sends.length, 1)
   assert.equal(view().chat?.draft, 'original input')
   assert.deepEqual(view().chat?.exchanges, [])
-  assert.equal(typeof view().retry, 'function')
-  await act(async () => view().retry!())
+  assert.equal(typeof view().composer.retry, 'function')
+  await act(async () => view().composer.retry!())
   assert.equal(sends[1][0].text, 'original input')
   assert.notEqual(sends[1][0].attempt, sends[0][0].attempt)
-  await act(() => view().stop())
-  await act(() => view().update({ draft: 'new input' }))
-  assert.equal(view().retry, undefined)
-  assert.ok(view().send)
+  await act(() => view().composer.stop())
+  await act(() => view().composer.update({ draft: 'new input' }))
+  assert.equal(view().composer.retry, undefined)
+  assert.ok(view().composer.send)
 })
 
 test('a provider change keeps an unsent draft private and reuses a truly blank chat', async t => {
   const { view } = await mount(t, { settings: configured })
   const original = view().chat!.id
-  await act(() => view().chooseProvider(beta.id))
+  await act(() => view().composer.chooseProvider(beta.id))
   assert.equal(view().chat?.id, original)
-  await act(() => view().update({ draft: 'private to B' }))
-  await act(async () => view().chooseProvider(alpha.id))
+  await act(() => view().composer.update({ draft: 'private to B' }))
+  await act(async () => view().composer.chooseProvider(alpha.id))
   assert.notEqual(view().chat?.id, original)
   assert.equal(view().chat?.draft, '')
   const saved = view().chats.find(c => c.id === original)!
@@ -251,14 +252,92 @@ test('thread discovery follows cursors and late history cannot replace a newer s
   assert.deepEqual(view().chats.map(c => c.threadId), ['A', 'B'])
   assert.equal(view().chat?.model, 'second')
   const other = view().chats[1]
-  await act(() => view().select({ kind: 'chat', chat: other }))
+  await act(() => view().navigation.select({ kind: 'chat', chat: other }))
   await act(async () => first.resolve(page('A only')))
   assert.equal(view().chat?.providerId, beta.id)
   assert.equal(view().chat?.exchanges[0].text, 'B only')
   assert.equal(view().chats[0].sync.kind, 'history')
-  await act(() => view().select({ kind: 'chat', chat: view().chats[0] }))
+  await act(() => view().navigation.select({ kind: 'chat', chat: view().chats[0] }))
   assert.equal(view().chat?.exchanges[0].text, 'A only')
   assert.equal(view().chat?.draft, 'mine')
+})
+
+test('discovery fills missing labels without opening chats or replacing a saved outcome', async t => {
+  const thread = { providerId: alpha.id, model: 'shared', cwd: '/A', preview: 'First' }
+  const latestOutcome = t.mock.fn(async (id: string) => id === 'done' ? 'completed' as const : 'failed' as const)
+  const history = t.mock.fn(async () => ({ turns: [], nextCursor: null }))
+  const { view } = await mount(t, {
+    settings: configured, latestOutcome, history,
+    loadChats: async () => ({ active: 1, chats: [
+      { id: 1, workspaceId: 'a', title: '', draft: '' },
+      { id: 2, workspaceId: 'a', title: 'Saved', draft: '', threadId: 'saved', outcome: 'stopped' },
+    ] }),
+    listThreads: async () => ({ nextCursor: null, threads: [
+      { ...thread, threadId: 'saved' }, { ...thread, threadId: 'done' },
+      { ...thread, threadId: 'error' }, { ...thread, threadId: 'error' },
+      { ...thread, threadId: 'live', activity: 'generating' },
+      { ...thread, threadId: 'waiting', activity: 'approval' },
+    ] }),
+  })
+  assert.deepEqual(view().chats.map(status), [undefined, 'stopped', 'completed', 'failed', 'generating', 'approval'])
+  assert.deepEqual(latestOutcome.mock.calls.map(c => c.arguments[0]), ['done', 'error'])
+  assert.equal(history.mock.callCount(), 0)
+})
+
+test('a late sidebar lookup cannot override a conversation opened while it was pending', async t => {
+  const lookup = Promise.withResolvers<'failed'>()
+  const { view } = await mount(t, {
+    settings: configured, latestOutcome: () => lookup.promise,
+    listThreads: async () => ({ nextCursor: null, threads: [
+      { threadId: 'one', providerId: alpha.id, model: 'shared', cwd: '/A', preview: 'First' },
+    ] }),
+    history: async () => ({
+      turns: [{ turnId: 'first', outcome: 'completed', text: 'First', items: [] }], nextCursor: null,
+    }),
+  })
+  await act(() => view().navigation.select({ kind: 'chat', chat: view().chats[1] }))
+  await act(async () => lookup.resolve('failed'))
+  assert.equal(status(view().chat!), 'completed')
+})
+
+test('a stop missing its completion checks history and preserves output until a confirmed result', async t => {
+  const sends: Parameters<Send>[] = []
+  const history = t.mock.fn(async (): Promise<HistoryPage> => ({
+    turns: [{ turnId: 'one', text: 'hello', items: [], outcome: 'stopped' }], nextCursor: null,
+  }))
+  history.mock.mockImplementationOnce(async () => ({
+    turns: [{ turnId: 'one', text: 'hello', items: [], outcome: null, activity: 'generating' }], nextCursor: null,
+  }))
+  const { view } = await mount(t, {
+    settings: configured, history,
+    send: async (input, report) => { sends.push([input, report]) },
+  })
+  await act(() => view().composer.update({ draft: 'hello' }))
+  await act(async () => view().composer.send!())
+  const report = sends[0][1]
+  await act(() => {
+    report({ type: 'started', threadId: 'thread' })
+    report({ type: 'turn', turnId: 'one' })
+    report({ type: 'delta', itemId: 'item', delta: 'partial' })
+  })
+  await act(() => view().composer.stop())
+  await act(async () => report({ type: 'checkHistory' }))
+  assert.equal(status(view().chat!), 'generating')
+  assert.equal(view().chat?.exchanges.at(-1)?.items[0].text, 'partial')
+  assert.equal(view().composer.retry, undefined)
+  await act(() => view().composer.update({ draft: 'typing' }))
+  assert.equal(view().chat?.draft, 'typing')
+  assert.equal(view().composer.send, undefined)
+  await act(async () => view().history.reloadHistory())
+  assert.equal(status(view().chat!), 'stopped')
+  assert.equal(view().chat?.exchanges.at(-1)?.items[0].text, 'partial')
+  assert.equal(view().chat?.draft, 'typing')
+  assert.ok(view().composer.send)
+  assert.equal(sends.length, 1)
+  await act(() => view().composer.update({ draft: '' }))
+  await act(async () => view().composer.retry!())
+  assert.equal(sends[1][0].text, 'hello')
+  assert.equal(sends[1][0].threadId, 'thread')
 })
 
 test('changing provider isolates running chats, stop targets one attempt and changing model keeps the thread', async t => {
@@ -268,8 +347,8 @@ test('changing provider isolates running chats, stop targets one attempt and cha
     settings: configured, stop,
     send: async (input, report) => { sends.push([input, report]) },
   })
-  await act(() => view().update({ draft: 'only-A' }))
-  await act(async () => { view().send!(); view().send!() })
+  await act(() => view().composer.update({ draft: 'only-A' }))
+  await act(async () => { view().composer.send!(); view().composer.send!() })
   assert.equal(sends.length, 1)
   const [first, reportA] = sends[0]
   await act(() => {
@@ -279,19 +358,19 @@ test('changing provider isolates running chats, stop targets one attempt and cha
   })
   const a = view().chat!
   assert.equal(status(a), 'approval')
-  await act(async () => view().chooseProvider(beta.id))
+  await act(async () => view().composer.chooseProvider(beta.id))
   const b = view().chat!
   assert.equal(b.workspaceId, a.workspaceId)
   assert.equal(b.providerId, beta.id)
   assert.equal(b.draft, '')
   assert.deepEqual(b.exchanges, [])
-  await act(() => view().update({ draft: 'only-B' }))
-  await act(async () => view().send!())
+  await act(() => view().composer.update({ draft: 'only-B' }))
+  await act(async () => view().composer.send!())
   const [second, reportB] = sends[1]
   assert.equal(second.threadId, undefined)
   assert.equal(second.text, 'only-B')
-  await act(() => view().select({ kind: 'chat', chat: a }))
-  await act(() => view().stop())
+  await act(() => view().navigation.select({ kind: 'chat', chat: a }))
+  await act(() => view().composer.stop())
   assert.deepEqual(stop.mock.calls.map(c => c.arguments[0]), [first.attempt])
   assert.equal(status(view().chat!), 'stopping')
   await act(() => {
@@ -303,8 +382,8 @@ test('changing provider isolates running chats, stop targets one attempt and cha
   })
   assert.equal(status(view().chat!), 'stopped')
   assert.equal(view().chats.find(c => c.id === b.id)?.exchanges[0].items[0].text, 'B reply')
-  await act(() => view().update({ draft: 'continue', model: 'second' }))
-  await act(async () => view().send!())
+  await act(() => view().composer.update({ draft: 'continue', model: 'second' }))
+  await act(async () => view().composer.send!())
   assert.equal(sends[2][0].threadId, 'thread-A')
   assert.equal(sends[2][0].model, 'second')
   assert.equal(view().chats.length, 2)
@@ -317,8 +396,8 @@ test('reconnection checks history before retry and ignores the previous channel'
     settings: configured, history: () => page.promise,
     send: async (input, report) => { sends.push([input, report]) },
   })
-  await act(() => view().update({ draft: 'question' }))
-  await act(async () => view().send!())
+  await act(() => view().composer.update({ draft: 'question' }))
+  await act(async () => view().composer.send!())
   const report = sends[0][1]
   await act(() => {
     report({ type: 'started', threadId: 'thread' })
@@ -327,14 +406,14 @@ test('reconnection checks history before retry and ignores the previous channel'
   })
   await connect(false)
   await connect(true)
-  assert.equal(view().retry, undefined)
-  assert.equal(view().send, undefined)
+  assert.equal(view().composer.retry, undefined)
+  assert.equal(view().composer.send, undefined)
   assert.equal(view().chat?.exchanges[0].items[0].text, 'partial')
   await act(async () => page.resolve({
     turns: [{ turnId: 'turn', text: 'question', outcome: 'stopped' as const, items: [] }], nextCursor: null,
   }))
   assert.equal(sends.length, 1)
-  await act(async () => view().retry!())
+  await act(async () => view().composer.retry!())
   assert.equal(sends.length, 2)
   assert.equal(sends[1][0].threadId, 'thread')
   assert.equal(sends[1][0].text, 'question')
@@ -355,8 +434,8 @@ test('a retired provider remains readable and another provider opens an empty si
   })
   assert.equal(view().chat?.id, 19)
   assert.equal(view().chat?.exchanges[0].text, 'private history')
-  assert.equal(view().send, undefined)
-  await act(async () => view().chooseProvider(beta.id))
+  assert.equal(view().composer.send, undefined)
+  await act(async () => view().composer.chooseProvider(beta.id))
   assert.equal(view().chat?.draft, '')
   assert.equal(view().chat?.threadId, undefined)
   assert.equal(view().chat?.providerId, beta.id)

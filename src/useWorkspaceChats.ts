@@ -1,12 +1,13 @@
 import { useEffect, useLayoutEffect, useReducer, useRef, useState, type Dispatch } from 'react'
 import { canSend, retryText, type Chat } from './chats.ts'
+import { watchHistory } from './history.ts'
 import { indexWriter, snapshot } from './chatIndex.ts'
-import { initial, reduceChats, type Action, type Destination, type OpenTarget, type State } from './chatStore.ts'
+import { initial, needsSummary, reduceChats, type Action, type Destination, type OpenTarget, type State } from './chatStore.ts'
 import { desktop, problem, type Problem, type Settings } from './desktop.ts'
 
 export type WorkspaceDesktop = Pick<typeof desktop,
   'settings' | 'loadChats' | 'pickWorkspace' | 'selectWorkspace' | 'send' | 'stop'
-  | 'saveChats' | 'beforeClose' | 'listThreads' | 'history'>
+  | 'saveChats' | 'beforeClose' | 'listThreads' | 'latestOutcome' | 'history'>
 
 // Persistence and read effects share the store's lifetime. Only workspace
 // operations are exposed to the window.
@@ -15,6 +16,7 @@ function useHistory(host: WorkspaceDesktop, state: State, ready: boolean, dispat
   const available = !!state.settings && ready
   const [saveError, setSaveError] = useState(false)
   const [listError, setListError] = useState(false)
+  const [listRefresh, setListRefresh] = useState(0)
   const [refresh, setRefresh] = useState(0)
   const [writer] = useState(() => indexWriter(host.saveChats, setSaveError))
   const [older, setOlder] = useState<number>()
@@ -52,19 +54,24 @@ function useHistory(host: WorkspaceDesktop, state: State, ready: boolean, dispat
     }
     void load().catch(() => { if (!cancelled) setListError(true) })
     return () => { cancelled = true }
-  }, [available, host, refresh])
+  }, [available, host, listRefresh])
+
+  // Resolve missing sidebar labels one at a time. Opening a chat always
+  // takes precedence and reads the full page through the effect below.
+  const summary = state.chats.find(c => c.id !== active && needsSummary(c))
+  useEffect(() => {
+    if (!available || !summary?.threadId) return
+    let cancelled = false
+    void host.latestOutcome(summary.threadId).catch(() => null).then(outcome => {
+      if (!cancelled) dispatch({ type: 'summary', id: summary.id, outcome })
+    })
+    return () => { cancelled = true }
+  }, [available, host, summary])
 
   const needsHistory = chat?.sync.kind === 'history'
   useEffect(() => {
     if (!available || !thread || !needsHistory || active === undefined) return
-    let cancelled = false
-    dispatch({ type: 'historyError', id: active })
-    void host.history(thread).then(page => {
-      if (!cancelled) dispatch({ type: 'history', id: active, page })
-    }, reason => {
-      if (!cancelled) dispatch({ type: 'historyError', id: active, error: problem(reason) })
-    })
-    return () => { cancelled = true }
+    return watchHistory(() => host.history(thread), change => dispatch({ type: 'history', id: active, change }))
   }, [active, thread, needsHistory, available, host, refresh])
 
   useEffect(() => {
@@ -77,7 +84,7 @@ function useHistory(host: WorkspaceDesktop, state: State, ready: boolean, dispat
     void host.history(thread, cursor).then(page => {
       if (cancelled) return
       if (page.nextCursor === cursor) setOlderError(active)
-      else dispatch({ type: 'history', id: active, page, cursor })
+      else dispatch({ type: 'older', id: active, page, cursor })
     }, () => { if (!cancelled) setOlderError(active) }).finally(() => {
       if (!cancelled) setOlder(undefined)
     })
@@ -86,7 +93,7 @@ function useHistory(host: WorkspaceDesktop, state: State, ready: boolean, dispat
 
   return {
     chat,
-    storage: { saveError, listError, save: writer.flush },
+    storage: { saveError, listError, save: writer.flush, reloadList: () => setListRefresh(n => n + 1) },
     history: {
       reloadHistory: () => setRefresh(n => n + 1),
       loadingOlder: older !== undefined, olderError: active !== undefined && olderError === active,
@@ -188,11 +195,17 @@ export function useWorkspaceChats(ready: boolean, onFocus: () => void, host: Wor
     ? () => submit({ ...chat, draft: retryDraft }) : undefined
 
   return {
-    settings, error, switching, workspace, chats, chat, send, stop, retry, chooseProvider, history, storage,
+    settings, workspace, chats, chat, history, storage,
     accept: (settings: Settings) => dispatch({ type: 'settings', settings }),
-    update: (patch: Partial<Pick<Chat, 'draft' | 'model'>>) => dispatch({ type: 'edit', patch }),
-    reload: () => navigate({ kind: 'restore' }),
-    pick: () => navigate({ kind: 'pick' }),
-    select: (destination: Destination) => navigate(destination),
+    navigation: {
+      error, switching,
+      reload: () => navigate({ kind: 'restore' }),
+      pick: () => navigate({ kind: 'pick' }),
+      select: (destination: Destination) => navigate(destination),
+    },
+    composer: {
+      send, stop, retry, chooseProvider,
+      update: (patch: Partial<Pick<Chat, 'draft' | 'model'>>) => dispatch({ type: 'edit', patch }),
+    },
   }
 }

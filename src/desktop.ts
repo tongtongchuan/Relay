@@ -21,22 +21,27 @@ export type TurnEvent =
   | { type: 'waiting'; waiting: boolean }
   | { type: 'stopped' }
   | { type: 'stopFailed' }
+  | { type: 'checkHistory' }
   | { type: 'delta'; itemId: string; delta: string }
   | { type: 'message'; itemId: string; text: string }
   | { type: 'completed' }
   | { type: 'failed'; reason: Problem }
 
+export type Activity = 'generating' | 'approval'
 export type ThreadSummary = {
   threadId: string
   cwd: string
   model: string
   providerId: string
   preview: string
+  activity?: Activity
 }
 export type ThreadPage = { threads: ThreadSummary[]; nextCursor: string | null }
 export type Message = { id: string; text: string }
 export type Outcome = keyof typeof outcomes.en
-export type HistoryTurn = { turnId: string; text: string; items: Message[]; outcome: Outcome | null }
+export type HistoryTurn = {
+  turnId: string; text: string; items: Message[]; outcome: Outcome | null; activity?: Activity
+}
 export type HistoryPage = { turns: HistoryTurn[]; nextCursor: string | null }
 
 type SendInput = {
@@ -58,6 +63,7 @@ export const desktop = {
   loadChats: () => invoke<ChatIndex>('load_chats'),
   saveChats: (index: ChatIndex) => invoke<void>('save_chats', { index }),
   listThreads: (cursor?: string) => invoke<ThreadPage>('list_threads', { cursor }),
+  latestOutcome: (threadId: string) => invoke<Outcome | null>('latest_outcome', { threadId }),
   history: (threadId: string, cursor?: string) => invoke<HistoryPage>('history', { threadId, cursor }),
   stop: (attempt: number) => invoke<void>('stop_turn', { attempt }),
   beforeClose: async (flush: () => Promise<boolean>) => {

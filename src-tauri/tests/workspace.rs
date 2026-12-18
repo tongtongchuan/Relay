@@ -1,7 +1,7 @@
 //! Exercise the actual desktop token command and the pinned Codex executable.
 use relay::{
     Outcome,
-    codex::{Codex, Event, Failure, LaunchPaths, Status},
+    codex::{Activity, Codex, Event, Failure, LaunchPaths, Status},
     profile::{Problem, Profile, Provider},
 };
 use serde_json::{Value, json};
@@ -353,6 +353,16 @@ async fn interrupt_is_local_and_nondefault_threads_resume_after_restart() {
     let other = next(&mut requests_b).await;
     assert!(!other.body.to_string().contains("only-in-A"));
     assert_ne!(thread_a, thread_b);
+    let active = codex.threads(None).await.unwrap();
+    assert!(
+        active
+            .threads
+            .iter()
+            .any(|t| t.thread_id == thread_a && t.activity == Some(Activity::Generating))
+    );
+    let running = codex.history(&thread_a, None, 1).await.unwrap();
+    assert_eq!(running.turns[0].outcome, None);
+    assert_eq!(running.turns[0].activity, Some(Activity::Generating));
     codex.stop(1).await.unwrap();
     loop {
         match next(&mut events_a).await {
@@ -396,6 +406,14 @@ async fn interrupt_is_local_and_nondefault_threads_resume_after_restart() {
             .any(|t| t.thread_id == thread_b && t.provider_id == b)
     );
     let page = codex.history(&thread_b, None, 1).await.unwrap();
+    assert_eq!(
+        codex.latest_outcome(&thread_b).await.unwrap(),
+        Some(Outcome::Completed)
+    );
+    assert_eq!(
+        codex.latest_outcome(&thread_a).await.unwrap(),
+        Some(Outcome::Stopped)
+    );
     assert_eq!(page.turns[0].outcome, Some(Outcome::Completed));
     assert_eq!(
         codex.history(&thread_a, None, 1).await.unwrap().turns[0].outcome,

@@ -19,6 +19,29 @@ const INITIALIZE_ID: u64 = 1;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const EXIT_GRACE: Duration = Duration::from_millis(1500);
 
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Activity {
+    Generating,
+    Approval,
+}
+
+impl Activity {
+    fn from_status(status: &Value) -> Option<Self> {
+        if status["type"] != "active" {
+            return None;
+        }
+        let waiting = status["activeFlags"]
+            .as_array()
+            .is_some_and(|flags| flags.iter().any(|flag| flag == "waitingOnApproval"));
+        Some(if waiting {
+            Self::Approval
+        } else {
+            Self::Generating
+        })
+    }
+}
+
 // An in-progress or unrecognized status has no confirmed terminal outcome.
 fn turn_outcome(status: &str) -> Option<Outcome> {
     match status {
@@ -115,7 +138,8 @@ impl Codex {
         *active = Some(ProcessHandle { queue, stop, task });
     }
 
-    /// A turn has its own ordered stream, terminated by Completed, Stopped or Failed.
+    /// A turn has its own ordered stream. CheckHistory ends a stream whose
+    /// interrupt was accepted but whose final outcome is still unknown.
     pub(crate) async fn send(
         &self,
         target: Target,

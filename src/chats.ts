@@ -1,4 +1,4 @@
-import type { Message, Outcome, Problem, Provider, TurnEvent, Workspace } from './desktop.ts'
+import type { Activity, Message, Outcome, Problem, Provider, TurnEvent, Workspace } from './desktop.ts'
 
 export type Exchange = {
   turnId?: string
@@ -13,7 +13,7 @@ export type Recovery = Pick<Exchange, 'turnId' | 'text' | 'items'> & { previousI
 // A chat cannot accept a turn while its history still needs reconciliation.
 type Sync =
   | { kind: 'ready' }
-  | { kind: 'history'; error?: Problem }
+  | { kind: 'history'; error?: Problem; activity?: Activity | 'unconfirmed' }
   | { kind: 'turn'; attempt: number; waiting?: boolean; stop?: 'requested' | 'failed' }
 
 export type Chat = {
@@ -56,12 +56,16 @@ export function opensNewChat(chat: Chat) {
   return !!(chat.threadId || chat.sync.kind === 'turn' || chat.exchanges.length || (chat.providerId && hasText(chat)))
 }
 
-export function status({ sync, outcome }: Chat) {
+export function status({ sync, outcome, recovery, draftRestored }: Chat) {
   if (sync.kind === 'turn') {
     if (sync.stop === 'requested') return 'stopping'
     return sync.waiting ? 'approval' : 'generating'
   }
-  if (sync.kind === 'history' && sync.error) return 'historyUnavailable'
+  if (sync.kind === 'history') {
+    if (sync.error) return 'historyUnavailable'
+    if (sync.activity) return sync.activity
+  }
+  if (!outcome && (recovery || draftRestored)) return 'unconfirmed'
   return outcome
 }
 
@@ -123,6 +127,8 @@ export function apply(chat: Chat, attempt: number, event: TurnEvent): Chat {
       return { ...chat, sync: { ...sync, waiting: event.waiting } }
     case 'stopFailed':
       return { ...chat, sync: { ...sync, stop: 'failed' } }
+    case 'checkHistory':
+      return { ...chat, recovery: unfinished(chat), sync: { kind: 'history' } }
     case 'completed':
     case 'stopped':
     case 'failed': {
@@ -148,9 +154,9 @@ export function apply(chat: Chat, attempt: number, event: TurnEvent): Chat {
 }
 
 export function retryText(chat: Chat) {
-  if (chat.sync.kind !== 'ready') return
-  if (chat.outcome !== 'failed' && chat.outcome !== 'stopped') return
+  if (chat.sync.kind !== 'ready' || chat.outcome === 'completed') return
   if (chat.draft) return chat.draftRestored ? chat.draft : undefined
+  if (chat.recovery) return chat.recovery.text
   const last = chat.exchanges.at(-1)
   return last?.error || last?.stopped ? last.text : undefined
 }

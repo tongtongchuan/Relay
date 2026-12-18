@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { apply, blank, canSend, edit, start, retryText } from '../src/chats.ts'
+import { apply, blank, canSend, edit, start, status, retryText } from '../src/chats.ts'
 import { indexWriter, restore, snapshot, type ChatIndex } from '../src/chatIndex.ts'
-import { prepend, reconcile } from '../src/history.ts'
+import { prepend, reconcile, watchHistory } from '../src/history.ts'
+import type { HistoryPage } from '../src/desktop.ts'
 
 const provider = { id: 'p', name: 'Provider', baseUrl: 'https://example.org/v1', models: ['model'] }
 const initial = { ...blank(1, 'w', provider), draft: 'question' }
@@ -44,6 +45,74 @@ test('a history check preserves a manually retyped draft even if the lost turn w
   assert.equal(checked.draft, initial.draft)
   assert.equal(checked.outcome, 'completed')
   assert.equal(retryText(checked), undefined)
+})
+
+test('a missing turn preserves the original request error and input', () => {
+  for (const reason of ['requestFailed', 'timeout', 'transport', 'offline'] as const) {
+    const failed = apply(sent, 1, { type: 'failed', reason })
+    const checked = reconcile(failed, { turns: [], nextCursor: null })
+    assert.equal(checked.error, reason)
+    assert.equal(retryText(checked), 'question')
+  }
+  const timedOut = apply(partial, 1, { type: 'failed', reason: 'timeout' })
+  const checked = reconcile(timedOut, { turns: [], nextCursor: null })
+  assert.equal(checked.exchanges[0].error, 'timeout')
+  assert.equal(checked.exchanges[0].items[0].text, 'partial')
+})
+
+test('nonterminal and unknown history preserve partial replies without implying a failed turn', () => {
+  const restored = restore(snapshot([partial]).chats[0])
+  const turn = { ...completed, items: [], outcome: null }
+  const pending = reconcile(restored, { turns: [{ ...turn, activity: 'generating' }], nextCursor: null })
+  const unknown = reconcile(pending, { turns: [turn], nextCursor: null })
+  assert.equal(status(pending), 'generating')
+  assert.equal(status(unknown), 'unconfirmed')
+  for (const chat of [pending, unknown]) {
+    assert.equal(chat.outcome, undefined)
+    assert.equal(chat.exchanges[0].error, undefined)
+    assert.equal(chat.exchanges[0].items[0].text, 'partial')
+    assert.equal(retryText(chat), undefined)
+    assert.equal(canSend({ ...chat, draft: 'wait' }, [provider], true), false)
+  }
+  const done = reconcile(unknown, { turns: [completed], nextCursor: null })
+  assert.equal(status(done), 'completed')
+  assert.equal(done.recovery, undefined)
+  assert.equal(done.exchanges[0].items[0].text, 'final reply')
+})
+
+test('a live history check stops polling after completion or unsubscribe', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const running: HistoryPage = { turns: [{ ...completed, outcome: null, activity: 'generating' }], nextCursor: null }
+  const read = t.mock.fn(async (): Promise<HistoryPage> => ({ turns: [completed], nextCursor: null }))
+  read.mock.mockImplementationOnce(async () => running)
+  let chat = apply(partial, 1, { type: 'checkHistory' })
+  const close = watchHistory(read, change => { chat = change(chat) })
+  await Promise.resolve()
+  assert.equal(status(chat), 'generating')
+  t.mock.timers.tick(5000)
+  await Promise.resolve()
+  assert.equal(status(chat), 'completed')
+  t.mock.timers.tick(30000)
+  assert.equal(read.mock.callCount(), 2)
+  close()
+
+  const active = t.mock.fn(async () => running)
+  const cancel = watchHistory(active, () => {})
+  await Promise.resolve()
+  cancel()
+  t.mock.timers.tick(30000)
+  assert.equal(active.mock.callCount(), 1)
+})
+
+test('an accepted stop with no turn on record allows manual retry only after checking history', () => {
+  for (const sent of [acknowledged, partial]) {
+    const checking = apply(sent, 1, { type: 'checkHistory' })
+    assert.equal(retryText(checking), undefined)
+    const checked = reconcile(checking, { turns: [], nextCursor: null })
+    assert.equal(status(checked), 'unconfirmed')
+    assert.equal(checked.error, undefined)
+    assert.equal(retryText(checked), initial.draft)
+  }
 })
 
 test('interrupted items survive later turns and pagination without overwriting server messages', () => {
