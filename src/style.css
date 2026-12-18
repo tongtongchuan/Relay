@@ -171,3 +171,33 @@ dialog p { margin-top: 8px; color: var(--subtle) }
   .welcome > svg { width: 110px; margin-bottom: 6px }
   .welcome p { margin: 8px 0 16px }
 }
+
+.chat > span { width: 100% }
+.chat small { display: flex; align-items: center; gap: 10px; margin-top: 2px; color: var(--subtle); font-size: 12px }
+.chat-state { display: flex; align-items: center; flex: none; gap: 5px }
+.chat-state::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor }
+.chat-state[data-status=completed]::before { background: #36ac78 }
+.chat-state[data-status=generating]::before, .chat-state[data-status=stopping]::before {
+  width: 8px; height: 8px; border-radius: 50%; background: transparent;
+  border: 1.5px solid currentColor; border-right-color: transparent;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .chat-state[data-status=generating]::before, .chat-state[data-status=stopping]::before {
+    animation: spin 1s linear infinite;
+  }
+}
+@keyframes spin { to { transform: rotate(360deg) } }
+.chat-state[data-status=approval]::before { background: #db982c }
+.chat-state[data-status=failed] { color: var(--danger) }
+.provider-entry { display: flex; align-items: center; gap: 6px }
+.provider-entry .row { flex: 1; min-width: 0 }
+.default-label, .text-button { padding: 6px 10px; font-size: 13px; color: var(--subtle); flex: none }
+.default-label { border-radius: 20px; background: var(--hover) }
+.loading { margin: auto; color: var(--subtle) }
+.earlier { display: flex; align-items: center; justify-content: center; gap: 6px; margin-bottom: 18px; font-size: 13px }
+.earlier button, .retry { border: 1px solid var(--line); border-radius: 20px }
+.retry { margin-bottom: 10px }
+.stopped { color: var(--subtle); font-size: 13px }
+.tools .stopped { margin-left: auto; white-space: nowrap }
+.stopped + .stop { margin-left: 5px }
+.stop svg { fill: currentColor }

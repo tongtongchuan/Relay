@@ -30,6 +30,18 @@ export function Providers({ providers, onChange, onClose }: Props) {
     setError(undefined)
   }
 
+  async function makeDefault(id: string) {
+    setError(undefined)
+    setBusy(true)
+    try {
+      onChange(await desktop.defaultProvider(id))
+    } catch (reason) {
+      setError(problem(reason))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function submit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
     if (busy) return
@@ -70,14 +82,20 @@ export function Providers({ providers, onChange, onClose }: Props) {
       </header>
       {page === 'list' ? (
         <section className="providers">
-          {providers.map(p => (
-            <button className="row" key={p.id} onClick={() => edit(p)}>
-              <Icon name="layers" />
-              <span className="clip">{p.name}<small className="clip">{p.baseUrl}</small></span>
-              <Icon name="right" size={16} />
-            </button>
+          {providers.map((p, i) => (
+            <div className="provider-entry" key={p.id}>
+              <button className="row" disabled={busy} onClick={() => edit(p)}>
+                <Icon name="layers" />
+                <span className="clip">{p.name}<small className="clip">{p.baseUrl}</small></span>
+                <Icon name="right" size={16} />
+              </button>
+              {i === 0 ? <span className="default-label">{m.defaultProvider}</span>
+                : <button className="text-button" disabled={busy} onClick={() => makeDefault(p.id)}
+                    aria-label={m.makeDefault + ' · ' + p.name}>{m.makeDefault}</button>}
+            </div>
           ))}
-          <button className="primary" onClick={() => edit()}><Icon name="plus" />{m.add}</button>
+          {error && <div className="error" role="alert">{failures[error]}</div>}
+          <button className="primary" disabled={busy} onClick={() => edit()}><Icon name="plus" />{m.add}</button>
         </section>
       ) : (
         <form autoComplete="off" onSubmit={submit}>

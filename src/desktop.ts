@@ -1,4 +1,6 @@
-import { Channel, invoke } from '@tauri-apps/api/core'
+import { Channel, invoke, isTauri } from '@tauri-apps/api/core'
+import { getCurrentWindow } from '@tauri-apps/api/window'
+import type { ChatIndex } from './history.ts'
 import errors from './problems.json' with { type: 'json' }
 
 export type Workspace = { id: string; path: string }
@@ -14,12 +16,29 @@ export function problem(reason: unknown): Problem {
 
 export type TurnEvent =
   | { type: 'started'; threadId: string }
+  | { type: 'turn'; turnId: string }
+  | { type: 'waiting'; waiting: boolean }
+  | { type: 'stopped' }
+  | { type: 'stopFailed' }
   | { type: 'delta'; itemId: string; delta: string }
   | { type: 'message'; itemId: string; text: string }
   | { type: 'completed' }
   | { type: 'failed'; reason: Problem }
 
+export type ThreadSummary = {
+  threadId: string
+  cwd: string
+  model: string
+  providerId: string
+  preview: string
+}
+export type ThreadPage = { threads: ThreadSummary[]; nextCursor: string | null }
+export type Message = { id: string; text: string }
+export type HistoryTurn = { turnId: string; text: string; items: Message[]; status: string }
+export type HistoryPage = { turns: HistoryTurn[]; nextCursor: string | null }
+
 type SendInput = {
+  attempt: number
   workspaceId: string
   providerId: string
   model: string
@@ -33,6 +52,19 @@ export const desktop = {
   selectWorkspace: (id: string) => invoke<Settings>('select_workspace', { id }),
   saveProvider: (input: ProviderInput) => invoke<Settings>('save_provider', { input }),
   removeProvider: (id: string) => invoke<Settings>('remove_provider', { id }),
+  defaultProvider: (id: string) => invoke<Settings>('default_provider', { id }),
+  loadChats: () => invoke<ChatIndex>('load_chats'),
+  saveChats: (index: ChatIndex) => invoke<void>('save_chats', { index }),
+  listThreads: (cursor?: string) => invoke<ThreadPage>('list_threads', { cursor }),
+  history: (threadId: string, cursor?: string) => invoke<HistoryPage>('history', { threadId, cursor }),
+  stop: (attempt: number) => invoke<void>('stop_turn', { attempt }),
+  beforeClose: async (flush: () => Promise<boolean>) => {
+    if (!isTauri()) return () => {}
+    return getCurrentWindow().onCloseRequested(async event => {
+      if (!await flush()) event.preventDefault()
+    })
+  },
+  discardAndClose: () => getCurrentWindow().destroy(),
   async send(input: SendInput, report: (event: TurnEvent) => void) {
     try {
       await invoke<void>('send_text', { input, updates: new Channel<TurnEvent>(report) })

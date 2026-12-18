@@ -2,8 +2,8 @@
 
 use relay::{
     SendInput,
-    codex::{Codex, ConnectionError, Event, LaunchPaths, Status},
-    profile::{self, Problem, Profile, ProviderInput, Settings},
+    codex::{Codex, ConnectionError, Event, Failure, HistoryPage, LaunchPaths, Status, ThreadPage},
+    profile::{self, ChatIndex, Problem, Profile, ProviderInput, Settings},
 };
 #[cfg(target_os = "linux")]
 use std::path::Path;
@@ -108,6 +108,40 @@ async fn remove_provider(app: AppHandle, id: Uuid) -> Result<Settings, Problem> 
 }
 
 #[tauri::command]
+async fn default_provider(app: AppHandle, id: Uuid) -> Result<Settings, Problem> {
+    profile_for(&app)?.default_provider(id)
+}
+
+#[tauri::command]
+async fn load_chats(app: AppHandle) -> Result<ChatIndex, Problem> {
+    profile_for(&app)?.chats()
+}
+
+#[tauri::command]
+async fn save_chats(app: AppHandle, index: ChatIndex) -> Result<(), Problem> {
+    profile_for(&app)?.save_chats(index)
+}
+
+#[tauri::command]
+async fn list_threads(app: AppHandle, cursor: Option<String>) -> Result<ThreadPage, Failure> {
+    app.state::<Codex>().threads(cursor).await
+}
+
+#[tauri::command]
+async fn history(
+    app: AppHandle,
+    thread_id: String,
+    cursor: Option<String>,
+) -> Result<HistoryPage, Failure> {
+    app.state::<Codex>().history(&thread_id, cursor, 20).await
+}
+
+#[tauri::command]
+async fn stop_turn(app: AppHandle, attempt: u64) -> Result<(), Failure> {
+    app.state::<Codex>().stop(attempt).await
+}
+
+#[tauri::command]
 async fn send_text(app: AppHandle, input: SendInput, updates: Channel<Event>) {
     let codex = app.state::<Codex>();
     relay::send_text(&codex, profile_for(&app), input, move |event| {
@@ -130,6 +164,12 @@ fn main() -> ExitCode {
             select_workspace,
             save_provider,
             remove_provider,
+            default_provider,
+            load_chats,
+            save_chats,
+            list_threads,
+            history,
+            stop_turn,
             send_text
         ])
         .build(tauri::generate_context!())

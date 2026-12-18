@@ -53,6 +53,43 @@ fn provider() -> ProviderInput {
 }
 
 #[test]
+fn chat_index_only_keeps_recovery_data_and_rejects_unknown_workspaces() {
+    let f = Fixture::new();
+    assert_eq!(json!(f.open().chats().unwrap())["chats"], json!([]));
+    let workspace = f.open().add_workspace(&f.0).unwrap().selected.unwrap();
+    let mut index = json!({"active":7,"chats":[{
+        "id":7, "workspaceId":workspace, "threadId":"thread", "title":"Chat",
+        "draft":"draft 🌱", "fragments":{"first":[{"id":"a","text":"partial"}]},
+        "recovery":{"previousId":"first","text":"next","items":[]}
+    }]});
+    let mut input = index.clone();
+    input["chats"][0]["exchanges"] = json!([{"text":"completed message"}]);
+    f.open()
+        .save_chats(serde_json::from_value(input).unwrap())
+        .unwrap();
+    let stored = f.0.join("chats.json");
+    #[cfg(unix)]
+    check_unix(&fs::metadata(&stored).unwrap(), 0o600).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&stored).unwrap()).unwrap(),
+        index
+    );
+    let mut invalid = index.clone();
+    invalid["chats"][0]["workspaceId"] = json!(Uuid::new_v4());
+    assert_eq!(
+        f.open()
+            .save_chats(serde_json::from_value(invalid).unwrap()),
+        Err(Problem::MissingWorkspace)
+    );
+    assert_eq!(json!(f.open().chats().unwrap()), index);
+    index["chats"][0]["draft"] = json!("new draft");
+    f.open()
+        .save_chats(serde_json::from_value(index.clone()).unwrap())
+        .unwrap();
+    assert_eq!(json!(f.open().chats().unwrap()), index);
+}
+
+#[test]
 fn settings_and_credentials_have_separate_lifetimes() {
     let f = Fixture::new();
     let first = f.save(provider());

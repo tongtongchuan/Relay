@@ -1,5 +1,5 @@
 //! Relay's local catalog. A new key becomes visible only when the settings
-//! file referring to it is atomically replaced. Codex owns all chat history.
+//! file referring to it is atomically replaced. Codex owns completed chat history.
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
@@ -10,8 +10,10 @@ use std::{
 use url::Url;
 use uuid::Uuid;
 
+mod chats;
 #[cfg(windows)]
 mod windows;
+pub use chats::ChatIndex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -239,6 +241,14 @@ impl Profile {
         Ok(self.settings())
     }
 
+    /// The first provider supplies defaults only for new chats.
+    pub fn default_provider(mut self, id: Uuid) -> Result<Settings, Problem> {
+        let index = self.provider_index(id)?;
+        self.catalog.providers[..=index].rotate_right(1);
+        self.commit()?;
+        Ok(self.settings())
+    }
+
     pub fn remove_provider(mut self, id: Uuid) -> Result<Settings, Problem> {
         let index = self.provider_index(id)?;
         let entry = self.catalog.providers.remove(index);
@@ -286,10 +296,14 @@ impl Profile {
     }
 
     fn commit(&self) -> Result<(), Problem> {
-        let data = serde_json::to_vec_pretty(&self.catalog).map_err(|_| Problem::Storage)?;
+        self.replace("settings.json", &self.catalog)
+    }
+
+    fn replace(&self, name: &str, value: &impl Serialize) -> Result<(), Problem> {
+        let data = serde_json::to_vec_pretty(value).map_err(|_| Problem::Storage)?;
         let tmp = self.root.join(format!("{}.tmp", Uuid::new_v4()));
         write_private(&tmp, &data)?;
-        if let Err(err) = fs::rename(&tmp, self.root.join("settings.json")) {
+        if let Err(err) = fs::rename(&tmp, self.root.join(name)) {
             let _ = fs::remove_file(tmp);
             return Err(err.into());
         }

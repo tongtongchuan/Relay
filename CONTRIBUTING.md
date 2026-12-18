@@ -33,15 +33,16 @@ pnpm test:codex
   rustfmt and Clippy.
 - `pnpm test` covers package validation, connection retries, chat updates,
   settings, file permissions, request routing and error translations. It
-  mounts the workspace hook in a test DOM to check selection and recovery,
-  and runs the Relay token command with synthetic credentials. On Linux it
-  also checks install paths.
+  mounts the workspace hook in a test DOM to check selection, parallel turns,
+  draft recovery and paginated history. It also runs the Relay token command
+  with synthetic credentials. On Linux it checks install paths.
 - `pnpm test:codex` starts the bundled executable with fresh data directories.
-  It checks the handshake, reconnection and shutdown. The workspace test
-  runs two loopback Responses endpoints with synthetic keys. It holds one
-  reply open while rotating the other provider's key, then checks the next
-  request's credentials and context. No provider account is needed. You can
-  skip preparation if you already ran `pnpm dev` with the pinned version.
+  It checks the handshake, reconnection and shutdown. The workspace tests
+  use two loopback Responses endpoints and synthetic keys. They inspect the
+  actual requests after a key rotation, an interrupt, a model change and a
+  restart with a different default provider. They also check history cursors
+  and retired providers. No provider account is needed. You can skip
+  preparation if you already ran `pnpm dev` with the pinned version.
 
 For installer changes, follow the [packaging checks](docs/packaging.md#verify-an-installer)
 on the target OS.

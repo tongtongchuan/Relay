@@ -103,8 +103,8 @@ fn endpoint() -> (String, mpsc::UnboundedReceiver<Request>) {
                 ];
                 write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
                 for (n, mut event) in events.into_iter().enumerate() {
-                    if n == 3 {
-                        gate.recv_timeout(Duration::from_secs(20)).unwrap();
+                    if n == 3 && gate.recv_timeout(Duration::from_secs(20)).is_err() {
+                        return;
                     }
                     event["sequence_number"] = json!(n);
                     write!(
@@ -123,7 +123,7 @@ fn endpoint() -> (String, mpsc::UnboundedReceiver<Request>) {
 
 fn save(root: &Path, url: &str, id: Option<Uuid>, key: &str) -> Provider {
     let input = serde_json::from_value(
-        json!({"name":"Test","baseUrl":url,"models":["relay-test"],"id":id,"key":key}),
+        json!({"name":"Test","baseUrl":url,"models":["relay-test","alternate"],"id":id,"key":key}),
     )
     .unwrap();
     Profile::open(root.to_owned())
@@ -162,7 +162,7 @@ async fn profile_failures_end_the_send_stream_before_codex_is_contacted() {
     let scratch = Scratch::new();
     let codex = Codex::default();
     let input = json!({
-        "workspaceId":Uuid::new_v4(), "providerId":Uuid::new_v4(),
+        "attempt": 1, "workspaceId":Uuid::new_v4(), "providerId":Uuid::new_v4(),
         "model":"relay-test", "text":"must not send"
     });
     let expect_failure = async |expected| {
@@ -210,7 +210,10 @@ async fn partial(events: &mut mpsc::UnboundedReceiver<Event>) -> String {
     let Event::Started { thread_id } = event else {
         panic!("Expected thread, got {event:?}")
     };
-    let event = next(events).await;
+    let mut event = next(events).await;
+    while matches!(event, Event::Turn { .. } | Event::Waiting { .. }) {
+        event = next(events).await;
+    }
     assert!(
         matches!(&event, Event::Delta{delta,..} if delta=="hello"),
         "Expected live delta, got {event:?}"
@@ -224,7 +227,7 @@ async fn finish(request: Request, events: &mut mpsc::UnboundedReceiver<Event>) {
     loop {
         match next(events).await {
             Event::Message { text, .. } => final_text = text,
-            Event::Delta { .. } => (),
+            Event::Delta { .. } | Event::Waiting { .. } => (),
             Event::Completed => break,
             other => panic!("unexpected event {other:?}"),
         }
@@ -235,7 +238,6 @@ async fn finish(request: Request, events: &mut mpsc::UnboundedReceiver<Event>) {
 #[tokio::test]
 #[ignore = "requires pnpm codex:prepare"]
 async fn two_turns_preserve_context_and_key_rotation_does_not_restart_other_threads() {
-    let package = Path::new(env!("CARGO_MANIFEST_DIR"));
     let scratch = Scratch::new();
     let root = scratch.0.join("profile");
     let cwd = scratch.0.join("项目 with spaces");
@@ -251,28 +253,19 @@ async fn two_turns_preserve_context_and_key_rotation_does_not_restart_other_thre
     let first = save(&root, &a, None, "synthetic-A");
     let second = save(&root, &b, None, "synthetic-B");
     let codex = Codex::default();
-    let submit = |provider: Uuid, thread: Option<&str>, text: &str| {
+    let mut attempt = 0;
+    let mut submit = |provider: Uuid, thread: Option<&str>, text: &str| {
+        attempt += 1;
         send(
             &codex,
             &root,
             json!({
-                "workspaceId": workspace_id, "providerId": provider,
+                "attempt":attempt,"workspaceId": workspace_id, "providerId": provider,
                 "model": "relay-test", "threadId": thread, "text": text
             }),
         )
     };
-    let (tx, mut statuses) = mpsc::unbounded_channel();
-    codex
-        .connect(
-            LaunchPaths {
-                executable: PathBuf::from(env!("CARGO_BIN_EXE_relay")),
-                package: package.join("resources/codex"),
-                home: scratch.0.join("codex"),
-            },
-            move |s| tx.send(s).unwrap(),
-        )
-        .await;
-    assert!(matches!(next(&mut statuses).await, Status::Ready { .. }));
+    connect(&codex, &scratch).await;
 
     let mut events = submit(first.id, None, "first relay marker").await;
     let thread = partial(&mut events).await;
@@ -307,5 +300,143 @@ async fn two_turns_preserve_context_and_key_rotation_does_not_restart_other_thre
     }
     finish(two, &mut events).await;
     finish(independent, &mut other).await;
+    codex.shutdown().await;
+}
+
+async fn connect(codex: &Codex, scratch: &Scratch) {
+    let (tx, mut statuses) = mpsc::unbounded_channel();
+    codex
+        .connect(
+            LaunchPaths {
+                executable: PathBuf::from(env!("CARGO_BIN_EXE_relay")),
+                package: Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/codex"),
+                home: scratch.0.join("codex"),
+            },
+            move |s| {
+                let _ = tx.send(s);
+            },
+        )
+        .await;
+    assert!(matches!(next(&mut statuses).await, Status::Ready { .. }));
+}
+
+#[tokio::test]
+#[ignore = "requires pnpm codex:prepare"]
+async fn interrupt_is_local_and_nondefault_threads_resume_after_restart() {
+    let scratch = Scratch::new();
+    let root = scratch.0.join("profile");
+    let cwd = scratch.0.join("项目 with spaces");
+    fs::create_dir_all(&cwd).unwrap();
+    let profile = || Profile::open(root.clone()).unwrap();
+    let workspace = profile().add_workspace(&cwd).unwrap().selected.unwrap();
+    let (url_a, mut requests_a) = endpoint();
+    let (url_b, mut requests_b) = endpoint();
+    let a = save(&root, &url_a, None, "synthetic-A").id;
+    let b = save(&root, &url_b, None, "synthetic-B").id;
+    let codex = Codex::default();
+    connect(&codex, &scratch).await;
+    let submit = |attempt: u64, provider: Uuid, thread: Option<&str>, model: &str, text: &str| {
+        send(
+            &codex,
+            &root,
+            json!({"attempt":attempt,"workspaceId":workspace,
+            "providerId":provider,"model":model,"threadId":thread,"text":text}),
+        )
+    };
+
+    let mut events_a = submit(1, a, None, "relay-test", "only-in-A").await;
+    let thread_a = partial(&mut events_a).await;
+    let held = next(&mut requests_a).await;
+    let mut events_b = submit(2, b, None, "relay-test", "only-in-B").await;
+    let thread_b = partial(&mut events_b).await;
+    let other = next(&mut requests_b).await;
+    assert!(!other.body.to_string().contains("only-in-A"));
+    assert_ne!(thread_a, thread_b);
+    codex.stop(1).await.unwrap();
+    loop {
+        match next(&mut events_a).await {
+            Event::Stopped => break,
+            Event::Waiting { .. } | Event::Message { .. } | Event::Delta { .. } => (),
+            event => panic!("unexpected interrupt event {event:?}"),
+        }
+    }
+    drop(held);
+    finish(other, &mut events_b).await;
+
+    let mut switched = submit(3, b, Some(&thread_b), "alternate", "model changed").await;
+    assert_eq!(partial(&mut switched).await, thread_b);
+    let request = next(&mut requests_b).await;
+    assert_eq!(request.body["model"], "alternate");
+    assert!(request.body.to_string().contains("only-in-B"));
+    finish(request, &mut switched).await;
+    let saved = json!({
+        "active":1, "chats":[
+            {"id":1,"threadId":thread_a,"workspaceId":workspace,"providerId":a,"model":"relay-test","draft":"A draft","title":"A"},
+            {"id":2,"threadId":thread_b,"workspaceId":workspace,"providerId":b,"model":"alternate","draft":"B draft","title":"B"}
+        ]
+    });
+    profile()
+        .save_chats(serde_json::from_value(saved.clone()).unwrap())
+        .unwrap();
+    assert_eq!(profile().default_provider(b).unwrap().providers[0].id, b);
+    codex.shutdown().await;
+    connect(&codex, &scratch).await;
+    let restored = json!(profile().chats().unwrap());
+    assert_eq!(restored, saved);
+    let threads = codex.threads(None).await.unwrap().threads;
+    assert!(
+        threads
+            .iter()
+            .any(|t| t.thread_id == thread_a && t.provider_id == a)
+    );
+    assert!(
+        threads
+            .iter()
+            .any(|t| t.thread_id == thread_b && t.provider_id == b)
+    );
+    let page = codex.history(&thread_b, None, 1).await.unwrap();
+    assert_eq!(page.turns[0].text, "model changed");
+    assert!(page.next_cursor.is_some());
+    let older = codex.history(&thread_b, page.next_cursor, 1).await.unwrap();
+    assert_eq!(older.turns[0].text, "only-in-B");
+    assert_eq!(older.turns[0].items[0].text, "hello world");
+    assert!(older.next_cursor.is_none());
+
+    for (i, receiver, auth, forbidden) in [
+        (0, &mut requests_a, "Bearer synthetic-A", "only-in-B"),
+        (1, &mut requests_b, "Bearer synthetic-B", "only-in-A"),
+    ] {
+        let chat = &restored["chats"][i];
+        let mut input = chat.clone();
+        input["attempt"] = json!(i + 4);
+        input["text"] = chat["draft"].clone();
+        let mut events = send(&codex, &root, input).await;
+        assert_eq!(partial(&mut events).await, chat["threadId"]);
+        let request = next(receiver).await;
+        assert_eq!(request.auth, auth);
+        assert_eq!(request.body["model"], chat["model"]);
+        assert!(
+            request
+                .body
+                .to_string()
+                .contains(chat["draft"].as_str().unwrap())
+        );
+        assert!(!request.body.to_string().contains(forbidden));
+        finish(request, &mut events).await;
+    }
+    let changed = save(&root, &format!("{url_b}/other"), Some(a), "other");
+    assert_ne!(changed.id, a);
+    let mut stale = submit(6, a, Some(&thread_a), "relay-test", "do not redirect").await;
+    assert!(matches!(
+        next(&mut stale).await,
+        Event::Failed {
+            reason: Failure::Profile(Problem::MissingProvider)
+        }
+    ));
+    assert_eq!(
+        codex.history(&thread_a, None, 1).await.unwrap().turns[0].text,
+        "A draft"
+    );
+    assert!(requests_b.try_recv().is_err());
     codex.shutdown().await;
 }

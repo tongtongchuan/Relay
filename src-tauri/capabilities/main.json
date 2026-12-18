@@ -1,6 +1,6 @@
 {
   "identifier": "main",
-  "description": "Relay uses its own commands and private IPC channels only.",
+  "description": "The main window flushes pending drafts before closing.",
   "windows": ["main"],
-  "permissions": []
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten", "core:window:allow-destroy"]
 }

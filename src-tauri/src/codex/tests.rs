@@ -159,7 +159,7 @@ async fn bundled_codex_reconnects_and_shuts_down() {
     let resources = Path::new(env!("CARGO_MANIFEST_DIR"));
     let home = resources
         .join("target")
-        .join(format!("codex-test-{}", std::process::id()));
+        .join(format!("codex-test-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&home).unwrap();
     let codex = Codex::default();
     let mut previous: Option<mpsc::UnboundedReceiver<Status>> = None;

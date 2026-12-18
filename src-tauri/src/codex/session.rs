@@ -1,16 +1,18 @@
 //! One owner for the stdio stream, including request correlation and turn routing.
 use super::{ConnectionError, INITIALIZE_ID};
-use crate::profile::{Target, token_args};
+mod route;
+use crate::profile::Target;
+use route::Route;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
+    collections::{HashMap, HashSet},
+    path::Path,
     time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
-    sync::mpsc,
+    sync::{mpsc, oneshot},
     time::{Instant, interval},
 };
 
@@ -25,6 +27,10 @@ const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 )]
 pub enum Event {
     Started { thread_id: String },
+    Turn { turn_id: String },
+    Waiting { waiting: bool },
+    StopFailed,
+    Stopped,
     Delta { item_id: String, delta: String },
     Message { item_id: String, text: String },
     Completed,
@@ -49,7 +55,20 @@ pub enum Failure {
     Profile(crate::profile::Problem),
 }
 
+type Reply = oneshot::Sender<Result<Value, Failure>>;
+
+pub(super) enum Command {
+    Send(Submission),
+    Stop(u64),
+    Read {
+        method: &'static str,
+        params: Value,
+        reply: Reply,
+    },
+}
+
 pub(super) struct Submission {
+    attempt: u64,
     target: Target,
     thread: Option<String>,
     text: String,
@@ -59,12 +78,14 @@ pub(super) struct Submission {
 impl Submission {
     pub fn new(
         target: Target,
+        attempt: u64,
         thread: Option<String>,
         text: String,
         report: impl Fn(Event) + Send + 'static,
     ) -> Self {
         Self {
             target,
+            attempt,
             thread,
             text,
             sink: EventSink(Some(Box::new(report))),
@@ -81,13 +102,17 @@ impl EventSink {
         }
     }
 
-    fn finish(mut self, result: Result<(), Failure>) {
+    fn end(mut self, terminal: Event) {
         if let Some(report) = self.0.take() {
-            report(match result {
-                Ok(()) => Event::Completed,
-                Err(reason) => Event::Failed { reason },
-            });
+            report(terminal);
         }
+    }
+
+    fn finish(self, result: Result<(), Failure>) {
+        self.end(match result {
+            Ok(()) => Event::Completed,
+            Err(reason) => Event::Failed { reason },
+        });
     }
 }
 
@@ -99,50 +124,18 @@ impl Drop for EventSink {
     }
 }
 
-#[derive(PartialEq)]
-struct Route {
-    cwd: PathBuf,
-    provider: String,
-    model: String,
-}
-
-impl Route {
-    fn validate(&self, result: &Value, previous: Option<&str>) -> Result<String, Failure> {
-        let thread = &result["thread"];
-        let id = thread["id"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .ok_or(Failure::WrongTarget)?;
-        let matches_folder = |value: &Value| {
-            value
-                .as_str()
-                .and_then(|s| dunce::canonicalize(s).ok())
-                .as_ref()
-                == Some(&self.cwd)
-        };
-        if previous.is_some_and(|old| old != id)
-            || !matches_folder(&result["cwd"])
-            || !matches_folder(&thread["cwd"])
-            || result["modelProvider"] != self.provider
-            || thread["modelProvider"] != self.provider
-            || result["model"] != self.model
-            || thread["model"] != self.model
-        {
-            return Err(Failure::WrongTarget);
-        }
-        Ok(id.to_owned())
-    }
-}
-
 struct Opening {
+    attempt: u64,
     route: Route,
     previous: Option<String>,
+    resume: Option<Value>,
     text: String,
     sink: EventSink,
     since: Instant,
 }
 
 struct Turn {
+    attempt: u64,
     sink: EventSink,
     request: u64,
     since: Instant,
@@ -150,14 +143,42 @@ struct Turn {
     early: Vec<Value>,
     replied: bool,
     declined: bool,
+    finalized: HashMap<String, String>,
+    stopping: bool,
+    interrupt: Option<(u64, Instant)>,
+}
+
+impl Turn {
+    fn message(&mut self, item: &Value) {
+        if item["type"] != "agentMessage" {
+            return;
+        }
+        if let (Some(id), Some(text)) = (item["id"].as_str(), item["text"].as_str())
+            && self.finalized.get(id).is_none_or(|old| old != text)
+        {
+            self.replied |= !text.is_empty();
+            self.finalized.insert(id.to_owned(), text.to_owned());
+            self.sink.send(Event::Message {
+                item_id: id.to_owned(),
+                text: text.to_owned(),
+            });
+        }
+    }
+
+    fn stop_failed(&mut self) {
+        self.stopping = false;
+        self.interrupt = None;
+        self.sink.send(Event::StopFailed);
+    }
 }
 
 #[derive(Default)]
 struct Session {
     sequence: u64,
-    routes: HashMap<String, Route>,
+    known_threads: HashSet<String>,
     opening: HashMap<u64, Opening>,
     turns: HashMap<String, Turn>,
+    reads: HashMap<u64, (Instant, Reply)>,
 }
 
 impl Session {
@@ -166,9 +187,26 @@ impl Session {
         INITIALIZE_ID + self.sequence
     }
 
+    fn command(&mut self, command: Command, executable: &Path) -> Option<Value> {
+        match command {
+            Command::Send(request) => self.submit(request, executable),
+            Command::Stop(attempt) => self.stop(attempt),
+            Command::Read {
+                method,
+                params,
+                reply,
+            } => {
+                let id = self.next_request_id();
+                self.reads.insert(id, (Instant::now(), reply));
+                Some(json!({ "id": id, "method": method, "params": params }))
+            }
+        }
+    }
+
     fn submit(&mut self, request: Submission, executable: &Path) -> Option<Value> {
         let Submission {
             target,
+            attempt,
             thread,
             text,
             sink,
@@ -177,66 +215,56 @@ impl Session {
             sink.finish(Err(Failure::InvalidMessage));
             return None;
         }
-        let route = Route {
-            cwd: target.cwd,
-            provider: target.provider.codex_id(),
-            model: target.model,
-        };
-        let (method, params) = if let Some(previous) = &thread {
-            let Some(bound) = self.routes.get(previous) else {
-                sink.finish(Err(Failure::ThreadUnavailable));
-                return None;
-            };
-            if bound != &route {
-                sink.finish(Err(Failure::WrongTarget));
-                return None;
-            }
-            if self.turns.contains_key(previous)
-                || self.opening.values().any(|open| open.previous == thread)
-            {
-                sink.finish(Err(Failure::Busy));
-                return None;
-            }
-            // Ask for the live settings without overriding a mismatched route.
-            (
-                "thread/resume",
-                json!({"threadId": previous, "excludeTurns": true}),
-            )
+        if self
+            .opening
+            .values()
+            .any(|o| o.attempt == attempt || thread.is_some() && o.previous == thread)
+            || self.turns.values().any(|t| t.attempt == attempt)
+            || thread
+                .as_ref()
+                .is_some_and(|id| self.turns.contains_key(id))
+        {
+            sink.finish(Err(Failure::Busy));
+            return None;
+        }
+        let (route, mut config) = Route::prepare(target, executable);
+        let (method, params, resume) = if let Some(previous) = &thread {
+            // Inspect the saved route before applying any overrides on a cold connection.
+            config["threadId"] = json!(previous);
+            config["excludeTurns"] = json!(true);
+            ("thread/read", json!({"threadId":previous}), Some(config))
         } else {
-            // A 1 ms cache lets the next turn pick up a rotated key. Codex may spawn Relay once per request.
-            let provider_config = json!({
-                "name": target.provider.name, "base_url": target.provider.base_url,
-                "wire_api": "responses",
-                "auth": {
-                    "command": executable, "cwd": target.auth_dir,
-                    "args": token_args(target.provider.id),
-                    "refresh_interval_ms": 1
-                }
-            });
-            (
-                "thread/start",
-                json!({
-                    "cwd": route.cwd, "modelProvider": route.provider, "model": route.model,
-                    "config": { "model_providers": { (route.provider.clone()): provider_config } }
-                }),
-            )
+            ("thread/start", config, None)
         };
         let id = self.next_request_id();
         self.opening.insert(
             id,
             Opening {
+                attempt,
                 route,
                 previous: thread,
+                resume,
                 text,
                 sink,
                 since: Instant::now(),
             },
         );
-        Some(json!({"id": id, "method": method, "params": params}))
+        Some(json!({"id":id, "method":method, "params":params}))
     }
 
-    fn opened(&mut self, open: Opening, result: &Value) -> Option<Value> {
+    fn opened(&mut self, mut open: Opening, result: &Value) -> Option<Value> {
+        if let (Some(params), Some(previous)) = (open.resume.take(), open.previous.as_deref()) {
+            if let Err(reason) = open.route.inspect(&result["thread"], previous) {
+                open.sink.finish(Err(reason));
+                return None;
+            }
+            let id = self.next_request_id();
+            open.since = Instant::now();
+            self.opening.insert(id, open);
+            return Some(json!({"method":"thread/resume", "id":id, "params":params}));
+        }
         let Opening {
+            attempt,
             route,
             previous,
             text,
@@ -244,13 +272,13 @@ impl Session {
             ..
         } = open;
         let thread = match route.validate(result, previous.as_deref()) {
-            Ok(id) if previous.is_some() || !self.routes.contains_key(&id) => id,
+            Ok(id) if previous.is_some() || !self.known_threads.contains(&id) => id,
             _ => {
                 sink.finish(Err(Failure::WrongTarget));
                 return None;
             }
         };
-        self.routes.insert(thread.clone(), route);
+        self.known_threads.insert(thread.clone());
         let request = self.next_request_id();
         sink.send(Event::Started {
             thread_id: thread.clone(),
@@ -258,6 +286,7 @@ impl Session {
         self.turns.insert(
             thread.clone(),
             Turn {
+                attempt,
                 sink,
                 request,
                 since: Instant::now(),
@@ -265,25 +294,46 @@ impl Session {
                 early: Vec::new(),
                 replied: false,
                 declined: false,
+                finalized: HashMap::new(),
+                stopping: false,
+                interrupt: None,
             },
         );
-        Some(json!({"method":"turn/start", "id": request, "params":{
-            "threadId":thread, "input":[{"type":"text","text":text}]
+        Some(json!({"method":"turn/start", "id":request, "params":{
+            "threadId":thread, "model":route.model, "input":[{"type":"text","text":text}]
         }}))
     }
 
-    fn receive(&mut self, message: Value) -> Option<Value> {
-        let params = &message["params"];
+    fn stop(&mut self, attempt: u64) -> Option<Value> {
+        if let Some((&request, _)) = self.opening.iter().find(|(_, o)| o.attempt == attempt) {
+            self.opening.remove(&request)?.sink.end(Event::Stopped);
+            return None;
+        }
+        let (thread, turn) = self.turns.iter_mut().find(|(_, t)| t.attempt == attempt)?;
+        turn.stopping = true;
+        let thread = thread.clone();
+        self.interrupt(&thread)
+    }
+
+    fn interrupt(&mut self, thread: &str) -> Option<Value> {
+        let turn = self.turns.get(thread)?;
+        if !turn.stopping || turn.interrupt.is_some() {
+            return None;
+        }
+        let turn_id = turn.id.clone()?;
+        let id = self.next_request_id();
+        self.turns.get_mut(thread)?.interrupt = Some((id, Instant::now()));
+        Some(
+            json!({"id":id,"method":"turn/interrupt","params":{"threadId":thread,"turnId":turn_id}}),
+        )
+    }
+
+    fn receive(&mut self, mut message: Value) -> Option<Value> {
         if let Some(method) = message["method"].as_str() {
             if let Some(id) = message.get("id") {
                 // Never auto-grant permissions. Keep the server unblocked until
                 // the interactive approval UI can handle these requests.
-                if let Some(turn) = params["threadId"]
-                    .as_str()
-                    .and_then(|id| self.turns.get_mut(id))
-                {
-                    turn.declined = true;
-                }
+                self.notification(message.clone());
                 return Some(match method {
                     "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
                         json!({"id":id,"result":{"decision":"decline"}})
@@ -298,9 +348,32 @@ impl Session {
             return None;
         }
         let request = message["id"].as_u64()?;
+        if let Some((_, reply)) = self.reads.remove(&request) {
+            let _ = reply.send(
+                message
+                    .get_mut("result")
+                    .map(Value::take)
+                    .ok_or(Failure::ThreadUnavailable),
+            );
+            return None;
+        }
+        if let Some(turn) = self
+            .turns
+            .values_mut()
+            .find(|turn| turn.interrupt.is_some_and(|(id, _)| id == request))
+        {
+            if message.get("error").is_some() {
+                turn.stop_failed();
+            }
+            return None;
+        }
         if let Some(open) = self.opening.remove(&request) {
             if message.get("error").is_some() {
-                open.sink.finish(Err(Failure::RequestFailed));
+                open.sink.finish(Err(if open.resume.is_some() {
+                    Failure::ThreadUnavailable
+                } else {
+                    Failure::RequestFailed
+                }));
                 return None;
             }
             return self.opened(open, &message["result"]);
@@ -317,11 +390,15 @@ impl Session {
                 .finish(Err(Failure::RequestFailed));
             return None;
         };
+        let thread = thread.clone();
         turn.id = Some(id.to_owned());
+        turn.sink.send(Event::Turn {
+            turn_id: id.to_owned(),
+        });
         for event in std::mem::take(&mut turn.early) {
             self.notification(event);
         }
-        None
+        self.interrupt(&thread)
     }
 
     fn notification(&mut self, event: Value) {
@@ -332,6 +409,13 @@ impl Session {
         let Some(turn) = self.turns.get_mut(thread) else {
             return;
         };
+        if event["method"] == "thread/status/changed" {
+            let waiting = params["status"]["activeFlags"]
+                .as_array()
+                .is_some_and(|flags| flags.iter().any(|flag| flag == "waitingOnApproval"));
+            turn.sink.send(Event::Waiting { waiting });
+            return;
+        }
         let Some(turn_id) = turn.id.as_deref() else {
             turn.early.push(event);
             return;
@@ -341,7 +425,16 @@ impl Session {
             if params["turn"]["id"] != turn_id {
                 return;
             }
-            let turn = self.turns.remove(thread).unwrap();
+            let mut turn = self.turns.remove(thread).unwrap();
+            if let Some(items) = params["turn"]["items"].as_array() {
+                for item in items {
+                    turn.message(item);
+                }
+            }
+            if params["turn"]["status"] == "interrupted" {
+                turn.sink.end(Event::Stopped);
+                return;
+            }
             let result = if turn.declined {
                 Err(Failure::ApprovalRequired)
             } else if params["turn"]["status"] != "completed" {
@@ -357,11 +450,17 @@ impl Session {
         if params["turnId"] != turn_id {
             return;
         }
+        if event.get("id").is_some() && method.is_some_and(|m| m.ends_with("/requestApproval")) {
+            turn.declined = true;
+            turn.sink.send(Event::Waiting { waiting: true });
+            return;
+        }
         let item = &params["item"];
         match method {
             Some("item/agentMessage/delta") => {
                 if let (Some(id), Some(delta)) =
                     (params["itemId"].as_str(), params["delta"].as_str())
+                    && !turn.finalized.contains_key(id)
                 {
                     turn.replied |= !delta.is_empty();
                     turn.sink.send(Event::Delta {
@@ -370,20 +469,26 @@ impl Session {
                     });
                 }
             }
-            Some("item/completed") if item["type"] == "agentMessage" => {
-                if let (Some(id), Some(text)) = (item["id"].as_str(), item["text"].as_str()) {
-                    turn.replied |= !text.is_empty();
-                    turn.sink.send(Event::Message {
-                        item_id: id.to_owned(),
-                        text: text.to_owned(),
-                    });
-                }
-            }
+            Some("item/completed") => turn.message(item),
             _ => {}
         }
     }
 
     fn expire(&mut self) {
+        for (_, (_, reply)) in self
+            .reads
+            .extract_if(|_, (since, _)| since.elapsed() >= REQUEST_TIMEOUT)
+        {
+            let _ = reply.send(Err(Failure::Timeout));
+        }
+        for turn in self.turns.values_mut() {
+            if turn
+                .interrupt
+                .is_some_and(|(_, since)| since.elapsed() >= REQUEST_TIMEOUT)
+            {
+                turn.stop_failed();
+            }
+        }
         for (_, open) in self
             .opening
             .extract_if(|_, o| o.since.elapsed() >= REQUEST_TIMEOUT)
@@ -402,7 +507,7 @@ impl Session {
 pub(super) async fn serve(
     input: &mut (impl AsyncWrite + Unpin),
     output: &mut BufReader<impl AsyncRead + Unpin>,
-    mut queue: mpsc::Receiver<Submission>,
+    mut queue: mpsc::Receiver<Command>,
     executable: &Path,
 ) -> Result<(), ConnectionError> {
     let mut state = Session::default();
@@ -413,7 +518,7 @@ pub(super) async fn serve(
         let mut limited = (&mut *output).take((MAX_FRAME_BYTES - line.len()) as u64);
         let outgoing = tokio::select! {
             request = queue.recv() => match request {
-                Some(request) => state.submit(request, executable),
+                Some(request) => state.command(request, executable),
                 None => return Ok(()),
             },
             result = limited.read_until(b'\n', &mut line) => {

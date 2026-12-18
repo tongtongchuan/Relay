@@ -1,28 +1,88 @@
 import { useLayoutEffect, useRef } from 'react'
-import { selection, type Chat } from './chats'
+import { opensNewChat, selection, type Chat } from './chats'
 import type { Provider } from './desktop'
 import { Icon } from './Icon'
 import { messages as m, failures } from './i18n'
+import type { useHistory } from './useHistory'
 import logo from './relay.svg'
 
 type Props = {
   chat: Chat
   providers: Provider[]
-  update: (patch: Partial<Pick<Chat, 'draft' | 'providerId' | 'model'>>) => void
+  update: (patch: Partial<Pick<Chat, 'draft' | 'model'>>) => void
+  chooseProvider: (id: string) => void
   send?: () => void
+  stop: () => void
+  retry?: () => void
+  history: ReturnType<typeof useHistory>
   newChat: () => void
 }
 
-export function ChatView({ chat, providers, update, send, newChat }: Props) {
+function Transcript({ chat, history }: Pick<Props, 'chat' | 'history'>) {
   const scroll = useRef<HTMLDivElement>(null)
   const follow = useRef(true)
-  const field = useRef<HTMLTextAreaElement>(null)
-  const { provider, model } = selection(chat, providers)
-  const locked = Boolean(chat.threadId || chat.pending)
+  const anchor = useRef<{ height: number; first?: string } | null>(null)
   useLayoutEffect(() => {
     const el = scroll.current
-    if (el && follow.current) el.scrollTop = el.scrollHeight
-  }, [chat.exchanges, chat.pending])
+    if (!el) return
+    const first = chat.exchanges[0]?.turnId
+    if (anchor.current && first !== anchor.current.first) {
+      el.scrollTop += el.scrollHeight - anchor.current.height
+      anchor.current = null
+    } else if (follow.current) {
+      el.scrollTop = el.scrollHeight
+    }
+  }, [chat.exchanges, chat.pending, history.loadingOlder])
+
+  function earlier() {
+    if (scroll.current) {
+      anchor.current = { height: scroll.current.scrollHeight, first: chat.exchanges[0]?.turnId }
+      follow.current = false
+    }
+    history.loadOlder()
+  }
+
+  return (
+    <div className="messages" ref={scroll} onScroll={e => {
+      const el = e.currentTarget
+      follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48
+    }}>
+      {chat.needsHistory && !chat.historyError && !chat.exchanges.length &&
+        <p className="loading" role="status">{m.historyLoading}</p>}
+      {!chat.needsHistory && !chat.exchanges.length && <h1>{m.greeting}</h1>}
+      {!!chat.exchanges.length && (
+        <div className="history column" role="log">
+          {chat.olderCursor && <div className="earlier">
+            {history.olderError && <span role="alert">{m.olderError}</span>}
+            <button className="text-button" disabled={history.loadingOlder} onClick={earlier}>
+              {history.loadingOlder ? m.historyLoading : m.older}
+            </button>
+          </div>}
+          {chat.exchanges.map(({ turnId, text, items, error, stopped }, i) => (
+            <article key={turnId ?? i}>
+              <div className="user">{text}</div>
+              <div className="reply">
+                <img src={logo} alt="" width="26" height="26" />
+                <div>
+                  {items.map(item => <div key={item.id}>{item.text}</div>)}
+                  {chat.pending && i === chat.exchanges.length - 1 &&
+                    <span className="pending" role="status" aria-label={m.pending}>•••</span>}
+                  {stopped && <p className="stopped">{m.stopped}</p>}
+                  {error && <p role="alert" className="error">{failures[error]}</p>}
+                </div>
+              </div>
+            </article>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+export function ChatView({ chat, providers, update, chooseProvider, send, stop, retry, history, newChat }: Props) {
+  const field = useRef<HTMLTextAreaElement>(null)
+  const { provider, model } = selection(chat, providers)
+  const bound = opensNewChat(chat)
   useLayoutEffect(() => {
     const el = field.current
     if (el) {
@@ -32,70 +92,55 @@ export function ChatView({ chat, providers, update, send, newChat }: Props) {
   }, [chat.draft])
 
   return <>
-    <div className="messages" ref={scroll} onScroll={e => {
-      const el = e.currentTarget
-      follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48
-    }}>
-      {!chat.exchanges.length ? <h1>{m.greeting}</h1> : (
-        <div className="history column" role="log">
-          {chat.exchanges.map(({ text, items, error }, i) => (
-            <article key={i}>
-              <div className="user">{text}</div>
-              <div className="reply">
-                <img src={logo} alt="Relay" width="26" height="26" />
-                <div>
-                  {items.map(item => <div key={item.id}>{item.text}</div>)}
-                  {chat.pending && i === chat.exchanges.length - 1 &&
-                    <span className="pending" role="status" aria-label={m.pending}>•••</span>}
-                  {error && <p role="alert" className="error">{failures[error]}</p>}
-                </div>
-              </div>
-            </article>
-          ))}
-        </div>
-      )}
-    </div>
+    <Transcript chat={chat} history={history} />
     <div className="bottom column">
-      {chat.error && <div role="alert" className="error">{failures[chat.error]}</div>}
-      {locked && !model ? (
-        <div className="notice">{m.unavailable}<button className="primary" onClick={newChat}>{m.newChat}</button></div>
-      ) : (
-        <div className="composer">
-          <textarea ref={field} value={chat.draft} readOnly={Boolean(chat.pending)}
-            autoFocus aria-label={m.placeholder} placeholder={m.placeholder} rows={1}
-            onChange={e => update({ draft: e.target.value })}
-            onKeyDown={e => {
-              if (e.key !== 'Enter' || e.shiftKey || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
-              e.preventDefault()
-              if (!e.repeat) send?.()
-            }} />
-          <div className="tools">
-            <label className="choice" title={provider?.baseUrl}>
-              <Icon name="layers" size={16} /><span className="clip">{provider?.name ?? m.provider}</span>
-              {!locked && <Icon name="down" size={14} />}
-              <select aria-label={m.provider} value={provider?.id ?? ''} disabled={locked}
-                onChange={e => {
-                  const next = providers.find(p => p.id === e.target.value)!
-                  update({ providerId: next.id, model: next.models[0] })
-                }}>
-                {!provider && <option value="" disabled>{m.provider}</option>}
-                {providers.map(p => <option value={p.id} key={p.id}>{p.name} · {p.baseUrl}</option>)}
-              </select>
-            </label>
-            <label className="choice">
-              <span className="clip">{model ?? m.model}</span>
-              {!locked && <Icon name="down" size={14} />}
-              <select aria-label={m.model} value={model ?? ''} disabled={locked || !provider}
-                onChange={e => update({ model: e.target.value })}>
-                {!model && <option value="" disabled>{m.model}</option>}
-                {provider?.models.map(name => <option key={name}>{name}</option>)}
-              </select>
-            </label>
-            <button aria-label={m.send} title={m.send} className="primary send" disabled={!send}
-              onClick={() => { field.current?.focus(); send?.() }}><Icon name="up" size={21} /></button>
-          </div>
+      {chat.historyError && <div className="notice" role="alert">
+        {m.historyError}<button onClick={history.reloadHistory}>{m.retryHistory}</button>
+      </div>}
+      {chat.stopFailed && <p className="error" role="alert">{m.stopFailed}</p>}
+      {chat.error && <p className="error" role="alert">{failures[chat.error]}</p>}
+      {retry && <button className="text-button retry" onClick={retry}><Icon name="refresh" size={15} />{m.retryTurn}</button>}
+      {!provider && bound && <div className="notice">{m.unavailable}<button onClick={newChat}>{m.newChat}</button></div>}
+      {provider && !model && <div className="notice">{m.missingModel}</div>}
+      <div className="composer">
+        <textarea ref={field} value={chat.draft} readOnly={Boolean(chat.pending)}
+          autoFocus aria-label={m.placeholder} placeholder={m.placeholder} rows={1}
+          onChange={e => update({ draft: e.target.value })}
+          onKeyDown={e => {
+            if (e.key !== 'Enter' || e.shiftKey || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
+            e.preventDefault()
+            if (!e.repeat) send?.()
+          }} />
+        <div className="tools">
+          <label className="choice" title={bound ? m.newProviderHint : provider?.baseUrl}>
+            <Icon name="layers" size={16} />
+            <span className="clip">{provider?.name ?? (bound ? m.retired : m.provider)}</span>
+            <Icon name="down" size={14} />
+            <select aria-label={m.provider} value={provider?.id ?? ''} disabled={!providers.length}
+              onChange={e => chooseProvider(e.target.value)}>
+              {!provider && <option value="" disabled>{bound ? m.retired : m.provider}</option>}
+              {providers.map(p => <option value={p.id} key={p.id}>
+                {bound && provider?.id !== p.id ? m.newWithProvider + ' ' : ''}{p.name} · {p.baseUrl}
+              </option>)}
+            </select>
+          </label>
+          <label className="choice">
+            <span className="clip">{model ?? chat.model ?? m.model}</span>
+            <Icon name="down" size={14} />
+            <select aria-label={m.model} value={model ?? ''} disabled={!!chat.pending || !provider}
+              onChange={e => update({ model: e.target.value })}>
+              {!model && <option value="" disabled>{chat.model ?? m.model}</option>}
+              {provider?.models.map(name => <option key={name}>{name}</option>)}
+            </select>
+          </label>
+          {chat.pending ? <>
+            {chat.stopping && <span className="stopped" role="status">{m.stopping}</span>}
+            <button className="primary send stop" disabled={chat.stopping} title={m.stop}
+              aria-label={m.stop} onClick={stop}><Icon name="stop" size={18} /></button>
+          </> : <button className="primary send" title={m.send} aria-label={m.send} disabled={!send}
+            onClick={() => { field.current?.focus(); send?.() }}><Icon name="up" size={21} /></button>}
         </div>
-      )}
+      </div>
     </div>
   </>
 }

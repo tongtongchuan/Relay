@@ -62,6 +62,28 @@ owner, group and other execute bits on every Codex file, including new helpers.
 6. In a disposable copy of the unpacked app, move the bundled Codex directory
    aside. Launch the copy and check that Relay reports the missing executable.
 
+### Check chat isolation and recovery
+
+Use two disposable Responses endpoints A and B that accept the same model
+ID. Give A a second model ID. Use synthetic keys and a test workspace.
+
+1. Send a unique marker to A. Hold its reply open after the first words.
+   Select B in the composer. Check that a blank chat opens in the same
+   workspace. Send B a different marker. Inspect the requests at both
+   endpoints for the correct model and key. B must never receive A's marker.
+2. While both replies stream, select A and click **Stop reply**. Verify that
+   the partial text stays visible and B can finish. Select A's other model
+   and send a follow-up. Check that A receives its previous context.
+3. Set B as the default provider. Type a different draft in each chat and
+   close the window immediately after typing. Reopen Relay. Verify the
+   selected chat, both drafts, partial text and model choices. Send the
+   drafts and verify that each endpoint receives only its own context.
+4. During another reply, end the bundled Codex process. Reconnect and check
+   that the request count stays unchanged. After history loads, click
+   **Retry message** once and check that one new request arrives.
+5. Change A's base URL and supply a new key. Reopen the old chat and verify
+   that it remains readable and cannot send to the new address.
+
 ## Update the Codex version
 
 1. Select a [Codex release](https://github.com/openai/codex/releases). Replace

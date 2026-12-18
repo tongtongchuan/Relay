@@ -18,8 +18,8 @@ fn submission() -> (Submission, mpsc::UnboundedReceiver<Event>) {
         model: "model".into(),
     };
     let (tx, rx) = mpsc::unbounded_channel();
-    let request = Submission::new(target, None, "private message".into(), move |event| {
-        tx.send(event).unwrap();
+    let request = Submission::new(target, 1, None, "private message".into(), move |event| {
+        let _ = tx.send(event);
     });
     (request, rx)
 }
@@ -87,6 +87,7 @@ fn sends_only_after_validation_and_correlates_early_notifications() {
     }
     assert!(rx.try_recv().is_err());
     session.receive(json!({"id":send["id"],"result":{"turn":{"id":"current"}}}));
+    assert!(matches!(rx.try_recv(), Ok(Event::Turn { .. })));
     assert_eq!(
         json!(rx.try_recv().unwrap()),
         json!({"type":"delta","itemId":"a","delta":"current"})
@@ -103,6 +104,8 @@ fn a_permission_request_cannot_silently_grant_access() {
     let (mut session, result, mut rx) = begin();
     let send = session.receive(result).unwrap();
     session.receive(json!({"id":send["id"],"result":{"turn":{"id":"current"}}}));
+    assert!(matches!(rx.try_recv(), Ok(Event::Started { .. })));
+    assert!(matches!(rx.try_recv(), Ok(Event::Turn { .. })));
     let request = json!({"id":"permission","method":"item/commandExecution/requestApproval",
         "params":{"threadId":"thread","turnId":"current"}});
     assert_eq!(
@@ -112,7 +115,10 @@ fn a_permission_request_cannot_silently_grant_access() {
     session.receive(json!({"method":"turn/completed","params":{
         "threadId":"thread", "turn":{"id":"current","status":"completed"}
     }}));
-    assert!(matches!(rx.try_recv(), Ok(Event::Started { .. })));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Event::Waiting { waiting: true })
+    ));
     assert_eq!(
         json!(rx.try_recv().unwrap()),
         json!({"type":"failed","reason":"approvalRequired"})
@@ -140,9 +146,10 @@ async fn serve_preserves_partial_frames_across_ticks_and_expires_unanswered_requ
         .expect("session loop stalled")
     });
     let (open, opening) = submission();
-    let (turn, mut starting) = submission();
-    tx.send(open).await.unwrap();
-    tx.send(turn).await.unwrap();
+    let (mut turn, mut starting) = submission();
+    turn.attempt = 2;
+    tx.send(Command::Send(open)).await.unwrap();
+    tx.send(Command::Send(turn)).await.unwrap();
     let mut next = async || {
         let line = lines.next_line().await.unwrap().unwrap();
         serde_json::from_str::<Value>(&line).unwrap()
@@ -203,4 +210,92 @@ async fn serve_rejects_invalid_truncated_and_oversize_frames() {
     assert_eq!(read(&frame).await, ConnectionError::Disconnected);
     frame.insert(0, b' ');
     assert_eq!(read(&frame).await, ConnectionError::Protocol);
+}
+
+#[test]
+fn completed_items_replace_previews_and_ignore_duplicate_finals_and_late_deltas() {
+    let (mut session, result, mut rx) = begin();
+    let request = session.receive(result).unwrap();
+    let delta = json!({"method":"item/agentMessage/delta","params":{
+        "threadId":"thread","turnId":"turn","itemId":"a","delta":"pre"
+    }});
+    let item = json!({"type":"agentMessage","id":"a","text":"corrected"});
+    let final_item = json!({"method":"item/completed","params":{
+        "threadId":"thread","turnId":"turn","item":item
+    }});
+    session.receive(delta.clone());
+    session.receive(final_item.clone());
+    let ack = json!({"id":request["id"],"result":{"turn":{"id":"turn"}}});
+    session.receive(ack.clone());
+    session.receive(ack);
+    session.receive(delta);
+    session.receive(final_item);
+    let end = json!({"method":"turn/completed","params":{
+        "threadId":"thread","turn":{"id":"turn","status":"completed","items":[item,
+        {"type":"agentMessage","id":"b","text":"final only"}]}
+    }});
+    session.receive(end.clone());
+    session.receive(end);
+    assert!(matches!(rx.try_recv(), Ok(Event::Started { .. })));
+    assert!(matches!(rx.try_recv(), Ok(Event::Turn { .. })));
+    assert!(matches!(rx.try_recv(),Ok(Event::Delta{delta,..}) if delta=="pre"));
+    assert!(matches!(rx.try_recv(),Ok(Event::Message{text,..}) if text=="corrected"));
+    assert!(matches!(rx.try_recv(),Ok(Event::Message{text,..}) if text=="final only"));
+    assert!(matches!(rx.try_recv(), Ok(Event::Completed)));
+    assert!(rx.is_closed() && rx.is_empty());
+}
+
+#[test]
+fn stop_before_open_suppresses_turn_start_and_late_open_response() {
+    let (mut session, result, mut rx) = begin();
+    assert!(session.stop(1).is_none());
+    assert!(matches!(rx.try_recv(), Ok(Event::Stopped)));
+    assert!(session.receive(result).is_none());
+    assert!(rx.is_closed() && rx.is_empty());
+}
+
+#[test]
+fn stopping_before_ack_uses_the_confirmed_turn_and_can_retry_an_interrupt_failure() {
+    let (mut session, result, mut rx) = begin();
+    let request = session.receive(result).unwrap();
+    assert!(session.stop(1).is_none());
+    let stop = session
+        .receive(json!({"id":request["id"],"result":{"turn":{"id":"turn"}}}))
+        .unwrap();
+    assert_eq!(stop["method"], "turn/interrupt");
+    assert_eq!(stop["params"], json!({"threadId":"thread","turnId":"turn"}));
+    assert!(session.stop(1).is_none());
+    session.receive(json!({"id":stop["id"],"error":{"code":-32600}}));
+    assert!(matches!(rx.try_recv(), Ok(Event::Started { .. })));
+    assert!(matches!(rx.try_recv(), Ok(Event::Turn { .. })));
+    assert!(matches!(rx.try_recv(), Ok(Event::StopFailed)));
+    let second = session.stop(1).unwrap();
+    assert_ne!(second["id"], stop["id"]);
+    session.receive(json!({"id":second["id"],"result":{}}));
+    assert!(rx.is_empty());
+    session.receive(json!({"method":"turn/completed","params":{
+        "threadId":"thread","turn":{"id":"turn","status":"interrupted"}
+    }}));
+    assert!(matches!(rx.try_recv(), Ok(Event::Stopped)));
+    assert!(rx.is_closed() && rx.is_empty());
+}
+
+#[test]
+fn a_cold_resume_checks_the_saved_destination_before_sending_overrides() {
+    let mut session = Session::default();
+    let (mut request, mut rx) = submission();
+    request.thread = Some("original".into());
+    let read = session.submit(request, Path::new("relay")).unwrap();
+    assert_eq!(read["method"], "thread/read");
+    assert_eq!(read["params"], json!({"threadId":"original"}));
+    let response = json!({"id":read["id"],"result":{"thread":{
+        "id":"original","cwd":dunce::canonicalize(".").unwrap(),"modelProvider":"other"
+    }}});
+    assert!(session.receive(response).is_none());
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Event::Failed {
+            reason: Failure::WrongTarget
+        })
+    ));
 }

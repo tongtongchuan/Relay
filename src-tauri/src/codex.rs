@@ -1,7 +1,10 @@
+mod history;
 mod session;
 use crate::profile::Target;
+pub use history::{HistoryPage, ThreadPage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use session::Command as SessionCommand;
 pub use session::{Event, Failure};
 use std::{io, path::PathBuf, process::Stdio, time::Duration};
 use tokio::{
@@ -66,7 +69,7 @@ pub struct LaunchPaths {
 pub struct Codex(Mutex<Option<ProcessHandle>>);
 
 struct ProcessHandle {
-    queue: mpsc::Sender<session::Submission>,
+    queue: mpsc::Sender<SessionCommand>,
     stop: oneshot::Sender<()>,
     task: JoinHandle<()>,
 }
@@ -102,29 +105,34 @@ impl Codex {
         *active = Some(ProcessHandle { queue, stop, task });
     }
 
-    /// A turn has its own ordered stream, terminated by Completed or Failed.
+    /// A turn has its own ordered stream, terminated by Completed, Stopped or Failed.
     pub(crate) async fn send(
         &self,
         target: Target,
+        attempt: u64,
         thread: Option<String>,
         text: String,
         report: impl Fn(Event) + Send + 'static,
     ) {
+        let request = session::Submission::new(target, attempt, thread, text, report);
+        // Dropping a submission also terminates its stream when the queue has closed.
+        let _ = self.enqueue(SessionCommand::Send(request)).await;
+    }
+
+    pub async fn stop(&self, attempt: u64) -> Result<(), Failure> {
+        self.enqueue(SessionCommand::Stop(attempt)).await
+    }
+
+    async fn enqueue(&self, command: SessionCommand) -> Result<(), Failure> {
         let queue = self
             .0
             .lock()
             .await
             .as_ref()
-            .map(|handle| handle.queue.clone());
-        if let Some(queue) = queue {
-            let _ = queue
-                .send(session::Submission::new(target, thread, text, report))
-                .await;
-        } else {
-            report(Event::Failed {
-                reason: Failure::Offline,
-            });
-        }
+            .ok_or(Failure::Offline)?
+            .queue
+            .clone();
+        queue.send(command).await.map_err(|_| Failure::Offline)
     }
 
     pub async fn shutdown(&self) {
@@ -141,7 +149,7 @@ async fn run(
         executable,
     }: LaunchPaths,
     stopped: oneshot::Receiver<()>,
-    incoming: mpsc::Receiver<session::Submission>,
+    incoming: mpsc::Receiver<SessionCommand>,
     report: &impl Fn(Status),
 ) -> Result<(), ConnectionError> {
     let program = package

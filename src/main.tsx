@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { folderName } from './chats'
+import { folderName, opensNewChat, status, type Chat } from './chats'
 import { ChatView } from './ChatView'
 import { connect, type Connection } from './connection'
+import { desktop } from './desktop'
 import { useWorkspaceChats } from './useWorkspaceChats'
 import { Icon } from './Icon'
 import { language, messages as m, failures } from './i18n'
@@ -43,6 +44,24 @@ function Notice({ message, label, action }: { message: string; label: string; ac
   return <div className="notice" role="alert">{message}<button onClick={action}>{label}</button></div>
 }
 
+function ChatRow({ chat, provider, selected, select }: {
+  chat: Chat; provider?: string; selected: boolean; select: () => void
+}) {
+  const state = status(chat)
+  const label = state && m[state === 'failed' ? 'turnFailed' : state]
+  return (
+    <button className="row chat" aria-current={selected} onClick={select}>
+      <span className="clip">
+        <span className="clip">{chat.title || chat.exchanges[0]?.text.trim() || m.newChat}</span>
+        {(provider || label) && <small>
+          {provider && <span className="clip">{provider}</span>}
+          {label && <span className="chat-state" data-status={state}>{label}</span>}
+        </small>}
+      </span>
+    </button>
+  )
+}
+
 function App() {
   const [managing, setManaging] = useState(false)
   const [sidebar, setSidebar] = useState(!narrow.matches)
@@ -50,7 +69,7 @@ function App() {
   const [connection, setConnection] = useState<Connection>({ state: 'connecting' })
   const {
     settings, accept, error, switching, workspace, chats, chat, send, update,
-    reload, pick, select,
+    reload, pick, select, stop, retry, chooseProvider, history,
   } = useWorkspaceChats(connection.state === 'ready', () => {
     if (narrow.matches) setSidebar(false)
   })
@@ -89,10 +108,9 @@ function App() {
                     onClick={() => newChat(w.id)}><Icon name="plus" size={16} /></button>
                 </div>
                 {chats.filter(c => c.workspaceId === w.id).map(c =>
-                  <button key={c.id} className="row chat" aria-current={chat?.id === c.id}
-                    onClick={() => select({ kind: 'chat', chat: c })}>
-                    <span className="clip">{c.exchanges[0]?.text.trim() || m.newChat}</span>
-                  </button>
+                  <ChatRow key={c.id} chat={c} selected={chat?.id === c.id}
+                    provider={settings.providers.find(p => p.id === c.providerId)?.name ?? (opensNewChat(c) ? m.retired : undefined)}
+                    select={() => select({ kind: 'chat', chat: c })} />
                 )}
               </section>
             ))}
@@ -102,7 +120,7 @@ function App() {
             <div className="status" role="status" data-state={connection.state}
               title={connection.state === 'ready' ? m.ready + ' · ' + connection.platform : undefined}>
               {connection.state === 'ready' ? 'Codex ' + connection.version : m[connection.state]}
-              {connection.state === 'ready' && !chats.some(c => c.pending || c.threadId) &&
+              {connection.state === 'ready' && !chats.some(c => c.pending) &&
                 <button className="icon" aria-label={m.reconnect} title={m.reconnect} onClick={reconnect}>
                   <Icon name="refresh" size={15} />
                 </button>}
@@ -121,10 +139,17 @@ function App() {
           <Notice message={m[connection.reason]} label={m.retry} action={reconnect} />}
         {error && (settings || connection.state !== 'failed') &&
           <Notice message={failures[error]} label={settings ? m.choose : m.retry} action={settings ? pick : reload} />}
-        {settings && (!chat || (!settings.providers.length && !chat.threadId && !chat.pending)
+        {history.saveError && <div className="notice" role="alert">{m.saveError}
+          <button onClick={history.save}>{m.retry}</button>
+          <button onClick={desktop.discardAndClose}>{m.closeAnyway}</button>
+        </div>}
+        {history.listError && connection.state === 'ready' &&
+          <Notice message={m.listError} label={m.retryHistory} action={history.reloadHistory} />}
+        {settings && (!chat || (!settings.providers.length && !opensNewChat(chat))
           ? <Welcome workspace={!!chat} choose={chat ? manage : pick} disabled={switching} />
           : <ChatView key={chat.id} chat={chat} providers={settings.providers}
-              update={update} send={send} newChat={() => newChat(chat.workspaceId)} />)}
+              update={update} chooseProvider={chooseProvider} history={history} stop={stop} retry={retry}
+              send={send} newChat={() => newChat(chat.workspaceId)} />)}
       </main>
       {managing && settings &&
         <Providers providers={settings.providers} onChange={accept} onClose={() => setManaging(false)} />}

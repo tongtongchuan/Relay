@@ -10,6 +10,7 @@ use uuid::Uuid;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendInput {
+    attempt: u64,
     workspace_id: Uuid,
     provider_id: Uuid,
     model: String,
@@ -29,7 +30,7 @@ pub async fn send_text(
     match target {
         Ok(target) => {
             codex
-                .send(target, input.thread_id, input.text, report)
+                .send(target, input.attempt, input.thread_id, input.text, report)
                 .await
         }
         Err(error) => report(Event::Failed {
