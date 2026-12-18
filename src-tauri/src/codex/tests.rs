@@ -20,13 +20,27 @@ fn every_connection_error_has_a_message_in_both_languages() {
         .schema
         .enum_values
         .unwrap();
-    check_translations(include_str!("../../../src/connection-errors.json"), reasons);
+    check_translations(
+        include_str!("../../../src/connection-errors.json"),
+        "",
+        reasons,
+    );
 }
 
 #[test]
 fn saved_and_historical_outcomes_match_the_desktop_labels() {
     let outcomes = schemars::schema_for!(Outcome).schema.enum_values.unwrap();
-    check_translations(include_str!("../../../src/outcomes.json"), outcomes);
+    check_translations(include_str!("../../../src/outcomes.json"), "", outcomes);
+}
+
+#[test]
+fn activities_match_the_desktop_progress_labels() {
+    let activities = schemars::schema_for!(Activity).schema.enum_values.unwrap();
+    check_translations(
+        include_str!("../../../src/messages.json"),
+        "/progress",
+        activities,
+    );
 }
 
 #[test]
@@ -49,7 +63,7 @@ fn every_session_and_profile_error_has_a_message_in_both_languages() {
     use crate::profile::Problem;
     let mut reasons = schemars::schema_for!(Failure).schema.enum_values.unwrap();
     reasons.extend(schemars::schema_for!(Problem).schema.enum_values.unwrap());
-    check_translations(include_str!("../../../src/problems.json"), reasons);
+    check_translations(include_str!("../../../src/problems.json"), "", reasons);
     assert_eq!(
         json!(Event::Failed {
             reason: Failure::Profile(Problem::MissingWorkspace)
@@ -58,10 +72,14 @@ fn every_session_and_profile_error_has_a_message_in_both_languages() {
     );
 }
 
-fn check_translations(source: &str, reasons: Vec<Value>) {
+fn check_translations(source: &str, section: &str, reasons: Vec<Value>) {
     let messages: Value = serde_json::from_str(source).unwrap();
     for language in ["en", "zh"] {
-        let translations = messages[language].as_object().unwrap();
+        let translations = messages[language]
+            .pointer(section)
+            .unwrap()
+            .as_object()
+            .unwrap();
         for reason in &reasons {
             let key = reason.as_str().unwrap();
             assert!(

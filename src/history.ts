@@ -1,7 +1,7 @@
 import { restoreDraft, type Chat, type Exchange } from './chats.ts'
 import { problem, type HistoryPage, type HistoryTurn } from './desktop.ts'
 
-const HISTORY_REFRESH_MS = 5000
+export const HISTORY_REFRESH_MS = 5000
 
 // Subscribe only while this thread is selected. A read can outlive selection,
 // so discard late pages and cancel any scheduled check on unsubscribe.

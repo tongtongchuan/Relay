@@ -63,7 +63,9 @@
     "closeAnyway": "Close without saving",
     "progress": {
       "generating": "Replying",
-      "approval": "Waiting for approval",
+      "approval": "Waiting for approval"
+    },
+    "localProgress": {
       "historyUnavailable": "History unavailable",
       "unconfirmed": "Status unknown",
       "stopping": "Stopping…"
@@ -133,7 +135,9 @@
     "closeAnyway": "放弃保存并关闭",
     "progress": {
       "generating": "正在回复",
-      "approval": "等待审批",
+      "approval": "等待审批"
+    },
+    "localProgress": {
       "historyUnavailable": "历史加载失败",
       "unconfirmed": "状态待确认",
       "stopping": "正在停止…"

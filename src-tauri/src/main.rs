@@ -1,8 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use relay::{
-    Outcome, SendInput,
-    codex::{Codex, ConnectionError, Event, Failure, HistoryPage, LaunchPaths, Status, ThreadPage},
+    SendInput,
+    codex::{
+        Codex, ConnectionError, Event, Failure, HistoryPage, LaunchPaths, Status, ThreadPage,
+        TurnSummary,
+    },
     profile::{self, ChatIndex, Problem, Profile, ProviderInput, Settings},
 };
 #[cfg(target_os = "linux")]
@@ -128,8 +131,8 @@ async fn list_threads(app: AppHandle, cursor: Option<String>) -> Result<ThreadPa
 }
 
 #[tauri::command]
-async fn latest_outcome(app: AppHandle, thread_id: String) -> Result<Option<Outcome>, Failure> {
-    app.state::<Codex>().latest_outcome(&thread_id).await
+async fn latest_turn(app: AppHandle, thread_id: String) -> Result<Option<TurnSummary>, Failure> {
+    app.state::<Codex>().latest_turn(&thread_id).await
 }
 
 #[tauri::command]
@@ -173,7 +176,7 @@ fn main() -> ExitCode {
             load_chats,
             save_chats,
             list_threads,
-            latest_outcome,
+            latest_turn,
             history,
             stop_turn,
             send_text

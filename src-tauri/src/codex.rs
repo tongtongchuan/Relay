@@ -1,7 +1,7 @@
 mod history;
 mod session;
 use crate::{Outcome, profile::Target};
-pub use history::{HistoryPage, ThreadPage};
+pub use history::{HistoryPage, ThreadPage, TurnSummary};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use session::Command as SessionCommand;
@@ -20,6 +20,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const EXIT_GRACE: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, PartialEq, Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub enum Activity {
     Generating,

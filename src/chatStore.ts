@@ -1,7 +1,8 @@
 import { apply, blank, edit, opensNewChat, requestStop, start, withProviders, type Chat } from './chats.ts'
 import { fromThread, restore, type ChatIndex } from './chatIndex.ts'
-import type { HistoryPage, Outcome, Provider, Settings, ThreadPage, TurnEvent } from './desktop.ts'
+import type { HistoryPage, Provider, Settings, ThreadPage, TurnEvent } from './desktop.ts'
 import { prepend } from './history.ts'
+import { summarize, type SummaryResult } from './sidebar.ts'
 
 export type State = { settings?: Settings; chats: Chat[]; active?: number; nextId: number }
 export const initial: State = { chats: [], nextId: 1 }
@@ -23,14 +24,9 @@ export type Action =
   | { type: 'event'; id: number; attempt: number; event: TurnEvent }
   | { type: 'disconnected' }
   | { type: 'discover'; page: ThreadPage }
-  | { type: 'summary'; id: number; outcome: Outcome | null }
+  | { type: 'summary'; id: number; result: SummaryResult }
   | { type: 'history'; id: number; change: (chat: Chat) => Chat }
   | { type: 'older'; id: number; page: HistoryPage; cursor: string }
-
-export function needsSummary(chat: Chat) {
-  return !!chat.threadId && !chat.outcome && !chat.recovery && !chat.draftRestored && chat.sync.kind === 'history'
-    && !chat.sync.activity && !chat.sync.error
-}
 
 function configure(state: State, settings: Settings): State {
   if (state.settings === settings) return state
@@ -45,17 +41,28 @@ function create(state: State, workspaceId: string, provider = state.settings?.pr
 // Discovery can overlap a send or repeat a thread across pages. The local
 // selection and draft always win, even if the default provider has changed.
 function discover(state: State, page: ThreadPage): State {
-  const known = new Set(state.chats.map(c => c.threadId))
-  const extra: Chat[] = []
+  const known = new Map(state.chats.map((c, index) => [c.threadId, index]))
+  const chats = state.chats.slice()
   let nextId = state.nextId
   for (const thread of page.threads) {
-    if (!thread.preview || known.has(thread.threadId)) continue
+    const index = known.get(thread.threadId)
+    if (index !== undefined) {
+      // A restored outcome can predate live activity. A local turn or a
+      // foreground history read already has its own source of progress.
+      const chat = chats[index]
+      if (thread.activity && chat.id !== state.active && chat.sync.kind === 'history'
+          && chat.sync.activity !== thread.activity) {
+        chats[index] = { ...chat, sync: { kind: 'history', activity: thread.activity } }
+      }
+      continue
+    }
+    if (!thread.preview) continue
     const workspace = state.settings?.workspaces.find(w => w.path === thread.cwd)
     if (!workspace) continue
-    known.add(thread.threadId)
-    extra.push(fromThread(nextId++, workspace.id, thread))
+    known.set(thread.threadId, chats.length)
+    chats.push(fromThread(nextId++, workspace.id, thread))
   }
-  return extra.length ? { ...state, chats: [...state.chats, ...extra], nextId } : state
+  return chats.some((chat, index) => chat !== state.chats[index]) ? { ...state, chats, nextId } : state
 }
 
 export function reduceChats(state: State, action: Action): State {
@@ -108,12 +115,7 @@ export function reduceChats(state: State, action: Action): State {
     case 'discover':
       return discover(state, action.page)
     case 'summary':
-      if (action.id === state.active) return state
-      return change(action.id, c => {
-        if (!needsSummary(c)) return c
-        return action.outcome ? { ...c, outcome: action.outcome }
-          : { ...c, sync: { kind: 'history', activity: 'unconfirmed' } }
-      })
+      return action.id === state.active ? state : change(action.id, c => summarize(c, action.result))
     case 'older':
       return change(action.id, c => c.olderCursor === action.cursor ? prepend(c, action.page) : c)
     case 'history':

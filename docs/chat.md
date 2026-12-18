@@ -24,15 +24,17 @@ interactive approval. Operations already allowed by Codex can still run.
 
 - Click **New chat** or **+** beside a workspace. Each chat can run one
   reply at a time. Switch to another chat to send a message while the first
-  reply continues. The sidebar shows progress for each chat.
+  reply continues. The sidebar follows running replies and approval waits
+  even after you switch chats. Relay automatically retries a failed status
+  check without sending a message.
 - **Stop reply** interrupts only the selected chat. The text received so
   far stays visible. If you stop before Codex starts the turn, Relay puts
   your input back in the composer. Click **Retry message** to send the same
   input again, or edit it and send a new message.
 - If Codex accepts a stop but the final notification never arrives, Relay
   checks the conversation history. You can edit the draft while Relay
-  checks. When Codex still reports a reply in progress, Relay checks again
-  while the chat is open. If the status is unknown, click **Check again**.
+  checks. In the background, Relay reads only the turn ID and status. If
+  the status is unknown, open the chat and click **Check again**.
 - Choose another model from the same provider between replies. The next
   message uses that model and keeps the conversation context.
 - You can change providers in an empty chat. Spaces and line breaks alone

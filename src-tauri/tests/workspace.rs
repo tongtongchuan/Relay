@@ -361,8 +361,18 @@ async fn interrupt_is_local_and_nondefault_threads_resume_after_restart() {
             .any(|t| t.thread_id == thread_a && t.activity == Some(Activity::Generating))
     );
     let running = codex.history(&thread_a, None, 1).await.unwrap();
-    assert_eq!(running.turns[0].outcome, None);
-    assert_eq!(running.turns[0].activity, Some(Activity::Generating));
+    assert_eq!(running.turns[0].summary.outcome, None);
+    assert_eq!(
+        running.turns[0].summary.activity,
+        Some(Activity::Generating)
+    );
+    let summary = codex.latest_turn(&thread_a).await.unwrap().unwrap();
+    assert_eq!(
+        json!(summary),
+        json!({
+            "turnId":running.turns[0].summary.turn_id, "outcome":null, "activity":"generating"
+        })
+    );
     codex.stop(1).await.unwrap();
     loop {
         match next(&mut events_a).await {
@@ -407,16 +417,18 @@ async fn interrupt_is_local_and_nondefault_threads_resume_after_restart() {
     );
     let page = codex.history(&thread_b, None, 1).await.unwrap();
     assert_eq!(
-        codex.latest_outcome(&thread_b).await.unwrap(),
+        codex.latest_turn(&thread_b).await.unwrap().unwrap().outcome,
         Some(Outcome::Completed)
     );
     assert_eq!(
-        codex.latest_outcome(&thread_a).await.unwrap(),
+        codex.latest_turn(&thread_a).await.unwrap().unwrap().outcome,
         Some(Outcome::Stopped)
     );
-    assert_eq!(page.turns[0].outcome, Some(Outcome::Completed));
+    assert_eq!(page.turns[0].summary.outcome, Some(Outcome::Completed));
     assert_eq!(
-        codex.history(&thread_a, None, 1).await.unwrap().turns[0].outcome,
+        codex.history(&thread_a, None, 1).await.unwrap().turns[0]
+            .summary
+            .outcome,
         Some(Outcome::Stopped)
     );
     assert_eq!(page.turns[0].text, "model changed");

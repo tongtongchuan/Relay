@@ -36,12 +36,33 @@ pub struct HistoryPage {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryTurn {
-    pub turn_id: String,
+    #[serde(flatten)]
+    pub summary: TurnSummary,
     pub text: String,
     pub items: Vec<Message>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnSummary {
+    pub turn_id: String,
     pub outcome: Option<Outcome>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity: Option<Activity>,
+}
+
+impl TurnSummary {
+    fn parse(turn: &Value) -> Result<Self, Failure> {
+        let status = turn["status"].as_str().ok_or(Failure::RequestFailed)?;
+        Ok(Self {
+            turn_id: turn["id"]
+                .as_str()
+                .ok_or(Failure::RequestFailed)?
+                .to_owned(),
+            outcome: turn_outcome(status),
+            activity: (status == "inProgress").then_some(Activity::Generating),
+        })
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -58,7 +79,7 @@ struct Page {
 }
 
 impl Codex {
-    async fn page(&self, method: &'static str, params: Value) -> Result<Page, Failure> {
+    async fn read(&self, method: &'static str, params: Value) -> Result<Value, Failure> {
         let (reply, result) = oneshot::channel();
         self.enqueue(SessionCommand::Read {
             method,
@@ -66,8 +87,11 @@ impl Codex {
             reply,
         })
         .await?;
-        let value = result.await.map_err(|_| Failure::Offline)??;
-        serde_json::from_value(value).map_err(|_| Failure::RequestFailed)
+        result.await.map_err(|_| Failure::Offline)?
+    }
+
+    async fn page(&self, method: &'static str, params: Value) -> Result<Page, Failure> {
+        serde_json::from_value(self.read(method, params).await?).map_err(|_| Failure::RequestFailed)
     }
 
     pub async fn threads(&self, cursor: Option<String>) -> Result<ThreadPage, Failure> {
@@ -109,17 +133,38 @@ impl Codex {
         })
     }
 
-    /// Idle and unloaded threads have no turn results in thread/list. Fetch
-    /// only the last result for a sidebar row missing from the local index.
-    pub async fn latest_outcome(&self, thread: &str) -> Result<Option<Outcome>, Failure> {
+    // Only thread status distinguishes a running turn from an approval wait.
+    async fn check_activity(&self, thread: &str, turn: &mut TurnSummary) -> Result<(), Failure> {
+        if turn.activity.is_some() {
+            let result = self
+                .read(
+                    "thread/read",
+                    json!({"threadId":thread, "includeTurns":false}),
+                )
+                .await?;
+            if result["thread"]["id"] != thread {
+                return Err(Failure::WrongTarget);
+            }
+            // A turn can finish between reads. Leave it pending until the
+            // next turns page confirms the result.
+            if let Some(activity) = Activity::from_status(&result["thread"]["status"]) {
+                turn.activity = Some(activity);
+            }
+        }
+        Ok(())
+    }
+
+    /// Sidebar reads never load message bodies, even while a turn is running.
+    pub async fn latest_turn(&self, thread: &str) -> Result<Option<TurnSummary>, Failure> {
         let page = self.page("thread/turns/list", json!({
             "threadId": thread, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"
         })).await?;
-        Ok(page
-            .data
-            .first()
-            .and_then(|turn| turn["status"].as_str())
-            .and_then(turn_outcome))
+        let Some(latest) = page.data.first() else {
+            return Ok(None);
+        };
+        let mut summary = TurnSummary::parse(latest)?;
+        self.check_activity(thread, &mut summary).await?;
+        Ok(Some(summary))
     }
 
     /// Each page is chronological. The cursor points to the next older page.
@@ -138,12 +183,17 @@ impl Codex {
                 }),
             )
             .await?;
-        let turns = page
+        let mut turns = page
             .data
             .into_iter()
             .rev()
             .map(history_turn)
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<Vec<_>, _>>()?;
+        if cursor.is_none()
+            && let Some(last) = turns.last_mut()
+        {
+            self.check_activity(thread, &mut last.summary).await?;
+        }
         Ok(HistoryPage {
             turns,
             next_cursor: page.next_cursor,
@@ -152,12 +202,6 @@ impl Codex {
 }
 
 fn history_turn(turn: Value) -> Result<HistoryTurn, Failure> {
-    let required = |key: &str| {
-        turn[key]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or(Failure::RequestFailed)
-    };
     let mut text = Vec::new();
     let mut items = Vec::new();
     for item in turn["items"].as_array().ok_or(Failure::RequestFailed)? {
@@ -179,11 +223,8 @@ fn history_turn(turn: Value) -> Result<HistoryTurn, Failure> {
             _ => (),
         }
     }
-    let status = turn["status"].as_str().ok_or(Failure::RequestFailed)?;
     Ok(HistoryTurn {
-        turn_id: required("id")?,
-        outcome: turn_outcome(status),
-        activity: (status == "inProgress").then_some(Activity::Generating),
+        summary: TurnSummary::parse(&turn)?,
         text: text.join("\n"),
         items,
     })

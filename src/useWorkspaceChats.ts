@@ -1,13 +1,14 @@
-import { useEffect, useLayoutEffect, useReducer, useRef, useState, type Dispatch } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type Dispatch } from 'react'
 import { canSend, retryText, type Chat } from './chats.ts'
 import { watchHistory } from './history.ts'
+import { sidebarReader } from './sidebar.ts'
 import { indexWriter, snapshot } from './chatIndex.ts'
-import { initial, needsSummary, reduceChats, type Action, type Destination, type OpenTarget, type State } from './chatStore.ts'
+import { initial, reduceChats, type Action, type Destination, type OpenTarget, type State } from './chatStore.ts'
 import { desktop, problem, type Problem, type Settings } from './desktop.ts'
 
 export type WorkspaceDesktop = Pick<typeof desktop,
   'settings' | 'loadChats' | 'pickWorkspace' | 'selectWorkspace' | 'send' | 'stop'
-  | 'saveChats' | 'beforeClose' | 'listThreads' | 'latestOutcome' | 'history'>
+  | 'saveChats' | 'beforeClose' | 'listThreads' | 'latestTurn' | 'history'>
 
 // Persistence and read effects share the store's lifetime. Only workspace
 // operations are exposed to the window.
@@ -56,17 +57,12 @@ function useHistory(host: WorkspaceDesktop, state: State, ready: boolean, dispat
     return () => { cancelled = true }
   }, [available, host, listRefresh])
 
-  // Resolve missing sidebar labels one at a time. Opening a chat always
-  // takes precedence and reads the full page through the effect below.
-  const summary = state.chats.find(c => c.id !== active && needsSummary(c))
+  const track = useMemo(() => available ? sidebarReader(host.latestTurn, (id, result) =>
+    dispatch({ type: 'summary', id, result })) : undefined, [available, host, listRefresh])
+  useEffect(() => () => track?.([]), [track])
   useEffect(() => {
-    if (!available || !summary?.threadId) return
-    let cancelled = false
-    void host.latestOutcome(summary.threadId).catch(() => null).then(outcome => {
-      if (!cancelled) dispatch({ type: 'summary', id: summary.id, outcome })
-    })
-    return () => { cancelled = true }
-  }, [available, host, summary])
+    track?.(state.chats, active)
+  }, [track, state.chats, active])
 
   const needsHistory = chat?.sync.kind === 'history'
   useEffect(() => {

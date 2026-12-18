@@ -21,4 +21,4 @@ const translatedProblems: Record<Locale, typeof problems.en> = problems
 export const failures = { ...translatedProblems[locale], transport: messages.transport }
 
 const translatedOutcomes: Record<Locale, typeof outcomes.en> = outcomes
-export const chatStatus = { ...messages.progress, ...translatedOutcomes[locale] }
+export const chatStatus = { ...messages.progress, ...messages.localProgress, ...translatedOutcomes[locale] }

@@ -6,7 +6,7 @@ import { createRoot } from 'react-dom/client'
 import { status } from '../src/chats.ts'
 import type { ChatIndex } from '../src/chatIndex.ts'
 import index from './chat-index.json' with { type: 'json' }
-import type { HistoryPage, Settings } from '../src/desktop.ts'
+import type { HistoryPage, Settings, TurnSummary } from '../src/desktop.ts'
 import { useWorkspaceChats, type WorkspaceDesktop } from '../src/useWorkspaceChats.ts'
 
 const workspaces = [{ id: 'a', path: '/A' }, { id: 'b', path: '/B' }]
@@ -25,7 +25,7 @@ async function mount(t: TestContext, overrides: Partial<WorkspaceDesktop>) {
     saveChats: async () => {},
     listThreads: async () => ({ threads: [], nextCursor: null }),
     history: async () => ({ turns: [], nextCursor: null }),
-    latestOutcome: async () => null,
+    latestTurn: async () => null,
     beforeClose: async () => () => {},
     stop: async () => {},
     send: async () => assert.fail('unexpected send'),
@@ -264,10 +264,11 @@ test('thread discovery follows cursors and late history cannot replace a newer s
 
 test('discovery fills missing labels without opening chats or replacing a saved outcome', async t => {
   const thread = { providerId: alpha.id, model: 'shared', cwd: '/A', preview: 'First' }
-  const latestOutcome = t.mock.fn(async (id: string) => id === 'done' ? 'completed' as const : 'failed' as const)
+  const latestTurn = t.mock.fn(async (id: string): Promise<TurnSummary> =>
+    ({ turnId: id, outcome: id === 'done' ? 'completed' : 'failed' }))
   const history = t.mock.fn(async () => ({ turns: [], nextCursor: null }))
   const { view } = await mount(t, {
-    settings: configured, latestOutcome, history,
+    settings: configured, latestTurn, history,
     loadChats: async () => ({ active: 1, chats: [
       { id: 1, workspaceId: 'a', title: '', draft: '' },
       { id: 2, workspaceId: 'a', title: 'Saved', draft: '', threadId: 'saved', outcome: 'stopped' },
@@ -280,14 +281,14 @@ test('discovery fills missing labels without opening chats or replacing a saved 
     ] }),
   })
   assert.deepEqual(view().chats.map(status), [undefined, 'stopped', 'completed', 'failed', 'generating', 'approval'])
-  assert.deepEqual(latestOutcome.mock.calls.map(c => c.arguments[0]), ['done', 'error'])
+  assert.deepEqual(latestTurn.mock.calls.map(c => c.arguments[0]), ['done', 'error'])
   assert.equal(history.mock.callCount(), 0)
 })
 
 test('a late sidebar lookup cannot override a conversation opened while it was pending', async t => {
-  const lookup = Promise.withResolvers<'failed'>()
+  const lookup = Promise.withResolvers<TurnSummary>()
   const { view } = await mount(t, {
-    settings: configured, latestOutcome: () => lookup.promise,
+    settings: configured, latestTurn: () => lookup.promise,
     listThreads: async () => ({ nextCursor: null, threads: [
       { threadId: 'one', providerId: alpha.id, model: 'shared', cwd: '/A', preview: 'First' },
     ] }),
@@ -296,8 +297,155 @@ test('a late sidebar lookup cannot override a conversation opened while it was p
     }),
   })
   await act(() => view().navigation.select({ kind: 'chat', chat: view().chats[1] }))
-  await act(async () => lookup.resolve('failed'))
+  await act(async () => lookup.resolve({ turnId: 'first', outcome: 'failed' }))
   assert.equal(status(view().chat!), 'completed')
+})
+
+test('the sidebar follows discovered activity through approval to completion without opening a chat', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const latestTurn = t.mock.fn(async (): Promise<TurnSummary> => ({ turnId: 'one', outcome: 'completed' }))
+  latestTurn.mock.mockImplementationOnce(async () => ({ turnId: 'one', activity: 'approval', outcome: null }))
+  const history = t.mock.fn(async () => ({ turns: [], nextCursor: null }))
+  const { view } = await mount(t, {
+    settings: configured, latestTurn, history,
+    listThreads: async () => ({ nextCursor: null, threads: [
+      { threadId: 'A', providerId: alpha.id, model: 'shared', cwd: '/A', preview: 'First', activity: 'generating' },
+    ] }),
+  })
+  const label = () => status(view().chats[1])
+  assert.equal(label(), 'generating')
+  await act(async () => t.mock.timers.tick(5000))
+  assert.equal(label(), 'approval')
+  await act(async () => t.mock.timers.tick(5000))
+  assert.equal(label(), 'completed')
+  await act(async () => t.mock.timers.tick(30000))
+  assert.equal(latestTurn.mock.callCount(), 2)
+  assert.equal(history.mock.callCount(), 0)
+})
+
+test('a failed sidebar read retries independently of an unknown result and other rows', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const latestTurn = t.mock.fn(async (id: string): Promise<TurnSummary> =>
+    ({ turnId: id, outcome: id === 'unknown' ? null : 'completed' }))
+  latestTurn.mock.mockImplementationOnce(async () => { throw 'timeout' })
+  const { view } = await mount(t, {
+    settings: configured, latestTurn,
+    listThreads: async () => ({ nextCursor: null, threads: ['retry', 'unknown', 'ready'].map(threadId =>
+      ({ threadId, providerId: alpha.id, model: 'shared', cwd: '/A', preview: threadId })) }),
+  })
+  assert.deepEqual(view().chats.map(status), [undefined, 'historyUnavailable', 'unconfirmed', 'completed'])
+  await act(async () => t.mock.timers.tick(5000))
+  assert.deepEqual(view().chats.map(status), [undefined, 'completed', 'unconfirmed', 'completed'])
+  await act(async () => t.mock.timers.tick(30000))
+  assert.deepEqual(latestTurn.mock.calls.map(c => c.arguments[0]), ['retry', 'unknown', 'ready', 'retry'])
+})
+
+test('restored sidebar rows follow the current turn and keep pending drafts tied to the original input', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const thread = { providerId: alpha.id, model: 'shared', cwd: '/A', preview: 'First' }
+  const row = { workspaceId: 'a', title: 'First', draft: '', providerId: alpha.id, model: 'shared' }
+  const latestTurn = t.mock.fn(async (threadId: string): Promise<TurnSummary> => {
+    if (threadId === 'resume') return { turnId: 'one', outcome: 'stopped' }
+    if (threadId === 'draft') return { turnId: 'previous', outcome: 'completed' }
+    return { turnId: 'two', outcome: 'failed' }
+  })
+  const { view } = await mount(t, {
+    settings: configured, latestTurn,
+    loadChats: async () => ({ active: 1, chats: [
+      { ...row, id: 1 },
+      { ...row, id: 2, threadId: 'resume', recovery: { turnId: 'one', text: 'hello', items: [] } },
+      { ...row, id: 3, threadId: 'draft', draftRestored: true, draft: 'retry', outcome: 'failed',
+        recovery: { previousId: 'previous', text: 'retry', items: [] } },
+      { ...row, id: 4, threadId: 'live', outcome: 'completed' },
+    ] }),
+    listThreads: async () => ({ nextCursor: null, threads: [
+      { ...thread, threadId: 'live', activity: 'approval' },
+    ] }),
+  })
+  assert.deepEqual(view().chats.map(status), [undefined, 'stopped', 'failed', 'approval'])
+  assert.equal(view().chats[1].recovery?.text, 'hello')
+  assert.equal(view().chats[2].draft, 'retry')
+  assert.equal(view().chats[2].draftRestored, true)
+  await act(async () => t.mock.timers.tick(5000))
+  assert.equal(status(view().chats[3]), 'failed')
+  assert.equal(latestTurn.mock.callCount(), 3)
+})
+
+test('a reconnect replaces background reads and ignores the old connection', async t => {
+  const old = Promise.withResolvers<TurnSummary>()
+  const latestTurn = t.mock.fn(async (): Promise<TurnSummary> => ({ turnId: 'one', outcome: 'completed' }))
+  latestTurn.mock.mockImplementationOnce(() => old.promise)
+  const { view, connect } = await mount(t, {
+    settings: configured, latestTurn,
+    listThreads: async () => ({ nextCursor: null, threads: [
+      { providerId: alpha.id, model: 'shared', cwd: '/A', preview: 'First', threadId: 'A' },
+    ] }),
+  })
+  await connect(false)
+  await connect(true)
+  assert.equal(status(view().chats[1]), 'completed')
+  await act(async () => old.resolve({ turnId: 'one', outcome: 'failed' }))
+  assert.equal(status(view().chats[1]), 'completed')
+  assert.equal(latestTurn.mock.callCount(), 2)
+})
+
+test('persistent summary failures back off and disconnect cancels the next retry', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const latestTurn = t.mock.fn(async () => { throw 'timeout' })
+  const { view, connect } = await mount(t, {
+    settings: configured, latestTurn,
+    listThreads: async () => ({ nextCursor: null, threads: [
+      { providerId: alpha.id, model: 'shared', cwd: '/A', preview: 'First', threadId: 'A' },
+    ] }),
+  })
+  let calls = 1
+  for (const delay of [5000, 10000, 20000, 40000, 60000, 60000]) {
+    await act(async () => t.mock.timers.tick(delay - 1))
+    assert.equal(latestTurn.mock.callCount(), calls)
+    await act(async () => t.mock.timers.tick(1))
+    assert.equal(latestTurn.mock.callCount(), ++calls)
+    assert.equal(status(view().chats[1]), 'historyUnavailable')
+  }
+  await connect(false)
+  await act(async () => t.mock.timers.tick(120000))
+  assert.equal(latestTurn.mock.callCount(), calls)
+})
+
+test('a missing stop notification resolves in the background without resending or consuming recovery', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const sends: Parameters<Send>[] = []
+  const latestTurn = t.mock.fn(async (): Promise<TurnSummary> => ({ turnId: 'one', outcome: 'stopped' }))
+  latestTurn.mock.mockImplementationOnce(async () => ({ turnId: 'one', outcome: null, activity: 'generating' }))
+  const history = t.mock.fn(async (): Promise<HistoryPage> => ({
+    turns: [{ turnId: 'one', text: 'hello', items: [], outcome: 'stopped' }], nextCursor: null,
+  }))
+  const { view } = await mount(t, {
+    settings: configured, latestTurn, history,
+    send: async (input, report) => { sends.push([input, report]) },
+  })
+  await act(() => view().composer.update({ draft: 'hello' }))
+  await act(async () => view().composer.send!())
+  const report = sends[0][1]
+  await act(() => {
+    report({ type: 'started', threadId: 'thread' })
+    report({ type: 'turn', turnId: 'one' })
+    report({ type: 'delta', itemId: 'item', delta: 'partial' })
+  })
+  await act(() => view().composer.stop())
+  await act(() => view().navigation.select({ kind: 'new', workspaceId: 'a' }))
+  await act(() => view().composer.update({ draft: 'other draft' }))
+  await act(async () => report({ type: 'checkHistory' }))
+  assert.equal(status(view().chats[1]), 'generating')
+  await act(async () => t.mock.timers.tick(5000))
+  const first = view().chats[1]
+  assert.equal(status(first), 'stopped')
+  assert.equal(first.recovery?.items[0].text, 'partial')
+  assert.equal(view().chat?.draft, 'other draft')
+  assert.equal(history.mock.callCount(), 0)
+  await act(() => view().navigation.select({ kind: 'chat', chat: first }))
+  assert.equal(view().chat?.exchanges[0].items[0].text, 'partial')
+  assert.ok(view().composer.retry)
+  assert.equal(sends.length, 1)
 })
 
 test('a stop missing its completion checks history and preserves output until a confirmed result', async t => {

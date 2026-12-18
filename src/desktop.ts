@@ -2,6 +2,7 @@ import { Channel, invoke, isTauri } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import type { ChatIndex } from './chatIndex.ts'
 import type outcomes from './outcomes.json'
+import type messages from './messages.json'
 import errors from './problems.json' with { type: 'json' }
 
 export type Workspace = { id: string; path: string }
@@ -27,7 +28,7 @@ export type TurnEvent =
   | { type: 'completed' }
   | { type: 'failed'; reason: Problem }
 
-export type Activity = 'generating' | 'approval'
+export type Activity = keyof typeof messages.en.progress
 export type ThreadSummary = {
   threadId: string
   cwd: string
@@ -39,9 +40,8 @@ export type ThreadSummary = {
 export type ThreadPage = { threads: ThreadSummary[]; nextCursor: string | null }
 export type Message = { id: string; text: string }
 export type Outcome = keyof typeof outcomes.en
-export type HistoryTurn = {
-  turnId: string; text: string; items: Message[]; outcome: Outcome | null; activity?: Activity
-}
+export type TurnSummary = { turnId: string; outcome: Outcome | null; activity?: Activity }
+export type HistoryTurn = TurnSummary & { text: string; items: Message[] }
 export type HistoryPage = { turns: HistoryTurn[]; nextCursor: string | null }
 
 type SendInput = {
@@ -63,7 +63,7 @@ export const desktop = {
   loadChats: () => invoke<ChatIndex>('load_chats'),
   saveChats: (index: ChatIndex) => invoke<void>('save_chats', { index }),
   listThreads: (cursor?: string) => invoke<ThreadPage>('list_threads', { cursor }),
-  latestOutcome: (threadId: string) => invoke<Outcome | null>('latest_outcome', { threadId }),
+  latestTurn: (threadId: string) => invoke<TurnSummary | null>('latest_turn', { threadId }),
   history: (threadId: string, cursor?: string) => invoke<HistoryPage>('history', { threadId, cursor }),
   stop: (attempt: number) => invoke<void>('stop_turn', { attempt }),
   beforeClose: async (flush: () => Promise<boolean>) => {
