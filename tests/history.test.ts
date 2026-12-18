@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { apply, blank, canSend, start, retryText } from '../src/chats.ts'
+import { apply, blank, canSend, edit, start, retryText } from '../src/chats.ts'
 import { indexWriter, restore, snapshot, type ChatIndex } from '../src/chatIndex.ts'
 import { prepend, reconcile } from '../src/history.ts'
 
@@ -35,6 +35,15 @@ test('an unknown turn is reconciled against a newer matching user input only', (
   assert.equal(recorded.draft, '')
   assert.equal(recorded.exchanges.length, 2)
   assert.equal(retryText(recorded), undefined)
+})
+
+test('a history check preserves a manually retyped draft even if the lost turn was completed', () => {
+  const lost = apply(sent, 1, { type: 'failed', reason: 'offline' })
+  const edited = edit(edit(lost, { draft: '' }), { draft: initial.draft })
+  const checked = reconcile(edited, { turns: [completed], nextCursor: null })
+  assert.equal(checked.draft, initial.draft)
+  assert.equal(checked.outcome, 'completed')
+  assert.equal(retryText(checked), undefined)
 })
 
 test('interrupted items survive later turns and pagination without overwriting server messages', () => {

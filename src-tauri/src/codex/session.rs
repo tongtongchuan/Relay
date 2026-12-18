@@ -132,6 +132,13 @@ struct Opening {
     since: Instant,
 }
 
+enum Interrupt {
+    None,
+    WaitingForTurn,
+    Sent { request: u64, since: Instant },
+    Accepted,
+}
+
 struct Turn {
     attempt: u64,
     sink: EventSink,
@@ -142,8 +149,7 @@ struct Turn {
     replied: bool,
     declined: bool,
     finalized: HashMap<String, String>,
-    stopping: bool,
-    interrupt: Option<(u64, Instant)>,
+    interrupt: Interrupt,
 }
 
 impl Turn {
@@ -164,8 +170,7 @@ impl Turn {
     }
 
     fn stop_failed(&mut self) {
-        self.stopping = false;
-        self.interrupt = None;
+        self.interrupt = Interrupt::None;
         self.sink.send(Event::StopFailed);
     }
 }
@@ -175,6 +180,7 @@ struct Session {
     sequence: u64,
     known_threads: HashSet<String>,
     opening: HashMap<u64, Opening>,
+    cancelled_starts: HashMap<u64, (Instant, Route)>,
     turns: HashMap<String, Turn>,
     reads: HashMap<u64, (Instant, Reply)>,
 }
@@ -286,8 +292,7 @@ impl Session {
                 replied: false,
                 declined: false,
                 finalized: HashMap::new(),
-                stopping: false,
-                interrupt: None,
+                interrupt: Interrupt::None,
             },
         );
         Some(json!({"method":"turn/start", "id":request, "params":{
@@ -297,23 +302,35 @@ impl Session {
 
     fn stop(&mut self, attempt: u64) -> Option<Value> {
         if let Some((&request, _)) = self.opening.iter().find(|(_, o)| o.attempt == attempt) {
-            self.opening.remove(&request)?.sink.end(Event::Stopped);
+            let open = self.opening.remove(&request)?;
+            if open.route.previous().is_none() {
+                // Keep only the route until the server identifies the unused thread.
+                self.cancelled_starts
+                    .insert(request, (Instant::now(), open.route));
+            }
+            open.sink.end(Event::Stopped);
             return None;
         }
         let (thread, turn) = self.turns.iter_mut().find(|(_, t)| t.attempt == attempt)?;
-        turn.stopping = true;
+        if !matches!(turn.interrupt, Interrupt::None) {
+            return None;
+        }
+        turn.interrupt = Interrupt::WaitingForTurn;
         let thread = thread.clone();
         self.interrupt(&thread)
     }
 
     fn interrupt(&mut self, thread: &str) -> Option<Value> {
         let turn = self.turns.get(thread)?;
-        if !turn.stopping || turn.interrupt.is_some() {
+        if !matches!(turn.interrupt, Interrupt::WaitingForTurn) {
             return None;
         }
         let turn_id = turn.id.clone()?;
         let id = self.next_request_id();
-        self.turns.get_mut(thread)?.interrupt = Some((id, Instant::now()));
+        self.turns.get_mut(thread)?.interrupt = Interrupt::Sent {
+            request: id,
+            since: Instant::now(),
+        };
         Some(
             json!({"id":id,"method":"turn/interrupt","params":{"threadId":thread,"turnId":turn_id}}),
         )
@@ -348,13 +365,30 @@ impl Session {
             );
             return None;
         }
-        if let Some(turn) = self
-            .turns
-            .values_mut()
-            .find(|turn| turn.interrupt.is_some_and(|(id, _)| id == request))
-        {
-            if message.get("error").is_some() {
+        if let Some((_, route)) = self.cancelled_starts.remove(&request) {
+            let thread = route.unused_thread(&message)?;
+            if self.known_threads.contains(&thread)
+                || self
+                    .opening
+                    .values()
+                    .any(|o| o.route.previous() == Some(thread.as_str()))
+            {
+                return None;
+            }
+            // Best effort only. Never retry cleanup against a later session.
+            return Some(
+                json!({"id": self.next_request_id(), "method":"thread/delete",
+                "params":{"threadId":thread}}),
+            );
+        }
+        if let Some(turn) = self.turns.values_mut().find(
+            |turn| matches!(turn.interrupt, Interrupt::Sent { request: id, .. } if id == request),
+        ) {
+            if message.get("error").is_some() || message.get("result").is_none() {
                 turn.stop_failed();
+            } else {
+                // Only turn/completed determines the terminal outcome.
+                turn.interrupt = Interrupt::Accepted;
             }
             return None;
         }
@@ -459,6 +493,8 @@ impl Session {
     }
 
     fn expire(&mut self) {
+        self.cancelled_starts
+            .retain(|_, (since, _)| since.elapsed() < REQUEST_TIMEOUT);
         for (_, (_, reply)) in self
             .reads
             .extract_if(|_, (since, _)| since.elapsed() >= REQUEST_TIMEOUT)
@@ -466,9 +502,7 @@ impl Session {
             let _ = reply.send(Err(Failure::Timeout));
         }
         for turn in self.turns.values_mut() {
-            if turn
-                .interrupt
-                .is_some_and(|(_, since)| since.elapsed() >= REQUEST_TIMEOUT)
+            if matches!(turn.interrupt, Interrupt::Sent { since, .. } if since.elapsed() >= REQUEST_TIMEOUT)
             {
                 turn.stop_failed();
             }

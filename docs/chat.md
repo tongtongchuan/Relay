@@ -36,7 +36,9 @@ interactive approval. Operations already allowed by Codex can still run.
   choosing another provider starts an empty chat in the same folder. The
   original chat keeps its draft and history.
 - Select a past chat to load its latest messages. Click **Load earlier
-  messages** at the top of the conversation to read more.
+  messages** at the top of the conversation to read more. If the sidebar
+  shows **History unavailable**, click **Retry loading**. This reloads the
+  conversation without resending a message. Your draft stays in the composer.
 
 ## Manage providers
 

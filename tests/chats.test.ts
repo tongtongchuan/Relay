@@ -34,7 +34,7 @@ test('only one attempt can own the last exchange and finish it', () => {
   const corrected = apply(answer, 1, { type: 'message', itemId: 'a', text: 'Okay' })
   const done = apply(corrected, 1, { type: 'completed' })
   assert.deepEqual(done.exchanges, [{ text: draft.draft, items: [{ id: 'a', text: 'Okay' }] }])
-  assert.equal(done.pending, undefined)
+  assert.equal(done.sync.kind, 'ready')
   const second = { ...done, draft: 'second' }
   assert.ok(canSend(second, [initial], true))
   const next = start(second, 2)
@@ -50,7 +50,7 @@ test('an early failure restores the draft and an interrupted reply keeps the par
   const interrupted = apply(partial, 1, { type: 'failed', reason: 'offline' })
   assert.equal(interrupted.exchanges[0].items[0].text, 'Hi')
   assert.equal(interrupted.exchanges[0].error, 'offline')
-  assert.equal(interrupted.pending, undefined)
+  assert.equal(interrupted.sync.kind, 'history')
 })
 
 test('provider edits never redirect an existing draft, pending request or thread', () => {

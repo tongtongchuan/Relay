@@ -78,6 +78,34 @@ impl Route {
         }
     }
 
+    // Codex reserves a rollout path at thread/start but creates the file only
+    // on the first user message. Never discard a saved or ambiguous thread.
+    pub(super) fn unused_thread(self, response: &Value) -> Option<String> {
+        if !matches!(self.pending, Pending::Start) {
+            return None;
+        }
+        let Next::Ready { thread, .. } = self.receive(response).ok()? else {
+            return None;
+        };
+        let saved = &response["result"]["thread"];
+        let path = Path::new(saved["path"].as_str()?);
+        if saved["sessionId"] != thread
+            || saved["preview"] != ""
+            || saved["status"]["type"] != "idle"
+            || !saved["turns"].as_array()?.is_empty()
+            || !saved["parentThreadId"].is_null()
+            || !saved["forkedFromId"].is_null()
+            || !saved["attachedToThreadId"].is_null()
+            || !path.is_absolute()
+        {
+            return None;
+        }
+        match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(thread),
+            _ => None,
+        }
+    }
+
     // Consume each request once. Only a verified read can produce a resume request.
     pub(super) fn receive(self, response: &Value) -> Result<Next, Failure> {
         if response.get("error").is_some() {

@@ -120,7 +120,7 @@ function App() {
             <div className="status" role="status" data-state={connection.state}
               title={connection.state === 'ready' ? m.ready + ' · ' + connection.platform : undefined}>
               {connection.state === 'ready' ? 'Codex ' + connection.version : m[connection.state]}
-              {connection.state === 'ready' && !chats.some(c => c.pending) &&
+              {connection.state === 'ready' && !chats.some(c => c.sync.kind === 'turn') &&
                 <button className="icon" aria-label={m.reconnect} title={m.reconnect} onClick={reconnect}>
                   <Icon name="refresh" size={15} />
                 </button>}

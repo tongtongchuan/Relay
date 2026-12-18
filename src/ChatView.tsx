@@ -32,7 +32,7 @@ function Transcript({ chat, history }: Pick<Props, 'chat' | 'history'>) {
     } else if (follow.current) {
       el.scrollTop = el.scrollHeight
     }
-  }, [chat.exchanges, chat.pending, history.loadingOlder])
+  }, [chat.exchanges, chat.sync.kind, history.loadingOlder])
 
   function earlier() {
     if (scroll.current) {
@@ -47,9 +47,9 @@ function Transcript({ chat, history }: Pick<Props, 'chat' | 'history'>) {
       const el = e.currentTarget
       follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48
     }}>
-      {chat.needsHistory && !chat.historyError && !chat.exchanges.length &&
+      {chat.sync.kind === 'history' && !chat.sync.error && !chat.exchanges.length &&
         <p className="loading" role="status">{m.historyLoading}</p>}
-      {!chat.needsHistory && !chat.exchanges.length && <h1>{m.greeting}</h1>}
+      {chat.sync.kind === 'ready' && !chat.exchanges.length && <h1>{m.greeting}</h1>}
       {!!chat.exchanges.length && (
         <div className="history column" role="log">
           {chat.olderCursor && <div className="earlier">
@@ -65,7 +65,7 @@ function Transcript({ chat, history }: Pick<Props, 'chat' | 'history'>) {
                 <img src={logo} alt="" width="26" height="26" />
                 <div>
                   {items.map(item => <div key={item.id}>{item.text}</div>)}
-                  {chat.pending && i === chat.exchanges.length - 1 &&
+                  {chat.sync.kind === 'turn' && i === chat.exchanges.length - 1 &&
                     <span className="pending" role="status" aria-label={m.pending}>•••</span>}
                   {stopped && <p className="stopped">{chatStatus.stopped}</p>}
                   {error && <p role="alert" className="error">{failures[error]}</p>}
@@ -83,6 +83,8 @@ export function ChatView({ chat, providers, update, chooseProvider, send, stop, 
   const field = useRef<HTMLTextAreaElement>(null)
   const { provider, model } = selection(chat, providers)
   const bound = opensNewChat(chat)
+  const turn = chat.sync.kind === 'turn' ? chat.sync : undefined
+  const stopping = turn?.stop === 'requested'
   useLayoutEffect(() => {
     const el = field.current
     if (el) {
@@ -94,16 +96,16 @@ export function ChatView({ chat, providers, update, chooseProvider, send, stop, 
   return <>
     <Transcript chat={chat} history={history} />
     <div className="bottom column">
-      {chat.historyError && <div className="notice" role="alert">
+      {chat.sync.kind === 'history' && chat.sync.error && <div className="notice" role="alert">
         {m.historyError}<button onClick={history.reloadHistory}>{m.retryHistory}</button>
       </div>}
-      {chat.stopFailed && <p className="error" role="alert">{m.stopFailed}</p>}
+      {turn?.stop === 'failed' && <p className="error" role="alert">{m.stopFailed}</p>}
       {chat.error && <p className="error" role="alert">{failures[chat.error]}</p>}
       {retry && <button className="text-button retry" onClick={retry}><Icon name="refresh" size={15} />{m.retryTurn}</button>}
       {!provider && bound && <div className="notice">{m.unavailable}<button onClick={newChat}>{m.newChat}</button></div>}
       {provider && !model && <div className="notice">{m.missingModel}</div>}
       <div className="composer">
-        <textarea ref={field} value={chat.draft} readOnly={Boolean(chat.pending)}
+        <textarea ref={field} value={chat.draft} readOnly={Boolean(turn)}
           autoFocus aria-label={m.placeholder} placeholder={m.placeholder} rows={1}
           onChange={e => update({ draft: e.target.value })}
           onKeyDown={e => {
@@ -127,15 +129,15 @@ export function ChatView({ chat, providers, update, chooseProvider, send, stop, 
           <label className="choice">
             <span className="clip">{model ?? chat.model ?? m.model}</span>
             <Icon name="down" size={14} />
-            <select aria-label={m.model} value={model ?? ''} disabled={!!chat.pending || !provider}
+            <select aria-label={m.model} value={model ?? ''} disabled={!!turn || !provider}
               onChange={e => update({ model: e.target.value })}>
               {!model && <option value="" disabled>{chat.model ?? m.model}</option>}
               {provider?.models.map(name => <option key={name}>{name}</option>)}
             </select>
           </label>
-          {chat.pending ? <>
-            {chat.stopping && <span className="stopped" role="status">{chatStatus.stopping}</span>}
-            <button className="primary send stop" disabled={chat.stopping} title={m.stop}
+          {turn ? <>
+            {stopping && <span className="stopped" role="status">{chatStatus.stopping}</span>}
+            <button className="primary send stop" disabled={stopping} title={m.stop}
               aria-label={m.stop} onClick={stop}><Icon name="stop" size={18} /></button>
           </> : <button className="primary send" title={m.send} aria-label={m.send} disabled={!send}
             onClick={() => { field.current?.focus(); send?.() }}><Icon name="up" size={21} /></button>}

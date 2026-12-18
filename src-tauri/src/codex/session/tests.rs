@@ -245,17 +245,89 @@ fn completed_items_replace_previews_and_ignore_duplicate_finals_and_late_deltas(
     assert!(rx.is_closed() && rx.is_empty());
 }
 
+fn unused_start(result: &mut Value) {
+    let thread = &mut result["result"]["thread"];
+    thread["sessionId"] = thread["id"].clone();
+    thread["preview"] = json!("");
+    thread["status"] = json!({"type":"idle"});
+    thread["turns"] = json!([]);
+    thread["path"] = json!(std::env::temp_dir().join(Uuid::new_v4().to_string()));
+}
+
 #[test]
-fn stop_before_open_suppresses_turn_start_and_late_open_response() {
-    let (mut session, result, mut rx) = begin();
+fn stop_before_open_ends_immediately_and_releases_only_that_empty_thread_once() {
+    let (mut session, mut result, mut rx) = begin();
+    unused_start(&mut result);
     assert!(session.stop(1).is_none());
     assert!(matches!(rx.try_recv(), Ok(Event::Stopped)));
+    assert!(rx.is_closed());
+    let cleanup = session.receive(result.clone()).unwrap();
+    assert_eq!(cleanup["method"], "thread/delete");
+    assert_eq!(cleanup["params"], json!({"threadId":"thread"}));
+    assert_ne!(cleanup["id"], result["id"]);
     assert!(session.receive(result).is_none());
+    assert!(
+        session
+            .receive(json!({"id":cleanup["id"],"result":{}}))
+            .is_none()
+    );
     assert!(rx.is_closed() && rx.is_empty());
 }
 
 #[test]
-fn stopping_before_ack_uses_the_confirmed_turn_and_can_retry_an_interrupt_failure() {
+fn cancellation_does_not_discard_existing_or_unverified_threads() {
+    for (field, value) in [
+        ("sessionId", json!("other")),
+        ("preview", json!("earlier question")),
+        ("turns", json!([{"id":"existing"}])),
+        ("path", json!(std::env::current_exe().unwrap())),
+        ("path", Value::Null),
+        ("status", json!({"type":"active"})),
+        ("modelProvider", json!("other")),
+        ("parentThreadId", json!("parent")),
+    ] {
+        let (mut session, mut result, mut rx) = begin();
+        unused_start(&mut result);
+        result["result"]["thread"][field] = value;
+        session.stop(1);
+        assert!(session.receive(result).is_none(), "{field}");
+        assert!(matches!(rx.try_recv(), Ok(Event::Stopped)));
+    }
+
+    let mut session = Session::default();
+    let (mut request, mut rx) = submission();
+    request.thread = Some("existing".into());
+    let read = session.submit(request, Path::new("relay")).unwrap();
+    session.stop(1);
+    assert!(
+        session
+            .receive(json!({"id":read["id"], "result":{"thread":{"id":"existing"}}}))
+            .is_none()
+    );
+    assert!(matches!(rx.try_recv(), Ok(Event::Stopped)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_start_cleanup_expires_and_never_targets_a_known_thread() {
+    let (mut session, mut result, _rx) = begin();
+    unused_start(&mut result);
+    session.stop(1);
+    advance(REQUEST_TIMEOUT).await;
+    session.expire();
+    assert!(session.receive(result).is_none());
+
+    let (mut session, mut result, _rx) = begin();
+    unused_start(&mut result);
+    session.stop(1);
+    let (second, _events) = submission();
+    let retry = session.submit(second, Path::new("relay")).unwrap();
+    let turn = session.receive(thread_response(&retry)).unwrap();
+    assert_eq!(turn["method"], "turn/start");
+    assert!(session.receive(result).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopping_before_ack_uses_the_confirmed_turn_and_can_retry_an_interrupt_failure() {
     let (mut session, result, mut rx) = begin();
     let request = session.receive(result).unwrap();
     assert!(session.stop(1).is_none());
@@ -272,12 +344,35 @@ fn stopping_before_ack_uses_the_confirmed_turn_and_can_retry_an_interrupt_failur
     let second = session.stop(1).unwrap();
     assert_ne!(second["id"], stop["id"]);
     session.receive(json!({"id":second["id"],"result":{}}));
+    advance(REQUEST_TIMEOUT * 2).await;
+    session.expire();
+    assert!(session.stop(1).is_none());
     assert!(rx.is_empty());
     session.receive(json!({"method":"turn/completed","params":{
         "threadId":"thread","turn":{"id":"turn","status":"interrupted"}
     }}));
     assert!(matches!(rx.try_recv(), Ok(Event::Stopped)));
     assert!(rx.is_closed() && rx.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_an_unanswered_interrupt_times_out_and_rearms_stop() {
+    let (mut session, result, mut rx) = begin();
+    let start = session.receive(result).unwrap();
+    session.receive(json!({"id":start["id"],"result":{"turn":{"id":"current"}}}));
+    let first = session.stop(1).unwrap();
+    advance(REQUEST_TIMEOUT).await;
+    session.expire();
+    assert!(matches!(rx.try_recv(), Ok(Event::Started { .. })));
+    assert!(matches!(rx.try_recv(), Ok(Event::Turn { .. })));
+    assert!(matches!(rx.try_recv(), Ok(Event::StopFailed)));
+    let second = session.stop(1).unwrap();
+    assert_ne!(first["id"], second["id"]);
+    session.receive(json!({"id":first["id"],"result":{}}));
+    advance(REQUEST_TIMEOUT).await;
+    session.expire();
+    assert!(matches!(rx.try_recv(), Ok(Event::StopFailed)));
+    assert!(rx.is_empty());
 }
 
 #[test]

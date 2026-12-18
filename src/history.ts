@@ -1,4 +1,4 @@
-import type { Chat, Exchange } from './chats.ts'
+import { restoreDraft, type Chat, type Exchange } from './chats.ts'
 import type { HistoryPage, HistoryTurn } from './desktop.ts'
 
 function exchange(chat: Chat, turn: HistoryTurn): Exchange {
@@ -21,7 +21,7 @@ export function reconcile(chat: Chat, page: HistoryPage): Chat {
   const exchanges = page.turns.map(turn => exchange(chat, turn))
   const latest = exchanges.at(-1)
   const next: Chat = { ...chat, exchanges, olderCursor: page.nextCursor ?? undefined,
-    needsHistory: false, historyError: undefined }
+    sync: { kind: 'ready' } }
   const recovery = chat.recovery
   if (latest && (recovery || !chat.draftRestored)) next.outcome = page.turns.at(-1)?.outcome ?? 'failed'
   if (!recovery) return next
@@ -30,7 +30,7 @@ export function reconcile(chat: Chat, page: HistoryPage): Chat {
     ? exchanges.find(t => t.turnId === recovery.turnId)
     : latest && latest.turnId !== recovery.previousId && latest.text === recovery.text ? latest : undefined
   if (match) {
-    if (!recovery.turnId && next.draft === recovery.text) next.draft = ''
+    if (next.draftRestored && !recovery.turnId && next.draft === recovery.text) next.draft = ''
     next.draftRestored = undefined
     next.error = undefined
     if (!match.error && !match.stopped) {
@@ -44,10 +44,7 @@ export function reconcile(chat: Chat, page: HistoryPage): Chat {
     if (recovery.items.length || next.draft && next.draft !== recovery.text) {
       exchanges.push(next.outcome === 'stopped' ? { ...recovery, stopped: true } : { ...recovery, error: 'offline' })
     } else {
-      next.draft = recovery.text
-      next.draftRestored = true
-      next.error = 'offline'
-      next.recovery = undefined
+      return restoreDraft({ ...next, recovery: undefined }, recovery.text, 'offline')
     }
   }
   return next

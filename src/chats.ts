@@ -10,6 +10,12 @@ export type Exchange = {
 
 export type Recovery = Pick<Exchange, 'turnId' | 'text' | 'items'> & { previousId?: string }
 
+// A chat cannot accept a turn while its history still needs reconciliation.
+type Sync =
+  | { kind: 'ready' }
+  | { kind: 'history'; error?: Problem }
+  | { kind: 'turn'; attempt: number; waiting?: boolean; stop?: 'requested' | 'failed' }
+
 export type Chat = {
   id: number
   workspaceId: string
@@ -23,18 +29,13 @@ export type Chat = {
   recovery?: Recovery
   fragments?: Record<string, Message[]>
   exchanges: Exchange[]
-  pending?: number
-  stopping?: boolean
-  waiting?: boolean
-  stopFailed?: boolean
+  sync: Sync
   error?: Problem
-  needsHistory?: boolean
-  historyError?: Problem
   olderCursor?: string
 }
 
 export function blank(id: number, workspaceId: string, provider?: Provider): Chat {
-  return { id, workspaceId, providerId: provider?.id, model: provider?.models[0], draft: '', title: '', exchanges: [] }
+  return { id, workspaceId, providerId: provider?.id, model: provider?.models[0], draft: '', title: '', exchanges: [], sync: { kind: 'ready' } }
 }
 
 export function folderName(workspace: Workspace) {
@@ -52,21 +53,37 @@ function hasText(chat: Chat) {
 }
 
 export function opensNewChat(chat: Chat) {
-  return !!(chat.threadId || chat.pending !== undefined || chat.exchanges.length || (chat.providerId && hasText(chat)))
+  return !!(chat.threadId || chat.sync.kind === 'turn' || chat.exchanges.length || (chat.providerId && hasText(chat)))
 }
 
-export function status(chat: Chat) {
-  if (chat.pending !== undefined) {
-    if (chat.stopping) return 'stopping'
-    return chat.waiting ? 'approval' : 'generating'
+export function status({ sync, outcome }: Chat) {
+  if (sync.kind === 'turn') {
+    if (sync.stop === 'requested') return 'stopping'
+    return sync.waiting ? 'approval' : 'generating'
   }
-  return chat.historyError ? 'failed' : chat.outcome
+  if (sync.kind === 'history' && sync.error) return 'historyUnavailable'
+  return outcome
+}
+
+export function restoreDraft(chat: Chat, draft: string, error?: Problem): Chat {
+  return { ...chat, draft, draftRestored: true, error }
+}
+
+export function edit(chat: Chat, patch: Partial<Pick<Chat, 'draft' | 'model'>>): Chat {
+  if (chat.sync.kind === 'turn') return chat
+  return { ...chat, ...patch, error: undefined,
+    draftRestored: patch.draft === undefined ? chat.draftRestored : undefined }
+}
+
+export function requestStop(chat: Chat, attempt: number): Chat {
+  if (chat.sync.kind !== 'turn' || chat.sync.attempt !== attempt) return chat
+  return { ...chat, sync: { ...chat.sync, stop: 'requested' } }
 }
 
 type Draft = Chat & { providerId: string; model: string }
 
 function hasDraft(chat: Chat): chat is Draft {
-  return chat.pending === undefined && !chat.needsHistory && hasText(chat) && !!chat.providerId && !!chat.model
+  return chat.sync.kind === 'ready' && hasText(chat) && !!chat.providerId && !!chat.model
 }
 
 export function canSend(chat: Chat, providers: Provider[], ready: boolean): chat is Draft {
@@ -79,13 +96,13 @@ export function start(chat: Chat, attempt: number): Chat {
   const fragments = recovery?.turnId && recovery.items.length
     ? { ...chat.fragments, [recovery.turnId]: recovery.items }
     : chat.fragments
-  return { ...chat, fragments, draft: '', draftRestored: undefined, pending: attempt, error: undefined, outcome: undefined,
-    stopFailed: false, recovery: undefined,
+  return { ...chat, fragments, draft: '', draftRestored: undefined, error: undefined, outcome: undefined,
+    sync: { kind: 'turn', attempt }, recovery: undefined,
     exchanges: [...chat.exchanges, { text: chat.draft, items: [] }] }
 }
 
 export function unfinished(chat: Chat): Recovery | undefined {
-  if (chat.pending === undefined) return chat.recovery
+  if (chat.sync.kind !== 'turn') return chat.recovery
   const { text, items, turnId } = chat.exchanges.at(-1)!
   return { text, items, turnId, previousId: chat.exchanges.at(-2)?.turnId }
 }
@@ -93,7 +110,8 @@ export function unfinished(chat: Chat): Recovery | undefined {
 // The IPC channel belongs to one attempt. A later connection or retry never
 // accepts an event from a terminated attempt, even for the same thread.
 export function apply(chat: Chat, attempt: number, event: TurnEvent): Chat {
-  if (chat.pending !== attempt) return chat
+  const { sync } = chat
+  if (sync.kind !== 'turn' || sync.attempt !== attempt) return chat
   const last = chat.exchanges.at(-1)!
   const previous = chat.exchanges.slice(0, -1)
   switch (event.type) {
@@ -102,22 +120,21 @@ export function apply(chat: Chat, attempt: number, event: TurnEvent): Chat {
     case 'turn':
       return { ...chat, exchanges: [...previous, { ...last, turnId: event.turnId }] }
     case 'waiting':
-      return { ...chat, waiting: event.waiting }
+      return { ...chat, sync: { ...sync, waiting: event.waiting } }
     case 'stopFailed':
-      return { ...chat, stopping: false, stopFailed: true }
+      return { ...chat, sync: { ...sync, stop: 'failed' } }
     case 'completed':
     case 'stopped':
     case 'failed': {
-      const done: Chat = { ...chat, pending: undefined, waiting: false,
-        stopping: false, stopFailed: false, outcome: event.type }
+      const done: Chat = { ...chat, sync: { kind: 'ready' }, outcome: event.type }
       if (event.type === 'completed') return done
       const error = event.type === 'failed' ? event.reason : undefined
       const uncertain = !!chat.threadId && (error === 'offline' || error === 'timeout' ||
         error === 'transport' || (error === 'requestFailed' && !last.turnId))
       if (uncertain || last.items.length || last.turnId) done.recovery = unfinished(chat)
-      if (uncertain) done.needsHistory = true
+      if (uncertain) done.sync = { kind: 'history' }
       if (!last.items.length && !last.turnId) {
-        return { ...done, draft: last.text, draftRestored: true, exchanges: previous, error }
+        return restoreDraft({ ...done, exchanges: previous }, last.text, error)
       }
       const exchange = error ? { ...last, error } : { ...last, stopped: true }
       return { ...done, exchanges: [...previous, exchange] }
@@ -131,7 +148,7 @@ export function apply(chat: Chat, attempt: number, event: TurnEvent): Chat {
 }
 
 export function retryText(chat: Chat) {
-  if (chat.needsHistory || chat.pending !== undefined) return
+  if (chat.sync.kind !== 'ready') return
   if (chat.outcome !== 'failed' && chat.outcome !== 'stopped') return
   if (chat.draft) return chat.draftRestored ? chat.draft : undefined
   const last = chat.exchanges.at(-1)

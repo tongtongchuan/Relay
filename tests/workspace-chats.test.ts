@@ -117,6 +117,17 @@ test('a rejected selection keeps the original chat and allows another pick', asy
   assert.equal(view().workspace?.id, 'b')
 })
 
+test('a mismatched workspace response cannot take focus or replace a draft', async t => {
+  const { view, focus } = await mount(t, { selectWorkspace: async () => saved('a') })
+  await act(() => view().update({ draft: 'keep this' }))
+  const original = view().chat
+  await act(() => view().select({ kind: 'new', workspaceId: 'b' }))
+  assert.equal(view().error, 'missingWorkspace')
+  assert.equal(view().chat, original)
+  assert.equal(view().chats.length, 1)
+  assert.equal(focus.mock.callCount(), 1)
+})
+
 const alpha = { id: 'alpha', name: 'A', baseUrl: 'https://a.example/v1', models: ['shared', 'second'] }
 const beta = { ...alpha, id: 'beta', name: 'B', baseUrl: 'https://b.example/v1' }
 const configured = async () => ({ ...saved('a'), providers: [alpha, beta] })
@@ -152,6 +163,30 @@ test('a whitespace-only draft can switch providers in place', async t => {
   assert.equal(view().chat?.providerId, beta.id)
   assert.equal(view().send, undefined)
   assert.equal(view().chats.length, 1)
+})
+
+test('a history outage keeps the saved outcome and blocks sends until reloaded', async t => {
+  const history = t.mock.fn(async () => ({
+    turns: [{ turnId: 'first', text: 'previous message', items: [], outcome: 'completed' as const }],
+    nextCursor: null,
+  }))
+  history.mock.mockImplementationOnce(() => Promise.reject('threadUnavailable'))
+  const { view } = await mount(t, {
+    settings: configured, history,
+    loadChats: async () => ({ active: 4, chats: [{
+      id: 4, workspaceId: 'a', threadId: 'thread', providerId: alpha.id, model: 'shared',
+      outcome: 'completed', title: 'Chat', draft: 'continue',
+    }] }),
+  })
+  assert.equal(status(view().chat!), 'historyUnavailable')
+  assert.equal(view().chat?.outcome, 'completed')
+  assert.equal(view().send, undefined)
+  assert.equal(view().retry, undefined)
+  await act(async () => view().history.reloadHistory())
+  assert.equal(status(view().chat!), 'completed')
+  assert.equal(view().chat?.draft, 'continue')
+  assert.ok(view().send)
+  assert.equal(view().retry, undefined)
 })
 
 test('stopping before acknowledgement restores a retryable draft until it is edited', async t => {
@@ -220,7 +255,7 @@ test('thread discovery follows cursors and late history cannot replace a newer s
   await act(async () => first.resolve(page('A only')))
   assert.equal(view().chat?.providerId, beta.id)
   assert.equal(view().chat?.exchanges[0].text, 'B only')
-  assert.equal(view().chats[0].needsHistory, true)
+  assert.equal(view().chats[0].sync.kind, 'history')
   await act(() => view().select({ kind: 'chat', chat: view().chats[0] }))
   assert.equal(view().chat?.exchanges[0].text, 'A only')
   assert.equal(view().chat?.draft, 'mine')
@@ -304,7 +339,7 @@ test('reconnection checks history before retry and ignores the previous channel'
   assert.equal(sends[1][0].threadId, 'thread')
   assert.equal(sends[1][0].text, 'question')
   await act(() => report({ type: 'completed' }))
-  assert.equal(view().chat?.pending, sends[1][0].attempt)
+  assert.equal(status(view().chat!), 'generating')
 })
 
 test('a retired provider remains readable and another provider opens an empty sibling', async t => {

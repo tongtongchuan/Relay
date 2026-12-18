@@ -1,4 +1,5 @@
-import { unfinished, type Chat } from './chats.ts'
+import type { ThreadSummary } from './desktop.ts'
+import { blank, restoreDraft, unfinished, type Chat } from './chats.ts'
 
 // Project only durable data. Adding UI state to Chat must never copy a transcript to disk.
 function savedChat(chat: Chat) {
@@ -24,13 +25,17 @@ export function snapshot(chats: Chat[], active?: number): ChatIndex {
   return { active, chats: chats.map(savedChat) }
 }
 
+export function fromThread(id: number, workspaceId: string, thread: ThreadSummary): Chat {
+  return { ...blank(id, workspaceId), threadId: thread.threadId, providerId: thread.providerId,
+    model: thread.model, title: thread.preview, sync: { kind: 'history' } }
+}
+
 export function restore(saved: SavedChat): Chat {
   const { recovery } = saved
-  const chat: Chat = { ...saved, exchanges: [], needsHistory: !!saved.threadId }
+  const chat: Chat = { ...saved, exchanges: [], sync: saved.threadId ? { kind: 'history' } : { kind: 'ready' } }
   if (!recovery) return chat
   if (!saved.threadId) {
-    return { ...chat, draft: saved.draft || recovery.text, draftRestored: true,
-      recovery: undefined, outcome: 'failed', error: 'offline' }
+    return restoreDraft({ ...chat, recovery: undefined, outcome: 'failed' }, saved.draft || recovery.text, 'offline')
   }
   if (!saved.outcome) chat.outcome = 'failed'
   chat.exchanges = [chat.outcome === 'stopped' ? { ...recovery, stopped: true } : { ...recovery, error: 'offline' }]

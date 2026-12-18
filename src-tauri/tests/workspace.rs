@@ -430,9 +430,21 @@ async fn interrupt_is_local_and_nondefault_threads_resume_after_restart() {
         assert!(!request.body.to_string().contains(forbidden));
         finish(request, &mut events).await;
     }
+    // The first turn after a process restart uses a different model from
+    // the one stored in the rollout. Check the actual request and context.
+    codex.shutdown().await;
+    connect(&codex, &scratch).await;
+    let mut cold = submit(6, b, Some(&thread_b), "relay-test", "cold switch").await;
+    assert_eq!(partial(&mut cold).await, thread_b);
+    let switched = next(&mut requests_b).await;
+    assert_eq!(switched.body["model"], "relay-test");
+    assert_eq!(switched.auth, "Bearer synthetic-B");
+    assert!(switched.body.to_string().contains("B draft"));
+    assert!(!switched.body.to_string().contains("only-in-A"));
+    finish(switched, &mut cold).await;
     let changed = save(&root, &format!("{url_b}/other"), Some(a), "other");
     assert_ne!(changed.id, a);
-    let mut stale = submit(6, a, Some(&thread_a), "relay-test", "do not redirect").await;
+    let mut stale = submit(7, a, Some(&thread_a), "relay-test", "do not redirect").await;
     assert!(matches!(
         next(&mut stale).await,
         Event::Failed {

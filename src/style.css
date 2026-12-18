@@ -188,7 +188,7 @@ dialog p { margin-top: 8px; color: var(--subtle) }
 }
 @keyframes spin { to { transform: rotate(360deg) } }
 .chat-state[data-status=approval]::before { background: #db982c }
-.chat-state[data-status=failed] { color: var(--danger) }
+.chat-state[data-status=failed], .chat-state[data-status=historyUnavailable] { color: var(--danger) }
 .provider-entry { display: flex; align-items: center; gap: 6px }
 .provider-entry .row { flex: 1; min-width: 0 }
 .default-label, .text-button { padding: 6px 10px; font-size: 13px; color: var(--subtle); flex: none }
