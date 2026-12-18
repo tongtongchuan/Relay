@@ -33,9 +33,11 @@ pnpm test:codex
   rustfmt and Clippy.
 - `pnpm test` covers package validation, connection retries, chat updates,
   settings, file permissions, request routing and error translations. It
-  mounts the workspace hook in a test DOM to check selection, parallel turns,
-  approval routing, image drafts and paginated history. It checks shortcut
-  handling during text composition, link filtering and expired requests.
+  mounts the workspace hooks in a test DOM to check selection, parallel turns,
+  approval routing, image drafts and paginated history. Layout tests cover
+  focus and text selection across resizes, sidebar visibility, shortcuts
+  during startup and Escape in dialogs and native select controls.
+  Other tests cover text composition, link filtering and expired requests.
   It also runs the Relay token command with synthetic credentials. On Linux
   it checks install paths.
 - `pnpm test:codex` starts the bundled executable with fresh data directories.
@@ -62,6 +64,10 @@ Keep the same key paths in English and Chinese. For labels looked up by
 code, keep the serialized code as the final key, including hyphens in
 Codex policies such as `policy.approval.on-request`. Rust tests check
 these keys against Relay enums and the supported Codex policy codes.
+
+Use `{maxImages}`, `{maxMiB}` and `{maxSide}` for image limits in any
+translation group. Relay supplies the values from `src/image-limits.json`
+when it loads each language. Tests check for unresolved placeholders.
 
 ## Submit a change
 

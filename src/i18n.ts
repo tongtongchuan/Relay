@@ -15,27 +15,34 @@ const translatedOutcomes: Record<Locale, typeof outcomes.en> = outcomes
 
 export const Language = createContext<Locale>('en')
 
-function imageHint(template: string) {
-  return template.replaceAll('{maxImages}', String(limits.maxImages))
-    .replaceAll('{maxMiB}', String(limits.maxMiB))
-    .replaceAll('{maxSide}', String(limits.maxSide))
+type MessageGroup = { [key: string]: string | MessageGroup }
+const placeholders = new Map(Object.entries(limits).map(([key, value]) => [`{${key}}`, String(value)]))
+
+function fill(group: MessageGroup) {
+  for (const [key, value] of Object.entries(group)) {
+    if (typeof value === 'string') {
+      group[key] = value.replace(/\{\w+\}/g, token => placeholders.get(token) ?? token)
+    } else {
+      fill(value)
+    }
+  }
 }
 
 function translations(locale: Locale) {
-  const copy = copies[locale]
-  const messages = { ...copy, images: { ...copy.images, limitsHint: imageHint(copy.images.limitsHint) } }
-  const errors = translatedProblems[locale]
+  const messages = copies[locale]
   const transport = messages.connection.communicationError
-  return {
+  const copy = structuredClone({
     messages,
     connectionErrors: {
       ...connectionErrorsByLocale[locale],
       desktop: messages.connection.desktopRequiredError,
       transport,
     },
-    failures: { ...errors, transport, imageLimit: imageHint(errors.imageLimit), invalidImage: imageHint(errors.invalidImage) },
+    failures: { ...translatedProblems[locale], transport },
     chatStatus: { ...messages.chat.activity, ...messages.chat.status, ...translatedOutcomes[locale] },
-  }
+  })
+  fill(copy)
+  return copy
 }
 
 const languages = { en: translations('en'), zh: translations('zh') }

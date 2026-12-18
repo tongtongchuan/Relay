@@ -6,7 +6,13 @@ import { createRoot } from 'react-dom/client'
 import { useWorkspaceLayout } from '../src/useWorkspaceLayout.ts'
 import { useShortcuts } from '../src/shortcuts.ts'
 
-async function mount(t: TestContext) {
+function press(target: EventTarget, key: string, options: KeyboardEventInit = {}) {
+  const event = new window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...options })
+  target.dispatchEvent(event)
+  return event.defaultPrevented
+}
+
+async function mount(t: TestContext, mac = false) {
   const window = new Window({ width: 1000 })
   Object.assign(globalThis, {
     window, document: window.document, IS_REACT_ACT_ENVIRONMENT: true,
@@ -16,10 +22,9 @@ async function mount(t: TestContext) {
   const stop = t.mock.fn()
   function Workspace() {
     const { drawer, sidebar, toggleSidebar } = useWorkspaceLayout()
-    useShortcuts(false, {
+    useShortcuts(mac, {
       sidebar: toggleSidebar,
       escape: drawer ? toggleSidebar : stop,
-      folder: undefined, newChat: undefined, settings: undefined, composer: undefined,
     })
     return h('div', null,
       sidebar && h('aside', null, h('header', null, h('button', { onClick: toggleSidebar }))),
@@ -35,15 +40,34 @@ async function mount(t: TestContext) {
     resize: (width: number) => act(() => window.happyDOM.setInnerWidth(width)),
     sidebar: () => document.querySelector<HTMLButtonElement>('aside button'),
     field: document.querySelector('textarea')!,
-    toggle: () => act(() => {
-      window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'S', ctrlKey: true, shiftKey: true }))
-    }),
-    escape: () => act(() => {
-      window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape' }))
-    }),
+    toggle: () => act(() => { press(document, 'S', { ctrlKey: !mac, metaKey: mac, shiftKey: true }) }),
+    escape: () => act(() => { press(document, 'Escape') }),
     stop,
   }
 }
+
+for (const mac of [false, true]) {
+  test(`${mac ? 'Command' : 'Ctrl'}+N and O stay reserved before their actions are available`, async t => {
+    const { field } = await mount(t, mac)
+    const primary = { ctrlKey: !mac, metaKey: mac }
+    for (const key of ['n', 'o']) {
+      assert.equal(press(field, key, primary), true)
+      assert.equal(press(field, key, { ...primary, isComposing: true }), false)
+      assert.equal(press(field, key, { ctrlKey: mac, metaKey: !mac }), false)
+    }
+    assert.equal(press(field, 'c', primary), false)
+  })
+}
+
+test('open dialogs keep their shortcuts and a native select keeps Escape', async t => {
+  const { stop } = await mount(t)
+  assert.equal(press(document.querySelector('select')!, 'Escape'), false)
+  const dialog = document.body.appendChild(document.createElement('dialog'))
+  dialog.showModal()
+  assert.equal(press(dialog, 'n', { ctrlKey: true }), false)
+  assert.equal(press(dialog, 'Escape'), false)
+  assert.equal(stop.mock.callCount(), 0)
+})
 
 test('resizing a focused sidebar restores the composer without resetting the wide layout', async t => {
   const { sidebar, resize, field, toggle } = await mount(t)

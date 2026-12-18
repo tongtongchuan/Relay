@@ -19,18 +19,17 @@ export function shortcut(e: Key, mac: boolean) {
   if (key === 'l') return 'composer'
 }
 
-type Commands = Record<NonNullable<ReturnType<typeof shortcut>>, (() => void) | undefined>
+type Commands = Partial<Record<NonNullable<ReturnType<typeof shortcut>>, () => void>>
 
 export function useShortcuts(mac: boolean, commands: Commands) {
   const handleKey = useEffectEvent((event: KeyboardEvent) => {
     if (event.defaultPrevented || document.querySelector('dialog[open]')) return
     const key = shortcut(event, mac)
-    if (!key || (key === 'escape' && event.target instanceof HTMLSelectElement)) return
-    const command = commands[key]
-    if (command) {
-      event.preventDefault()
-      command()
-    }
+    if (!key) return
+    if (key === 'escape' && (!commands.escape || event.target instanceof HTMLSelectElement)) return
+    // Reserve desktop shortcuts even while the workspace or settings are loading.
+    event.preventDefault()
+    commands[key]?.()
   })
   useEffect(() => {
     const listener = (event: KeyboardEvent) => handleKey(event)

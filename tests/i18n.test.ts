@@ -24,14 +24,15 @@ test('English and Chinese UI messages share the same grouped keys and have nonem
   assert.deepEqual(messagePaths(messages.zh).sort(), messagePaths(messages.en).sort())
 })
 
-test('the image picker and errors show the configured limits in both languages', () => {
+test('all translation groups resolve placeholders and show the configured image limits', () => {
   function Hints() {
-    const { messages, failures } = useTranslations()
+    const translations = useTranslations()
+    assert.doesNotMatch(JSON.stringify(translations), /\{[^{}"]+\}/)
+    const { messages, failures } = translations
     return [messages.images.limitsHint, failures.imageLimit, failures.invalidImage].join('|')
   }
   for (const locale of ['en', 'zh'] as const) {
     const copy = renderToStaticMarkup(h(Language, { value: locale }, h(Hints)))
-    assert.doesNotMatch(copy, /[{}]/)
     const [picker, sizeError, formatError] = copy.split('|')
     for (const hint of [picker, sizeError]) {
       assert.ok(hint.includes(String(limits.maxImages)))
