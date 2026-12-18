@@ -47,6 +47,18 @@ pnpm test:codex
 For installer changes, follow the [packaging checks](docs/packaging.md#verify-an-installer)
 on the target OS.
 
+## Name translation keys
+
+Group UI text by feature in `src/messages.json`. Use lower camel case and
+name each key for its purpose. For example, `providerForm.nameLabel` labels
+the field, `providerForm.namePlaceholder` shows an example, and
+`providerForm.baseUrlChangeWarning` explains the effect of editing the URL.
+Use `actions` for shared commands such as `actions.cancel`.
+
+Keep the same key paths in English and Chinese. For labels looked up by
+status or error code, keep the serialized code as the final key. Rust tests
+check those keys against the corresponding enums.
+
 ## Submit a change
 
 Write documentation and code comments in English. Keep downloaded binaries and

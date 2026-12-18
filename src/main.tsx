@@ -6,10 +6,12 @@ import { connect, type Connection } from './connection'
 import { desktop } from './desktop'
 import { useWorkspaceChats } from './useWorkspaceChats'
 import { Icon } from './Icon'
-import { chatStatus, language, messages as m, failures } from './i18n'
+import { chatStatus, connectionErrors, failures, language, messages } from './i18n'
 import { Providers } from './Providers'
 import logo from './relay.svg'
 import './style.css'
+
+const { actions, navigation, providerSettings, welcome } = messages
 
 document.documentElement.lang = language
 const narrow = window.matchMedia('(max-width: 720px)')
@@ -31,10 +33,10 @@ function Welcome({ workspace, choose, disabled }: { workspace: boolean; choose: 
           <path d="M21 64h9m-4.5-4.5v9M72 13v12m-6-6h12m69 65h9m-4.5-4.5v9" />
         </g>
       </svg>
-      <h1>{workspace ? m.setup : m.welcome}</h1>
-      <p>{workspace ? m.setupHint : m.workspaceHint}</p>
+      <h1>{workspace ? welcome.connectProviderTitle : welcome.chooseWorkspaceTitle}</h1>
+      <p>{workspace ? welcome.providerSetupHint : welcome.workspaceAccessHint}</p>
       <button className="primary" disabled={disabled} onClick={choose}>
-        <Icon name={workspace ? 'plus' : 'folder'} />{workspace ? m.add : m.choose}
+        <Icon name={workspace ? 'plus' : 'folder'} />{workspace ? providerSettings.addProvider : navigation.chooseFolder}
       </button>
     </section>
   )
@@ -52,7 +54,7 @@ function ChatRow({ chat, provider, selected, select }: {
   return (
     <button className="row chat" aria-current={selected} onClick={select}>
       <span className="clip">
-        <span className="clip">{chat.title || chat.exchanges[0]?.text.trim() || m.newChat}</span>
+        <span className="clip">{chat.title || chat.exchanges[0]?.text.trim() || messages.chat.newChat}</span>
         {(provider || label) && <small>
           {provider && <span className="clip">{provider}</span>}
           {label && <span className="chat-state" data-status={state}>{label}</span>}
@@ -80,22 +82,22 @@ function App() {
     setAttempt(value => value + 1)
   }
 
-  const toggle = <button className="icon" aria-expanded={sidebar} aria-label={m.toggleSidebar}
-    title={m.toggleSidebar} onClick={() => setSidebar(!sidebar)}><Icon name="panel" size={20} /></button>
+  const toggle = <button className="icon" aria-expanded={sidebar} aria-label={navigation.toggleSidebar}
+    title={navigation.toggleSidebar} onClick={() => setSidebar(!sidebar)}><Icon name="panel" size={20} /></button>
   const manage = () => setManaging(true)
   const newChat = (workspaceId: string) => select({ kind: 'new', workspaceId })
   return (
     <>
       {sidebar && <>
-        <button className="backdrop" aria-label={m.close} onClick={() => setSidebar(false)} />
+        <button className="backdrop" aria-label={actions.close} onClick={() => setSidebar(false)} />
         <aside>
           <header><img src={logo} alt="" width="26" height="26" />Relay{toggle}</header>
           <button className="row create" onClick={() => workspace && newChat(workspace.id)} disabled={!workspace || switching}>
-            <Icon name="compose" />{m.newChat}
+            <Icon name="compose" />{messages.chat.newChat}
           </button>
           <nav inert={switching}>
-            <div className="section-heading">{m.workspaces}
-              <button className="icon" title={m.addWorkspace} aria-label={m.addWorkspace}
+            <div className="section-heading">{navigation.workspacesHeading}
+              <button className="icon" title={navigation.addWorkspace} aria-label={navigation.addWorkspace}
                 onClick={pick} disabled={!settings || switching}><Icon name="plus" size={17} /></button>
             </div>
             {settings?.workspaces.map(w => (
@@ -104,24 +106,26 @@ function App() {
                   <button className="row" title={w.path} onClick={() => select({ kind: 'workspace', workspaceId: w.id })}>
                     <Icon name="folder" /><span className="clip">{folderName(w)}</span>
                   </button>
-                  <button className="icon" title={m.newChat} aria-label={m.newChat + ' · ' + folderName(w)}
+                  <button className="icon" title={messages.chat.newChat} aria-label={messages.chat.newChat + ' · ' + folderName(w)}
                     onClick={() => newChat(w.id)}><Icon name="plus" size={16} /></button>
                 </div>
                 {chats.filter(c => c.workspaceId === w.id).map(c =>
                   <ChatRow key={c.id} chat={c} selected={chat?.id === c.id}
-                    provider={settings.providers.find(p => p.id === c.providerId)?.name ?? (opensNewChat(c) ? m.retired : undefined)}
+                    provider={settings.providers.find(p => p.id === c.providerId)?.name
+                      ?? (opensNewChat(c) ? providerSettings.unavailableProviderLabel : undefined)}
                     select={() => select({ kind: 'chat', chat: c })} />
                 )}
               </section>
             ))}
           </nav>
           <footer>
-            <button className="row" onClick={manage} disabled={!settings || switching}><Icon name="sliders" />{m.providers}</button>
+            <button className="row" onClick={manage} disabled={!settings || switching}><Icon name="sliders" />{providerSettings.title}</button>
             <div className="status" role="status" data-state={connection.state}
-              title={connection.state === 'ready' ? m.ready + ' · ' + connection.platform : undefined}>
-              {connection.state === 'ready' ? 'Codex ' + connection.version : m[connection.state]}
+              title={connection.state === 'ready' ? messages.connection.status.ready + ' · ' + connection.platform : undefined}>
+              {connection.state === 'ready' ? 'Codex ' + connection.version : messages.connection.status[connection.state]}
               {connection.state === 'ready' && !chats.some(c => c.sync.kind === 'turn') &&
-                <button className="icon" aria-label={m.reconnect} title={m.reconnect} onClick={reconnect}>
+                <button className="icon" aria-label={messages.connection.reconnect}
+                  title={messages.connection.reconnect} onClick={reconnect}>
                   <Icon name="refresh" size={15} />
                 </button>}
             </div>
@@ -132,19 +136,19 @@ function App() {
         <header>
           {!sidebar && toggle}
           {workspace ? <><Icon name="folder" size={17} /><span className="clip" title={workspace.path}>{folderName(workspace)}</span></> : !sidebar && 'Relay'}
-          {!sidebar && <button className="icon" aria-label={m.providers} title={m.providers}
+          {!sidebar && <button className="icon" aria-label={providerSettings.title} title={providerSettings.title}
             disabled={!settings || switching} onClick={manage}><Icon name="sliders" /></button>}
         </header>
         {connection.state === 'failed' &&
-          <Notice message={m[connection.reason]} label={m.retry} action={reconnect} />}
+          <Notice message={connectionErrors[connection.reason]} label={actions.retry} action={reconnect} />}
         {error && (settings || connection.state !== 'failed') &&
-          <Notice message={failures[error]} label={settings ? m.choose : m.retry} action={settings ? pick : reload} />}
-        {storage.saveError && <div className="notice" role="alert">{m.saveError}
-          <button onClick={storage.save}>{m.retry}</button>
-          <button onClick={desktop.discardAndClose}>{m.closeAnyway}</button>
+          <Notice message={failures[error]} label={settings ? navigation.chooseFolder : actions.retry} action={settings ? pick : reload} />}
+        {storage.saveError && <div className="notice" role="alert">{messages.drafts.saveError}
+          <button onClick={storage.save}>{actions.retry}</button>
+          <button onClick={desktop.discardAndClose}>{messages.drafts.closeWithoutSaving}</button>
         </div>}
         {storage.listError && connection.state === 'ready' &&
-          <Notice message={m.listError} label={m.retryHistory} action={storage.reloadList} />}
+          <Notice message={messages.history.loadChatListError} label={messages.history.retryLoading} action={storage.reloadList} />}
         {settings && (!chat || (!settings.providers.length && !opensNewChat(chat))
           ? <Welcome workspace={!!chat} choose={chat ? manage : pick} disabled={switching} />
           : <ChatView key={chat.id} chat={chat} providers={settings.providers}

@@ -28,7 +28,7 @@ export type TurnEvent =
   | { type: 'completed' }
   | { type: 'failed'; reason: Problem }
 
-export type Activity = keyof typeof messages.en.progress
+export type Activity = keyof typeof messages.en.chat.activity
 export type ThreadSummary = {
   threadId: string
   cwd: string

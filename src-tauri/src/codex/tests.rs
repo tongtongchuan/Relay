@@ -38,7 +38,7 @@ fn activities_match_the_desktop_progress_labels() {
     let activities = schemars::schema_for!(Activity).schema.enum_values.unwrap();
     check_translations(
         include_str!("../../../src/messages.json"),
-        "/progress",
+        "/chat/activity",
         activities,
     );
 }

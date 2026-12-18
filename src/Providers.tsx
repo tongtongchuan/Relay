@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState, type SubmitEvent } from 'react'
 import { desktop, problem, type Problem, type Provider, type Settings } from './desktop'
 import { Icon } from './Icon'
-import { messages as m, failures } from './i18n'
+import { failures, messages } from './i18n'
+
+const { actions, providerSettings, providerForm } = messages
 
 type Props = {
   providers: Provider[]
@@ -68,7 +70,9 @@ export function Providers({ providers, onChange, onClose }: Props) {
     }
   }
 
-  const title = page === 'list' ? m.providers : page === 'remove' ? m.remove : current ? m.edit : m.add
+  const title = page === 'list' ? providerSettings.title
+    : page === 'remove' ? providerSettings.removeProvider
+    : current ? providerSettings.editProvider : providerSettings.addProvider
   return (
     <dialog ref={dialog} aria-labelledby="dialog-title" onCancel={e => {
       e.preventDefault()
@@ -76,9 +80,9 @@ export function Providers({ providers, onChange, onClose }: Props) {
     }}>
       <header>
         {page !== 'list' && providers.length > 0 &&
-          <button className="icon" aria-label={m.back} onClick={back} disabled={busy}><Icon name="back" /></button>}
+          <button className="icon" aria-label={actions.back} onClick={back} disabled={busy}><Icon name="back" /></button>}
         <h2 id="dialog-title">{title}</h2>
-        <button className="icon" aria-label={m.close} onClick={onClose} disabled={busy}><Icon name="close" /></button>
+        <button className="icon" aria-label={actions.close} onClick={onClose} disabled={busy}><Icon name="close" /></button>
       </header>
       {page === 'list' ? (
         <section className="providers">
@@ -89,48 +93,48 @@ export function Providers({ providers, onChange, onClose }: Props) {
                 <span className="clip">{p.name}<small className="clip">{p.baseUrl}</small></span>
                 <Icon name="right" size={16} />
               </button>
-              {i === 0 ? <span className="default-label">{m.defaultProvider}</span>
+              {i === 0 ? <span className="default-label">{providerSettings.defaultBadge}</span>
                 : <button className="text-button" disabled={busy} onClick={() => makeDefault(p.id)}
-                    aria-label={m.makeDefault + ' · ' + p.name}>{m.makeDefault}</button>}
+                    aria-label={providerSettings.setAsDefault + ' · ' + p.name}>{providerSettings.setAsDefault}</button>}
             </div>
           ))}
           {error && <div className="error" role="alert">{failures[error]}</div>}
-          <button className="primary" disabled={busy} onClick={() => edit()}><Icon name="plus" />{m.add}</button>
+          <button className="primary" disabled={busy} onClick={() => edit()}><Icon name="plus" />{providerSettings.addProvider}</button>
         </section>
       ) : (
         <form autoComplete="off" onSubmit={submit}>
           {page === 'remove' ? <div>
             <strong>{current?.name}</strong>
-            <p>{m.deleteHint}</p>
+            <p>{providerSettings.removeProviderWarning}</p>
           </div> : <>
-            <label>{m.name}
-              <input name="name" required placeholder={m.nameExample} defaultValue={current?.name} />
+            <label>{providerForm.nameLabel}
+              <input name="name" required placeholder={providerForm.namePlaceholder} defaultValue={current?.name} />
             </label>
-            <label>{m.url}
+            <label>{providerForm.baseUrlLabel}
               <input name="url" required type="url" spellCheck={false} placeholder="https://api.example.com/v1"
                 defaultValue={current?.baseUrl} />
-              <small>{m.urlHint}</small>
-              {current && <small>{m.changeHint}</small>}
+              <small>{providerForm.baseUrlSecurityHint}</small>
+              {current && <small>{providerForm.baseUrlChangeWarning}</small>}
             </label>
-            <label>{m.key}
+            <label>{providerForm.apiKeyLabel}
               <input name="key" type="password" required={!current} autoComplete="new-password"
-                placeholder={current ? m.keepKey : 'sk-…'} />
-              <small>{m.keyHint}</small>
+                placeholder={current ? providerForm.existingApiKeyPlaceholder : 'sk-…'} />
+              <small>{providerForm.apiKeyStorageHint}</small>
             </label>
-            <label>{m.models}
+            <label>{providerForm.modelIdsLabel}
               <input name="models" required spellCheck={false} placeholder="gpt-5, gpt-5-mini"
                 defaultValue={current?.models.join(', ')} />
-              <small>{m.modelsHint}</small>
+              <small>{providerForm.modelIdsHint}</small>
             </label>
           </>}
           {error && <div className="error" role="alert">{failures[error]}</div>}
           <footer>
             {page === 'form' && current &&
               <button type="button" className="danger" onClick={() => { setError(undefined); setPage('remove') }}
-                disabled={busy}>{m.remove}</button>}
-            <button type="button" onClick={back} disabled={busy}>{m.cancel}</button>
+                disabled={busy}>{providerSettings.removeProvider}</button>}
+            <button type="button" onClick={back} disabled={busy}>{actions.cancel}</button>
             <button className={page === 'remove' ? 'primary remove' : 'primary'} disabled={busy}>
-              {page === 'remove' ? m.remove : m.save}
+              {page === 'remove' ? providerSettings.removeProvider : actions.save}
             </button>
           </footer>
         </form>

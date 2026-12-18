@@ -1,4 +1,4 @@
-import connectionErrors from './connection-errors.json'
+import connectionErrorsByLocale from './connection-errors.json'
 import messagesByLocale from './messages.json'
 import outcomes from './outcomes.json'
 import problems from './problems.json'
@@ -13,12 +13,17 @@ const locale: Locale = navigator.language.startsWith('zh') ? 'zh' : 'en'
 
 export const language = locale === 'zh' ? 'zh-CN' : 'en'
 
-// Connection error reasons are owned by Rust and validated against both translations
-// in src-tauri/src/codex/tests.rs.
-export const messages = { ...copies[locale], ...connectionErrors[locale] }
+export const messages = copies[locale]
+
+// Keep code-based lookups separate from the labels used directly by views.
+export const connectionErrors = {
+  ...connectionErrorsByLocale[locale],
+  desktop: messages.connection.desktopRequiredError,
+  transport: messages.connection.communicationError,
+}
 
 const translatedProblems: Record<Locale, typeof problems.en> = problems
-export const failures = { ...translatedProblems[locale], transport: messages.transport }
+export const failures = { ...translatedProblems[locale], transport: messages.connection.communicationError }
 
 const translatedOutcomes: Record<Locale, typeof outcomes.en> = outcomes
-export const chatStatus = { ...messages.progress, ...messages.localProgress, ...translatedOutcomes[locale] }
+export const chatStatus = { ...messages.chat.activity, ...messages.chat.status, ...translatedOutcomes[locale] }
