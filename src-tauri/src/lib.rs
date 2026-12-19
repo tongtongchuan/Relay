@@ -1,65 +1,137 @@
-//! Desktop data and Codex sessions are usable without a running WebView.
+use std::sync::{Arc, atomic::Ordering};
+
+#[cfg(debug_assertions)]
+use specta_typescript::Typescript;
+use tauri::Manager;
+use tauri_specta::{Builder, collect_commands, collect_events};
+
 pub mod codex;
-pub mod profile;
+pub mod core;
+pub mod logging;
+pub mod shell;
+pub mod store;
 
-use codex::{Codex, Event, Failure};
-use profile::{Problem, Profile};
-use serde::{Deserialize, Serialize};
-use uuid::Uuid;
+use crate::core::events::CoreEvent;
+use crate::core::relay::{RelayCore, RelayCoreConfig};
+use crate::shell::state::AppState;
 
-/// A terminal result shared by the chat index and history pages.
-#[derive(Debug, PartialEq, Deserialize, Serialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub enum Outcome {
-    Completed,
-    Stopped,
-    Failed,
+pub fn specta_builder() -> Builder<tauri::Wry> {
+    Builder::<tauri::Wry>::new()
+        .dangerously_cast_bigints_to_number()
+        .commands(collect_commands![
+            shell::commands::app_info,
+            shell::commands::codex_probe,
+            shell::commands::projects_list,
+            shell::commands::projects_add,
+            shell::commands::projects_rename,
+            shell::commands::projects_remove,
+            shell::commands::sessions_list,
+            shell::commands::drafts_get,
+            shell::commands::drafts_save,
+            shell::commands::drafts_clear,
+            shell::commands::thread_open,
+            shell::commands::thread_read_archived,
+            shell::commands::thread_start,
+            shell::commands::thread_resync,
+            shell::commands::thread_send,
+            shell::commands::thread_steer,
+            shell::commands::thread_queue_add,
+            shell::commands::thread_queue_remove,
+            shell::commands::thread_interrupt,
+            shell::commands::thread_set_options,
+            shell::commands::thread_rename,
+            shell::commands::thread_archive,
+            shell::commands::thread_unarchive,
+            shell::commands::thread_delete,
+            shell::commands::thread_cleanup_missing,
+            shell::commands::thread_fork,
+            shell::commands::thread_compact,
+            shell::commands::thread_set_goal,
+            shell::commands::thread_clear_goal,
+            shell::commands::subagent_open,
+            shell::commands::pending_respond,
+            shell::commands::models_list,
+            shell::commands::collaboration_modes_list,
+            shell::commands::files_search,
+            shell::commands::settings_get,
+            shell::commands::settings_update,
+            shell::commands::attachment_save,
+            shell::commands::dialog_pick_directory,
+            shell::commands::dialog_pick_image,
+            shell::commands::shell_open_path,
+            shell::commands::shell_open_url,
+            shell::commands::updater_check,
+            shell::commands::updater_install,
+            shell::commands::app_confirm_quit,
+            shell::commands::app_set_active_thread,
+        ])
+        .events(collect_events![CoreEvent])
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SendInput {
-    attempt: u64,
-    workspace_id: Uuid,
-    provider_id: Uuid,
-    model: String,
-    thread_id: Option<String>,
-    text: String,
-    #[serde(default)]
-    images: Vec<Uuid>,
-}
-
-/// Resolve each submission against the current profile. Even failures to open
-/// the profile terminate the same event stream as a failed Codex turn.
-pub async fn send_message(
-    codex: &Codex,
-    profile: Result<Profile, Problem>,
-    input: SendInput,
-    report: impl Fn(Event) + Send + 'static,
-) {
-    let target = profile.and_then(|p| {
-        let target = p.target(input.workspace_id, input.provider_id, input.model)?;
-        if !input.images.is_empty() && target.provider.text_only_models.contains(&target.model) {
-            return Err(Problem::TextOnlyModel);
+pub fn run() {
+    let builder = specta_builder();
+    #[cfg(debug_assertions)]
+    {
+        let bindings_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/lib/ipc/bindings.ts");
+        if let Err(error) = builder.export(Typescript::default(), bindings_path) {
+            log::warn!("Could not export TypeScript IPC bindings: {error}");
         }
-        Ok((target, p.attachments(&input.images)?))
-    });
-    match target {
-        Ok((target, images)) => {
-            codex
-                .send(
-                    target,
-                    input.attempt,
-                    input.thread_id,
-                    input.text,
-                    images,
-                    report,
-                )
-                .await
-        }
-        Err(error) => report(Event::Failed {
-            reason: Failure::Profile(error),
-        }),
     }
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            shell::lifecycle::show_main_window(app);
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .invoke_handler(builder.invoke_handler())
+        .setup(move |app| {
+            builder.mount_events(app)?;
+
+            let app_data_dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&app_data_dir)?;
+            let log_dir = app_data_dir.join("logs");
+            std::fs::create_dir_all(&log_dir)?;
+            logging::init(log_dir.join("relay.log"));
+
+            let config = RelayCoreConfig {
+                database_path: app_data_dir.join("relay.db"),
+                codex_custom_path: None,
+                stderr_log_path: Some(log_dir.join("codex-app-server.log")),
+            };
+            let core = Arc::new(RelayCore::open(config)?);
+            let state = AppState::new(core.clone(), app_data_dir);
+            app.manage(state);
+
+            shell::tray::setup_tray(app)?;
+            shell::lifecycle::install_close_handler(app.handle());
+            shell::events::register_notification_actions(app.handle());
+            shell::events::spawn_event_bridge(app.handle().clone());
+
+            let bootstrap_core = core.clone();
+            tauri::async_runtime::spawn(async move {
+                bootstrap_core.bootstrap().await;
+            });
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building Relay");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+            // Programmatic exits (including app.restart after an update) carry an explicit
+            // exit code and must not be treated as a user quit request.
+            if code.is_some() {
+                return;
+            }
+            let state = app_handle.state::<AppState>().inner().clone();
+            if !state.quitting.load(Ordering::SeqCst) {
+                api.prevent_exit();
+                shell::lifecycle::request_app_quit(app_handle);
+            }
+        }
+    });
 }

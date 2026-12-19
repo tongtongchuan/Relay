@@ -1,0 +1,579 @@
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  ArrowDown,
+  ArrowUpRight,
+  Bot,
+  Brain,
+  Check,
+  ChevronRight,
+  CircleHelp,
+  FileDiff,
+  Image as ImageIcon,
+  ListTodo,
+  MessageSquare,
+  Minimize2,
+  Paperclip,
+  Plug,
+  Terminal,
+  Wrench,
+} from "lucide-react";
+
+import { useI18n } from "../i18n";
+import { cn } from "../lib/cn";
+import { formatDuration, prettyJson, timestampToMs } from "../lib/format";
+import type {
+  Attachment,
+  PendingResponse,
+  ThreadSnapshot,
+  TimelineItem,
+} from "../lib/ipc";
+import { DiffStats, FileDiffView } from "./FileDiffView";
+import { MarkdownText } from "./MarkdownText";
+import { PendingRequestCard } from "./PendingRequestCard";
+import { CopyButton } from "./ui/CopyButton";
+import { Badge, type StatusTone } from "./ui/Status";
+
+export interface TimelineProps {
+  snapshot: Pick<ThreadSnapshot, "items" | "pendingRequests" | "activeTurnId">;
+  onOpenSubagent?: (childThreadId: string) => void;
+  onRespond?: (requestId: string, response: PendingResponse) => Promise<void>;
+  onOpenUrl?: (url: string) => void;
+}
+
+const STATUS_KEYS: Record<string, string> = {
+  inProgress: "timeline.status.inProgress",
+  completed: "timeline.status.completed",
+  failed: "timeline.status.failed",
+  declined: "timeline.status.declined",
+};
+
+function statusMeta(status: string, t: (key: string) => string): { label: string; tone: StatusTone } {
+  const normalized = status || "unknown";
+  const key = STATUS_KEYS[normalized];
+  const tone: StatusTone =
+    normalized === "completed"
+      ? "success"
+      : normalized === "failed" || normalized === "declined"
+        ? "danger"
+        : normalized === "inProgress"
+          ? "warning"
+          : "neutral";
+  return { label: key ? t(key) : normalized, tone };
+}
+
+function CollapsibleCard({
+  icon: Icon,
+  variant = "default",
+  title,
+  subtitle,
+  meta,
+  actions,
+  defaultOpen = false,
+  children,
+  testId,
+}: {
+  icon: typeof Terminal;
+  variant?: "default" | "files" | "command";
+  title: string;
+  subtitle?: string;
+  meta?: ReactNode;
+  actions?: ReactNode;
+  defaultOpen?: boolean;
+  children: ReactNode;
+  testId?: string;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  const files = variant === "files";
+  return (
+    <div data-testid={testId}>
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={() => setOpen((value) => !value)}
+          className="flex min-w-0 flex-1 items-center gap-2.5 py-2 text-left text-[13px] text-ink-soft transition-colors hover:text-ink"
+        >
+          <Icon className="size-4 shrink-0 text-muted" aria-hidden="true" />
+          <span className={cn("truncate font-medium", subtitle && "shrink-0 max-w-[35%] text-muted")}>{title}</span>
+          {subtitle ? (
+            <span
+              className={cn("truncate text-ink-soft", variant === "command" && "font-mono text-[12.5px]")}
+              title={subtitle}
+            >
+              {subtitle}
+            </span>
+          ) : null}
+          <span className="ml-auto flex shrink-0 items-center gap-2">{meta}</span>
+          <ChevronRight className={cn("size-3.5 shrink-0 text-muted transition-transform", open && "rotate-90")} aria-hidden="true" />
+        </button>
+        {actions ? <div className="shrink-0 pr-2">{actions}</div> : null}
+      </div>
+      {open ? (
+        <div className={cn("relay-fade-in pl-[26px]", !files && "pt-1 pb-2")}>{children}</div>
+      ) : null}
+    </div>
+  );
+}
+
+function AttachmentChips({ attachments }: { attachments: Attachment[] }) {
+  if (attachments.length === 0) return null;
+  return (
+    <div className="flex flex-wrap gap-1.5">
+      {attachments.map((attachment) => (
+        <span
+          key={attachment.id}
+          className="inline-flex min-w-0 items-center gap-1 text-xs text-muted"
+          title={attachment.path}
+        >
+          <Paperclip className="size-3.5 shrink-0" aria-hidden="true" />
+          <span className="truncate">{attachment.name || attachment.path.split(/[\\/]/).pop()}</span>
+        </span>
+      ))}
+    </div>
+  );
+}
+
+function TimelineItemView({
+  item,
+  onOpenSubagent,
+  onOpenUrl,
+}: {
+  item: TimelineItem;
+} & Pick<TimelineProps, "onOpenSubagent" | "onOpenUrl">) {
+  const { t } = useI18n();
+  const { kind } = item;
+
+  switch (kind.type) {
+    case "userMessage":
+      return (
+        <div className="ml-auto w-fit max-w-[86%] space-y-2 max-lg:max-w-[90%] rounded-2xl border border-line bg-rail/70 px-4 py-2.5 text-[15px] leading-[1.75]">
+          {kind.text && <MarkdownText text={kind.text} onOpenUrl={onOpenUrl} />}
+          <AttachmentChips attachments={kind.attachments} />
+        </div>
+      );
+    case "assistantMessage":
+      return kind.text ? (
+        <MarkdownText text={kind.text} onOpenUrl={onOpenUrl} />
+      ) : (
+        <div className="flex items-center gap-1 py-1 text-muted">
+          <span className="size-1.5 rounded-full bg-accent relay-pulse" />
+          <span className="size-1.5 rounded-full bg-accent relay-pulse [animation-delay:120ms]" />
+          <span className="size-1.5 rounded-full bg-accent relay-pulse [animation-delay:240ms]" />
+        </div>
+      );
+    case "reasoning":
+      return (
+        <CollapsibleCard
+          icon={Brain}
+          title={t("timeline.reasoning")}
+          subtitle={kind.summary || undefined}
+          testId={`reasoning-${item.id}`}
+        >
+          <div className="space-y-3 text-xs leading-relaxed text-ink-soft">
+            {kind.summary ? (
+              <div>
+                <div className="mb-1 text-[10px] font-medium uppercase tracking-[0.06em] text-muted">
+                  {t("timeline.reasoningSummary")}
+                </div>
+                <MarkdownText text={kind.summary} onOpenUrl={onOpenUrl} />
+              </div>
+            ) : null}
+            {kind.content ? (
+              <div>
+                <div className="mb-1 text-[10px] font-medium uppercase tracking-[0.06em] text-muted">
+                  {t("timeline.reasoningContent")}
+                </div>
+                <MarkdownText text={kind.content} onOpenUrl={onOpenUrl} />
+              </div>
+            ) : null}
+            {!kind.summary && !kind.content ? (
+              <div className="text-muted">{t("timeline.commandNoOutput")}</div>
+            ) : null}
+          </div>
+        </CollapsibleCard>
+      );
+    case "commandExecution": {
+      const status = statusMeta(kind.status, t);
+      return (
+        <CollapsibleCard
+          icon={Terminal}
+          variant="command"
+          title={t("timeline.command")}
+          subtitle={kind.command}
+          meta={
+            <>
+              {kind.durationMs != null ? (
+                <span className="text-xs tabular-nums text-muted">{formatDuration(kind.durationMs)}</span>
+              ) : null}
+              {status.tone === "success" && !kind.exitCode ? (
+                <Check className="size-4 text-success" aria-label={status.label} />
+              ) : (
+                <Badge tone={kind.exitCode ? "danger" : status.tone}>
+                  {kind.exitCode ? t("timeline.exitCode", { code: kind.exitCode }) : status.label}
+                </Badge>
+              )}
+            </>
+          }
+          testId={`command-${item.id}`}
+        >
+          <div className="space-y-2.5">
+            <div className="flex items-center gap-2 text-xs">
+              {kind.cwd ? (
+                <>
+                  <span className="shrink-0 text-muted">{t("timeline.commandCwd")}</span>
+                  <span className="min-w-0 flex-1 break-all font-mono text-ink-soft">{kind.cwd}</span>
+                </>
+              ) : null}
+              {kind.exitCode === 0 ? (
+                <span className="shrink-0 text-success">{t("timeline.exitCode", { code: kind.exitCode })}</span>
+              ) : null}
+            </div>
+            <div className="font-mono text-xs break-all text-ink-soft">{kind.command}</div>
+            <div>
+              <div className="mb-1 text-[10px] font-medium uppercase tracking-[0.06em] text-muted">
+                {t("timeline.commandOutput")}
+              </div>
+              {kind.output ? (
+                <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-code-bg p-2.5 font-mono text-[12.5px] leading-relaxed text-ink-soft">
+                  {kind.output}
+                </pre>
+              ) : (
+                <div className="text-[11px] text-muted">{t("timeline.commandNoOutput")}</div>
+              )}
+            </div>
+          </div>
+        </CollapsibleCard>
+      );
+    }
+    case "fileChange": {
+      const status = statusMeta(kind.status, t);
+      return (
+        <CollapsibleCard
+          icon={FileDiff}
+          variant="files"
+          title={t("timeline.fileChange")}
+          meta={
+            <>
+              <span className="text-xs text-muted">{t("timeline.fileCount", { count: kind.files.length })}</span>
+              <DiffStats files={kind.files} />
+              {status.tone !== "success" ? <Badge tone={status.tone}>{status.label}</Badge> : null}
+            </>
+          }
+          testId={`file-change-${item.id}`}
+        >
+          {kind.files.length > 0 ? (
+            kind.files.map((file) => (
+              <FileDiffView key={file.path} file={file} defaultOpen={kind.files.length === 1} />
+            ))
+          ) : (
+            <div className="p-3 text-xs text-muted">{t("timeline.noDiff")}</div>
+          )}
+        </CollapsibleCard>
+      );
+    }
+    case "mcpToolCall": {
+      const status = statusMeta(kind.status, t);
+      return (
+        <CollapsibleCard
+          icon={Plug}
+          title={`${kind.server} / ${kind.tool}`}
+          meta={<Badge tone={status.tone}>{status.label}</Badge>}
+          testId={`mcp-${item.id}`}
+        >
+          <div className="space-y-3">
+            <JsonBlock label={t("timeline.toolArguments")} value={kind.argumentsJson} />
+            {kind.resultJson ? (
+              <JsonBlock label={t("timeline.toolResult")} value={kind.resultJson} />
+            ) : null}
+            {kind.error ? (
+              <div className="rounded-lg border border-danger/20 bg-danger-soft px-3 py-2 text-xs text-danger">
+                <div className="mb-1 font-medium">{t("timeline.toolError")}</div>
+                <div className="whitespace-pre-wrap break-words">{kind.error}</div>
+              </div>
+            ) : null}
+          </div>
+        </CollapsibleCard>
+      );
+    }
+    case "dynamicToolCall": {
+      const status = statusMeta(kind.status, t);
+      return (
+        <CollapsibleCard
+          icon={Wrench}
+          title={kind.namespace ? `${kind.namespace} / ${kind.tool}` : kind.tool}
+          meta={<Badge tone={status.tone}>{status.label}</Badge>}
+          testId={`dynamic-tool-${item.id}`}
+        >
+          <div className="space-y-3">
+            <JsonBlock label={t("timeline.toolArguments")} value={kind.argumentsJson} />
+            {kind.outputJson ? (
+              <JsonBlock label={t("timeline.toolResult")} value={kind.outputJson} />
+            ) : null}
+          </div>
+        </CollapsibleCard>
+      );
+    }
+    case "plan":
+      return (
+        <CollapsibleCard
+          icon={ListTodo}
+          title={t("timeline.plan")}
+          defaultOpen
+          testId={`plan-${item.id}`}
+        >
+          <MarkdownText text={kind.text} onOpenUrl={onOpenUrl} />
+        </CollapsibleCard>
+      );
+    case "contextCompaction":
+      return (
+        <div className="flex items-center gap-3 py-1.5" data-testid={`compaction-${item.id}`}>
+          <div className="h-px flex-1 bg-line" />
+          <div className="inline-flex items-center gap-1.5 rounded-full border border-line bg-panel-2/70 px-2.5 py-1 text-[10px] font-medium text-muted">
+            <Minimize2 className="h-3 w-3" aria-hidden="true" />
+            {t("timeline.compacted")}
+          </div>
+          <div className="h-px flex-1 bg-line" />
+        </div>
+      );
+    case "subAgentActivity": {
+      const status = statusMeta(kind.status, t);
+      return (
+        <CollapsibleCard
+          icon={Bot}
+          title={t("timeline.subagent")}
+          subtitle={kind.tool}
+          meta={<Badge tone={status.tone}>{status.label}</Badge>}
+          actions={
+            kind.childThreadId && onOpenSubagent ? (
+              <button
+                type="button"
+                onClick={() => onOpenSubagent(kind.childThreadId)}
+                className="inline-flex h-7 items-center gap-1 rounded-lg border border-line bg-panel px-2 text-[11px] font-medium text-accent-ink transition-colors hover:bg-accent-soft"
+              >
+                {t("timeline.subagentOpen")}
+                <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
+              </button>
+            ) : undefined
+          }
+          testId={`subagent-${item.id}`}
+        >
+          <div className="space-y-3 text-xs text-ink-soft">
+            {kind.model || kind.reasoningEffort ? (
+              <div className="flex flex-wrap gap-3 text-[11px]">
+                {kind.model ? (
+                  <span>
+                    <span className="text-muted">{t("timeline.model")}: </span>
+                    <span className="font-mono">{kind.model}</span>
+                  </span>
+                ) : null}
+                {kind.reasoningEffort ? (
+                  <span>
+                    <span className="text-muted">{t("timeline.effort")}: </span>
+                    {kind.reasoningEffort}
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
+            {kind.prompt ? (
+              <div>
+                <div className="mb-1 text-[10px] font-medium uppercase tracking-[0.06em] text-muted">
+                  {t("timeline.subagentPrompt")}
+                </div>
+                <div className="whitespace-pre-wrap rounded-lg border border-line bg-panel px-3 py-2 text-[12px]">
+                  {kind.prompt}
+                </div>
+              </div>
+            ) : null}
+            {kind.agents.length > 0 ? (
+              <div>
+                <div className="mb-1 text-[10px] font-medium uppercase tracking-[0.06em] text-muted">
+                  {t("timeline.subagentAgents")}
+                </div>
+                <div className="space-y-1">
+                  {kind.agents.map((agent) => (
+                    <div
+                      key={agent.threadId}
+                      className="flex items-center gap-2 rounded-lg bg-panel px-2.5 py-1.5"
+                    >
+                      <span className="font-mono text-[10px] text-muted">
+                        {agent.threadId.slice(0, 8)}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate text-[11px]">
+                        {agent.message || agent.status}
+                      </span>
+                      <Badge>{agent.status}</Badge>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+            {!kind.childThreadId && !kind.prompt && kind.agents.length === 0 ? (
+              <div className="text-muted">{t("timeline.commandNoOutput")}</div>
+            ) : null}
+          </div>
+        </CollapsibleCard>
+      );
+    }
+    case "image":
+      return (
+        <CollapsibleCard icon={ImageIcon} title={t("timeline.image")} subtitle={kind.path}>
+          <div className="break-all font-mono text-[11px] text-muted">{kind.path}</div>
+        </CollapsibleCard>
+      );
+    case "unknown":
+      return (
+        <CollapsibleCard
+          icon={CircleHelp}
+          title={t("timeline.unknownItem", { type: kind.itemType })}
+        >
+          <div className="font-mono text-[11px] text-muted">{kind.itemType}</div>
+        </CollapsibleCard>
+      );
+  }
+}
+
+function JsonBlock({ label, value }: { label: string; value: string }) {
+  return (
+    <div>
+      <div className="mb-1 text-[10px] font-medium uppercase tracking-[0.06em] text-muted">
+        {label}
+      </div>
+      <pre className="max-h-56 overflow-auto rounded-lg bg-code-bg p-2.5 font-mono text-[12.5px] leading-relaxed text-ink-soft">
+        {prettyJson(value)}
+      </pre>
+    </div>
+  );
+}
+
+const messageTime = new Intl.DateTimeFormat(undefined, {
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+
+export function Timeline({ snapshot, onOpenSubagent, onRespond, onOpenUrl }: TimelineProps) {
+  const { t } = useI18n();
+  const scrollerRef = useRef<HTMLDivElement>(null);
+  const stickToBottom = useRef(true);
+  const [showLatest, setShowLatest] = useState(false);
+
+  const scrollToLatest = () => {
+    const node = scrollerRef.current;
+    if (node) node.scrollTop = node.scrollHeight;
+    stickToBottom.current = true;
+    setShowLatest(false);
+  };
+
+  useEffect(() => {
+    const node = scrollerRef.current;
+    if (!node || !stickToBottom.current) return;
+    node.scrollTop = node.scrollHeight;
+  }, [snapshot.items, snapshot.pendingRequests, snapshot.activeTurnId]);
+
+  useEffect(() => {
+    const node = scrollerRef.current;
+    if (!node || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (stickToBottom.current) node.scrollTop = node.scrollHeight;
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+
+  const respond =
+    onRespond ??
+    (async () => {
+      throw new Error("Pending responses are unavailable");
+    });
+
+  return (
+    <div className="relative min-h-0 flex-1">
+      <div
+        ref={scrollerRef}
+        onScroll={(event) => {
+          const node = event.currentTarget;
+          stickToBottom.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48;
+          setShowLatest(!stickToBottom.current);
+        }}
+        className="h-full overflow-y-auto py-7"
+        id="thread-timeline"
+        data-testid="timeline-scroller"
+      >
+        <div className="thread-column flex flex-col gap-3.5">
+          {snapshot.items.length === 0 && snapshot.pendingRequests.length === 0 ? (
+            <div className="flex flex-col items-center justify-center px-4 py-16 text-center">
+              <div className="flex h-11 w-11 items-center justify-center text-muted">
+                <MessageSquare className="h-5 w-5" aria-hidden="true" />
+              </div>
+              <h2 className="mt-3 text-sm font-semibold text-ink">
+                {t("timeline.emptyTitle")}
+              </h2>
+              <p className="mt-1 max-w-sm text-xs leading-relaxed text-muted">
+                {t("timeline.emptyDescription")}
+              </p>
+            </div>
+          ) : null}
+
+          {snapshot.items.map((item, index, items) => {
+            const previous = items[index - 1];
+            const next = items[index + 1];
+            const user = item.kind.type === "userMessage";
+            const start = !user && item.kind.type !== "contextCompaction" &&
+              (!previous || previous.kind.type === "userMessage" || previous.turnId !== item.turnId);
+            const end = !next || next.kind.type === "userMessage" || next.turnId !== item.turnId;
+            return (
+              <article
+                key={item.id}
+                data-testid={`timeline-item-${item.id}`}
+                aria-label={user ? t("timeline.userMessage") : undefined}
+                title={user && item.createdAt > 0 ? messageTime.format(timestampToMs(item.createdAt)) : undefined}
+                className={cn(
+                  "reveal-row min-w-0",
+                  (item.kind.type === "assistantMessage" || item.kind.type === "plan") && "text-[15px] leading-[1.8]",
+                  previous && (user || start) && "mt-5",
+                )}
+              >
+                {start ? (
+                  <div className="mb-2 flex items-baseline gap-2">
+                    <span className="text-sm font-semibold">{t("timeline.assistant")}</span>
+                    {item.createdAt > 0 ? (
+                      <time className="text-[11.5px] tabular-nums text-muted">
+                        {messageTime.format(timestampToMs(item.createdAt))}
+                      </time>
+                    ) : null}
+                  </div>
+                ) : null}
+                <TimelineItemView item={item} onOpenSubagent={onOpenSubagent} onOpenUrl={onOpenUrl} />
+                {end && item.kind.type === "assistantMessage" && item.kind.text ? (
+                  <div className="row-tools mt-2 -ml-1.5 flex w-fit">
+                    <CopyButton label={t("timeline.copy")} text={item.kind.text} />
+                  </div>
+                ) : null}
+              </article>
+            );
+          })}
+
+          {snapshot.pendingRequests.map((request) => (
+            <PendingRequestCard
+              key={request.requestId}
+              request={request}
+              onRespond={respond}
+              onOpenUrl={onOpenUrl}
+            />
+          ))}
+        </div>
+      </div>
+      {showLatest ? (
+        <button
+          type="button"
+          title={t("timeline.latest")}
+          aria-label={t("timeline.latest")}
+          onClick={scrollToLatest}
+          className="absolute bottom-4 left-1/2 flex size-9 -translate-x-1/2 items-center justify-center rounded-full border border-line bg-panel text-ink-soft shadow-md hover:bg-panel-2"
+        >
+          <ArrowDown className="size-4" aria-hidden="true" />
+        </button>
+      ) : null}
+    </div>
+  );
+}

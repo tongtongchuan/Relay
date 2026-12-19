@@ -1,16 +1,55 @@
 # Relay
 
-Relay is a desktop client for the Codex app-server on Windows, macOS and Linux.
-It bundles Codex and keeps its data separate from an existing Codex CLI setup.
+Relay is a local desktop client for the Codex CLI. It manages projects, sessions, timelines, approvals, and queued work while leaving authentication, model catalogues, configuration, and conversation history to Codex.
 
-Choose a local workspace, add a Responses API provider and select a model.
-Send text and images, review Codex requests in the chat that made them and
-keep other conversations running. Relay restores your chats and drafts when
-you reopen the app.
+Relay does not require `codex login`. Existing Codex authentication through CLI sign-in, API keys, or a custom provider is used unchanged; Relay never stores credentials.
 
-- [Install, update or remove Relay](docs/install.md)
-- [Set up a workspace and provider](docs/chat.md)
-- [Run Relay from source and test a change](CONTRIBUTING.md)
-- [Build and verify desktop packages](docs/packaging.md)
-- [Test a desktop build](docs/acceptance.md)
-- [Relay license](LICENSE) and [bundled third-party notices](docs/packaging.md#third-party-notices)
+The product and architecture specification is maintained alongside this repository as a separate `DESIGN.md` document and is intentionally not tracked here.
+
+## Development
+
+Prerequisites:
+
+- Node.js 24 or newer and pnpm 12 or newer
+- Rust 1.95 or newer
+- Tauri 2 system dependencies for your platform
+- `codex-cli` 0.179.0 or newer
+
+```bash
+pnpm install
+pnpm tauri dev
+```
+
+Useful checks:
+
+```bash
+pnpm typecheck
+pnpm test
+pnpm lint
+cargo test --manifest-path src-tauri/Cargo.toml
+```
+
+The TypeScript IPC bindings are generated from the Rust domain types:
+
+```bash
+cargo run --manifest-path src-tauri/Cargo.toml --bin export_bindings
+```
+
+Relay targets `codex-cli 0.179.0` as its protocol baseline. When upgrading Codex, regenerate and diff the app-server protocol before changing the narrow adapters under `src-tauri/src/codex/`:
+
+```bash
+codex app-server generate-json-schema --experimental --out /tmp/codex-schema
+```
+
+## Release signing
+
+The release workflow uses Tauri updater artifacts. Before publishing a release:
+
+1. Generate an updater signing key pair with `pnpm tauri signer generate -w ~/.tauri/relay.key`.
+2. Store the private key and password as `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` in GitHub Actions secrets.
+3. Replace the placeholder `pubkey` and release repository URL in `src-tauri/tauri.release.conf.json` with the generated public key and the real release endpoint.
+4. Confirm the `latest.json` updater manifest is attached to the draft GitHub Release before publishing it.
+
+The release workflow validates the updater configuration and signing secret before packaging, so a tag build fails fast while any placeholder values remain.
+
+The release workflow builds a Linux x64 AppImage + deb, a macOS universal dmg, and a Windows x64 NSIS installer. Code signing and Apple notarization can be added to the same workflow when certificates are available.

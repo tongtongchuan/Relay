@@ -1,14 +1,6 @@
 {
+  "$schema": "https://schema.tauri.app/config/2",
   "bundle": {
-    "targets": ["deb", "appimage"],
-    "resources": ["resources/licenses/"],
-    "linux": {
-      "deb": {
-        "files": { "/usr/libexec/relay/codex": "resources/codex" }
-      },
-      "appimage": {
-        "files": { "/usr/libexec/relay/codex": "resources/codex" }
-      }
-    }
+    "targets": ["deb", "appimage"]
   }
 }

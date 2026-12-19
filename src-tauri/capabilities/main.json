@@ -1,6 +1,0 @@
-{
-  "identifier": "main",
-  "description": "The main window flushes pending drafts before closing.",
-  "windows": ["main"],
-  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten", "core:window:allow-destroy"]
-}

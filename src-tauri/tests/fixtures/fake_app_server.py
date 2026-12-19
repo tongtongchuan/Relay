@@ -1,0 +1,846 @@
+#!/usr/bin/env python3
+"""Scripted Codex app-server process used by Relay integration tests.
+
+The fixture speaks the real newline-delimited JSON-RPC protocol over stdin/stdout and
+persists thread state in RELAY_FAKE_STATE_DIR so separate Relay processes observe the
+same authoritative history. RELAY_FAKE_SCENARIO controls turn timing and reverse RPCs.
+"""
+
+import json
+import os
+import pathlib
+import sys
+import time
+import uuid
+
+SCENARIO = os.environ.get("RELAY_FAKE_SCENARIO", "complete")
+STATE_DIR = pathlib.Path(os.environ.get("RELAY_FAKE_STATE_DIR", "."))
+LOG_PATH = os.environ.get("RELAY_FAKE_LOG")
+STATE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def now_s():
+    return int(time.time())
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def log_entry(entry):
+    if not LOG_PATH:
+        return
+    with open(LOG_PATH, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+
+def send(message):
+    sys.stdout.write(json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def respond(request_id, result=None):
+    send({"jsonrpc": "2.0", "id": request_id, "result": {} if result is None else result})
+
+
+def respond_error(request_id, code, message):
+    send({"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}})
+
+
+def notify(method, params):
+    send({"jsonrpc": "2.0", "method": method, "params": params})
+
+
+def thread_path(thread_id):
+    return STATE_DIR / f"{thread_id}.json"
+
+
+def load_thread(thread_id):
+    path = thread_path(thread_id)
+    if not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save_thread(thread):
+    thread["updatedAt"] = now_s()
+    thread["recencyAt"] = thread["updatedAt"]
+    path = thread_path(thread["id"])
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(thread, ensure_ascii=False), encoding="utf-8")
+    temporary.replace(path)
+
+
+def public_thread(thread, include_turns=True):
+    result = dict(thread)
+    result["turns"] = thread.get("turns", []) if include_turns else []
+    return result
+
+
+def new_thread(cwd, model=None):
+    thread_id = "thread-" + uuid.uuid4().hex[:10]
+    timestamp = now_s()
+    thread = {
+        "id": thread_id,
+        "sessionId": thread_id,
+        "forkedFromId": None,
+        "parentThreadId": None,
+        "preview": "",
+        "cwd": cwd or os.getcwd(),
+        "model": model or "gpt-5",
+        "reasoningEffort": "medium",
+        "createdAt": timestamp,
+        "updatedAt": timestamp,
+        "recencyAt": timestamp,
+        "status": {"type": "idle"},
+        "name": None,
+        "agentNickname": None,
+        "agentRole": None,
+        "turns": [],
+        "archived": False,
+        "goal": None,
+        "turnCounter": 0,
+        "indexed": SCENARIO != "lag_index",
+    }
+    save_thread(thread)
+    return thread
+
+
+def first_user_text(turn):
+    for item in turn.get("items", []):
+        if item.get("type") != "userMessage":
+            continue
+        parts = []
+        for content in item.get("content", []):
+            if content.get("type") == "text":
+                parts.append(content.get("text", ""))
+        if parts:
+            return "\n".join(parts)
+    return ""
+
+
+def make_user_item(turn_id, input_items):
+    return {
+        "type": "userMessage",
+        "id": f"user-{turn_id}",
+        "content": input_items,
+        "clientId": None,
+    }
+
+
+def split_chunks(text, size=12):
+    return [text[index : index + size] for index in range(0, len(text), size)]
+
+
+def emit_assistant_stream(thread_id, turn_id, text):
+    item_id = f"assistant-{turn_id}"
+    notify(
+        "item/started",
+        {
+            "threadId": thread_id,
+            "turnId": turn_id,
+            "startedAtMs": now_ms(),
+            "item": {"type": "agentMessage", "id": item_id, "text": ""},
+        },
+    )
+    for chunk in split_chunks(text):
+        notify(
+            "item/agentMessage/delta",
+            {
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "itemId": item_id,
+                "delta": chunk,
+            },
+        )
+    notify(
+        "item/completed",
+        {
+            "threadId": thread_id,
+            "turnId": turn_id,
+            "completedAtMs": now_ms(),
+            "item": {"type": "agentMessage", "id": item_id, "text": text},
+        },
+    )
+    return {"type": "agentMessage", "id": item_id, "text": text, "phase": None}
+
+
+def complete_turn(thread, turn, status="completed", assistant_text=None, error=None):
+    turn["status"] = status
+    turn["completedAt"] = now_s()
+    thread["indexed"] = True
+    if error:
+        turn["error"] = {"message": error}
+    if assistant_text is not None:
+        emit_assistant_stream(thread["id"], turn["id"], assistant_text)
+        turn.setdefault("items", []).append(
+            {
+                "type": "agentMessage",
+                "id": f"assistant-{turn['id']}",
+                "text": assistant_text,
+                "phase": None,
+            }
+        )
+    thread["status"] = {"type": "idle"}
+    if not thread.get("preview"):
+        thread["preview"] = first_user_text(turn)
+    save_thread(thread)
+    notify("turn/completed", {"threadId": thread["id"], "turn": turn})
+
+
+active = None
+
+
+def get_active():
+    return active
+
+
+def set_active(thread_id, turn_id):
+    global active
+    active = {"threadId": thread_id, "turnId": turn_id}
+
+
+def clear_active():
+    global active
+    active = None
+
+
+def finish_active(status="completed", assistant_text=None, error=None):
+    current = get_active()
+    if not current:
+        return
+    thread = load_thread(current["threadId"])
+    if not thread:
+        clear_active()
+        return
+    turn = next((t for t in thread.get("turns", []) if t["id"] == current["turnId"]), None)
+    if turn is not None:
+        complete_turn(thread, turn, status=status, assistant_text=assistant_text, error=error)
+    clear_active()
+
+
+def handle_turn_start(request_id, params):
+    thread = load_thread(params["threadId"])
+    if thread is None:
+        respond_error(request_id, -32004, "thread not found")
+        return
+    if thread.get("archived"):
+        respond_error(request_id, -32009, "thread is archived")
+        return
+    if SCENARIO == "turn_start_error":
+        respond_error(request_id, -32602, "simulated turn start failure")
+        return
+    thread["turnCounter"] = int(thread.get("turnCounter", 0)) + 1
+    turn_number = thread["turnCounter"]
+    turn_id = f"turn-{turn_number}"
+    turn = {
+        "id": turn_id,
+        "clientTurnId": None,
+        "rootTurnId": None,
+        "status": "inProgress",
+        "items": [make_user_item(turn_id, params.get("input", []))],
+        "error": None,
+        "startedAt": now_s(),
+        "completedAt": None,
+        "durationMs": None,
+    }
+    thread.setdefault("turns", []).append(turn)
+    thread["status"] = {"type": "active", "activeFlags": []}
+    if params.get("model"):
+        thread["model"] = params["model"]
+    if params.get("effort"):
+        thread["reasoningEffort"] = params["effort"]
+    if (SCENARIO == "lost_queue_reply" and turn_number == 2) or (
+        SCENARIO == "lost_first_reply" and turn_number == 1
+    ):
+        # The process accepted and completed the work but its reply never arrived.
+        turn["status"] = "completed"
+        thread["status"] = {"type": "idle"}
+        save_thread(thread)
+        sys.exit(7)
+    save_thread(thread)
+    set_active(thread["id"], turn_id)
+
+    respond(request_id, {"turn": turn})
+    notify("turn/started", {"threadId": thread["id"], "turn": turn})
+
+    if SCENARIO == "crash":
+        sys.stderr.write("fake app-server crashed during turn\n")
+        sys.stderr.flush()
+        sys.exit(7)
+
+    if SCENARIO == "duplicate_completion" and turn_number == 2:
+        notify("turn/completed", {"threadId": thread["id"], "turn": thread["turns"][0]})
+        notify("thread/name/updated", {"threadId": thread["id"], "threadName": "after duplicate"})
+        return
+
+    if turn_number == 1 and SCENARIO in (
+        "hold_first", "steer_complete", "lag_index", "lost_queue_reply", "duplicate_completion",
+        "delayed_start",
+    ):
+        return
+
+    if SCENARIO in ("approval", "approval_choices"):
+        command_item = {
+            "type": "commandExecution",
+            "id": f"command-{turn_id}",
+            "command": "echo hi",
+            "cwd": thread["cwd"],
+            "status": "inProgress",
+            "commandActions": [],
+            "source": "agent",
+            "processId": None,
+        }
+        notify(
+            "item/started",
+            {
+                "threadId": thread["id"],
+                "turnId": turn_id,
+                "startedAtMs": now_ms(),
+                "item": command_item,
+            },
+        )
+        # The reverse request uses a numeric request id. Relay responds with a result
+        # envelope; the main loop finishes the turn when it arrives.
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 900,
+                "method": "item/commandExecution/requestApproval",
+                "params": {
+                    "kind": "command",
+                    "threadId": thread["id"],
+                    "turnId": turn_id,
+                    "itemId": command_item["id"],
+                    "command": "echo hi",
+                    "cwd": thread["cwd"],
+                    "reason": "fixture approval",
+                    **({"availableDecisions": [
+                        {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["echo", "hi"]}},
+                        {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["echo"]}},
+                        "decline",
+                    ]} if SCENARIO == "approval_choices" else {}),
+                    "startedAtMs": now_ms(),
+                },
+            }
+        )
+        return
+
+    if SCENARIO == "question":
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 901,
+                "method": "item/tool/requestUserInput",
+                "params": {
+                    "threadId": thread["id"],
+                    "turnId": turn_id,
+                    "itemId": f"question-{turn_id}",
+                    "isBlocking": True,
+                    "questions": [
+                        {
+                            "id": "target",
+                            "header": "Target",
+                            "question": "Which target should I use?",
+                            "options": [
+                                {"label": "dev", "description": "Development"},
+                                {"label": "prod", "description": "Production"},
+                            ],
+                            "isOther": False,
+                            "isSecret": False,
+                        }
+                    ],
+                },
+            }
+        )
+        return
+
+    if SCENARIO == "file_patch":
+        item_id = f"file-{turn_id}"
+        started_item = {
+            "type": "fileChange",
+            "id": item_id,
+            "changes": [],
+            "status": "inProgress",
+        }
+        notify(
+            "item/started",
+            {
+                "threadId": thread["id"],
+                "turnId": turn_id,
+                "startedAtMs": now_ms(),
+                "item": started_item,
+            },
+        )
+        changes = [
+            {
+                "path": "src/main.rs",
+                "kind": {"type": "update"},
+                "diff": "@@ -1 +1 @@\n-old\n+new",
+            }
+        ]
+        notify(
+            "item/fileChange/patchUpdated",
+            {
+                "threadId": thread["id"],
+                "turnId": turn_id,
+                "itemId": item_id,
+                "changes": changes,
+            },
+        )
+        completed_item = {
+            "type": "fileChange",
+            "id": item_id,
+            "changes": changes,
+            "status": "completed",
+        }
+        turn["items"].append(completed_item)
+        save_thread(thread)
+        notify(
+            "item/completed",
+            {
+                "threadId": thread["id"],
+                "turnId": turn_id,
+                "completedAtMs": now_ms(),
+                "item": completed_item,
+            },
+        )
+        complete_turn(thread, turn, assistant_text="Patched")
+        return
+
+    text = first_user_text(turn)
+    complete_turn(thread, turn, assistant_text=f"Echo: {text}")
+
+
+def handle_turn_steer(request_id, params):
+    current = get_active()
+    if not current or current["turnId"] != params.get("expectedTurnId"):
+        respond_error(request_id, -32602, "no matching active turn")
+        return
+    thread = load_thread(current["threadId"])
+    turn = next(t for t in thread["turns"] if t["id"] == current["turnId"])
+    user_item = make_user_item(f"{turn['id']}-steer-{len(turn['items'])}", params.get("input", []))
+    turn["items"].append(user_item)
+    save_thread(thread)
+    respond(request_id, {"turnId": current["turnId"]})
+    notify(
+        "item/completed",
+        {
+            "threadId": thread["id"],
+            "turnId": current["turnId"],
+            "completedAtMs": now_ms(),
+            "item": user_item,
+        },
+    )
+    if SCENARIO == "steer_complete":
+        text = first_user_text(turn)
+        finish_active(status="completed", assistant_text=f"Steered: {text}")
+
+
+def handle_turn_interrupt(request_id, params):
+    current = get_active()
+    if not current or current["turnId"] != params.get("turnId"):
+        respond_error(request_id, -32602, "no matching active turn")
+        return
+    respond(request_id, {})
+    finish_active(status="interrupted")
+
+
+def handle_thread_list(request_id, params):
+    included = params.get("includedThreadIds")
+    archived_filter = params.get("archived")
+    threads = []
+    for path in sorted(STATE_DIR.glob("*.json")):
+        try:
+            thread = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if included is not None and thread.get("id") not in included:
+            continue
+        if archived_filter is not None and bool(thread.get("archived")) != bool(archived_filter):
+            continue
+        if not thread.get("indexed", True):
+            continue
+        threads.append(public_thread(thread, include_turns=False))
+    threads.sort(key=lambda item: item.get("recencyAt") or 0, reverse=True)
+    respond(
+        request_id,
+        {"data": threads, "nextCursor": None, "backwardsCursor": None},
+    )
+
+
+def handle_request(request_id, method, params):
+    if method == "initialize":
+        respond(
+            request_id,
+            {
+                "userAgent": "relay-fake/0.179.0",
+                "codexHome": str(STATE_DIR),
+                "platformFamily": "unix",
+                "platformOs": sys.platform,
+            },
+        )
+        return
+
+    if method == "thread/start":
+        if SCENARIO == "delayed_start":
+            deadline = time.monotonic() + 8
+            while not (STATE_DIR / "release-start").exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+        thread = new_thread(params.get("cwd"), params.get("model"))
+        respond(
+            request_id,
+            {
+                "thread": public_thread(thread, include_turns=True),
+                "model": thread["model"],
+                "modelProvider": "openai",
+                "reasoningEffort": thread["reasoningEffort"],
+                "cwd": thread["cwd"],
+                "approvalPolicy": params.get("approvalPolicy", "on-request"),
+                "approvalsReviewer": params.get("approvalsReviewer", "user"),
+                "sandbox": params.get("sandbox", "read-only"),
+            },
+        )
+        return
+
+    if method == "thread/resume":
+        if SCENARIO == "slow_open":
+            time.sleep(5)
+        thread = load_thread(params.get("threadId"))
+        if thread is None:
+            respond_error(request_id, -32004, "thread not found")
+            return
+        if thread.get("archived"):
+            respond_error(request_id, -32009, "thread is archived")
+            return
+        respond(
+            request_id,
+            {
+                "thread": public_thread(thread, include_turns=True),
+                "model": thread.get("model") or "gpt-5",
+                "modelProvider": "openai",
+                "reasoningEffort": thread.get("reasoningEffort") or "medium",
+                "cwd": thread.get("cwd") or os.getcwd(),
+                "approvalPolicy": params.get("approvalPolicy", "on-request"),
+                "approvalsReviewer": params.get("approvalsReviewer", "user"),
+                "sandbox": params.get("sandbox", "read-only"),
+                "collaborationMode": None,
+            },
+        )
+        return
+
+    if method == "thread/read":
+        thread = load_thread(params.get("threadId"))
+        if thread is None:
+            respond_error(request_id, -32004, "thread not found")
+            return
+        respond(
+            request_id,
+            {"thread": public_thread(thread, include_turns=bool(params.get("includeTurns")))},
+        )
+        return
+
+    if method == "thread/list":
+        handle_thread_list(request_id, params)
+        return
+
+    if method == "thread/archive":
+        thread = load_thread(params.get("threadId"))
+        if thread is None:
+            respond_error(request_id, -32004, "thread not found")
+            return
+        thread["archived"] = True
+        save_thread(thread)
+        respond(request_id, {})
+        return
+
+    if method == "thread/unarchive":
+        thread = load_thread(params.get("threadId"))
+        if thread is None:
+            respond_error(request_id, -32004, "thread not found")
+            return
+        thread["archived"] = False
+        save_thread(thread)
+        respond(request_id, {})
+        return
+
+    if method == "thread/delete":
+        path = thread_path(params.get("threadId", ""))
+        if path.exists():
+            path.unlink()
+            respond(request_id, {})
+        else:
+            respond_error(request_id, -32004, "thread not found")
+        return
+
+    if method == "thread/name/set":
+        thread = load_thread(params.get("threadId"))
+        if thread is None:
+            respond_error(request_id, -32004, "thread not found")
+            return
+        thread["name"] = params.get("name")
+        save_thread(thread)
+        respond(request_id, {})
+        notify(
+            "thread/name/updated",
+            {"threadId": thread["id"], "threadName": params.get("name")},
+        )
+        return
+
+    if method == "thread/fork":
+        source = load_thread(params.get("threadId"))
+        if source is None:
+            respond_error(request_id, -32004, "thread not found")
+            return
+        forked = new_thread(source.get("cwd"), source.get("model"))
+        forked["forkedFromId"] = source["id"]
+        forked["preview"] = source.get("preview", "")
+        forked["turns"] = json.loads(json.dumps(source.get("turns", [])))
+        forked["turnCounter"] = source.get("turnCounter", 0)
+        save_thread(forked)
+        respond(
+            request_id,
+            {
+                "thread": public_thread(forked, include_turns=True),
+                "model": forked["model"],
+                "modelProvider": "openai",
+                "reasoningEffort": forked["reasoningEffort"],
+                "cwd": forked["cwd"],
+                "approvalPolicy": "on-request",
+                "approvalsReviewer": "user",
+                "sandbox": "read-only",
+            },
+        )
+        return
+
+    if method == "thread/goal/get":
+        thread = load_thread(params.get("threadId"))
+        if thread is None:
+            respond_error(request_id, -32004, "thread not found")
+            return
+        respond(request_id, {"goal": thread.get("goal")})
+        return
+
+    if method == "thread/goal/set":
+        thread = load_thread(params.get("threadId"))
+        if thread is None:
+            respond_error(request_id, -32004, "thread not found")
+            return
+        timestamp = now_ms()
+        existing = thread.get("goal")
+        goal = {
+            "threadId": thread["id"],
+            "objective": params.get("objective") or "",
+            "status": params.get("status") or (existing or {}).get("status", "active"),
+            "tokenBudget": params.get("tokenBudget"),
+            "tokensUsed": (existing or {}).get("tokensUsed", 0),
+            "timeUsedSeconds": (existing or {}).get("timeUsedSeconds", 0),
+            "createdAt": (existing or {}).get("createdAt", timestamp),
+            "updatedAt": timestamp,
+        }
+        thread["goal"] = goal
+        save_thread(thread)
+        respond(request_id, {"goal": goal})
+        notify(
+            "thread/goal/updated",
+            {"threadId": thread["id"], "turnId": None, "goal": goal},
+        )
+        return
+
+    if method == "thread/goal/clear":
+        thread = load_thread(params.get("threadId"))
+        if thread is None:
+            respond_error(request_id, -32004, "thread not found")
+            return
+        thread["goal"] = None
+        save_thread(thread)
+        respond(request_id, {"cleared": True})
+        notify("thread/goal/cleared", {"threadId": thread["id"]})
+        return
+
+    if method == "thread/compact/start":
+        thread = load_thread(params.get("threadId"))
+        if thread is None:
+            respond_error(request_id, -32004, "thread not found")
+            return
+        turn_id = f"compact-{len(thread.get('turns', [])) + 1}"
+        item = {"type": "contextCompaction", "id": f"compact-item-{turn_id}"}
+        turn = {
+            "id": turn_id,
+            "clientTurnId": None,
+            "rootTurnId": None,
+            "status": "completed",
+            "items": [item],
+            "error": None,
+            "startedAt": now_s(),
+            "completedAt": now_s(),
+            "durationMs": 0,
+        }
+        thread.setdefault("turns", []).append(turn)
+        save_thread(thread)
+        respond(request_id, {})
+        notify(
+            "item/completed",
+            {
+                "threadId": thread["id"],
+                "turnId": turn_id,
+                "completedAtMs": now_ms(),
+                "item": item,
+            },
+        )
+        notify("thread/compacted", {"threadId": thread["id"], "turnId": turn_id})
+        notify("turn/completed", {"threadId": thread["id"], "turn": turn})
+        return
+
+    if method == "turn/start":
+        handle_turn_start(request_id, params)
+        return
+
+    if method == "turn/steer":
+        handle_turn_steer(request_id, params)
+        return
+
+    if method == "turn/interrupt":
+        handle_turn_interrupt(request_id, params)
+        return
+
+    if method == "model/list":
+        respond(
+            request_id,
+            {
+                "data": [
+                    {
+                        "id": "gpt-5",
+                        "model": "gpt-5",
+                        "displayName": "GPT-5",
+                        "description": "Fixture default model",
+                        "defaultReasoningEffort": "medium",
+                        "supportedReasoningEfforts": [
+                            {"reasoningEffort": "low", "description": "Fast"},
+                            {"reasoningEffort": "medium", "description": "Balanced"},
+                            {"reasoningEffort": "high", "description": "Deep"},
+                        ],
+                        "isDefault": True,
+                        "hidden": False,
+                    },
+                    {
+                        "id": "gpt-5-mini",
+                        "model": "gpt-5-mini",
+                        "displayName": "GPT-5 mini",
+                        "description": "Fixture compact model",
+                        "defaultReasoningEffort": "low",
+                        "supportedReasoningEfforts": [
+                            {"reasoningEffort": "low", "description": "Fast"}
+                        ],
+                        "isDefault": False,
+                        "hidden": False,
+                    },
+                ],
+                "nextCursor": None,
+            },
+        )
+        return
+
+    if method == "collaborationMode/list":
+        modes = (
+            []
+            if SCENARIO == "no_plan"
+            else [
+                {"name": "Plan", "mode": "plan", "model": None, "reasoning_effort": None},
+                {"name": "Default", "mode": "default", "model": None, "reasoning_effort": None},
+            ]
+        )
+        respond(request_id, {"data": modes})
+        return
+
+    if method == "fuzzyFileSearch":
+        root = (params.get("roots") or [os.getcwd()])[0]
+        respond(
+            request_id,
+            {
+                "files": [
+                    {
+                        "file_name": "README.md",
+                        "path": f"{root}/README.md",
+                        "root": root,
+                        "match_type": "file",
+                        "score": 100,
+                        "indices": None,
+                    }
+                ]
+            },
+        )
+        return
+
+    respond_error(request_id, -32601, f"unknown method {method}")
+
+
+def handle_client_response(message):
+    request_id = message.get("id")
+    if request_id == 900 and SCENARIO in ("approval", "approval_choices"):
+        current = get_active()
+        if not current:
+            return
+        thread = load_thread(current["threadId"])
+        turn = next(t for t in thread["turns"] if t["id"] == current["turnId"])
+        command_id = f"command-{current['turnId']}"
+        command_item = {
+            "type": "commandExecution",
+            "id": command_id,
+            "command": "echo hi",
+            "cwd": thread["cwd"],
+            "status": "completed",
+            "aggregatedOutput": "hi\n",
+            "exitCode": 0,
+            "durationMs": 10,
+            "commandActions": [],
+            "source": "agent",
+            "processId": None,
+        }
+        turn["items"].append(command_item)
+        save_thread(thread)
+        notify(
+            "item/completed",
+            {
+                "threadId": thread["id"],
+                "turnId": current["turnId"],
+                "completedAtMs": now_ms(),
+                "item": command_item,
+            },
+        )
+        decision = (message.get("result") or {}).get("decision")
+        finish_active(
+            status="completed",
+            assistant_text=f"Approval response: {decision}",
+        )
+    elif request_id == 901 and SCENARIO == "question":
+        answers = (message.get("result") or {}).get("answers") or {}
+        answer = ""
+        if "target" in answers:
+            answer = (answers["target"].get("answers") or [""])[0]
+        finish_active(status="completed", assistant_text=f"Target: {answer}")
+
+
+def main():
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            message = json.loads(line)
+        except Exception:
+            continue
+        log_entry({"pid": os.getpid(), "message": message})
+        if "method" in message:
+            request_id = message.get("id")
+            method = message["method"]
+            params = message.get("params") or {}
+            if request_id is None:
+                continue
+            handle_request(request_id, method, params)
+        elif "id" in message:
+            handle_client_response(message)
+
+
+if __name__ == "__main__":
+    main()
