@@ -1,0 +1,100 @@
+.markdown-body {
+  overflow-wrap: anywhere;
+
+  & > * + *, & :where(blockquote, li) > :where(p, div, blockquote) + * {
+    margin-top: 0.75em;
+  }
+
+  & :is(h1, h2, h3, h4, h5, h6) {
+    margin-top: 1.15em;
+    line-height: 1.4;
+    font-weight: 600;
+    text-wrap: pretty;
+  }
+
+  & :is(h1, h2, h3, h4, h5, h6):first-child {
+    margin-top: 0;
+  }
+
+  & :is(h1, h2, h3, h4, h5, h6) + * { margin-top: 0.4em; }
+
+  & h1 { font-size: 1.35em; }
+  & h2 { font-size: 1.2em; }
+  & h3 { font-size: 1.08em; }
+  & strong { font-weight: 600; }
+
+  & a {
+    color: var(--accent-ink);
+    text-decoration: underline;
+    text-decoration-color: var(--muted-2);
+    text-underline-offset: 0.2em;
+  }
+
+  & a:hover { text-decoration-color: currentColor; }
+
+  & :not(pre) > code {
+    padding: 0.1em 0.3em;
+    border-radius: 0.3em;
+    background: var(--panel-2);
+    font-size: 0.91em;
+    white-space: break-spaces;
+  }
+
+  & :is(ol, ul) { padding-inline-start: 1.6em; }
+  & ol { list-style: decimal; }
+  & ul { list-style: disc; }
+  & ul ul { list-style: circle; }
+  & li::marker { color: var(--muted); }
+  & li + li, & li :is(ul, ol) { margin-top: 0.2em; }
+
+  & .task-list-item {
+    list-style: none;
+  }
+
+  & .task-list-item input[type="checkbox"] {
+    width: 1em;
+    height: 1em;
+    margin-inline: -1.5em 0.25em;
+    vertical-align: -0.1em;
+    accent-color: var(--ink);
+  }
+
+  & blockquote {
+    border-inline-start: 3px solid var(--line-strong);
+    padding-inline-start: 1em;
+    color: var(--ink-soft);
+  }
+
+  & hr {
+    border-color: var(--line);
+    margin-block: 1.2em;
+  }
+
+  & table {
+    width: max-content;
+    min-width: 100%;
+    font-size: 0.93em;
+    line-height: 1.6;
+    font-variant-numeric: tabular-nums;
+  }
+
+  & :is(th, td) {
+    max-width: 28rem;
+    padding: 0.5em 0.85em;
+    text-align: start;
+    vertical-align: top;
+    border-bottom: 1px solid var(--line);
+  }
+
+  & th {
+    font-weight: 600;
+    border-bottom-color: var(--line-strong);
+  }
+
+  & .footnotes {
+    border-top: 1px solid var(--line);
+    padding-top: 0.75em;
+    color: var(--ink-soft);
+    font-size: 0.88em;
+  }
+}

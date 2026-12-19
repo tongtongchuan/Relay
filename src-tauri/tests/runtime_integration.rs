@@ -1,0 +1,1371 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use relay_lib::codex::process::CodexLaunch;
+use relay_lib::codex::{CodexCatalog, ProcessCodexEngine};
+use relay_lib::core::errors::{CoreError, codes};
+use relay_lib::core::events::{CoreEvent, CoreEventSink, NotificationKind, ThreadEvent};
+use relay_lib::core::model::{
+    CodexProbe, PendingRequestKind, PendingResponse, QuestionAnswer, SendOutcome,
+    ThreadLifecycleStatus, ThreadOptions, ThreadSnapshot, TimelineItemKind,
+};
+use relay_lib::core::runtime::RuntimeService;
+use relay_lib::store::Store;
+use serde_json::Value;
+use tempfile::TempDir;
+
+#[derive(Default)]
+struct RecordingSink {
+    events: Mutex<Vec<CoreEvent>>,
+}
+
+impl CoreEventSink for RecordingSink {
+    fn emit(&self, event: CoreEvent) {
+        self.events.lock().unwrap().push(event);
+    }
+}
+
+impl RecordingSink {
+    fn events(&self) -> Vec<CoreEvent> {
+        self.events.lock().unwrap().clone()
+    }
+
+    fn app_notifications(&self) -> Vec<relay_lib::core::events::AppNotification> {
+        self.events()
+            .into_iter()
+            .filter_map(|event| match event {
+                CoreEvent::Notification { notification } => Some(notification),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+struct Harness {
+    _dir: TempDir,
+    store: Arc<Store>,
+    runtime: RuntimeService,
+    sink: Arc<RecordingSink>,
+    project_id: i64,
+    state_dir: PathBuf,
+    log_path: PathBuf,
+}
+
+fn python_program() -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from("python")
+    } else {
+        PathBuf::from("python3")
+    }
+}
+
+fn fixture_script() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("fake_app_server.py")
+}
+
+fn ready_probe() -> CodexProbe {
+    CodexProbe::ready(
+        "fake-codex".to_string(),
+        "0.179.0".to_string(),
+        Some("Logged in".to_string()),
+    )
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+async fn harness(scenario: &str) -> Harness {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("project");
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let log_path = dir.path().join("fake-codex.jsonl");
+
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let canonical = project_dir.canonicalize().unwrap();
+    let project = store
+        .add_project(canonical.to_str().unwrap(), "Fixture project", now_ms())
+        .unwrap();
+
+    let launch = CodexLaunch::custom(
+        python_program(),
+        vec![fixture_script().to_string_lossy().into_owned()],
+        None,
+    )
+    .with_env("PYTHONUNBUFFERED", "1")
+    .with_env("RELAY_FAKE_SCENARIO", scenario)
+    .with_env(
+        "RELAY_FAKE_STATE_DIR",
+        state_dir.to_string_lossy().into_owned(),
+    )
+    .with_env("RELAY_FAKE_LOG", log_path.to_string_lossy().into_owned());
+    let engine = Arc::new(ProcessCodexEngine::with_test_launch(
+        launch,
+        Some(ready_probe()),
+    ));
+    let sink = Arc::new(RecordingSink::default());
+    let runtime = RuntimeService::new(store.clone(), engine, sink.clone());
+
+    Harness {
+        _dir: dir,
+        store,
+        runtime,
+        sink,
+        project_id: project.id,
+        state_dir,
+        log_path,
+    }
+}
+
+async fn wait_snapshot(
+    runtime: &RuntimeService,
+    thread_id: &str,
+    description: &str,
+    predicate: impl Fn(&ThreadSnapshot) -> bool,
+) -> ThreadSnapshot {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(snapshot) = runtime.snapshot(thread_id).await
+            && predicate(&snapshot)
+        {
+            return snapshot;
+        }
+        if Instant::now() >= deadline {
+            let last = runtime.snapshot(thread_id).await;
+            panic!("timed out waiting for {description}; last snapshot: {last:#?}");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn assistant_texts(snapshot: &ThreadSnapshot) -> Vec<String> {
+    snapshot
+        .items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            TimelineItemKind::AssistantMessage { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn log_messages(path: &Path) -> Vec<Value> {
+    let content = std::fs::read_to_string(path).unwrap_or_default();
+    content
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|entry| entry.get("message").cloned())
+        .collect()
+}
+
+fn requests(path: &Path, method: &str) -> Vec<Value> {
+    log_messages(path)
+        .into_iter()
+        .filter(|message| {
+            message.get("method").and_then(Value::as_str) == Some(method)
+                && message.get("id").is_some()
+        })
+        .collect()
+}
+
+async fn wait_for_requests(path: &Path, method: &str, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while requests(path, method).len() < count {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {count} {method} request(s)"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn client_responses(path: &Path, id: i64) -> Vec<Value> {
+    log_messages(path)
+        .into_iter()
+        .filter(|message| {
+            message.get("method").is_none() && message.get("id").and_then(Value::as_i64) == Some(id)
+        })
+        .collect()
+}
+
+fn thread_state_path(state_dir: &Path, thread_id: &str) -> PathBuf {
+    state_dir.join(format!("{thread_id}.json"))
+}
+
+#[tokio::test]
+async fn start_thread_streams_timeline_and_resume_keeps_history() {
+    let harness = harness("complete").await;
+    let snapshot = harness
+        .runtime
+        .start_thread(harness.project_id, "hello world", &[])
+        .await
+        .unwrap();
+    let thread_id = snapshot.thread_id.clone();
+
+    let finished = wait_snapshot(&harness.runtime, &thread_id, "completed turn", |snapshot| {
+        snapshot.status == ThreadLifecycleStatus::Idle
+            && assistant_texts(snapshot)
+                .iter()
+                .any(|text| text.contains("Echo: hello world"))
+    })
+    .await;
+    assert!(finished
+        .items
+        .iter()
+        .any(|item| matches!(&item.kind, TimelineItemKind::UserMessage { text, .. } if text == "hello world")));
+    assert!(finished.queue.is_empty());
+
+    let start_calls = requests(&harness.log_path, "thread/start");
+    assert_eq!(start_calls.len(), 1);
+    assert_eq!(start_calls[0]["params"]["approvalPolicy"], "on-request");
+    assert_eq!(start_calls[0]["params"]["approvalsReviewer"], "user");
+    assert_eq!(start_calls[0]["params"]["sandbox"], "read-only");
+
+    let turn_calls = requests(&harness.log_path, "turn/start");
+    assert_eq!(turn_calls.len(), 1);
+    assert_eq!(turn_calls[0]["params"]["approvalPolicy"], "on-request");
+    assert_eq!(turn_calls[0]["params"]["approvalsReviewer"], "user");
+    assert_eq!(turn_calls[0]["params"]["sandboxPolicy"]["type"], "readOnly");
+
+    let events = harness.sink.events();
+    let thread_events: Vec<u64> = events
+        .iter()
+        .filter_map(|event| match event {
+            CoreEvent::Thread {
+                thread_id: id, seq, ..
+            } if id == &thread_id => Some(*seq),
+            _ => None,
+        })
+        .collect();
+    assert!(thread_events.windows(2).all(|pair| pair[1] > pair[0]));
+
+    let last_seq_before_close = harness
+        .sink
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            CoreEvent::Thread {
+                thread_id: id, seq, ..
+            } if id == thread_id => Some(seq),
+            _ => None,
+        })
+        .max()
+        .unwrap();
+    harness.runtime.close_thread(&thread_id).await.unwrap();
+    let reopened = harness.runtime.open_thread(&thread_id).await.unwrap();
+    assert!(reopened.seq > last_seq_before_close);
+    assert!(harness.sink.events().into_iter().any(|event| matches!(
+        event,
+        CoreEvent::Thread {
+            thread_id: id,
+            seq,
+            event,
+        } if id == thread_id
+            && seq == reopened.seq
+            && matches!(event.as_ref(), ThreadEvent::Snapshot { .. })
+    )));
+    assert!(reopened
+        .items
+        .iter()
+        .any(|item| matches!(&item.kind, TimelineItemKind::AssistantMessage { text } if text.contains("Echo: hello world"))));
+    assert!(!requests(&harness.log_path, "thread/resume").is_empty());
+    assert!(!requests(&harness.log_path, "thread/read").is_empty());
+    harness.runtime.close_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn approval_request_is_emitted_and_response_completes_turn() {
+    let harness = harness("approval").await;
+    let snapshot = harness
+        .runtime
+        .start_thread(harness.project_id, "run a command", &[])
+        .await
+        .unwrap();
+    let thread_id = snapshot.thread_id.clone();
+
+    let waiting = wait_snapshot(
+        &harness.runtime,
+        &thread_id,
+        "pending command approval",
+        |snapshot| {
+            snapshot.status == ThreadLifecycleStatus::WaitingApproval
+                && snapshot.pending_requests.len() == 1
+        },
+    )
+    .await;
+    let pending = waiting.pending_requests[0].clone();
+    assert!(matches!(
+        &pending.kind,
+        PendingRequestKind::CommandApproval {
+            command,
+            decisions,
+            ..
+        } if command == "echo hi"
+            && decisions.iter().any(|choice| choice.id == "accept")
+            && decisions.iter().any(|choice| choice.id == "acceptForSession")
+            && decisions.iter().any(|choice| choice.id == "decline")
+    ));
+    assert!(
+        harness
+            .sink
+            .app_notifications()
+            .iter()
+            .any(|notification| notification.kind == NotificationKind::Approval)
+    );
+
+    harness
+        .runtime
+        .respond(
+            &thread_id,
+            &pending.request_id,
+            PendingResponse::Approval {
+                decision: "accept".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+
+    wait_snapshot(
+        &harness.runtime,
+        &thread_id,
+        "approved turn completion",
+        |snapshot| {
+            snapshot.status == ThreadLifecycleStatus::Idle
+                && assistant_texts(snapshot)
+                    .iter()
+                    .any(|text| text.contains("Approval response: accept"))
+        },
+    )
+    .await;
+
+    let responses = client_responses(&harness.log_path, 900);
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0]["result"]["decision"], "accept");
+    harness.runtime.close_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn user_question_response_is_sent() {
+    let harness = harness("question").await;
+    let snapshot = harness
+        .runtime
+        .start_thread(harness.project_id, "ask me", &[])
+        .await
+        .unwrap();
+    let thread_id = snapshot.thread_id.clone();
+
+    let waiting = wait_snapshot(
+        &harness.runtime,
+        &thread_id,
+        "pending user question",
+        |snapshot| {
+            snapshot.status == ThreadLifecycleStatus::WaitingInput
+                && snapshot.pending_requests.len() == 1
+        },
+    )
+    .await;
+    let pending = waiting.pending_requests[0].clone();
+    assert!(matches!(
+        &pending.kind,
+        PendingRequestKind::UserInput { questions, .. }
+            if questions.len() == 1 && questions[0].id == "target"
+    ));
+
+    harness
+        .runtime
+        .respond(
+            &thread_id,
+            &pending.request_id,
+            PendingResponse::UserInput {
+                answers: vec![QuestionAnswer {
+                    question_id: "target".to_string(),
+                    answers: vec!["dev".to_string()],
+                }],
+            },
+        )
+        .await
+        .unwrap();
+
+    wait_snapshot(
+        &harness.runtime,
+        &thread_id,
+        "answered question completion",
+        |snapshot| {
+            snapshot.status == ThreadLifecycleStatus::Idle
+                && assistant_texts(snapshot)
+                    .iter()
+                    .any(|text| text.contains("Target: dev"))
+        },
+    )
+    .await;
+    let responses = client_responses(&harness.log_path, 901);
+    assert_eq!(responses.len(), 1);
+    assert_eq!(
+        responses[0]["result"]["answers"]["target"]["answers"][0],
+        "dev"
+    );
+    harness.runtime.close_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn queue_merges_in_order_after_interrupt() {
+    let harness = harness("hold_first").await;
+    let snapshot = harness
+        .runtime
+        .start_thread(harness.project_id, "first message", &[])
+        .await
+        .unwrap();
+    let thread_id = snapshot.thread_id.clone();
+    wait_snapshot(
+        &harness.runtime,
+        &thread_id,
+        "active first turn",
+        |snapshot| snapshot.active_turn_id.is_some(),
+    )
+    .await;
+
+    let outcome = harness
+        .runtime
+        .send(&thread_id, "second message", &[])
+        .await
+        .unwrap();
+    assert!(matches!(outcome, SendOutcome::Queued { .. }));
+    harness
+        .runtime
+        .send(&thread_id, "third message", &[])
+        .await
+        .unwrap();
+    let queued = harness.runtime.snapshot(&thread_id).await.unwrap();
+    assert_eq!(queued.queue.len(), 2);
+
+    let compact_error = harness
+        .runtime
+        .send(&thread_id, "/compact", &[])
+        .await
+        .unwrap_err();
+    assert_eq!(compact_error.code, codes::THREAD_NOT_READY);
+    assert_eq!(
+        harness
+            .runtime
+            .snapshot(&thread_id)
+            .await
+            .unwrap()
+            .queue
+            .len(),
+        2
+    );
+
+    harness.runtime.interrupt(&thread_id).await.unwrap();
+    let finished = wait_snapshot(
+        &harness.runtime,
+        &thread_id,
+        "queued messages merged into next turn",
+        |snapshot| {
+            snapshot.status == ThreadLifecycleStatus::Idle
+                && snapshot.queue.is_empty()
+                && assistant_texts(snapshot)
+                    .iter()
+                    .any(|text| text.contains("second message\n\nthird message"))
+        },
+    )
+    .await;
+    assert!(
+        assistant_texts(&finished)
+            .iter()
+            .any(|text| text.contains("second message"))
+    );
+
+    let starts = requests(&harness.log_path, "turn/start");
+    assert_eq!(starts.len(), 2);
+    let merged_input = starts[1]["params"]["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|input| input.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("");
+    assert!(merged_input.contains("second message\n\nthird message"));
+    harness.runtime.close_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn persisted_queue_does_not_auto_send_after_restart() {
+    let harness = harness("hold_first").await;
+    let snapshot = harness
+        .runtime
+        .start_thread(harness.project_id, "first", &[])
+        .await
+        .unwrap();
+    let thread_id = snapshot.thread_id.clone();
+    wait_snapshot(&harness.runtime, &thread_id, "active turn", |snapshot| {
+        snapshot.active_turn_id.is_some()
+    })
+    .await;
+    harness
+        .runtime
+        .send(&thread_id, "keep queued", &[])
+        .await
+        .unwrap();
+    let starts_before = requests(&harness.log_path, "turn/start").len();
+
+    harness.runtime.close_thread(&thread_id).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let starts_after_close = requests(&harness.log_path, "turn/start").len();
+    assert_eq!(starts_before, starts_after_close);
+    let reopened = harness.runtime.open_thread(&thread_id).await.unwrap();
+    assert_eq!(reopened.queue.len(), 1);
+    assert_eq!(reopened.queue[0].text, "keep queued");
+    assert_eq!(reopened.status, ThreadLifecycleStatus::Interrupted);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let starts_after = requests(&harness.log_path, "turn/start").len();
+    assert_eq!(starts_before, starts_after);
+    harness.runtime.close_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn steer_sends_expected_turn_and_completes() {
+    let harness = harness("steer_complete").await;
+    let snapshot = harness
+        .runtime
+        .start_thread(harness.project_id, "initial", &[])
+        .await
+        .unwrap();
+    let thread_id = snapshot.thread_id.clone();
+    let active = wait_snapshot(&harness.runtime, &thread_id, "active turn", |snapshot| {
+        snapshot.active_turn_id.is_some()
+    })
+    .await;
+    let active_turn_id = active.active_turn_id.clone().unwrap();
+
+    harness
+        .runtime
+        .steer(&thread_id, "adjust course", &[], "turn-1")
+        .await
+        .unwrap();
+    wait_snapshot(
+        &harness.runtime,
+        &thread_id,
+        "steered completion",
+        |snapshot| {
+            snapshot.status == ThreadLifecycleStatus::Idle
+                && assistant_texts(snapshot)
+                    .iter()
+                    .any(|text| text.contains("Steered:"))
+        },
+    )
+    .await;
+    let steers = requests(&harness.log_path, "turn/steer");
+    assert_eq!(steers.len(), 1);
+    assert_eq!(steers[0]["params"]["expectedTurnId"], active_turn_id);
+    harness.runtime.close_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn compact_is_intercepted_and_leaves_one_marker() {
+    let harness = harness("complete").await;
+    let snapshot = harness
+        .runtime
+        .start_thread(harness.project_id, "hello", &[])
+        .await
+        .unwrap();
+    let thread_id = snapshot.thread_id.clone();
+    wait_snapshot(&harness.runtime, &thread_id, "idle", |snapshot| {
+        snapshot.status == ThreadLifecycleStatus::Idle
+    })
+    .await;
+    let outcome = harness
+        .runtime
+        .send(&thread_id, "  /compact  ", &[])
+        .await
+        .unwrap();
+    assert_eq!(outcome, SendOutcome::Compacted);
+    let compacted = wait_snapshot(&harness.runtime, &thread_id, "compact marker", |snapshot| {
+        snapshot
+            .items
+            .iter()
+            .filter(|item| matches!(item.kind, TimelineItemKind::ContextCompaction))
+            .count()
+            == 1
+    })
+    .await;
+    assert_eq!(
+        compacted
+            .items
+            .iter()
+            .filter(|item| matches!(item.kind, TimelineItemKind::ContextCompaction))
+            .count(),
+        1
+    );
+    let starts = requests(&harness.log_path, "turn/start");
+    assert_eq!(starts.len(), 1);
+    assert!(
+        !starts[0]["params"]["input"]
+            .to_string()
+            .contains("/compact")
+    );
+    assert_eq!(requests(&harness.log_path, "thread/compact/start").len(), 1);
+    harness.runtime.close_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn goal_fork_and_plan_mode_round_trip() {
+    let harness = harness("complete").await;
+    let snapshot = harness
+        .runtime
+        .start_thread(harness.project_id, "original", &[])
+        .await
+        .unwrap();
+    let thread_id = snapshot.thread_id.clone();
+    wait_snapshot(&harness.runtime, &thread_id, "original idle", |snapshot| {
+        snapshot.status == ThreadLifecycleStatus::Idle
+    })
+    .await;
+
+    let goal = harness
+        .runtime
+        .set_goal(&thread_id, "Ship Relay v1")
+        .await
+        .unwrap();
+    assert_eq!(goal.objective, "Ship Relay v1");
+    assert_eq!(
+        harness
+            .runtime
+            .snapshot(&thread_id)
+            .await
+            .unwrap()
+            .goal
+            .unwrap()
+            .objective,
+        "Ship Relay v1"
+    );
+    harness.runtime.clear_goal(&thread_id).await.unwrap();
+    assert!(
+        harness
+            .runtime
+            .snapshot(&thread_id)
+            .await
+            .unwrap()
+            .goal
+            .is_none()
+    );
+
+    let options = ThreadOptions {
+        model: Some("gpt-5".to_string()),
+        thinking: Some("high".to_string()),
+        approval_preset: relay_lib::core::model::ApprovalPreset::WorkspaceWrite,
+        plan_mode: true,
+    };
+    harness
+        .runtime
+        .set_options(&thread_id, options.clone())
+        .await
+        .unwrap();
+    harness
+        .runtime
+        .send(&thread_id, "plan this", &[])
+        .await
+        .unwrap();
+    wait_snapshot(&harness.runtime, &thread_id, "plan turn done", |snapshot| {
+        snapshot.status == ThreadLifecycleStatus::Idle
+    })
+    .await;
+    let starts = requests(&harness.log_path, "turn/start");
+    let plan_start = starts.last().unwrap();
+    assert_eq!(plan_start["params"]["collaborationMode"]["mode"], "plan");
+    assert_eq!(
+        plan_start["params"]["collaborationMode"]["settings"]["model"],
+        "gpt-5"
+    );
+    assert_eq!(
+        plan_start["params"]["collaborationMode"]["settings"]["reasoning_effort"],
+        "high"
+    );
+    assert_eq!(plan_start["params"]["model"], "gpt-5");
+    assert_eq!(plan_start["params"]["effort"], "high");
+    assert_eq!(
+        plan_start["params"]["sandboxPolicy"]["type"],
+        "workspaceWrite"
+    );
+
+    let mut options_without_plan = options;
+    options_without_plan.plan_mode = false;
+    harness
+        .runtime
+        .set_options(&thread_id, options_without_plan)
+        .await
+        .unwrap();
+    harness
+        .runtime
+        .send(&thread_id, "back to default", &[])
+        .await
+        .unwrap();
+    wait_snapshot(
+        &harness.runtime,
+        &thread_id,
+        "default turn done",
+        |snapshot| snapshot.status == ThreadLifecycleStatus::Idle,
+    )
+    .await;
+    let starts = requests(&harness.log_path, "turn/start");
+    assert_eq!(
+        starts.last().unwrap()["params"]["collaborationMode"]["mode"],
+        "default"
+    );
+
+    let forked = harness.runtime.fork(&thread_id).await.unwrap();
+    assert_ne!(forked.thread_id, thread_id);
+    assert!(
+        assistant_texts(&forked)
+            .iter()
+            .any(|text| text.contains("Echo: original"))
+    );
+    let sessions = harness
+        .store
+        .get_project_sessions(harness.project_id)
+        .unwrap();
+    let forked_session = sessions
+        .iter()
+        .find(|session| session.thread_id == forked.thread_id)
+        .unwrap();
+    assert_eq!(
+        forked_session.forked_from.as_deref(),
+        Some(thread_id.as_str())
+    );
+    harness.runtime.close_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn plan_mode_is_rejected_when_codex_does_not_advertise_it() {
+    let harness = harness("no_plan").await;
+    let snapshot = harness
+        .runtime
+        .start_thread(harness.project_id, "hello", &[])
+        .await
+        .unwrap();
+    let thread_id = snapshot.thread_id.clone();
+    let error = harness
+        .runtime
+        .set_options(
+            &thread_id,
+            ThreadOptions {
+                plan_mode: true,
+                ..ThreadOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, codes::INVALID_REQUEST);
+    harness.runtime.close_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn process_crash_marks_thread_error_and_notifies() {
+    let harness = harness("crash").await;
+    let snapshot = harness
+        .runtime
+        .start_thread(harness.project_id, "boom", &[])
+        .await
+        .unwrap();
+    let thread_id = snapshot.thread_id.clone();
+    let failed = wait_snapshot(&harness.runtime, &thread_id, "crash status", |snapshot| {
+        snapshot.status == ThreadLifecycleStatus::Error
+    })
+    .await;
+    assert_eq!(failed.status, ThreadLifecycleStatus::Error);
+    assert!(
+        harness
+            .sink
+            .app_notifications()
+            .iter()
+            .any(|notification| notification.kind == NotificationKind::TurnFailed)
+    );
+    let status_error = harness
+        .sink
+        .events()
+        .into_iter()
+        .find_map(|event| match event {
+            CoreEvent::Thread { event, .. } => match *event {
+                ThreadEvent::StatusChanged { error, .. } => error,
+                _ => None,
+            },
+            _ => None,
+        });
+    assert!(
+        status_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("fake app-server crashed")
+    );
+    harness.runtime.close_thread(&thread_id).await.unwrap();
+    let reopened = harness.runtime.open_thread(&thread_id).await.unwrap();
+    assert_eq!(reopened.status, ThreadLifecycleStatus::Interrupted);
+    assert!(reopened.last_interrupted);
+    harness.runtime.close_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn resync_replaces_timeline_and_advances_seq() {
+    let harness = harness("complete").await;
+    let snapshot = harness
+        .runtime
+        .start_thread(harness.project_id, "sync me", &[])
+        .await
+        .unwrap();
+    let thread_id = snapshot.thread_id.clone();
+    let before = wait_snapshot(&harness.runtime, &thread_id, "idle", |snapshot| {
+        snapshot.status == ThreadLifecycleStatus::Idle
+    })
+    .await;
+    let after = harness.runtime.resync_thread(&thread_id).await.unwrap();
+    assert!(after.seq > before.seq);
+    assert!(
+        assistant_texts(&after)
+            .iter()
+            .any(|text| text.contains("Echo: sync me"))
+    );
+    let snapshots = harness
+        .sink
+        .events()
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event,
+                CoreEvent::Thread {
+                    thread_id: id,
+                    event,
+                    ..
+                } if id == &thread_id
+                    && matches!(event.as_ref(), ThreadEvent::Snapshot { .. })
+            )
+        })
+        .count();
+    assert!(snapshots >= 2);
+    harness.runtime.close_all().await.unwrap();
+}
+
+fn finish_turn_without_notification(harness: &Harness, thread_id: &str) {
+    let state_path = thread_state_path(&harness.state_dir, thread_id);
+    let mut state: Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+    state["status"] = serde_json::json!({ "type": "idle" });
+    state["turns"].as_array_mut().unwrap().last_mut().unwrap()["status"] =
+        Value::String("completed".to_string());
+    std::fs::write(&state_path, serde_json::to_string(&state).unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn recovery_snapshot_clears_the_pending_count_without_a_separate_delta() {
+    let harness = harness("approval").await;
+    let started = harness
+        .runtime
+        .start_thread(harness.project_id, "first", &[])
+        .await
+        .unwrap();
+    let id = &started.thread_id;
+    wait_snapshot(&harness.runtime, id, "approval", |snapshot| {
+        !snapshot.pending_requests.is_empty()
+    })
+    .await;
+    finish_turn_without_notification(&harness, id);
+    harness.runtime.resync_thread(id).await.unwrap();
+    let counts: Vec<_> = harness
+        .sink
+        .events()
+        .iter()
+        .filter_map(|event| match event {
+            CoreEvent::Thread {
+                thread_id, event, ..
+            } if thread_id == id => event.pending_count(),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        counts.ends_with(&[1, 0]),
+        "unexpected pending counts: {counts:?}"
+    );
+    harness.runtime.close_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn resync_recovers_lost_turn_completion_and_drains_queue() {
+    let harness = harness("hold_first").await;
+    let snapshot = harness
+        .runtime
+        .start_thread(harness.project_id, "first", &[])
+        .await
+        .unwrap();
+    let thread_id = snapshot.thread_id.clone();
+    wait_snapshot(
+        &harness.runtime,
+        &thread_id,
+        "active first turn",
+        |snapshot| snapshot.active_turn_id.is_some(),
+    )
+    .await;
+    let queued = harness
+        .runtime
+        .send(&thread_id, "queued after lost completion", &[])
+        .await
+        .unwrap();
+    assert!(matches!(queued, SendOutcome::Queued { .. }));
+
+    // Simulate Codex finishing the turn while the completion notification was lost on the
+    // transport. The authoritative read must clear the stale active turn and resume the queue.
+    finish_turn_without_notification(&harness, &thread_id);
+
+    let synced = harness.runtime.resync_thread(&thread_id).await.unwrap();
+    assert_eq!(synced.status, ThreadLifecycleStatus::Idle);
+    assert!(synced.active_turn_id.is_none());
+    assert!(!synced.last_interrupted);
+
+    // The reply can finish streaming before turn/completed makes the thread idle.
+    wait_snapshot(
+        &harness.runtime,
+        &thread_id,
+        "queued turn completed after authoritative resync",
+        |snapshot| {
+            snapshot.status == ThreadLifecycleStatus::Idle
+                && snapshot.queue.is_empty()
+                && assistant_texts(snapshot)
+                    .iter()
+                    .any(|text| text.contains("queued after lost completion"))
+        },
+    )
+    .await;
+    assert_eq!(requests(&harness.log_path, "turn/start").len(), 2);
+    harness.runtime.close_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn close_all_emits_interrupted_snapshot_for_running_threads() {
+    let harness = harness("hold_first").await;
+    let snapshot = harness
+        .runtime
+        .start_thread(harness.project_id, "interrupt on close", &[])
+        .await
+        .unwrap();
+    let thread_id = snapshot.thread_id.clone();
+    wait_snapshot(&harness.runtime, &thread_id, "active turn", |snapshot| {
+        snapshot.active_turn_id.is_some()
+    })
+    .await;
+
+    harness.runtime.close_all().await.unwrap();
+
+    assert!(harness.runtime.snapshot(&thread_id).await.is_none());
+    assert!(harness.sink.events().into_iter().any(|event| matches!(
+        event,
+        CoreEvent::Thread { thread_id: id, event, .. }
+            if id == thread_id
+                && matches!(
+                    event.as_ref(),
+                    ThreadEvent::Snapshot { snapshot }
+                        if snapshot.status == ThreadLifecycleStatus::Interrupted
+                            && snapshot.active_turn_id.is_none()
+                            && snapshot.last_interrupted
+                            && snapshot.pending_requests.is_empty()
+                )
+    )));
+}
+
+#[tokio::test]
+async fn close_thread_cancels_inflight_open() {
+    let harness = harness("slow_open").await;
+    let snapshot = harness
+        .runtime
+        .start_thread(harness.project_id, "slow reopen", &[])
+        .await
+        .unwrap();
+    let thread_id = snapshot.thread_id.clone();
+    wait_snapshot(
+        &harness.runtime,
+        &thread_id,
+        "initial turn idle",
+        |snapshot| snapshot.status == ThreadLifecycleStatus::Idle,
+    )
+    .await;
+    harness.runtime.close_thread(&thread_id).await.unwrap();
+
+    let open_runtime = harness.runtime.clone();
+    let open_thread_id = thread_id.clone();
+    let open_task = tokio::spawn(async move { open_runtime.open_thread(&open_thread_id).await });
+    wait_for_requests(&harness.log_path, "thread/resume", 1).await;
+
+    let close_started = Instant::now();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        harness.runtime.close_thread(&thread_id),
+    )
+    .await
+    .expect("close_thread should cancel an in-flight open")
+    .unwrap();
+    assert!(close_started.elapsed() < Duration::from_secs(2));
+
+    let open_result = tokio::time::timeout(Duration::from_secs(2), open_task)
+        .await
+        .expect("cancelled open should finish promptly")
+        .unwrap();
+    assert_eq!(open_result.unwrap_err().code, codes::THREAD_NOT_READY);
+    assert!(harness.runtime.snapshot(&thread_id).await.is_none());
+    harness.runtime.close_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn close_all_cancels_inflight_open() {
+    let harness = harness("slow_open").await;
+    let snapshot = harness
+        .runtime
+        .start_thread(harness.project_id, "slow shutdown", &[])
+        .await
+        .unwrap();
+    let thread_id = snapshot.thread_id.clone();
+    wait_snapshot(
+        &harness.runtime,
+        &thread_id,
+        "initial turn idle",
+        |snapshot| snapshot.status == ThreadLifecycleStatus::Idle,
+    )
+    .await;
+    harness.runtime.close_thread(&thread_id).await.unwrap();
+
+    let open_runtime = harness.runtime.clone();
+    let open_thread_id = thread_id.clone();
+    let open_task = tokio::spawn(async move { open_runtime.open_thread(&open_thread_id).await });
+    wait_for_requests(&harness.log_path, "thread/resume", 1).await;
+
+    tokio::time::timeout(Duration::from_secs(2), harness.runtime.close_all())
+        .await
+        .expect("close_all should cancel an in-flight open")
+        .unwrap();
+    let open_result = tokio::time::timeout(Duration::from_secs(2), open_task)
+        .await
+        .expect("cancelled open should finish promptly")
+        .unwrap();
+    assert_eq!(open_result.unwrap_err().code, codes::THREAD_NOT_READY);
+    assert!(harness.runtime.snapshot(&thread_id).await.is_none());
+}
+
+#[tokio::test]
+async fn subagent_history_is_read_only_and_nested_children_open() {
+    let harness = harness("complete").await;
+    let root = harness
+        .runtime
+        .start_thread(harness.project_id, "root", &[])
+        .await
+        .unwrap();
+    wait_snapshot(&harness.runtime, &root.thread_id, "root idle", |snapshot| {
+        snapshot.status == ThreadLifecycleStatus::Idle
+    })
+    .await;
+
+    let self_error = harness
+        .runtime
+        .open_subagent(&root.thread_id, &root.thread_id)
+        .await
+        .unwrap_err();
+    assert_eq!(self_error.code, codes::INVALID_REQUEST);
+
+    let root_path = thread_state_path(&harness.state_dir, &root.thread_id);
+    let root_state: Value =
+        serde_json::from_str(&std::fs::read_to_string(&root_path).unwrap()).unwrap();
+    let mut child_state = root_state.clone();
+    child_state["id"] = Value::String("thread-child".to_string());
+    child_state["sessionId"] = Value::String("thread-child".to_string());
+    child_state["parentThreadId"] = Value::String(root.thread_id.clone());
+    child_state["name"] = Value::String("Child agent".to_string());
+    std::fs::write(
+        thread_state_path(&harness.state_dir, "thread-child"),
+        serde_json::to_string_pretty(&child_state).unwrap(),
+    )
+    .unwrap();
+
+    let mut foreign_state = root_state;
+    foreign_state["id"] = Value::String("thread-foreign".to_string());
+    foreign_state["sessionId"] = Value::String("thread-foreign".to_string());
+    foreign_state["parentThreadId"] = Value::Null;
+    std::fs::write(
+        thread_state_path(&harness.state_dir, "thread-foreign"),
+        serde_json::to_string_pretty(&foreign_state).unwrap(),
+    )
+    .unwrap();
+    let foreign_error = harness
+        .runtime
+        .open_subagent(&root.thread_id, "thread-foreign")
+        .await
+        .unwrap_err();
+    assert_eq!(foreign_error.code, codes::INVALID_REQUEST);
+
+    let child = harness
+        .runtime
+        .open_subagent(&root.thread_id, "thread-child")
+        .await
+        .unwrap();
+    assert!(child.read_only);
+    assert_eq!(
+        child.parent_thread_id.as_deref(),
+        Some(root.thread_id.as_str())
+    );
+    assert!(!child.items.is_empty());
+    let error = harness
+        .runtime
+        .send("thread-child", "no input", &[])
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, codes::THREAD_READ_ONLY);
+    let wrong_parent = harness
+        .runtime
+        .open_subagent("some-other-parent", "thread-child")
+        .await
+        .unwrap_err();
+    assert_eq!(wrong_parent.code, codes::INVALID_REQUEST);
+
+    let mut grandchild_state = child_state.clone();
+    grandchild_state["id"] = Value::String("thread-grandchild".to_string());
+    grandchild_state["sessionId"] = Value::String("thread-grandchild".to_string());
+    grandchild_state["parentThreadId"] = Value::String("thread-child".to_string());
+    grandchild_state["name"] = Value::String("Grandchild".to_string());
+    std::fs::write(
+        thread_state_path(&harness.state_dir, "thread-grandchild"),
+        serde_json::to_string_pretty(&grandchild_state).unwrap(),
+    )
+    .unwrap();
+    let grandchild = harness
+        .runtime
+        .open_subagent("thread-child", "thread-grandchild")
+        .await
+        .unwrap();
+    assert!(grandchild.read_only);
+    assert_eq!(grandchild.parent_thread_id.as_deref(), Some("thread-child"));
+    harness.runtime.close_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn stale_codex_archive_is_converged_before_open() {
+    let harness = harness("complete").await;
+    let snapshot = harness
+        .runtime
+        .start_thread(harness.project_id, "archive me", &[])
+        .await
+        .unwrap();
+    let thread_id = snapshot.thread_id.clone();
+    wait_snapshot(&harness.runtime, &thread_id, "idle", |snapshot| {
+        snapshot.status == ThreadLifecycleStatus::Idle
+    })
+    .await;
+    harness.runtime.close_thread(&thread_id).await.unwrap();
+
+    let state_path = thread_state_path(&harness.state_dir, &thread_id);
+    let mut state: Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+    state["archived"] = Value::Bool(true);
+    std::fs::write(&state_path, serde_json::to_string(&state).unwrap()).unwrap();
+
+    let reopened = harness.runtime.open_thread(&thread_id).await.unwrap();
+    assert!(
+        assistant_texts(&reopened)
+            .iter()
+            .any(|text| text.contains("Echo: archive me"))
+    );
+    assert_eq!(requests(&harness.log_path, "thread/unarchive").len(), 1);
+    harness.runtime.close_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn catalog_adapter_uses_short_lived_codex_processes() {
+    let harness = harness("complete").await;
+    let snapshot = harness
+        .runtime
+        .start_thread(harness.project_id, "catalog me", &[])
+        .await
+        .unwrap();
+    let thread_id = snapshot.thread_id.clone();
+    wait_snapshot(&harness.runtime, &thread_id, "idle", |snapshot| {
+        snapshot.status == ThreadLifecycleStatus::Idle
+    })
+    .await;
+    harness.runtime.close_all().await.unwrap();
+
+    let engine = harness.runtime.engine();
+    let metadata = engine
+        .list_thread_metadata(std::slice::from_ref(&thread_id))
+        .await
+        .unwrap();
+    assert_eq!(metadata.len(), 1);
+    assert_eq!(metadata[0].id, thread_id);
+    assert_eq!(metadata[0].preview, "catalog me");
+
+    let models = engine.list_models().await.unwrap();
+    assert_eq!(models.len(), 2);
+    assert!(
+        models
+            .iter()
+            .any(|model| model.is_default && model.model == "gpt-5")
+    );
+
+    let modes = engine.list_collaboration_modes().await.unwrap();
+    assert!(
+        modes
+            .iter()
+            .any(|mode| mode.mode.as_deref() == Some("plan"))
+    );
+
+    let files = engine
+        .fuzzy_file_search(
+            harness
+                .store
+                .get_project(harness.project_id)
+                .unwrap()
+                .path
+                .as_str(),
+            "read",
+        )
+        .await
+        .unwrap();
+    assert!(files.iter().any(|file| file.file_name == "README.md"));
+
+    engine.rename_thread(&thread_id, "Renamed").await.unwrap();
+    let metadata = engine
+        .list_thread_metadata(std::slice::from_ref(&thread_id))
+        .await
+        .unwrap();
+    assert_eq!(metadata[0].title.as_deref(), Some("Renamed"));
+
+    engine.archive_thread(&thread_id).await.unwrap();
+    let archived = engine
+        .list_thread_metadata(std::slice::from_ref(&thread_id))
+        .await
+        .unwrap();
+    assert_eq!(archived[0].archived, Some(true));
+
+    engine.delete_thread(&thread_id).await.unwrap();
+    let missing = engine.list_thread_metadata(&[thread_id]).await.unwrap();
+    assert!(missing.is_empty());
+}
+
+#[tokio::test]
+async fn file_changes_stream_and_finalize_with_inline_diff() {
+    let harness = harness("file_patch").await;
+    let snapshot = harness
+        .runtime
+        .start_thread(harness.project_id, "change a file", &[])
+        .await
+        .unwrap();
+    let thread_id = snapshot.thread_id.clone();
+    let finished = wait_snapshot(
+        &harness.runtime,
+        &thread_id,
+        "completed file change",
+        |snapshot| {
+            snapshot.status == ThreadLifecycleStatus::Idle
+                && snapshot.items.iter().any(|item| {
+                    matches!(
+                        &item.kind,
+                        TimelineItemKind::FileChange { files, status }
+                            if status == "completed"
+                                && files.len() == 1
+                                && files[0].path == "src/main.rs"
+                                && files[0].kind == "update"
+                                && files[0].diff.contains("+new")
+                    )
+                })
+        },
+    )
+    .await;
+    assert!(
+        assistant_texts(&finished)
+            .iter()
+            .any(|text| text.contains("Patched"))
+    );
+    harness.runtime.close_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn closing_pending_thread_emits_empty_pending_requests() {
+    let harness = harness("approval").await;
+    let snapshot = harness
+        .runtime
+        .start_thread(harness.project_id, "needs approval", &[])
+        .await
+        .unwrap();
+    let thread_id = snapshot.thread_id.clone();
+    wait_snapshot(
+        &harness.runtime,
+        &thread_id,
+        "pending approval before close",
+        |snapshot| !snapshot.pending_requests.is_empty(),
+    )
+    .await;
+
+    harness.runtime.close_thread(&thread_id).await.unwrap();
+
+    assert!(harness.sink.events().into_iter().any(|event| matches!(
+        event,
+        CoreEvent::Thread { thread_id: id, event, .. }
+            if id == thread_id
+                && matches!(
+                    event.as_ref(),
+                    ThreadEvent::PendingRequestsChanged { pending_requests }
+                        if pending_requests.is_empty()
+                )
+    )));
+    assert!(harness.runtime.snapshot(&thread_id).await.is_none());
+    harness.runtime.close_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_first_turn_rolls_back_session_and_preserves_draft() {
+    let harness = harness("turn_start_error").await;
+    harness
+        .store
+        .save_draft(harness.project_id, "keep this draft", &[], now_ms())
+        .unwrap();
+
+    let error = harness
+        .runtime
+        .start_thread(harness.project_id, "keep this draft", &[])
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, codes::CODEX_PROTOCOL_ERROR);
+    assert!(
+        harness
+            .store
+            .list_sessions(Some(harness.project_id), true)
+            .unwrap()
+            .is_empty()
+    );
+    let draft = harness
+        .store
+        .get_draft(harness.project_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(draft.text, "keep this draft");
+    assert_eq!(requests(&harness.log_path, "thread/delete").len(), 1);
+    assert!(harness.runtime.running_thread_ids().await.is_empty());
+    harness.runtime.close_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn rename_rejects_non_relay_threads() {
+    let harness = harness("complete").await;
+    let error = harness
+        .runtime
+        .rename("foreign-thread", "Should not work")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, codes::SESSION_NOT_FOUND);
+    assert!(requests(&harness.log_path, "thread/name/set").is_empty());
+}
+
+#[allow(dead_code)]
+fn assert_core_error_code(error: CoreError, code: &str) {
+    assert_eq!(error.code, code);
+}

@@ -1,0 +1,196 @@
+import { beforeEach, describe, expect, it } from "vitest";
+
+import type { PendingRequest, ThreadEvent, TimelineItem } from "../lib/ipc";
+import { makeSnapshot } from "../test/mockIpc";
+import {
+  createThreadReplica,
+  reduceThreadEvent,
+  useThreadStore,
+} from "./threadStore";
+
+const assistantItem: TimelineItem = {
+  id: "item-1",
+  turnId: "turn-1",
+  createdAt: 1000,
+  kind: { type: "assistantMessage", text: "Hel" },
+};
+
+describe("thread event reducer", () => {
+  it("drops duplicate sequence numbers and keeps the replica unchanged", () => {
+    const replica = createThreadReplica(makeSnapshot({ seq: 5 }));
+    const result = reduceThreadEvent(replica, 5, {
+      type: "timelineItemUpsert",
+      item: assistantItem,
+    });
+    expect(result.outcome).toBe("duplicate");
+    expect(result.replica).toBe(replica);
+  });
+
+  it("flags gaps without applying out-of-order events", () => {
+    const replica = createThreadReplica(makeSnapshot({ seq: 5 }));
+    const result = reduceThreadEvent(replica, 8, {
+      type: "timelineItemUpsert",
+      item: assistantItem,
+    });
+    expect(result.outcome).toBe("gap");
+    expect(result.replica.needsResync).toBe(true);
+    expect(result.replica.snapshot.items).toHaveLength(0);
+  });
+
+  it("reduces timeline upserts, deltas, status, approvals, options, title, queue and goal", () => {
+    let replica = createThreadReplica(makeSnapshot({ seq: 0 }));
+    const events: ThreadEvent[] = [
+      { type: "timelineItemUpsert", item: assistantItem },
+      { type: "timelineItemDelta", itemId: "item-1", delta: "lo world" },
+      { type: "timelineItemUpsert", item: { ...assistantItem, kind: { type: "assistantMessage", text: "Hello world" } } },
+      { type: "statusChanged", status: "waitingApproval", activeTurnId: "turn-1", error: null },
+      {
+        type: "pendingRequestsChanged",
+        pendingRequests: [
+          {
+            requestId: "req-1",
+            createdAt: 10,
+            kind: {
+              type: "commandApproval",
+              itemId: "item-1",
+              turnId: "turn-1",
+              command: "cargo test",
+              cwd: null,
+              reason: null,
+              decisions: ["accept", "decline"].map((kind) => ({ id: kind, kind, description: null })),
+            },
+          } satisfies PendingRequest,
+        ],
+      },
+      {
+        type: "optionsChanged",
+        options: { model: "gpt-5.2", thinking: "high", approvalPreset: "workspaceWrite", planMode: true },
+        effectiveModel: "gpt-5.2",
+        effectiveReasoningEffort: "high",
+      },
+      { type: "titleChanged", title: "New title" },
+      {
+        type: "queueChanged",
+        items: [
+          { id: 1, threadId: "thread-1", text: "later", attachments: [], createdAt: 20, orderIndex: 1, deliveryUncertain: false },
+        ],
+      },
+      {
+        type: "goalChanged",
+        goal: {
+          threadId: "thread-1",
+          objective: "Ship it",
+          status: "active",
+          tokenBudget: null,
+          tokensUsed: 10,
+          timeUsedSeconds: 5,
+          createdAt: 1,
+          updatedAt: 2,
+        },
+      },
+    ];
+
+    events.forEach((event, index) => {
+      const result = reduceThreadEvent(replica, index + 1, event);
+      expect(result.outcome).toBe("applied");
+      replica = result.replica;
+    });
+
+    expect(replica.expectedSeq).toBe(events.length + 1);
+    expect(replica.snapshot.items[0].kind).toEqual({ type: "assistantMessage", text: "Hello world" });
+    expect(replica.snapshot.status).toBe("waitingApproval");
+    expect(replica.snapshot.pendingRequests[0].requestId).toBe("req-1");
+    expect(replica.snapshot.options.planMode).toBe(true);
+    expect(replica.snapshot.title).toBe("New title");
+    expect(replica.snapshot.queue[0].text).toBe("later");
+    expect(replica.snapshot.goal?.objective).toBe("Ship it");
+    expect(replica.snapshot.seq).toBe(events.length);
+  });
+
+  it("replaces a replica from a snapshot event and clears errors", () => {
+    const replica = { ...createThreadReplica(makeSnapshot({ seq: 1 })), lastError: "boom" };
+    const result = reduceThreadEvent(replica, 2, {
+      type: "snapshot",
+      snapshot: makeSnapshot({ seq: 2, title: "Resynced", status: "idle" }),
+    });
+    expect(result.outcome).toBe("applied");
+    expect(result.replica.snapshot.title).toBe("Resynced");
+    expect(result.replica.expectedSeq).toBe(3);
+    expect(result.replica.lastError).toBeNull();
+  });
+
+  it("applies an authoritative snapshot even when its sequence is ahead", () => {
+    const replica = createThreadReplica(makeSnapshot({ seq: 5, title: "Old" }));
+    const result = reduceThreadEvent(replica, 9, {
+      type: "snapshot",
+      snapshot: makeSnapshot({ seq: 9, title: "Recovered", status: "idle" }),
+    });
+    expect(result.outcome).toBe("applied");
+    expect(result.replica.snapshot.title).toBe("Recovered");
+    expect(result.replica.snapshot.seq).toBe(9);
+    expect(result.replica.expectedSeq).toBe(10);
+    expect(result.replica.needsResync).toBe(false);
+  });
+
+  it("still ignores a snapshot older than the current replica", () => {
+    const replica = createThreadReplica(makeSnapshot({ seq: 5, title: "Current" }));
+    const result = reduceThreadEvent(replica, 4, {
+      type: "snapshot",
+      snapshot: makeSnapshot({ seq: 4, title: "Stale" }),
+    });
+    expect(result.outcome).toBe("duplicate");
+    expect(result.replica).toBe(replica);
+  });
+});
+
+describe("thread store", () => {
+  beforeEach(() => useThreadStore.getState().reset());
+
+  it("creates a replica from a snapshot event for a previously unseen thread", () => {
+    const store = useThreadStore.getState();
+    const outcome = store.applyEvent("thread-9", 4, {
+      type: "snapshot",
+      snapshot: makeSnapshot({ threadId: "thread-9", seq: 4 }),
+    });
+    expect(outcome).toBe("applied");
+    expect(useThreadStore.getState().threads["thread-9"].expectedSeq).toBe(5);
+  });
+
+  it("updates options, goal and title from sequenced events", () => {
+    const store = useThreadStore.getState();
+    store.upsertSnapshot(makeSnapshot({ seq: 1 }));
+    store.applyEvent("thread-1", 2, {
+      type: "optionsChanged",
+      options: {
+        model: "gpt-5.2",
+        thinking: "high",
+        approvalPreset: "fullAccess",
+        planMode: true,
+      },
+      effectiveModel: "gpt-5.2",
+      effectiveReasoningEffort: "high",
+    });
+    store.applyEvent("thread-1", 3, { type: "titleChanged", title: "Renamed" });
+    store.applyEvent("thread-1", 4, { type: "goalChanged", goal: null });
+    const snapshot = useThreadStore.getState().threads["thread-1"].snapshot;
+    expect(snapshot.seq).toBe(4);
+    expect(snapshot.options.approvalPreset).toBe("fullAccess");
+    expect(snapshot.effectiveModel).toBe("gpt-5.2");
+    expect(snapshot.title).toBe("Renamed");
+    expect(snapshot.goal).toBeNull();
+  });
+
+  it("does not downgrade a replica when a command returns an older snapshot", () => {
+    const store = useThreadStore.getState();
+    store.upsertSnapshot(makeSnapshot({ seq: 1, title: "Initial" }));
+    expect(
+      store.applyEvent("thread-1", 2, { type: "titleChanged", title: "Newer" }),
+    ).toBe("applied");
+
+    store.upsertSnapshot(makeSnapshot({ seq: 1, title: "Stale response" }));
+
+    const snapshot = useThreadStore.getState().threads["thread-1"].snapshot;
+    expect(snapshot.title).toBe("Newer");
+    expect(snapshot.seq).toBe(2);
+  });
+});

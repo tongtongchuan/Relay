@@ -1,0 +1,74 @@
+import type { CoreError } from "./ipc";
+
+export interface NormalizedError {
+  code: string;
+  message: string;
+  detail: string | null;
+  raw: unknown;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+export function normalizeError(error: unknown): NormalizedError {
+  if (isRecord(error)) {
+    const candidate = error as Partial<CoreError> & { error?: unknown };
+    if (typeof candidate.code === "string" && typeof candidate.message === "string") {
+      return {
+        code: candidate.code,
+        message: candidate.message,
+        detail: typeof candidate.detail === "string" ? candidate.detail : null,
+        raw: error,
+      };
+    }
+    if (candidate.error) return normalizeError(candidate.error);
+  }
+  if (error instanceof Error) {
+    return { code: "error", message: error.message, detail: null, raw: error };
+  }
+  if (typeof error === "string") {
+    return { code: "error", message: error, detail: null, raw: error };
+  }
+  return {
+    code: "error",
+    message: "Something went wrong.",
+    detail: null,
+    raw: error,
+  };
+}
+
+const CODE_TO_KEY: Record<string, string> = {
+  "codex.missing": "error.codexMissing",
+  "codex.version_too_old": "error.codexVersionTooOld",
+  "codex.not_logged_in": "error.codexNotLoggedIn",
+  "codex.unavailable": "error.codexUnavailable",
+  "codex.protocol_error": "error.codexProtocol",
+  "codex.process_exited": "error.codexProcessExited",
+  "project.not_found": "error.projectNotFound",
+  "project.path_invalid": "error.projectPathInvalid",
+  "project.already_exists": "error.projectAlreadyExists",
+  "thread.not_found": "error.threadNotFound",
+  "thread.missing": "error.threadNotFound",
+  "thread.not_ready": "error.threadNotReady",
+  "thread.not_active": "error.threadNotActive",
+  "thread.delivery_uncertain": "error.deliveryUncertain",
+  "thread.read_only": "error.threadReadOnly",
+  "approval.not_pending": "error.approvalNotPending",
+  "question.invalid_response": "error.invalidResponse",
+  "attachment.too_large": "error.attachmentTooLarge",
+  "attachment.invalid": "error.attachmentInvalid",
+  "updater.unavailable": "error.updaterUnavailable",
+  "updater.confirmation_required": "error.updaterConfirmationRequired",
+};
+
+export function errorMessage(
+  error: unknown,
+  t: (key: string, vars?: Record<string, string | number>) => string,
+): string {
+  const normalized = normalizeError(error);
+  const key = CODE_TO_KEY[normalized.code];
+  if (key) return t(key);
+  if (normalized.message) return normalized.message;
+  return t("error.generic");
+}

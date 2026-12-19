@@ -1,0 +1,158 @@
+use rusqlite::{Row, params};
+use uuid::Uuid;
+
+use super::{Store, decode_attachments, encode_attachments};
+use crate::core::errors::CoreResult;
+use crate::core::model::{Attachment, QueuedMessage};
+
+pub(crate) struct QueueBatch {
+    claim_id: String,
+    pub text: String,
+    pub attachments: Vec<Attachment>,
+}
+
+fn queue_from_row(row: &Row<'_>) -> rusqlite::Result<(QueuedMessage, String)> {
+    let attachments_json: String = row.get(3)?;
+    Ok((
+        QueuedMessage {
+            id: row.get(0)?,
+            thread_id: row.get(1)?,
+            text: row.get(2)?,
+            attachments: Vec::new(),
+            created_at: row.get(4)?,
+            order_index: row.get(5)?,
+            delivery_uncertain: row.get(6)?,
+        },
+        attachments_json,
+    ))
+}
+
+impl Store {
+    // Cleanup is independent of acknowledgement. A failed DELETE cannot make
+    // accepted work eligible again, including after a restart.
+    fn cleanup_queue(&self, thread_id: &str) {
+        if let Err(error) = self.conn.lock().execute(
+            "DELETE FROM queue_items WHERE thread_id = ?1 AND accepted = 1",
+            [thread_id],
+        ) {
+            log::warn!("Could not clean up delivered messages: {error}");
+        }
+    }
+
+    pub(crate) fn claim_queue(&self, thread_id: &str) -> CoreResult<Option<QueueBatch>> {
+        self.cleanup_queue(thread_id);
+        let claim_id = Uuid::new_v4().to_string();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let mut items = {
+            let mut stmt = tx.prepare(
+                "UPDATE queue_items SET claim_id = ?2
+                 WHERE thread_id = ?1 AND claim_id IS NULL AND accepted = 0
+                 RETURNING order_index, id, text, attachments_json",
+            )?;
+            stmt.query_map(params![thread_id, claim_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        if items.is_empty() {
+            return Ok(None);
+        }
+        // SQLite RETURNING does not specify result order.
+        items.sort_unstable_by_key(|(order, id, ..)| (*order, *id));
+        let mut texts = Vec::new();
+        let mut attachments = Vec::new();
+        for (_, _, text, json) in items {
+            if !text.trim().is_empty() {
+                texts.push(text);
+            }
+            attachments.extend(decode_attachments(&json)?);
+        }
+        tx.commit()?;
+        Ok(Some(QueueBatch {
+            claim_id,
+            text: texts.join("\n\n"),
+            attachments,
+        }))
+    }
+
+    pub(crate) fn acknowledge_queue(&self, batch: QueueBatch) -> CoreResult<()> {
+        self.conn.lock().execute(
+            "UPDATE queue_items SET accepted = 1 WHERE claim_id = ?1",
+            [batch.claim_id],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn release_queue(&self, batch: QueueBatch) -> CoreResult<()> {
+        self.conn.lock().execute(
+            "UPDATE queue_items SET claim_id = NULL WHERE claim_id = ?1 AND accepted = 0",
+            [batch.claim_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_queue(&self, thread_id: &str) -> CoreResult<Vec<QueuedMessage>> {
+        self.cleanup_queue(thread_id);
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, thread_id, text, attachments_json, created_at, order_index, claim_id IS NOT NULL \
+             FROM queue_items WHERE thread_id = ?1 AND accepted = 0 ORDER BY order_index ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id], queue_from_row)?;
+        let mut queue = Vec::new();
+        for row in rows {
+            let (mut item, json) = row?;
+            item.attachments = decode_attachments(&json)?;
+            queue.push(item);
+        }
+        Ok(queue)
+    }
+
+    pub fn enqueue_message(
+        &self,
+        thread_id: &str,
+        text: &str,
+        attachments: &[Attachment],
+        now: i64,
+    ) -> CoreResult<QueuedMessage> {
+        let json = encode_attachments(attachments)?;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let next_order: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(order_index), -1) + 1 FROM queue_items WHERE thread_id = ?1",
+            params![thread_id],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO queue_items (thread_id, text, attachments_json, created_at, order_index) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![thread_id, text, json, now, next_order],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(QueuedMessage {
+            id,
+            thread_id: thread_id.to_string(),
+            text: text.to_string(),
+            attachments: attachments.to_vec(),
+            created_at: now,
+            order_index: next_order,
+            delivery_uncertain: false,
+        })
+    }
+
+    pub fn remove_queue_item(&self, thread_id: &str, id: i64) -> CoreResult<bool> {
+        let conn = self.conn.lock();
+        let changed = conn.execute(
+            "DELETE FROM queue_items WHERE thread_id = ?1 AND id = ?2",
+            params![thread_id, id],
+        )?;
+        Ok(changed > 0)
+    }
+}

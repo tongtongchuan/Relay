@@ -1,0 +1,198 @@
+import { create } from "zustand";
+
+import type { AppInfo, AppSettings, CodexProbe, UpdateCheckResult } from "../lib/ipc";
+
+export type ToastTone = "info" | "success" | "error";
+
+export interface ToastMessage {
+  id: number;
+  message: string;
+  tone: ToastTone;
+}
+
+export interface ActiveSubagentRef {
+  parentThreadId: string;
+  childThreadId: string;
+}
+
+export type QuitPromptAction = "quit" | "update";
+
+interface AppStoreState {
+  settings: AppSettings | null;
+  codexProbe: CodexProbe | null;
+  appInfo: AppInfo | null;
+  availableUpdate: UpdateCheckResult | null;
+  navigationRevision: number;
+  activeProjectId: number | null;
+  activeThreadId: string | null;
+  activeSubagent: ActiveSubagentRef | null;
+  subagentStack: ActiveSubagentRef[];
+  sidebarVisible: boolean;
+  settingsOpen: boolean;
+  quitPromptOpen: boolean;
+  quitPromptAction: QuitPromptAction;
+  filterText: string;
+  archivedExpanded: boolean;
+  collapsedProjects: Record<number, boolean>;
+  unreadThreads: Record<string, boolean>;
+  toast: ToastMessage | null;
+
+  setSettings: (settings: AppSettings) => void;
+  setCodexProbe: (probe: CodexProbe) => void;
+  setAppInfo: (info: AppInfo) => void;
+  setAvailableUpdate: (update: UpdateCheckResult | null) => void;
+  setActiveProjectId: (projectId: number | null) => void;
+  setActiveThreadId: (threadId: string | null, projectId?: number) => void;
+  selectProject: (projectId: number) => void;
+  selectThread: (threadId: string) => void;
+  openSubagent: (parentThreadId: string, childThreadId: string) => void;
+  closeSubagent: () => void;
+  setSidebarVisible: (visible: boolean) => void;
+  toggleSidebar: () => void;
+  setSettingsOpen: (open: boolean) => void;
+  setQuitPromptOpen: (open: boolean) => void;
+  setQuitPromptAction: (action: QuitPromptAction) => void;
+  setFilterText: (filterText: string) => void;
+  toggleArchived: () => void;
+  toggleProjectCollapsed: (projectId: number) => void;
+  markUnread: (threadId: string) => void;
+  clearUnread: (threadId: string) => void;
+  showToast: (message: string, tone?: ToastTone, durationMs?: number) => void;
+  clearToast: () => void;
+  reset: () => void;
+}
+
+let toastCounter = 0;
+let toastTimer: ReturnType<typeof setTimeout> | null = null;
+
+const initialAppState = {
+  settings: null as AppSettings | null,
+  codexProbe: null as CodexProbe | null,
+  appInfo: null as AppInfo | null,
+  availableUpdate: null as UpdateCheckResult | null,
+  navigationRevision: 0,
+  activeProjectId: null as number | null,
+  activeThreadId: null as string | null,
+  activeSubagent: null as ActiveSubagentRef | null,
+  subagentStack: [] as ActiveSubagentRef[],
+  sidebarVisible: true,
+  settingsOpen: false,
+  quitPromptOpen: false,
+  quitPromptAction: "quit" as QuitPromptAction,
+  filterText: "",
+  archivedExpanded: false,
+  collapsedProjects: {} as Record<number, boolean>,
+  unreadThreads: {} as Record<string, boolean>,
+  toast: null as ToastMessage | null,
+};
+
+export const useAppStore = create<AppStoreState>((set, get) => ({
+  ...initialAppState,
+
+  setSettings: (settings) =>
+    set({
+      settings,
+      sidebarVisible: settings.sidebarVisible,
+    }),
+
+  setCodexProbe: (codexProbe) => set({ codexProbe }),
+  setAppInfo: (appInfo) => set({ appInfo }),
+  setAvailableUpdate: (availableUpdate) => set({ availableUpdate }),
+
+  setActiveProjectId: (activeProjectId) =>
+    set((state) => ({
+      navigationRevision: state.navigationRevision + 1,
+      activeProjectId, activeThreadId: null, activeSubagent: null, subagentStack: [],
+    })),
+
+  setActiveThreadId: (activeThreadId, projectId) =>
+    set((state) => ({
+      navigationRevision: state.navigationRevision + 1,
+      activeProjectId: projectId ?? state.activeProjectId,
+      activeThreadId,
+      activeSubagent: null,
+      subagentStack: [],
+      unreadThreads: activeThreadId
+        ? { ...state.unreadThreads, [activeThreadId]: false }
+        : state.unreadThreads,
+    })),
+
+  selectProject: (projectId) => get().setActiveProjectId(projectId),
+
+  selectThread: (threadId) => get().setActiveThreadId(threadId),
+
+  openSubagent: (parentThreadId, childThreadId) =>
+    set((state) => {
+      const next = { parentThreadId, childThreadId };
+      const nested = state.activeSubagent?.childThreadId === parentThreadId;
+      const stack = nested
+        ? [...state.subagentStack, next]
+        : [next];
+      return { navigationRevision: state.navigationRevision + 1, activeSubagent: next, subagentStack: stack };
+    }),
+
+  closeSubagent: () =>
+    set((state) => {
+      if (state.subagentStack.length <= 1) {
+        return { navigationRevision: state.navigationRevision + 1, activeSubagent: null, subagentStack: [] };
+      }
+      const stack = state.subagentStack.slice(0, -1);
+      return { navigationRevision: state.navigationRevision + 1, activeSubagent: stack[stack.length - 1] ?? null, subagentStack: stack };
+    }),
+
+  setSidebarVisible: (sidebarVisible) => set({ sidebarVisible }),
+
+  toggleSidebar: () => set((state) => ({ sidebarVisible: !state.sidebarVisible })),
+
+  setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
+  setQuitPromptOpen: (quitPromptOpen) =>
+    set((state) => ({
+      quitPromptOpen,
+      quitPromptAction: quitPromptOpen ? state.quitPromptAction : "quit",
+    })),
+  setQuitPromptAction: (quitPromptAction) => set({ quitPromptAction }),
+  setFilterText: (filterText) => set({ filterText }),
+
+  toggleArchived: () => set((state) => ({ archivedExpanded: !state.archivedExpanded })),
+
+  toggleProjectCollapsed: (projectId) =>
+    set((state) => ({
+      collapsedProjects: {
+        ...state.collapsedProjects,
+        [projectId]: !state.collapsedProjects[projectId],
+      },
+    })),
+
+  markUnread: (threadId) =>
+    set((state) => ({
+      unreadThreads: { ...state.unreadThreads, [threadId]: true },
+    })),
+
+  clearUnread: (threadId) =>
+    set((state) => ({
+      unreadThreads: { ...state.unreadThreads, [threadId]: false },
+    })),
+
+  showToast: (message, tone = "info", durationMs = 3600) => {
+    const id = ++toastCounter;
+    if (toastTimer) clearTimeout(toastTimer);
+    set({ toast: { id, message, tone } });
+    toastTimer = setTimeout(() => {
+      if (get().toast?.id === id) {
+        set({ toast: null });
+      }
+    }, durationMs);
+  },
+
+  clearToast: () => {
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = null;
+    set({ toast: null });
+  },
+
+  reset: () => {
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = null;
+    set({ ...initialAppState });
+  },
+}));

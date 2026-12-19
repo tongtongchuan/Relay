@@ -1,0 +1,694 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use parking_lot::Mutex;
+use tempfile::tempdir;
+
+use relay_lib::codex::CodexCatalog;
+use relay_lib::core::catalog::CatalogService;
+use relay_lib::core::errors::{CoreError, CoreResult, codes};
+use relay_lib::core::events::{CoreEvent, CoreEventSink};
+use relay_lib::core::model::{
+    AppSettings, ApprovalPreset, Attachment, CollaborationModeInfo, FileSearchResult, Language,
+    ModelInfo, Project, Session, SettingsUpdate, Theme, ThreadMetadata, ThreadOptions,
+};
+use relay_lib::store::Store;
+
+#[derive(Default)]
+struct FakeCodexState {
+    metadata: HashMap<String, ThreadMetadata>,
+    archived: HashSet<String>,
+    models: Vec<ModelInfo>,
+    modes: Vec<CollaborationModeInfo>,
+    files: Vec<FileSearchResult>,
+    archive_calls: Vec<String>,
+    unarchive_calls: Vec<String>,
+    delete_calls: Vec<String>,
+    file_search_calls: Vec<(String, String)>,
+    fail_archive: bool,
+    fail_unarchive: bool,
+    fail_delete: bool,
+    fail_read: bool,
+}
+
+#[derive(Default)]
+struct FakeCodex {
+    state: Mutex<FakeCodexState>,
+}
+
+impl FakeCodex {
+    fn add_thread(&self, id: &str, title: Option<&str>, preview: &str, updated_at: i64) {
+        self.state.lock().metadata.insert(
+            id.to_string(),
+            ThreadMetadata {
+                id: id.to_string(),
+                title: title.map(str::to_string),
+                preview: preview.to_string(),
+                cwd: "/tmp/project".to_string(),
+                model: Some("gpt-5-codex".to_string()),
+                reasoning_effort: Some("medium".to_string()),
+                created_at: updated_at - 1_000,
+                updated_at,
+                parent_thread_id: None,
+                forked_from_id: None,
+                agent_nickname: None,
+                agent_role: None,
+                status: "idle".to_string(),
+                archived: Some(false),
+            },
+        );
+    }
+
+    fn seed_models(&self) {
+        self.state.lock().models = vec![ModelInfo {
+            id: "model-1".to_string(),
+            model: "gpt-5-codex".to_string(),
+            display_name: "GPT-5 Codex".to_string(),
+            description: "Test model".to_string(),
+            default_reasoning_effort: "medium".to_string(),
+            supported_reasoning_efforts: Vec::new(),
+            is_default: true,
+            hidden: false,
+        }];
+    }
+
+    fn seed_modes(&self) {
+        self.state.lock().modes = vec![CollaborationModeInfo {
+            name: "Plan".to_string(),
+            mode: Some("plan".to_string()),
+            model: None,
+            reasoning_effort: None,
+        }];
+    }
+
+    fn seed_file(&self, name: &str) {
+        self.state.lock().files = vec![FileSearchResult {
+            path: format!("/tmp/project/{name}"),
+            file_name: name.to_string(),
+            root: "/tmp/project".to_string(),
+            match_type: "file".to_string(),
+            score: 42,
+            indices: Some(vec![0, 1]),
+        }];
+    }
+}
+
+#[async_trait]
+impl CodexCatalog for FakeCodex {
+    async fn read_thread_metadata(&self, id: &str) -> CoreResult<ThreadMetadata> {
+        let state = self.state.lock();
+        if state.fail_read {
+            return Err(CoreError::new(codes::CODEX_UNAVAILABLE, "read failed"));
+        }
+        state
+            .metadata
+            .get(id)
+            .cloned()
+            .ok_or_else(|| CoreError::new(codes::SESSION_MISSING, "missing"))
+    }
+
+    async fn list_thread_metadata(&self, thread_ids: &[String]) -> CoreResult<Vec<ThreadMetadata>> {
+        let state = self.state.lock();
+        let mut result = Vec::new();
+        for id in thread_ids {
+            if let Some(metadata) = state.metadata.get(id) {
+                let mut metadata = metadata.clone();
+                metadata.archived = Some(state.archived.contains(id));
+                result.push(metadata);
+            }
+        }
+        Ok(result)
+    }
+
+    async fn list_models(&self) -> CoreResult<Vec<ModelInfo>> {
+        Ok(self.state.lock().models.clone())
+    }
+
+    async fn list_collaboration_modes(&self) -> CoreResult<Vec<CollaborationModeInfo>> {
+        Ok(self.state.lock().modes.clone())
+    }
+
+    async fn fuzzy_file_search(&self, cwd: &str, query: &str) -> CoreResult<Vec<FileSearchResult>> {
+        self.state
+            .lock()
+            .file_search_calls
+            .push((cwd.to_string(), query.to_string()));
+        Ok(self.state.lock().files.clone())
+    }
+
+    async fn archive_thread(&self, thread_id: &str) -> CoreResult<()> {
+        let mut state = self.state.lock();
+        state.archive_calls.push(thread_id.to_string());
+        if state.fail_archive {
+            return Err(CoreError::new(codes::CODEX_UNAVAILABLE, "archive failed"));
+        }
+        state.archived.insert(thread_id.to_string());
+        Ok(())
+    }
+
+    async fn unarchive_thread(&self, thread_id: &str) -> CoreResult<()> {
+        let mut state = self.state.lock();
+        state.unarchive_calls.push(thread_id.to_string());
+        if state.fail_unarchive {
+            return Err(CoreError::new(codes::CODEX_UNAVAILABLE, "unarchive failed"));
+        }
+        state.archived.remove(thread_id);
+        Ok(())
+    }
+
+    async fn delete_thread(&self, thread_id: &str) -> CoreResult<()> {
+        let mut state = self.state.lock();
+        state.delete_calls.push(thread_id.to_string());
+        if state.fail_delete {
+            return Err(CoreError::new(codes::CODEX_UNAVAILABLE, "delete failed"));
+        }
+        state.metadata.remove(thread_id);
+        state.archived.remove(thread_id);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct RecordingSink {
+    events: Mutex<Vec<CoreEvent>>,
+}
+
+impl RecordingSink {
+    fn changed_project(&self, id: i64) -> bool {
+        self.events.lock().iter().any(
+            |event| matches!(event, CoreEvent::SessionsChanged { project_id } if *project_id == id),
+        )
+    }
+}
+
+fn seed_session(store: &Store, project_id: i64, thread_id: &str) -> Session {
+    let session = Session {
+        thread_id: thread_id.into(),
+        project_id,
+        forked_from: None,
+        created_at: 1,
+        archived_at: None,
+        codex_archive_pending: false,
+        missing: false,
+        options: ThreadOptions::default(),
+        last_opened_at: None,
+    };
+    store.insert_session(&session).unwrap();
+    session
+}
+
+impl CoreEventSink for RecordingSink {
+    fn emit(&self, event: CoreEvent) {
+        self.events.lock().push(event);
+    }
+}
+
+fn new_service(
+    store: Arc<Store>,
+    codex: Arc<FakeCodex>,
+    sink: Arc<RecordingSink>,
+) -> CatalogService {
+    CatalogService::new(store, codex, sink)
+}
+
+fn add_project(service: &CatalogService, path: &Path, name: &str) -> Project {
+    service
+        .projects_add(path.to_str().expect("utf-8 path"), Some(name))
+        .expect("project should be added")
+}
+
+fn attachment(name: &str) -> Attachment {
+    Attachment {
+        id: format!("id-{name}"),
+        path: format!("/tmp/{name}"),
+        name: Some(name.to_string()),
+        mime_type: Some("image/png".to_string()),
+    }
+}
+
+#[tokio::test]
+async fn projects_remove_hides_sessions_and_readd_restores_them() {
+    let temp = tempdir().unwrap();
+    let project_dir = temp.path().join("alpha");
+    fs::create_dir(&project_dir).unwrap();
+    let db_path = temp.path().join("relay.sqlite");
+
+    let store = Arc::new(Store::open(&db_path).unwrap());
+    assert_eq!(store.schema_version().unwrap(), 2);
+    let codex = Arc::new(FakeCodex::default());
+    let sink = Arc::new(RecordingSink::default());
+    let service = new_service(store.clone(), codex.clone(), sink.clone());
+
+    let project = add_project(&service, &project_dir, "Alpha");
+    assert_eq!(project.display_name, "Alpha");
+    assert!(Path::new(&project.path).is_absolute());
+
+    let duplicate = service
+        .projects_add(project_dir.to_str().unwrap(), Some("Again"))
+        .unwrap_err();
+    assert_eq!(duplicate.code, codes::PROJECT_ALREADY_EXISTS);
+
+    let session = seed_session(&store, project.id, "thread-1");
+    codex.add_thread("thread-1", Some("First"), "preview", 2_000);
+    service
+        .draft_save(project.id, "draft text", &[attachment("paste.png")])
+        .unwrap();
+    store
+        .enqueue_message(&session.thread_id, "queued", &[attachment("queued.png")], 1)
+        .unwrap();
+
+    service.projects_remove(project.id).unwrap();
+    assert!(service.projects_list().unwrap().is_empty());
+    let hidden_error = service
+        .sessions_list(project.id, false, &HashMap::new())
+        .await
+        .unwrap_err();
+    assert_eq!(hidden_error.code, codes::PROJECT_NOT_FOUND);
+    assert!(store.get_session("thread-1").unwrap().is_some());
+
+    let restored = add_project(&service, &project_dir, "Alpha Restored");
+    assert_eq!(restored.id, project.id);
+    assert_eq!(restored.display_name, "Alpha Restored");
+
+    let summaries = service
+        .sessions_list(project.id, false, &HashMap::new())
+        .await
+        .unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].title, "First");
+
+    let draft = service.draft_get(project.id).unwrap().unwrap();
+    assert_eq!(draft.text, "draft text");
+    assert_eq!(draft.attachments.len(), 1);
+    assert_eq!(store.list_queue("thread-1").unwrap().len(), 1);
+
+    drop(service);
+    drop(codex);
+    drop(store);
+
+    let reopened = Store::open(&db_path).unwrap();
+    assert_eq!(reopened.schema_version().unwrap(), 2);
+    assert_eq!(reopened.list_projects().unwrap().len(), 1);
+    assert_eq!(reopened.list_queue("thread-1").unwrap().len(), 1);
+    assert_eq!(
+        reopened.get_draft(project.id).unwrap().unwrap().text,
+        "draft text"
+    );
+}
+
+#[tokio::test]
+async fn sessions_only_include_relay_roots_and_track_missing_threads() {
+    let temp = tempdir().unwrap();
+    let project_dir = temp.path().join("project");
+    fs::create_dir(&project_dir).unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let codex = Arc::new(FakeCodex::default());
+    let sink = Arc::new(RecordingSink::default());
+    let service = new_service(store.clone(), codex.clone(), sink.clone());
+    let project = add_project(&service, &project_dir, "Project");
+    let base_time = 1_900_000_000_000_i64;
+
+    seed_session(&store, project.id, "relay-1");
+    seed_session(&store, project.id, "relay-2");
+    let archived = seed_session(&store, project.id, "relay-archived");
+    store
+        .set_session_archived(&archived.thread_id, Some(1_000))
+        .unwrap();
+
+    codex.add_thread(
+        "relay-1",
+        None,
+        "\n  First preview line\nSecond line",
+        base_time + 3_000,
+    );
+    codex.add_thread(
+        "relay-archived",
+        Some("Old"),
+        "archived preview",
+        base_time + 4_000,
+    );
+    codex.add_thread(
+        "codex-only",
+        Some("Not Relay"),
+        "should never appear",
+        base_time + 9_000,
+    );
+
+    let active = service
+        .sessions_list(project.id, false, &HashMap::new())
+        .await
+        .unwrap();
+    assert_eq!(active.len(), 2);
+    assert_eq!(active[0].session.thread_id, "relay-1");
+    assert_eq!(active[0].title, "First preview line");
+    assert_eq!(active[1].session.thread_id, "relay-2");
+    assert!(active[1].session.missing);
+    assert_eq!(active[1].title, "");
+    assert!(store.get_session("relay-2").unwrap().unwrap().missing);
+    assert!(store.get_session("codex-only").unwrap().is_none());
+
+    codex.add_thread(
+        "relay-2",
+        Some("Recovered"),
+        "back again",
+        base_time + 5_000,
+    );
+    let active = service
+        .sessions_list(project.id, false, &HashMap::new())
+        .await
+        .unwrap();
+    assert_eq!(active.len(), 2);
+    assert_eq!(active[0].session.thread_id, "relay-2");
+    assert_eq!(active[0].title, "Recovered");
+    assert!(!active[0].session.missing);
+
+    let with_archived = service
+        .sessions_list(project.id, true, &HashMap::new())
+        .await
+        .unwrap();
+    assert_eq!(with_archived.len(), 3);
+    assert!(
+        with_archived
+            .iter()
+            .any(|summary| summary.session.thread_id == "relay-archived" && summary.title == "Old")
+    );
+    assert!(sink.changed_project(project.id));
+}
+
+#[tokio::test]
+async fn archive_dual_write_keeps_relay_authoritative_and_retries_pending() {
+    let temp = tempdir().unwrap();
+    let project_dir = temp.path().join("project");
+    fs::create_dir(&project_dir).unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let codex = Arc::new(FakeCodex::default());
+    let sink = Arc::new(RecordingSink::default());
+    let service = new_service(store.clone(), codex.clone(), sink);
+    let project = add_project(&service, &project_dir, "Project");
+    seed_session(&store, project.id, "thread-1");
+    codex.add_thread("thread-1", Some("Thread"), "", 1_000);
+
+    codex.state.lock().fail_archive = true;
+    let archived = service.thread_archive("thread-1").await.unwrap();
+    assert!(archived.archived_at.is_some());
+    assert!(archived.codex_archive_pending);
+    assert_eq!(codex.state.lock().archive_calls.len(), 1);
+    assert!(!codex.state.lock().archived.contains("thread-1"));
+
+    codex.state.lock().fail_archive = false;
+    let converged = service.reconcile_archive("thread-1").await.unwrap();
+    assert!(!converged.codex_archive_pending);
+    assert!(codex.state.lock().archived.contains("thread-1"));
+    assert_eq!(codex.state.lock().archive_calls.len(), 2);
+
+    codex.state.lock().archived.remove("thread-1");
+    service.reconcile_archive("thread-1").await.unwrap();
+    assert!(codex.state.lock().archived.contains("thread-1"));
+    assert_eq!(codex.state.lock().archive_calls.len(), 3);
+
+    codex.state.lock().fail_unarchive = true;
+    let unarchived = service.thread_unarchive("thread-1").await.unwrap();
+    assert!(unarchived.archived_at.is_none());
+    assert!(unarchived.codex_archive_pending);
+    assert!(codex.state.lock().archived.contains("thread-1"));
+
+    codex.state.lock().fail_unarchive = false;
+    let pending_errors = service.reconcile_archives_on_startup().await;
+    assert!(pending_errors.is_empty());
+    let session = store.get_session("thread-1").unwrap().unwrap();
+    assert!(!session.codex_archive_pending);
+    assert!(!codex.state.lock().archived.contains("thread-1"));
+
+    codex.state.lock().archived.insert("thread-1".to_string());
+    service.reconcile_archive("thread-1").await.unwrap();
+    assert!(!codex.state.lock().archived.contains("thread-1"));
+    assert!(
+        codex
+            .state
+            .lock()
+            .unarchive_calls
+            .contains(&"thread-1".to_string())
+    );
+}
+
+#[tokio::test]
+async fn delete_calls_codex_for_present_threads_and_cleans_missing_locally() {
+    let temp = tempdir().unwrap();
+    let project_dir = temp.path().join("project");
+    fs::create_dir(&project_dir).unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let codex = Arc::new(FakeCodex::default());
+    let sink = Arc::new(RecordingSink::default());
+    let service = new_service(store.clone(), codex.clone(), sink);
+    let project = add_project(&service, &project_dir, "Project");
+    seed_session(&store, project.id, "thread-1");
+    store.enqueue_message("thread-1", "queued", &[], 1).unwrap();
+    codex.add_thread("thread-1", Some("Thread"), "", 1_000);
+
+    codex.state.lock().fail_delete = true;
+    let error = service.thread_delete("thread-1").await.unwrap_err();
+    assert_eq!(error.code, codes::CODEX_UNAVAILABLE);
+    assert!(store.get_session("thread-1").unwrap().is_some());
+    assert_eq!(store.list_queue("thread-1").unwrap().len(), 1);
+
+    codex.state.lock().fail_delete = false;
+    service.thread_delete("thread-1").await.unwrap();
+    assert_eq!(
+        codex.state.lock().delete_calls,
+        vec!["thread-1", "thread-1"]
+    );
+    assert!(store.get_session("thread-1").unwrap().is_none());
+    assert!(store.list_queue("thread-1").unwrap().is_empty());
+
+    seed_session(&store, project.id, "thread-missing");
+    let listed = service
+        .sessions_list(project.id, false, &HashMap::new())
+        .await
+        .unwrap();
+    assert!(listed[0].session.missing);
+    codex.state.lock().fail_delete = true;
+    service.thread_delete("thread-missing").await.unwrap();
+    assert!(store.get_session("thread-missing").unwrap().is_none());
+    assert!(
+        !codex
+            .state
+            .lock()
+            .delete_calls
+            .contains(&"thread-missing".to_string())
+    );
+
+    let error = service
+        .thread_delete("not-a-relay-thread")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, codes::SESSION_NOT_FOUND);
+}
+
+#[tokio::test]
+async fn drafts_and_settings_roundtrip() {
+    let temp = tempdir().unwrap();
+    let project_dir = temp.path().join("project");
+    fs::create_dir(&project_dir).unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let codex = Arc::new(FakeCodex::default());
+    let sink = Arc::new(RecordingSink::default());
+    let service = new_service(store.clone(), codex, sink);
+    let project = add_project(&service, &project_dir, "Project");
+    let draft_attachments = vec![attachment("one.png"), attachment("two.png")];
+    let saved = service
+        .draft_save(project.id, "hello", &draft_attachments)
+        .unwrap();
+    assert_eq!(saved.attachments, draft_attachments);
+    assert_eq!(service.draft_get(project.id).unwrap().unwrap(), saved);
+    service.draft_clear(project.id).unwrap();
+    assert!(service.draft_get(project.id).unwrap().is_none());
+
+    let defaults = service.settings_get().unwrap();
+    assert_eq!(defaults, AppSettings::default());
+    let updated = service
+        .settings_update(&SettingsUpdate {
+            theme: Some(Theme::Dark),
+            language: Some(Language::ZhCn),
+            default_approval_preset: Some(ApprovalPreset::AutoReview),
+            codex_path: Some("  /opt/codex  ".to_string()),
+            last_project_id: Some(project.id),
+            last_thread_id: Some("thread-1".to_string()),
+            sidebar_visible: Some(false),
+            ..SettingsUpdate::default()
+        })
+        .unwrap();
+    assert_eq!(updated.theme, Theme::Dark);
+    assert_eq!(updated.language, Language::ZhCn);
+    assert_eq!(updated.default_approval_preset, ApprovalPreset::AutoReview);
+    assert_eq!(updated.codex_path.as_deref(), Some("/opt/codex"));
+    assert_eq!(updated.last_project_id, Some(project.id));
+    assert_eq!(updated.last_thread_id.as_deref(), Some("thread-1"));
+    assert!(!updated.sidebar_visible);
+
+    let cleared = service
+        .settings_update(&SettingsUpdate {
+            clear_codex_path: true,
+            clear_last_project: true,
+            clear_last_thread: true,
+            ..SettingsUpdate::default()
+        })
+        .unwrap();
+    assert!(cleared.codex_path.is_none());
+    assert!(cleared.last_project_id.is_none());
+    assert!(cleared.last_thread_id.is_none());
+    assert_eq!(cleared.theme, Theme::Dark);
+}
+
+#[tokio::test]
+async fn project_validation_rename_models_and_search_work() {
+    let temp = tempdir().unwrap();
+    let project_dir = temp.path().join("project");
+    fs::create_dir(&project_dir).unwrap();
+    let file_path = temp.path().join("not-a-directory.txt");
+    fs::write(&file_path, "file").unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let codex = Arc::new(FakeCodex::default());
+    codex.seed_models();
+    codex.seed_modes();
+    codex.seed_file("main.rs");
+    let sink = Arc::new(RecordingSink::default());
+    let service = new_service(store.clone(), codex.clone(), sink);
+
+    let missing = service.projects_add("", None).unwrap_err();
+    assert_eq!(missing.code, codes::PROJECT_PATH_INVALID);
+    let not_found = service
+        .projects_add(temp.path().join("nope").to_str().unwrap(), None)
+        .unwrap_err();
+    assert_eq!(not_found.code, codes::PROJECT_PATH_INVALID);
+    let not_dir = service
+        .projects_add(file_path.to_str().unwrap(), None)
+        .unwrap_err();
+    assert_eq!(not_dir.code, codes::PROJECT_PATH_INVALID);
+
+    let project = add_project(&service, &project_dir, "Project");
+    let renamed = service.projects_rename(project.id, "  Renamed  ").unwrap();
+    assert_eq!(renamed.display_name, "Renamed");
+    assert_eq!(
+        service.projects_rename(project.id, "  ").unwrap_err().code,
+        codes::INVALID_REQUEST
+    );
+
+    assert_eq!(service.models_list().await.unwrap().len(), 1);
+    assert_eq!(service.collaboration_modes_list().await.unwrap().len(), 1);
+    let files = service.files_search(project.id, "  main ").await.unwrap();
+    assert_eq!(files[0].file_name, "main.rs");
+    assert_eq!(
+        codex.state.lock().file_search_calls,
+        vec![(project.path.clone(), "main".to_string())]
+    );
+    assert!(
+        service
+            .files_search(project.id, "   ")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        service
+            .files_search(999_999, "main")
+            .await
+            .unwrap_err()
+            .code,
+        codes::PROJECT_NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn startup_reconciliation_converges_external_archive_changes_and_missing_threads() {
+    let temp = tempdir().unwrap();
+    let project_dir = temp.path().join("project");
+    fs::create_dir(&project_dir).unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let codex = Arc::new(FakeCodex::default());
+    let sink = Arc::new(RecordingSink::default());
+    let service = new_service(store.clone(), codex.clone(), sink.clone());
+    let project = add_project(&service, &project_dir, "Project");
+
+    seed_session(&store, project.id, "relay-active");
+    seed_session(&store, project.id, "relay-archived");
+    store
+        .set_session_archived("relay-archived", Some(1_000))
+        .unwrap();
+    seed_session(&store, project.id, "relay-missing");
+
+    codex.add_thread("relay-active", Some("Active"), "", 1_000);
+    codex.add_thread("relay-archived", Some("Archived"), "", 2_000);
+    codex
+        .state
+        .lock()
+        .archived
+        .insert("relay-active".to_string());
+
+    let errors = service.reconcile_archives_on_startup().await;
+    assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+
+    let codex_state = codex.state.lock();
+    assert!(!codex_state.archived.contains("relay-active"));
+    assert!(codex_state.archived.contains("relay-archived"));
+    assert!(
+        codex_state
+            .unarchive_calls
+            .contains(&"relay-active".to_string())
+    );
+    assert!(
+        codex_state
+            .archive_calls
+            .contains(&"relay-archived".to_string())
+    );
+    assert!(
+        !codex_state
+            .archive_calls
+            .contains(&"relay-missing".to_string())
+    );
+    drop(codex_state);
+
+    assert!(!store.get_session("relay-active").unwrap().unwrap().missing);
+    assert!(
+        !store
+            .get_session("relay-archived")
+            .unwrap()
+            .unwrap()
+            .missing
+    );
+    assert!(store.get_session("relay-missing").unwrap().unwrap().missing);
+    assert!(sink.changed_project(project.id));
+}
+
+#[tokio::test]
+async fn transient_read_and_recovered_history_never_allow_local_cleanup() {
+    let temp = tempdir().unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let codex = Arc::new(FakeCodex::default());
+    let service = new_service(
+        store.clone(),
+        codex.clone(),
+        Arc::new(RecordingSink::default()),
+    );
+    let project = add_project(&service, temp.path(), "Project");
+    seed_session(&store, project.id, "fork");
+    codex.state.lock().fail_read = true;
+    let sessions = service
+        .sessions_list(project.id, false, &HashMap::new())
+        .await
+        .unwrap();
+    assert!(!sessions[0].session.missing);
+    assert_eq!(service.reconcile_archives_on_startup().await.len(), 1);
+    assert!(!store.get_session("fork").unwrap().unwrap().missing);
+    codex.state.lock().fail_read = false;
+    assert_eq!(
+        service.reconcile_archive("fork").await.unwrap_err().code,
+        codes::SESSION_MISSING
+    );
+    codex.add_thread("fork", None, "visible again", 2000);
+    assert!(service.cleanup_missing("fork").await.is_err());
+    assert!(!store.get_session("fork").unwrap().unwrap().missing);
+    assert!(codex.state.lock().delete_calls.is_empty());
+}

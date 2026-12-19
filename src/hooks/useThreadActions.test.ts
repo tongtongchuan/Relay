@@ -1,0 +1,55 @@
+import { act, renderHook, waitFor } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { AppSettings, ThreadSnapshot } from "../lib/ipc";
+import { useAppStore } from "../stores/appStore";
+import { useThreadStore } from "../stores/threadStore";
+import { createMockIpc, makeSnapshot, sampleSettings } from "../test/mockIpc";
+import { createProviders } from "../test/render";
+import { useThreadActions } from "./useThreadActions";
+
+describe("thread navigation", () => {
+  beforeEach(() => {
+    useAppStore.getState().reset();
+    useThreadStore.getState().reset();
+  });
+
+  it("populates late replicas without undoing navigation to another project", async () => {
+    let finish!: (snapshot: ThreadSnapshot) => void;
+    const pending = new Promise<ThreadSnapshot>((resolve) => { finish = resolve; });
+    const ipc = createMockIpc({ threadStart: () => pending, threadOpen: () => pending });
+    const { result } = renderHook(useThreadActions, { wrapper: createProviders(ipc) });
+    const starting = result.current.startThread(1, "first", []);
+    const opening = result.current.openThread("thread-1");
+    act(() => result.current.newThread(2));
+    await act(async () => {
+      finish(makeSnapshot());
+      await Promise.all([starting, opening]);
+    });
+    expect(useAppStore.getState()).toMatchObject({ activeProjectId: 2, activeThreadId: null });
+    expect(useThreadStore.getState().threads["thread-1"]).toBeDefined();
+    expect(ipc.settingsUpdate).toHaveBeenCalledExactlyOnceWith({
+      lastProjectId: 2, clearLastThread: true,
+    });
+  });
+
+  it("writes restore targets in selection order across hook instances", async () => {
+    let finish!: (settings: AppSettings) => void;
+    const pending = new Promise<AppSettings>((resolve) => { finish = resolve; });
+    const ipc = createMockIpc();
+    vi.mocked(ipc.settingsUpdate).mockReturnValueOnce(pending);
+    const { result } = renderHook(() => [useThreadActions(), useThreadActions()], {
+      wrapper: createProviders(ipc),
+    });
+    act(() => {
+      result.current[0].selectThread(1, "slow");
+      result.current[1].newThread(1);
+    });
+    await waitFor(() => expect(ipc.settingsUpdate).toHaveBeenCalledTimes(1));
+    expect(ipc.settingsUpdate).toHaveBeenCalledWith({ lastProjectId: 1, lastThreadId: "slow" });
+    await act(async () => finish({ ...sampleSettings, lastThreadId: "slow" }));
+    await waitFor(() => expect(ipc.settingsUpdate).toHaveBeenCalledTimes(2));
+    expect(ipc.settingsUpdate).toHaveBeenLastCalledWith({ lastProjectId: 1, clearLastThread: true });
+    expect(useAppStore.getState().activeThreadId).toBeNull();
+  });
+});

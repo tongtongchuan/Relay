@@ -1,0 +1,209 @@
+import { vi } from "vitest";
+
+import type { RelayIpc } from "../lib/ipc";
+import type {
+  AppInfo,
+  AppSettings,
+  CodexProbe,
+  CollaborationModeInfo,
+  ModelInfo,
+  Project,
+  Session,
+  SessionSummary,
+  ThreadSnapshot,
+} from "../lib/ipc";
+
+export const sampleProject: Project = {
+  id: 1,
+  path: "/home/dev/demo",
+  displayName: "Demo Project",
+  addedAt: 1_700_000_000_000,
+};
+
+export const sampleSettings: AppSettings = {
+  theme: "light",
+  language: "en",
+  defaultApprovalPreset: "readOnly",
+  codexPath: null,
+  lastProjectId: null,
+  lastThreadId: null,
+  sidebarVisible: true,
+};
+
+export const sampleAppInfo: AppInfo = {
+  version: "0.1.0",
+  platform: "linux",
+};
+
+export const sampleProbe: CodexProbe = {
+  status: "ready",
+  executablePath: "/usr/local/bin/codex",
+  version: "0.179.0",
+  minimumVersion: "0.179.0",
+  loginStatus: "Logged in",
+  appServerReady: true,
+  detail: null,
+};
+
+export const sampleModels: ModelInfo[] = [
+  {
+    id: "gpt-5.2",
+    model: "gpt-5.2",
+    displayName: "GPT-5.2",
+    description: "Default model",
+    defaultReasoningEffort: "medium",
+    supportedReasoningEfforts: [
+      { reasoningEffort: "low", description: "Fast" },
+      { reasoningEffort: "medium", description: "Balanced" },
+      { reasoningEffort: "high", description: "Deep" },
+    ],
+    isDefault: true,
+    hidden: false,
+  },
+];
+
+export const sampleModes: CollaborationModeInfo[] = [
+  { name: "Default", mode: "default", model: null, reasoningEffort: null },
+  { name: "Plan", mode: "plan", model: null, reasoningEffort: null },
+];
+
+export function makeSession(overrides: Partial<Session> = {}): Session {
+  return {
+    threadId: "thread-1",
+    projectId: 1,
+    forkedFrom: null,
+    createdAt: 1_700_000_000_000,
+    archivedAt: null,
+    codexArchivePending: false,
+    missing: false,
+    options: {
+      model: null,
+      thinking: null,
+      approvalPreset: "readOnly",
+      planMode: false,
+    },
+    lastOpenedAt: null,
+    ...overrides,
+  };
+}
+
+export function makeSessionSummary(overrides: Partial<SessionSummary> = {}): SessionSummary {
+  return {
+    session: makeSession(),
+    title: "Fix the failing test",
+    preview: "Please inspect this repository",
+    updatedAt: 1_700_000_100_000,
+    codexStatus: "idle",
+    ...overrides,
+  };
+}
+
+export function makeSnapshot(overrides: Partial<ThreadSnapshot> = {}): ThreadSnapshot {
+  return {
+    threadId: "thread-1",
+    projectId: 1,
+    parentThreadId: null,
+    readOnly: false,
+    title: "Fix the failing test",
+    status: "idle",
+    options: {
+      model: null,
+      thinking: null,
+      approvalPreset: "readOnly",
+      planMode: false,
+    },
+    effectiveModel: "gpt-5.2",
+    effectiveReasoningEffort: "medium",
+    goal: null,
+    items: [],
+    pendingRequests: [],
+    queue: [],
+    activeTurnId: null,
+    lastInterrupted: false,
+    seq: 1,
+    ...overrides,
+  };
+}
+
+export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
+  const base = {
+    appInfo: vi.fn(async () => sampleAppInfo),
+    codexProbe: vi.fn(async () => sampleProbe),
+    projectsList: vi.fn(async () => [sampleProject]),
+    projectsAdd: vi.fn(async () => sampleProject),
+    projectsRename: vi.fn(async () => sampleProject),
+    projectsRemove: vi.fn(async () => undefined),
+    sessionsList: vi.fn(async () => [makeSessionSummary()]),
+    draftsGet: vi.fn(async () => null),
+    draftsSave: vi.fn(async (projectId: number, text: string, attachments: unknown[]) => ({
+      projectId,
+      text,
+      attachments,
+      updatedAt: Date.now(),
+    })),
+    draftsClear: vi.fn(async () => undefined),
+    threadOpen: vi.fn(async () => makeSnapshot()),
+    threadReadArchived: vi.fn(async () => []),
+    threadStart: vi.fn(async () => makeSnapshot()),
+    threadResync: vi.fn(async () => makeSnapshot()),
+    threadSend: vi.fn(async () => ({ type: "turnStarted", turnId: "turn-1" })),
+    threadSteer: vi.fn(async () => undefined),
+    threadQueueAdd: vi.fn(async (threadId: string, text: string) => ({
+      id: 1,
+      threadId,
+      text,
+      attachments: [],
+      createdAt: Date.now(),
+      orderIndex: 1,
+      deliveryUncertain: false,
+    })),
+    threadQueueRemove: vi.fn(async () => undefined),
+    threadInterrupt: vi.fn(async () => undefined),
+    threadSetOptions: vi.fn(async () => makeSession()),
+    threadRename: vi.fn(async () => undefined),
+    threadArchive: vi.fn(async () => undefined),
+    threadUnarchive: vi.fn(async () => undefined),
+    threadCleanupMissing: vi.fn(async () => undefined),
+    threadDelete: vi.fn(async () => undefined),
+    threadFork: vi.fn(async () => makeSnapshot({ threadId: "thread-fork" })),
+    threadCompact: vi.fn(async () => undefined),
+    threadSetGoal: vi.fn(async () => null),
+    threadClearGoal: vi.fn(async () => undefined),
+    subagentOpen: vi.fn(async () => makeSnapshot({ readOnly: true, parentThreadId: "thread-1" })),
+    pendingRespond: vi.fn(async () => undefined),
+    modelsList: vi.fn(async () => sampleModels),
+    collaborationModesList: vi.fn(async () => sampleModes),
+    filesSearch: vi.fn(async () => []),
+    settingsGet: vi.fn(async () => sampleSettings),
+    settingsUpdate: vi.fn(async (update: Partial<AppSettings>) => ({
+      ...sampleSettings,
+      ...update,
+    })),
+    attachmentSave: vi.fn(async (fileName: string) => ({
+      id: "attachment-1",
+      path: `/tmp/${fileName}`,
+      name: fileName,
+      mimeType: "image/png",
+    })),
+    dialogPickDirectory: vi.fn(async () => null),
+    dialogPickImage: vi.fn(async () => null),
+    shellOpenPath: vi.fn(async () => undefined),
+    shellOpenUrl: vi.fn(async () => undefined),
+    updaterCheck: vi.fn(async () => ({
+      configured: false,
+      available: false,
+      currentVersion: "0.1.0",
+      version: null,
+      notes: null,
+      message: null,
+    })),
+    updaterInstall: vi.fn(async (_confirmRunning: boolean) => undefined),
+    appSetActiveThread: vi.fn(async () => undefined),
+    appConfirmQuit: vi.fn(async () => undefined),
+    subscribe: vi.fn(async () => () => undefined),
+    subscribeQuitRequested: vi.fn(async () => () => undefined),
+    subscribeOpenThread: vi.fn(async () => () => undefined),
+  } as unknown as RelayIpc;
+
+  return { ...base, ...overrides };
+}

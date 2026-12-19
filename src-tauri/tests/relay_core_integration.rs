@@ -1,0 +1,878 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use relay_lib::codex::{CodexLaunch, ProcessCodexEngine};
+use relay_lib::core::errors::codes;
+use relay_lib::core::events::{CoreEvent, ThreadEvent};
+use relay_lib::core::model::{
+    ApprovalPreset, CodexProbe, SendOutcome, ThreadLifecycleStatus, ThreadOptions, TimelineItemKind,
+};
+use relay_lib::core::{RelayCore, RelayCoreConfig};
+use tempfile::TempDir;
+use tokio::sync::broadcast;
+
+struct Harness {
+    _dir: TempDir,
+    core: Arc<RelayCore>,
+}
+
+fn python_program() -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from("python")
+    } else {
+        PathBuf::from("python3")
+    }
+}
+
+fn fixture_script() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("fake_app_server.py")
+}
+
+fn ready_probe() -> CodexProbe {
+    CodexProbe::ready(
+        "fake-codex".to_string(),
+        "0.179.0".to_string(),
+        Some("Logged in".to_string()),
+    )
+}
+
+async fn harness(scenario: &str) -> (Harness, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("project");
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let log_path = dir.path().join("fake-codex.jsonl");
+    let launch = CodexLaunch::custom(
+        python_program(),
+        vec![fixture_script().to_string_lossy().into_owned()],
+        None,
+    )
+    .with_env("PYTHONUNBUFFERED", "1")
+    .with_env("RELAY_FAKE_SCENARIO", scenario)
+    .with_env(
+        "RELAY_FAKE_STATE_DIR",
+        state_dir.to_string_lossy().into_owned(),
+    )
+    .with_env("RELAY_FAKE_LOG", log_path.to_string_lossy().into_owned());
+    let engine = Arc::new(ProcessCodexEngine::with_test_launch(
+        launch,
+        Some(ready_probe()),
+    ));
+    let config = RelayCoreConfig {
+        database_path: dir.path().join("relay.sqlite"),
+        codex_custom_path: None,
+        stderr_log_path: None,
+    };
+    let core = Arc::new(RelayCore::open_with_engine(config, engine).unwrap());
+    (Harness { _dir: dir, core }, project_dir)
+}
+
+async fn wait_for_rpc(harness: &Harness, method: &str) {
+    let log = harness._dir.path().join("fake-codex.jsonl");
+    let method = format!("\"{method}\"");
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains(&method)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("fixture did not receive {method}"));
+}
+
+async fn wait_for_status(
+    rx: &mut broadcast::Receiver<CoreEvent>,
+    thread_id: &str,
+    expected: ThreadLifecycleStatus,
+) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let event = tokio::time::timeout(remaining, rx.recv())
+            .await
+            .expect("timed out waiting for thread status")
+            .expect("event channel closed");
+        if let CoreEvent::Thread {
+            thread_id: event_thread,
+            event,
+            ..
+        } = event
+            && event_thread == thread_id
+            && let ThreadEvent::StatusChanged { status, .. } = event.as_ref()
+            && *status == expected
+        {
+            return;
+        }
+    }
+}
+
+#[tokio::test]
+async fn facade_covers_draft_start_stream_compact_fork_goal_archive_and_delete() {
+    let (harness, project_dir) = harness("complete").await;
+    let core = &harness.core;
+    let mut events = core.subscribe_events();
+
+    let project = core
+        .add_project(project_dir.to_str().unwrap())
+        .await
+        .unwrap();
+    core.save_draft(project.id, "draft", &[]).await.unwrap();
+    assert_eq!(
+        core.get_draft(project.id).await.unwrap().unwrap().text,
+        "draft"
+    );
+
+    let started = core
+        .start_thread(project.id, "hello from Relay", &[])
+        .await
+        .unwrap();
+    let thread_id = started.thread_id.clone();
+    wait_for_status(&mut events, &thread_id, ThreadLifecycleStatus::Idle).await;
+    assert!(core.get_draft(project.id).await.unwrap().is_none());
+
+    let snapshot = core.open_thread(&thread_id).await.unwrap();
+    assert!(snapshot.items.iter().any(|item| matches!(
+        &item.kind,
+        relay_lib::core::model::TimelineItemKind::AssistantMessage { text }
+            if text.contains("Echo: hello from Relay")
+    )));
+    assert_eq!(
+        core.get_settings().await.unwrap().last_thread_id.as_deref(),
+        None,
+        "Loading a thread must not change navigation"
+    );
+
+    let compacted = core
+        .send_message(&thread_id, "  /compact  ", &[])
+        .await
+        .unwrap();
+    assert!(matches!(compacted, SendOutcome::Compacted));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let snapshot = core.open_thread(&thread_id).await.unwrap();
+        if snapshot.items.iter().any(|item| {
+            matches!(
+                item.kind,
+                relay_lib::core::model::TimelineItemKind::ContextCompaction
+            )
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for compaction marker"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let options = ThreadOptions {
+        model: Some("gpt-5".to_string()),
+        thinking: Some("high".to_string()),
+        approval_preset: ApprovalPreset::WorkspaceWrite,
+        plan_mode: true,
+    };
+    let updated = core
+        .set_thread_options(&thread_id, options.clone())
+        .await
+        .unwrap();
+    assert_eq!(updated.options, options);
+
+    let goal = core
+        .set_goal(&thread_id, "Finish the facade integration test")
+        .await
+        .unwrap();
+    assert_eq!(
+        goal.as_ref().map(|goal| goal.objective.as_str()),
+        Some("Finish the facade integration test")
+    );
+
+    let stale = core
+        .queue_message(&thread_id, "late queue request", &[], "turn-1")
+        .await
+        .unwrap_err();
+    assert_eq!(stale.code, codes::THREAD_NOT_ACTIVE);
+
+    let forked = core.fork_thread(&thread_id).await.unwrap();
+    assert_ne!(forked.thread_id, thread_id);
+    let sessions = core.list_sessions(project.id, true).await.unwrap();
+    assert!(
+        sessions
+            .iter()
+            .any(|summary| summary.session.thread_id == forked.thread_id)
+    );
+
+    core.archive_thread(&thread_id).await.unwrap();
+    let archived = core
+        .list_sessions(project.id, true)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|summary| summary.session.thread_id == thread_id)
+        .unwrap();
+    assert!(archived.session.archived_at.is_some());
+    let error = core.open_thread(&thread_id).await.unwrap_err();
+    assert_eq!(error.code, codes::THREAD_NOT_READY);
+
+    core.unarchive_thread(&thread_id).await.unwrap();
+    core.open_thread(&thread_id).await.unwrap();
+    core.delete_thread(&forked.thread_id).await.unwrap();
+    let sessions = core.list_sessions(project.id, true).await.unwrap();
+    assert!(
+        !sessions
+            .iter()
+            .any(|summary| summary.session.thread_id == forked.thread_id)
+    );
+
+    core.shutdown().await.unwrap();
+    assert!(!core.has_running_threads().await);
+}
+
+#[tokio::test]
+async fn delete_thread_cleans_session_when_codex_reports_missing() {
+    let (harness, project_dir) = harness("complete").await;
+    let core = &harness.core;
+    let mut events = core.subscribe_events();
+    let project = core
+        .add_project(project_dir.to_str().unwrap())
+        .await
+        .unwrap();
+    let started = core
+        .start_thread(project.id, "delete after external removal", &[])
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &started.thread_id, ThreadLifecycleStatus::Idle).await;
+
+    let state_path = harness
+        ._dir
+        .path()
+        .join("state")
+        .join(format!("{}.json", started.thread_id));
+    std::fs::remove_file(state_path).unwrap();
+
+    core.delete_thread(&started.thread_id).await.unwrap();
+    assert!(
+        !core
+            .list_sessions(project.id, true)
+            .await
+            .unwrap()
+            .iter()
+            .any(|summary| summary.session.thread_id == started.thread_id)
+    );
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn new_session_is_not_marked_missing_before_codex_indexes_it() {
+    let (harness, project_dir) = harness("lag_index").await;
+    let core = &harness.core;
+    let project = core
+        .add_project(project_dir.to_str().unwrap())
+        .await
+        .unwrap();
+    let started = core
+        .start_thread(project.id, "fresh session message", &[])
+        .await
+        .unwrap();
+
+    // Codex can lag behind `thread/start` before the rollout appears in `thread/list`.
+    // The live runtime is authoritative while that index catches up.
+    let sessions = core.list_sessions(project.id, false).await.unwrap();
+    let summary = sessions
+        .iter()
+        .find(|summary| summary.session.thread_id == started.thread_id)
+        .expect("new session should remain listed");
+    assert!(!summary.session.missing);
+    assert_eq!(summary.title, "fresh session message");
+    assert_eq!(summary.preview, "fresh session message");
+
+    let opened = core.open_thread(&started.thread_id).await.unwrap();
+    assert_eq!(opened.thread_id, started.thread_id);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn archived_history_reads_all_turns_without_resuming_or_enabling_writes() {
+    let (harness, project_dir) = harness("complete").await;
+    let core = &harness.core;
+    let mut events = core.subscribe_events();
+    let project = core
+        .add_project(project_dir.to_str().unwrap())
+        .await
+        .unwrap();
+    let id = core
+        .start_thread(project.id, "first", &[])
+        .await
+        .unwrap()
+        .thread_id;
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+    core.send_message(&id, "second", &[]).await.unwrap();
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+
+    let error = core.read_archived_thread(&id).await.unwrap_err();
+    assert_eq!(error.code, codes::INVALID_REQUEST);
+    let error = core.read_archived_thread("unknown").await.unwrap_err();
+    assert_eq!(error.code, codes::SESSION_NOT_FOUND);
+    core.archive_thread(&id).await.unwrap();
+    let log = harness._dir.path().join("fake-codex.jsonl");
+    let before = std::fs::read_to_string(&log).unwrap();
+    let history = core.read_archived_thread(&id).await.unwrap();
+    let messages: Vec<_> = history
+        .iter()
+        .filter_map(|item| match &item.kind {
+            TimelineItemKind::UserMessage { text, .. }
+            | TimelineItemKind::AssistantMessage { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(messages, ["first", "Echo: first", "second", "Echo: second"]);
+
+    let error = core.send_message(&id, "blocked", &[]).await.unwrap_err();
+    assert_eq!(error.code, codes::THREAD_NOT_READY);
+    let error = core
+        .queue_message(&id, "blocked", &[], "turn-1")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, codes::THREAD_NOT_READY);
+    let error = core
+        .steer_message(&id, "blocked", &[], "turn-1")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, codes::THREAD_NOT_READY);
+    let after = std::fs::read_to_string(&log).unwrap();
+    let mut calls = Vec::new();
+    for line in after[before.len()..].lines() {
+        let entry: serde_json::Value = serde_json::from_str(line).unwrap();
+        let message = &entry["message"];
+        let Some(method) = message["method"].as_str() else {
+            continue;
+        };
+        if method.starts_with("thread/") || method.starts_with("turn/") {
+            calls.push(method.to_string());
+            assert_eq!(message["params"]["threadId"], id);
+            assert_eq!(message["params"]["includeTurns"], true);
+        }
+    }
+    assert_eq!(calls, ["thread/read"]);
+    assert!(
+        core.list_sessions(project.id, false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    core.unarchive_thread(&id).await.unwrap();
+    let restored = core.open_thread(&id).await.unwrap();
+    assert_eq!(restored.items, history);
+    assert!(!restored.read_only);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn archive_stops_runtime_without_draining_queue() {
+    let (harness, project_dir) = harness("hold_first").await;
+    let core = &harness.core;
+    let mut events = core.subscribe_events();
+    let project = core
+        .add_project(project_dir.to_str().unwrap())
+        .await
+        .unwrap();
+    let started = core
+        .start_thread(project.id, "first turn", &[])
+        .await
+        .unwrap();
+    wait_for_status(
+        &mut events,
+        &started.thread_id,
+        ThreadLifecycleStatus::Running,
+    )
+    .await;
+    core.queue_message(&started.thread_id, "must stay queued", &[], "turn-1")
+        .await
+        .unwrap();
+
+    core.archive_thread(&started.thread_id).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let log_path = harness._dir.path().join("fake-codex.jsonl");
+    let content = std::fs::read_to_string(log_path).unwrap_or_default();
+    let turn_starts = content
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|entry| entry.get("message").cloned())
+        .filter(|entry| {
+            entry.get("method").and_then(serde_json::Value::as_str) == Some("turn/start")
+                && entry.get("id").is_some()
+        })
+        .count();
+    assert_eq!(turn_starts, 1);
+
+    let archived = core
+        .list_sessions(project.id, true)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|summary| summary.session.thread_id == started.thread_id)
+        .unwrap();
+    assert!(archived.session.archived_at.is_some());
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cleanup_failure_does_not_resubmit_an_accepted_message() {
+    let (harness, project_dir) = harness("approval").await;
+    let core = &harness.core;
+    let mut events = core.subscribe_events();
+    let project = core
+        .add_project(project_dir.to_str().unwrap())
+        .await
+        .unwrap();
+    let id = core
+        .start_thread(project.id, "first", &[])
+        .await
+        .unwrap()
+        .thread_id;
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::WaitingApproval).await;
+    core.queue_message(&id, "only once", &[], "turn-1")
+        .await
+        .unwrap();
+
+    // Each turn waits for approval so the test can stop after a single failed cleanup.
+    let db = rusqlite::Connection::open(harness._dir.path().join("relay.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_cleanup BEFORE DELETE ON queue_items
+         BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+    )
+    .unwrap();
+    core.interrupt_thread(&id).await.unwrap();
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::WaitingApproval).await;
+    db.execute_batch("DROP TRIGGER fail_cleanup;").unwrap();
+    core.interrupt_thread(&id).await.unwrap();
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Interrupted).await;
+
+    let history = core.resync_thread(&id).await.unwrap();
+    core.shutdown().await.unwrap();
+    let copies = history.items.iter().filter(|item| {
+        matches!(&item.kind, TimelineItemKind::UserMessage { text, .. } if text == "only once")
+    }).count();
+    assert_eq!(copies, 1, "the accepted batch was delivered twice");
+    let remaining: i64 = db
+        .query_row("SELECT count(*) FROM queue_items", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        remaining, 0,
+        "cleanup should retry without another dispatch"
+    );
+}
+
+#[tokio::test]
+async fn compact_leaves_restored_messages_queued() {
+    let (harness, project_dir) = harness("hold_first").await;
+    let core = &harness.core;
+    let project = core
+        .add_project(project_dir.to_str().unwrap())
+        .await
+        .unwrap();
+    let id = core
+        .start_thread(project.id, "first", &[])
+        .await
+        .unwrap()
+        .thread_id;
+    let queued = core
+        .queue_message(&id, "must stay queued", &[], "turn-1")
+        .await
+        .unwrap();
+    core.archive_thread(&id).await.unwrap();
+    core.unarchive_thread(&id).await.unwrap();
+    let before = core.open_thread(&id).await.unwrap();
+    assert_eq!(before.queue, vec![queued]);
+
+    let mut events = core.subscribe_events();
+    core.compact_thread(&id).await.unwrap();
+    // The fixture completes compaction with a turn/completed notification.
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+    let after = core.resync_thread(&id).await.unwrap();
+    core.shutdown().await.unwrap();
+    assert!(
+        after
+            .items
+            .iter()
+            .any(|item| matches!(item.kind, TimelineItemKind::ContextCompaction))
+    );
+    assert_eq!(after.queue, before.queue);
+}
+
+#[tokio::test]
+async fn unindexed_fork_remains_openable_after_runtime_closes() {
+    let (harness, project_dir) = harness("lag_index").await;
+    let core = &harness.core;
+    let project = core
+        .add_project(project_dir.to_str().unwrap())
+        .await
+        .unwrap();
+    let parent = core.start_thread(project.id, "first", &[]).await.unwrap();
+    let fork = core.fork_thread(&parent.thread_id).await.unwrap();
+    core.shutdown().await.unwrap();
+
+    let sessions = core.list_sessions(project.id, true).await.unwrap();
+    let summary = sessions
+        .iter()
+        .find(|s| s.session.thread_id == fork.thread_id)
+        .unwrap();
+    let opened = core.open_thread(&fork.thread_id).await;
+    core.shutdown().await.unwrap();
+    assert_eq!(
+        opened.expect("the fork has readable history").thread_id,
+        fork.thread_id
+    );
+    assert!(!summary.session.missing);
+}
+
+#[tokio::test]
+async fn late_open_does_not_overwrite_newer_draft_selection() {
+    use relay_lib::core::model::SettingsUpdate;
+    let (harness, project_dir) = harness("slow_open").await;
+    let core = &harness.core;
+    let mut events = core.subscribe_events();
+    let project = core
+        .add_project(project_dir.to_str().unwrap())
+        .await
+        .unwrap();
+    let id = core
+        .start_thread(project.id, "first", &[])
+        .await
+        .unwrap()
+        .thread_id;
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+    core.shutdown().await.unwrap();
+
+    let opening = tokio::spawn({
+        let core = core.clone();
+        async move { core.open_thread(&id).await.unwrap() }
+    });
+    wait_for_rpc(&harness, "thread/resume").await;
+    // The user selects New thread while the original thread is still loading.
+    let changed = core
+        .update_settings(SettingsUpdate {
+            last_project_id: Some(project.id),
+            clear_last_thread: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(changed.last_thread_id.is_none());
+    opening.await.unwrap();
+    let settings = core.get_settings().await.unwrap();
+    core.shutdown().await.unwrap();
+    assert!(settings.last_thread_id.is_none());
+}
+
+#[tokio::test]
+async fn live_session_edits_and_queue_removal_use_the_same_interface_as_the_shell() {
+    use relay_lib::core::model::Attachment;
+    let (harness, project_dir) = harness("hold_first").await;
+    let core = &harness.core;
+    let project = core
+        .add_project(project_dir.to_str().unwrap())
+        .await
+        .unwrap();
+    let id = core
+        .start_thread(project.id, "first", &[])
+        .await
+        .unwrap()
+        .thread_id;
+    core.rename_thread(&id, "  Renamed  ").await.unwrap();
+    assert_eq!(
+        core.open_thread(&id).await.unwrap().title.as_deref(),
+        Some("Renamed")
+    );
+    assert_eq!(
+        core.rename_thread(&id, " ").await.unwrap_err().code,
+        codes::INVALID_REQUEST
+    );
+    assert_eq!(
+        core.rename_thread("unknown", "name")
+            .await
+            .unwrap_err()
+            .code,
+        codes::SESSION_NOT_FOUND
+    );
+    let options = ThreadOptions {
+        model: Some("gpt-5".into()),
+        thinking: Some("high".into()),
+        approval_preset: ApprovalPreset::WorkspaceWrite,
+        plan_mode: true,
+    };
+    core.set_thread_options(&id, options.clone()).await.unwrap();
+    let files = vec![Attachment {
+        path: "/tmp/one.png".into(),
+        ..Default::default()
+    }];
+    let first = core
+        .queue_message(&id, "first queued", &files, "turn-1")
+        .await
+        .unwrap();
+    let second = core
+        .queue_message(&id, "second queued", &[], "turn-1")
+        .await
+        .unwrap();
+    assert_eq!(
+        core.open_thread(&id).await.unwrap().queue,
+        vec![first.clone(), second.clone()]
+    );
+    core.remove_queue_item(&id, second.id).await.unwrap();
+    assert!(core.remove_queue_item(&id, second.id).await.is_err());
+    assert!(
+        core.queue_message(&id, "/compact", &[], "turn-1")
+            .await
+            .is_err()
+    );
+    assert!(
+        core.steer_message(&id, "/compact", &[], "turn-1")
+            .await
+            .is_err()
+    );
+    core.shutdown().await.unwrap();
+    let reopened = core.open_thread(&id).await.unwrap();
+    assert_eq!(reopened.options, options);
+    assert_eq!(reopened.queue, vec![first]);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn removing_a_project_cancels_an_inflight_resume_and_keeps_history() {
+    let (harness, path) = harness("slow_open").await;
+    let core = &harness.core;
+    let mut events = core.subscribe_events();
+    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let id = core
+        .start_thread(project.id, "first", &[])
+        .await
+        .unwrap()
+        .thread_id;
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+    core.shutdown().await.unwrap();
+
+    let opening = tokio::spawn({
+        let core = core.clone();
+        let id = id.clone();
+        async move { core.open_thread(&id).await }
+    });
+    wait_for_rpc(&harness, "thread/resume").await;
+    core.remove_project(project.id).await.unwrap();
+    let restored = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), opening)
+        .await
+        .expect("removal should cancel the outstanding resume")
+        .unwrap();
+    assert_eq!(result.unwrap_err().code, codes::PROJECT_NOT_FOUND);
+    let sessions = core.list_sessions(restored.id, true).await.unwrap();
+    assert_eq!(sessions[0].session.thread_id, id);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_removal_cancels_creation_before_the_first_turn() {
+    let (harness, path) = harness("delayed_start").await;
+    let core = &harness.core;
+    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let starting = tokio::spawn({
+        let core = core.clone();
+        async move { core.start_thread(project.id, "first", &[]).await }
+    });
+    wait_for_rpc(&harness, "thread/start").await;
+
+    tokio::time::timeout(Duration::from_secs(2), core.remove_project(project.id))
+        .await
+        .expect("removal should cancel a pending start")
+        .unwrap();
+    assert!(core.list_projects().await.unwrap().is_empty());
+    // Re-adding the same path must not revive work from the previous registration.
+    let restored = core.add_project(path.to_str().unwrap()).await.unwrap();
+    assert_eq!(restored.id, project.id);
+    std::fs::write(harness._dir.path().join("state/release-start"), "").unwrap();
+    assert_eq!(
+        starting.await.unwrap().unwrap_err().code,
+        codes::PROJECT_NOT_FOUND
+    );
+    assert!(!core.has_running_threads().await);
+    assert!(
+        core.list_sessions(project.id, true)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !std::fs::read_to_string(harness._dir.path().join("fake-codex.jsonl"))
+            .unwrap()
+            .contains("\"turn/start\"")
+    );
+    core.start_thread(restored.id, "fresh", &[]).await.unwrap();
+    assert!(core.has_running_threads().await);
+    core.remove_project(restored.id).await.unwrap();
+    assert!(!core.has_running_threads().await);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn selecting_second_amendment_sends_that_exact_choice() {
+    use relay_lib::core::model::{PendingRequestKind, PendingResponse};
+    let (harness, path) = harness("approval_choices").await;
+    let core = &harness.core;
+    let mut events = core.subscribe_events();
+    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let id = core
+        .start_thread(project.id, "first", &[])
+        .await
+        .unwrap()
+        .thread_id;
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::WaitingApproval).await;
+    let snapshot = core.open_thread(&id).await.unwrap();
+    let request = &snapshot.pending_requests[0];
+    let PendingRequestKind::CommandApproval { decisions, .. } = &request.kind else {
+        panic!("expected a command approval")
+    };
+    assert_ne!(decisions[0].id, decisions[1].id);
+    assert_ne!(decisions[0].description, decisions[1].description);
+    core.respond_pending(
+        &id,
+        &request.request_id,
+        PendingResponse::Approval {
+            decision: decisions[1].id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+    core.shutdown().await.unwrap();
+    let log = std::fs::read_to_string(harness._dir.path().join("fake-codex.jsonl")).unwrap();
+    let decision = log
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find_map(|entry| entry["message"]["result"].get("decision").cloned())
+        .unwrap();
+    assert_eq!(
+        decision,
+        serde_json::json!({
+            "acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["echo"]}
+        })
+    );
+}
+
+#[tokio::test]
+async fn lost_first_reply_keeps_completed_history_and_draft_without_resending() {
+    let (harness, path) = harness("lost_first_reply").await;
+    let core = &harness.core;
+    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    core.save_draft(project.id, "first", &[]).await.unwrap();
+    let error = core
+        .start_thread(project.id, "first", &[])
+        .await
+        .unwrap_err();
+    let sessions = core.list_sessions(project.id, true).await.unwrap();
+    assert_eq!(sessions.len(), 1, "the first turn may already have run");
+    assert_eq!(error.code, codes::DELIVERY_UNCERTAIN);
+    assert_eq!(
+        core.get_draft(project.id).await.unwrap().unwrap().text,
+        "first"
+    );
+    let id = &sessions[0].session.thread_id;
+    let refreshed = core.resync_thread(id).await.unwrap();
+    assert_eq!(refreshed.status, ThreadLifecycleStatus::Idle);
+    assert!(!refreshed.items.is_empty());
+    core.shutdown().await.unwrap();
+    let reopened = core.open_thread(id).await.unwrap();
+    assert_eq!(reopened.status, ThreadLifecycleStatus::Idle);
+    assert!(reopened.items.iter().any(
+        |item| matches!(&item.kind, TimelineItemKind::UserMessage { text, .. } if text == "first")
+    ));
+    core.shutdown().await.unwrap();
+    let log = std::fs::read_to_string(harness._dir.path().join("fake-codex.jsonl")).unwrap();
+    assert_eq!(log.matches("\"turn/start\"").count(), 1);
+    assert!(!log.contains("thread/delete"));
+}
+
+#[tokio::test]
+async fn lost_queue_reply_survives_reopen_without_automatic_redelivery() {
+    let (harness, path) = harness("lost_queue_reply").await;
+    let core = &harness.core;
+    let mut events = core.subscribe_events();
+    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let first = core.start_thread(project.id, "first", &[]).await.unwrap();
+    let id = &first.thread_id;
+    let queued = core
+        .queue_message(
+            id,
+            "only once",
+            &[],
+            first.active_turn_id.as_deref().unwrap(),
+        )
+        .await
+        .unwrap();
+    core.interrupt_thread(id).await.unwrap();
+    wait_for_status(&mut events, id, ThreadLifecycleStatus::Error).await;
+    core.shutdown().await.unwrap();
+
+    let reopened = core.open_thread(id).await.unwrap();
+    assert_eq!(reopened.queue.len(), 1);
+    assert_eq!(reopened.queue[0].id, queued.id);
+    assert!(reopened.queue[0].delivery_uncertain);
+    let mut events = core.subscribe_events();
+    core.send_message(id, "new work", &[]).await.unwrap();
+    wait_for_status(&mut events, id, ThreadLifecycleStatus::Idle).await;
+    let history = core.resync_thread(id).await.unwrap();
+    assert_eq!(history.queue, reopened.queue);
+    let copies = history.items.iter().filter(|item| {
+        matches!(&item.kind, TimelineItemKind::UserMessage { text, .. } if text == "only once")
+    }).count();
+    assert_eq!(copies, 1);
+    core.remove_queue_item(id, queued.id).await.unwrap();
+    assert!(core.open_thread(id).await.unwrap().queue.is_empty());
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn late_completion_and_stale_actions_cannot_affect_the_next_turn() {
+    let (harness, path) = harness("duplicate_completion").await;
+    let core = &harness.core;
+    let mut events = core.subscribe_events();
+    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let first = core.start_thread(project.id, "first", &[]).await.unwrap();
+    let id = &first.thread_id;
+    let turn = first.active_turn_id.as_deref().unwrap();
+    core.queue_message(id, "second", &[], turn).await.unwrap();
+    core.interrupt_thread(id).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let CoreEvent::Thread { event, .. } = events.recv().await.unwrap()
+              && matches!(event.as_ref(), ThreadEvent::TitleChanged { title } if title == "after duplicate") {
+                break;
+            }
+        }
+    }).await.unwrap();
+
+    let second = core.open_thread(id).await.unwrap();
+    assert_eq!(second.active_turn_id.as_deref(), Some("turn-2"));
+    assert_eq!(second.status, ThreadLifecycleStatus::Running);
+    assert_eq!(
+        core.queue_message(id, "late", &[], turn)
+            .await
+            .unwrap_err()
+            .code,
+        codes::THREAD_NOT_ACTIVE
+    );
+    assert_eq!(
+        core.steer_message(id, "late", &[], turn)
+            .await
+            .unwrap_err()
+            .code,
+        codes::THREAD_NOT_ACTIVE
+    );
+    assert!(core.open_thread(id).await.unwrap().queue.is_empty());
+    core.shutdown().await.unwrap();
+}

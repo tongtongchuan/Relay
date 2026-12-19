@@ -1,0 +1,1043 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+
+use crate::core::errors::{CoreError, CoreResult, codes};
+use crate::core::model::{
+    ApprovalChoice, Attachment, CollaborationModeInfo, FileDiff, FileSearchResult, ModelInfo,
+    PendingRequest, PendingRequestKind, PendingResponse, QuestionOption, ReasoningEffortOption,
+    SubAgentState, ThreadGoal, ThreadMetadata, TimelineItem, TimelineItemKind, UserQuestion,
+};
+
+use super::protocol::{
+    self, CommandExecutionRequestApprovalParams, FileChangeRequestApprovalParams,
+    FilePatchUpdatedNotification, FileUpdateChange, Goal, ItemNotification,
+    McpServerElicitationRequestParams, PermissionsRequestApprovalParams, RpcId,
+    ServerRequestResolvedNotification, Thread, ThreadGoalClearedNotification,
+    ThreadGoalUpdatedNotification, ThreadItem, ThreadNameUpdatedNotification, ThreadStatus,
+    ThreadStatusChangedNotification, ToolRequestUserInputParams, Turn, TurnNotification, UserInput,
+};
+
+pub const COMMAND_DECISIONS: &[&str] = &["accept", "acceptForSession", "decline", "cancel"];
+pub const FILE_CHANGE_DECISIONS: &[&str] = &["accept", "acceptForSession", "decline", "cancel"];
+pub const PERMISSION_DECISIONS: &[&str] = &["accept", "acceptForSession", "decline"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReasoningPart {
+    Summary,
+    Content,
+}
+
+#[derive(Debug, Clone)]
+pub enum MappedThreadEvent {
+    None,
+    ItemUpsert(TimelineItem),
+    ItemDelta {
+        item_id: String,
+        delta: String,
+    },
+    ReasoningDelta {
+        item_id: String,
+        turn_id: String,
+        part: ReasoningPart,
+        delta: String,
+    },
+    FilePatch {
+        item_id: String,
+        turn_id: String,
+        changes: Vec<FileUpdateChange>,
+    },
+    TurnStarted(Turn),
+    TurnCompleted(Turn),
+    PlanUpdated {
+        turn_id: String,
+        text: String,
+    },
+    ThreadStatus(ThreadStatus),
+    TitleChanged(String),
+    GoalChanged(Option<ThreadGoal>),
+    PendingResolved(String),
+    Compacted {
+        turn_id: Option<String>,
+    },
+    Error {
+        message: String,
+        will_retry: bool,
+    },
+    Archived(bool),
+}
+
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+pub enum IncomingServerRequest {
+    Supported {
+        pending: PendingRequest,
+        raw_params: Value,
+    },
+    Unsupported,
+}
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn map_thread_metadata(thread: &Thread, archived: Option<bool>) -> ThreadMetadata {
+    ThreadMetadata {
+        id: thread.id.clone(),
+        title: thread.name.clone(),
+        preview: thread.preview.clone(),
+        cwd: thread.cwd.clone(),
+        model: thread.model.clone(),
+        reasoning_effort: thread.reasoning_effort.clone(),
+        created_at: thread.created_at.saturating_mul(1000),
+        updated_at: thread
+            .recency_at
+            .unwrap_or(thread.updated_at)
+            .saturating_mul(1000),
+        parent_thread_id: thread.parent_thread_id.clone(),
+        forked_from_id: thread.forked_from_id.clone(),
+        agent_nickname: thread.agent_nickname.clone(),
+        agent_role: thread.agent_role.clone(),
+        status: thread
+            .status
+            .as_ref()
+            .map(ThreadStatus::as_str)
+            .unwrap_or("unknown")
+            .to_string(),
+        archived,
+    }
+}
+
+pub fn map_model(model: protocol::Model) -> ModelInfo {
+    ModelInfo {
+        id: model.id,
+        model: model.model,
+        display_name: model.display_name,
+        description: model.description,
+        default_reasoning_effort: model.default_reasoning_effort,
+        supported_reasoning_efforts: model
+            .supported_reasoning_efforts
+            .into_iter()
+            .map(|option| ReasoningEffortOption {
+                reasoning_effort: option.reasoning_effort,
+                description: option.description,
+            })
+            .collect(),
+        is_default: model.is_default,
+        hidden: model.hidden,
+    }
+}
+
+pub fn map_collaboration_mode(mask: protocol::CollaborationModeMask) -> CollaborationModeInfo {
+    CollaborationModeInfo {
+        name: mask.name,
+        mode: mask.mode,
+        model: mask.model,
+        reasoning_effort: mask.reasoning_effort,
+    }
+}
+
+pub fn map_file_search_result(result: protocol::FuzzyFileSearchResult) -> FileSearchResult {
+    FileSearchResult {
+        path: result.path,
+        file_name: result.file_name,
+        root: result.root,
+        match_type: result.match_type,
+        score: i64::from(result.score),
+        indices: result.indices,
+    }
+}
+
+pub fn map_goal(goal: Goal) -> ThreadGoal {
+    ThreadGoal {
+        thread_id: goal.thread_id,
+        objective: goal.objective,
+        status: goal.status,
+        token_budget: goal.token_budget,
+        tokens_used: goal.tokens_used,
+        time_used_seconds: goal.time_used_seconds,
+        created_at: goal.created_at,
+        updated_at: goal.updated_at,
+    }
+}
+
+pub fn map_history(thread: &Thread) -> Vec<TimelineItem> {
+    let mut items = Vec::new();
+    for turn in &thread.turns {
+        items.extend(map_turn_items(turn));
+    }
+    items
+}
+
+pub fn map_turn_items(turn: &Turn) -> Vec<TimelineItem> {
+    let created_at = turn.started_at.unwrap_or(0).saturating_mul(1000);
+    turn.items
+        .iter()
+        .map(|item| map_item(&turn.id, item, created_at))
+        .collect()
+}
+
+pub fn map_item(turn_id: &str, item: &ThreadItem, created_at: i64) -> TimelineItem {
+    TimelineItem {
+        id: item.id().to_string(),
+        turn_id: Some(turn_id.to_string()),
+        created_at,
+        kind: map_item_kind(item),
+    }
+}
+
+fn map_item_kind(item: &ThreadItem) -> TimelineItemKind {
+    match item {
+        ThreadItem::UserMessage { id, content, .. } => {
+            let mut text_parts = Vec::new();
+            let mut attachments = Vec::new();
+            for (index, input) in content.iter().enumerate() {
+                match input {
+                    UserInput::Text { text, .. } => text_parts.push(text.clone()),
+                    UserInput::LocalImage { path, .. } => attachments.push(Attachment {
+                        id: format!("image-{id}-{index}"),
+                        path: path.clone(),
+                        name: file_name(path),
+                        mime_type: Some("image/*".to_string()),
+                    }),
+                    UserInput::Image { url: Some(url), .. } => {
+                        attachments.push(Attachment {
+                            id: format!("image-{id}-{index}"),
+                            path: url.clone(),
+                            name: file_name(url),
+                            mime_type: Some("image/*".to_string()),
+                        });
+                    }
+                    UserInput::Mention { name, .. } | UserInput::Skill { name, .. } => {
+                        text_parts.push(format!("@{name}"));
+                    }
+                    _ => {}
+                }
+            }
+            TimelineItemKind::UserMessage {
+                text: text_parts.join("\n"),
+                attachments,
+            }
+        }
+        ThreadItem::AgentMessage { text, .. } => {
+            TimelineItemKind::AssistantMessage { text: text.clone() }
+        }
+        ThreadItem::Reasoning {
+            summary, content, ..
+        } => TimelineItemKind::Reasoning {
+            summary: summary.join("\n"),
+            content: content.join("\n"),
+        },
+        ThreadItem::CommandExecution {
+            command,
+            cwd,
+            status,
+            aggregated_output,
+            exit_code,
+            duration_ms,
+            ..
+        } => TimelineItemKind::CommandExecution {
+            command: command.clone(),
+            cwd: cwd.clone(),
+            status: status.clone(),
+            output: aggregated_output.clone(),
+            exit_code: *exit_code,
+            duration_ms: *duration_ms,
+        },
+        ThreadItem::FileChange {
+            changes, status, ..
+        } => TimelineItemKind::FileChange {
+            files: map_changes(changes),
+            status: status.clone(),
+        },
+        ThreadItem::McpToolCall {
+            server,
+            tool,
+            arguments,
+            status,
+            result,
+            error,
+            ..
+        } => TimelineItemKind::McpToolCall {
+            server: server.clone(),
+            tool: tool.clone(),
+            arguments_json: serde_json::to_string(arguments).unwrap_or_else(|_| "null".into()),
+            status: status.clone(),
+            result_json: result
+                .as_ref()
+                .and_then(|value| serde_json::to_string(value).ok()),
+            error: error.as_ref().map(|value| value.message.clone()),
+        },
+        ThreadItem::DynamicToolCall {
+            tool,
+            namespace,
+            arguments,
+            status,
+            content_items,
+            success,
+            ..
+        } => TimelineItemKind::DynamicToolCall {
+            tool: tool.clone(),
+            namespace: namespace.clone(),
+            arguments_json: serde_json::to_string(arguments).unwrap_or_else(|_| "null".into()),
+            status: status.clone(),
+            output_json: content_items
+                .as_ref()
+                .and_then(|value| serde_json::to_string(value).ok()),
+            success: *success,
+        },
+        ThreadItem::Plan { text, .. } => TimelineItemKind::Plan { text: text.clone() },
+        ThreadItem::ContextCompaction { .. } => TimelineItemKind::ContextCompaction,
+        ThreadItem::CollabAgentToolCall {
+            tool,
+            status,
+            prompt,
+            model,
+            reasoning_effort,
+            receiver_thread_ids,
+            agents_states,
+            ..
+        } => TimelineItemKind::SubAgentActivity {
+            child_thread_id: receiver_thread_ids.first().cloned().unwrap_or_default(),
+            tool: tool.clone(),
+            status: status.clone(),
+            prompt: prompt.clone(),
+            model: model.clone(),
+            reasoning_effort: reasoning_effort.clone(),
+            agents: agents_states
+                .iter()
+                .map(|(thread_id, state)| SubAgentState {
+                    thread_id: thread_id.clone(),
+                    status: state.status.clone(),
+                    message: state.message.clone(),
+                })
+                .collect(),
+        },
+        ThreadItem::SubAgentActivity {
+            kind,
+            agent_thread_id,
+            model,
+            reasoning_effort,
+            ..
+        } => TimelineItemKind::SubAgentActivity {
+            child_thread_id: agent_thread_id.clone(),
+            tool: kind.clone(),
+            status: kind.clone(),
+            prompt: None,
+            model: model.clone(),
+            reasoning_effort: reasoning_effort.clone(),
+            agents: vec![SubAgentState {
+                thread_id: agent_thread_id.clone(),
+                status: kind.clone(),
+                message: None,
+            }],
+        },
+        ThreadItem::WebSearch { query, results, .. } => TimelineItemKind::McpToolCall {
+            server: "webSearch".to_string(),
+            tool: "search".to_string(),
+            arguments_json: json!({ "query": query }).to_string(),
+            status: "completed".to_string(),
+            result_json: results
+                .as_ref()
+                .and_then(|value| serde_json::to_string(value).ok()),
+            error: None,
+        },
+        ThreadItem::ImageView { path, .. } => TimelineItemKind::Image { path: path.clone() },
+        ThreadItem::ImageGeneration {
+            saved_path, status, ..
+        } => {
+            if let Some(path) = saved_path {
+                TimelineItemKind::Image { path: path.clone() }
+            } else {
+                TimelineItemKind::Unknown {
+                    item_type: format!("imageGeneration:{status}"),
+                }
+            }
+        }
+        ThreadItem::Unknown => TimelineItemKind::Unknown {
+            item_type: "unknown".to_string(),
+        },
+    }
+}
+
+pub fn map_changes(changes: &[FileUpdateChange]) -> Vec<FileDiff> {
+    changes
+        .iter()
+        .map(|change| FileDiff {
+            path: change.path.clone(),
+            kind: match &change.kind {
+                protocol::PatchChangeKind::Add => "add".to_string(),
+                protocol::PatchChangeKind::Delete => "delete".to_string(),
+                protocol::PatchChangeKind::Update { move_path } => move_path
+                    .as_ref()
+                    .map(|_| "move".to_string())
+                    .unwrap_or_else(|| "update".to_string()),
+                protocol::PatchChangeKind::Unknown => "unknown".to_string(),
+            },
+            diff: change.diff.clone(),
+        })
+        .collect()
+}
+
+pub fn map_notification(method: &str, params: &Value) -> CoreResult<MappedThreadEvent> {
+    Ok(match method {
+        "item/started" => {
+            let notification: ItemNotification = serde_json::from_value(params.clone())?;
+            let created_at = notification.started_at_ms.unwrap_or_else(now_ms);
+            MappedThreadEvent::ItemUpsert(map_item(
+                &notification.turn_id,
+                &notification.item,
+                created_at,
+            ))
+        }
+        "item/completed" => {
+            let notification: ItemNotification = serde_json::from_value(params.clone())?;
+            let created_at = notification.completed_at_ms.unwrap_or_else(now_ms);
+            MappedThreadEvent::ItemUpsert(map_item(
+                &notification.turn_id,
+                &notification.item,
+                created_at,
+            ))
+        }
+        "item/agentMessage/delta" | "item/plan/delta" | "item/commandExecution/outputDelta" => {
+            let notification: protocol::DeltaNotification = serde_json::from_value(params.clone())?;
+            MappedThreadEvent::ItemDelta {
+                item_id: notification.item_id,
+                delta: notification.delta,
+            }
+        }
+        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+            let notification: protocol::ReasoningDeltaNotification =
+                serde_json::from_value(params.clone())?;
+            let part = if method.ends_with("summaryTextDelta") {
+                ReasoningPart::Summary
+            } else {
+                ReasoningPart::Content
+            };
+            MappedThreadEvent::ReasoningDelta {
+                item_id: notification.item_id,
+                turn_id: notification.turn_id,
+                part,
+                delta: notification.delta,
+            }
+        }
+        "item/fileChange/patchUpdated" => {
+            let notification: FilePatchUpdatedNotification =
+                serde_json::from_value(params.clone())?;
+            MappedThreadEvent::FilePatch {
+                item_id: notification.item_id,
+                turn_id: notification.turn_id,
+                changes: notification.changes,
+            }
+        }
+        "turn/started" => {
+            let notification: TurnNotification = serde_json::from_value(params.clone())?;
+            MappedThreadEvent::TurnStarted(notification.turn)
+        }
+        "turn/completed" => {
+            let notification: TurnNotification = serde_json::from_value(params.clone())?;
+            MappedThreadEvent::TurnCompleted(notification.turn)
+        }
+        "turn/plan/updated" => {
+            let notification: protocol::TurnPlanUpdatedNotification =
+                serde_json::from_value(params.clone())?;
+            let mut text = notification.explanation.unwrap_or_default();
+            if !text.trim().is_empty() && !notification.plan.is_empty() {
+                text.push_str("\n\n");
+            }
+            for (index, step) in notification.plan.iter().enumerate() {
+                if index > 0 {
+                    text.push('\n');
+                }
+                let marker = if step.status == "completed" { "x" } else { " " };
+                text.push_str(&format!("- [{marker}] {}", step.step));
+            }
+            MappedThreadEvent::PlanUpdated {
+                turn_id: notification.turn_id,
+                text,
+            }
+        }
+        "thread/status/changed" => {
+            let notification: ThreadStatusChangedNotification =
+                serde_json::from_value(params.clone())?;
+            MappedThreadEvent::ThreadStatus(notification.status)
+        }
+        "thread/name/updated" => {
+            let notification: ThreadNameUpdatedNotification =
+                serde_json::from_value(params.clone())?;
+            notification
+                .thread_name
+                .filter(|name| !name.trim().is_empty())
+                .map(MappedThreadEvent::TitleChanged)
+                .unwrap_or(MappedThreadEvent::None)
+        }
+        "thread/goal/updated" => {
+            let notification: ThreadGoalUpdatedNotification =
+                serde_json::from_value(params.clone())?;
+            MappedThreadEvent::GoalChanged(Some(map_goal(notification.goal)))
+        }
+        "thread/goal/cleared" => {
+            let _: ThreadGoalClearedNotification = serde_json::from_value(params.clone())?;
+            MappedThreadEvent::GoalChanged(None)
+        }
+        "thread/compacted" => {
+            #[derive(serde::Deserialize, Default)]
+            #[serde(rename_all = "camelCase")]
+            struct Params {
+                #[serde(default)]
+                turn_id: Option<String>,
+            }
+            let p: Params = serde_json::from_value(params.clone())?;
+            MappedThreadEvent::Compacted { turn_id: p.turn_id }
+        }
+        "serverRequest/resolved" => {
+            let notification: ServerRequestResolvedNotification =
+                serde_json::from_value(params.clone())?;
+            MappedThreadEvent::PendingResolved(notification.request_id.to_string())
+        }
+        "error" => {
+            let notification: protocol::ErrorNotification = serde_json::from_value(params.clone())?;
+            MappedThreadEvent::Error {
+                message: notification.error.message,
+                will_retry: notification.will_retry,
+            }
+        }
+        "thread/archived" => MappedThreadEvent::Archived(true),
+        "thread/unarchived" => MappedThreadEvent::Archived(false),
+        _ => MappedThreadEvent::None,
+    })
+}
+
+pub fn map_server_request(
+    request_id: &RpcId,
+    method: &str,
+    params: &Value,
+) -> CoreResult<IncomingServerRequest> {
+    let created_at = now_ms();
+    let pending = match method {
+        "item/commandExecution/requestApproval" => {
+            let params: CommandExecutionRequestApprovalParams =
+                serde_json::from_value(params.clone())?;
+            let decisions = match params.available_decisions.as_deref() {
+                Some(values) => values
+                    .iter()
+                    .enumerate()
+                    .map(|(index, value)| command_choice(index, value))
+                    .collect::<CoreResult<_>>()?,
+                None => standard_choices(COMMAND_DECISIONS),
+            };
+            PendingRequest {
+                request_id: request_id.to_string(),
+                created_at,
+                kind: PendingRequestKind::CommandApproval {
+                    item_id: params.item_id,
+                    turn_id: params.turn_id,
+                    command: params.command.unwrap_or_default(),
+                    cwd: params.cwd,
+                    reason: params.reason,
+                    decisions,
+                },
+            }
+        }
+        "item/fileChange/requestApproval" => {
+            let params: FileChangeRequestApprovalParams = serde_json::from_value(params.clone())?;
+            PendingRequest {
+                request_id: request_id.to_string(),
+                created_at,
+                kind: PendingRequestKind::FileChangeApproval {
+                    item_id: params.item_id,
+                    turn_id: params.turn_id,
+                    reason: params.reason,
+                    grant_root: params.grant_root,
+                    decisions: standard_choices(FILE_CHANGE_DECISIONS),
+                },
+            }
+        }
+        "item/permissions/requestApproval" => {
+            let params: PermissionsRequestApprovalParams = serde_json::from_value(params.clone())?;
+            PendingRequest {
+                request_id: request_id.to_string(),
+                created_at,
+                kind: PendingRequestKind::PermissionsApproval {
+                    item_id: params.item_id,
+                    turn_id: params.turn_id,
+                    cwd: params.cwd,
+                    reason: params.reason,
+                    permissions_json: serde_json::to_string(&params.permissions)
+                        .unwrap_or_else(|_| "null".into()),
+                    decisions: standard_choices(PERMISSION_DECISIONS),
+                },
+            }
+        }
+        "item/tool/requestUserInput" => {
+            let params: ToolRequestUserInputParams = serde_json::from_value(params.clone())?;
+            PendingRequest {
+                request_id: request_id.to_string(),
+                created_at,
+                kind: PendingRequestKind::UserInput {
+                    item_id: params.item_id,
+                    turn_id: params.turn_id,
+                    questions: params
+                        .questions
+                        .into_iter()
+                        .map(|question| UserQuestion {
+                            id: question.id,
+                            header: question.header,
+                            question: question.question,
+                            options: question
+                                .options
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|option| QuestionOption {
+                                    label: option.label,
+                                    description: option.description,
+                                })
+                                .collect(),
+                            is_other: question.is_other,
+                            is_secret: question.is_secret,
+                        })
+                        .collect(),
+                    is_blocking: params.is_blocking,
+                },
+            }
+        }
+        "mcpServer/elicitation/request" => {
+            let params: McpServerElicitationRequestParams = serde_json::from_value(params.clone())?;
+            let message = params
+                .message
+                .or(params.description)
+                .or(params.title)
+                .unwrap_or_else(|| "MCP server requests input".to_string());
+            PendingRequest {
+                request_id: request_id.to_string(),
+                created_at,
+                kind: PendingRequestKind::McpElicitation {
+                    server_name: params.server_name,
+                    mode: params.mode,
+                    message,
+                    schema_json: params
+                        .requested_schema
+                        .and_then(|value| serde_json::to_string(&value).ok()),
+                    url: params.url,
+                    elicitation_id: params.elicitation_id,
+                },
+            }
+        }
+        _ => return Ok(IncomingServerRequest::Unsupported),
+    };
+    Ok(IncomingServerRequest::Supported {
+        pending,
+        raw_params: params.clone(),
+    })
+}
+
+pub fn build_server_response(
+    pending: &PendingRequest,
+    raw_params: &Value,
+    response: PendingResponse,
+) -> CoreResult<Value> {
+    match (&pending.kind, response) {
+        (
+            PendingRequestKind::CommandApproval { decisions, .. },
+            PendingResponse::Approval { decision },
+        ) => {
+            let index = decisions
+                .iter()
+                .position(|choice| choice.id == decision)
+                .ok_or_else(|| CoreError::invalid_request("Unknown approval choice"))?;
+            // Preserve the exact value at the offered position, including fields
+            // Relay does not interpret. Only absent lists use the protocol defaults.
+            if let Some(values) = raw_params
+                .get("availableDecisions")
+                .and_then(Value::as_array)
+            {
+                let value = values
+                    .get(index)
+                    .ok_or_else(|| CoreError::invalid_request("Missing approval choice"))?;
+                Ok(json!({ "decision": value }))
+            } else {
+                Ok(json!({ "decision": decision }))
+            }
+        }
+        (PendingRequestKind::FileChangeApproval { .. }, PendingResponse::Approval { decision }) => {
+            if !FILE_CHANGE_DECISIONS.contains(&decision.as_str()) {
+                return Err(CoreError::new(
+                    codes::INVALID_REQUEST,
+                    format!("Unsupported approval decision: {decision}"),
+                ));
+            }
+            Ok(json!({ "decision": decision }))
+        }
+        (
+            PendingRequestKind::PermissionsApproval { .. },
+            PendingResponse::Permissions { decision, scope },
+        ) => {
+            if !PERMISSION_DECISIONS.contains(&decision.as_str()) {
+                return Err(CoreError::new(
+                    codes::INVALID_REQUEST,
+                    format!("Unsupported permission decision: {decision}"),
+                ));
+            }
+            let granted = if decision == "decline" {
+                json!({})
+            } else {
+                raw_params
+                    .get("permissions")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}))
+            };
+            let grant_scope = if decision == "acceptForSession" {
+                "session"
+            } else {
+                scope.as_deref().unwrap_or("turn")
+            };
+            Ok(json!({
+                "permissions": granted,
+                "scope": grant_scope
+            }))
+        }
+        (
+            PendingRequestKind::UserInput { questions, .. },
+            PendingResponse::UserInput { answers },
+        ) => {
+            let mut answer_map = serde_json::Map::new();
+            for answer in answers {
+                if !questions
+                    .iter()
+                    .any(|question| question.id == answer.question_id)
+                {
+                    return Err(CoreError::new(
+                        codes::QUESTION_INVALID_RESPONSE,
+                        format!("Unknown question id: {}", answer.question_id),
+                    ));
+                }
+                answer_map.insert(answer.question_id, json!({ "answers": answer.answers }));
+            }
+            Ok(json!({ "answers": answer_map }))
+        }
+        (
+            PendingRequestKind::McpElicitation { .. },
+            PendingResponse::Elicitation {
+                action,
+                content_json,
+                meta_json,
+            },
+        ) => {
+            if !["accept", "decline", "cancel"].contains(&action.as_str()) {
+                return Err(CoreError::invalid_request(format!(
+                    "Unsupported elicitation action: {action}"
+                )));
+            }
+            let content = match content_json {
+                Some(value) if !value.trim().is_empty() => serde_json::from_str::<Value>(&value)?,
+                _ => Value::Null,
+            };
+            let meta = match meta_json {
+                Some(value) if !value.trim().is_empty() => serde_json::from_str::<Value>(&value)?,
+                _ => Value::Null,
+            };
+            Ok(json!({
+                "action": action,
+                "content": content,
+                "_meta": meta
+            }))
+        }
+        _ => Err(CoreError::invalid_request(
+            "Response kind does not match the pending request",
+        )),
+    }
+}
+
+pub fn file_name(path: &str) -> Option<String> {
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(ToOwned::to_owned)
+}
+
+fn standard_choices(names: &[&str]) -> Vec<ApprovalChoice> {
+    names
+        .iter()
+        .map(|&name| ApprovalChoice {
+            id: name.into(),
+            kind: name.into(),
+            description: None,
+        })
+        .collect()
+}
+
+fn command_choice(index: usize, value: &Value) -> CoreResult<ApprovalChoice> {
+    let (kind, description) = match value {
+        Value::String(name) => (name, None),
+        Value::Object(fields) if fields.len() == 1 => {
+            let (name, proposal) = fields.iter().next().unwrap();
+            let detail = proposal
+                .get("execpolicy_amendment")
+                .or_else(|| proposal.get("network_policy_amendment"))
+                .unwrap_or(proposal);
+            (name, Some(detail.to_string()))
+        }
+        _ => return Err(CoreError::invalid_request("Invalid approval choice")),
+    };
+    Ok(ApprovalChoice {
+        id: format!("choice-{index}"),
+        kind: kind.clone(),
+        description,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_command_execution_item() {
+        let value = json!({
+            "type": "commandExecution",
+            "id": "item-1",
+            "command": "cargo test",
+            "cwd": "/tmp/project",
+            "status": "completed",
+            "aggregatedOutput": "ok",
+            "exitCode": 0,
+            "commandActions": []
+        });
+        let item: ThreadItem = serde_json::from_value(value).unwrap();
+        let mapped = map_item("turn-1", &item, 42);
+        assert_eq!(mapped.id, "item-1");
+        assert_eq!(mapped.created_at, 42);
+        assert!(matches!(
+            mapped.kind,
+            TimelineItemKind::CommandExecution {
+                exit_code: Some(0),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn unknown_item_type_is_not_fatal() {
+        let value = json!({"type": "futureItem", "id": "future-1", "payload": true});
+        let item: ThreadItem = serde_json::from_value(value).unwrap();
+        assert!(matches!(item, ThreadItem::Unknown));
+        assert!(matches!(
+            map_item("turn-1", &item, 0).kind,
+            TimelineItemKind::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn maps_command_approval_and_response() {
+        let params = json!({
+            "threadId": "thread-1",
+            "turnId": "turn-1",
+            "itemId": "item-1",
+            "command": "rm -rf target",
+            "cwd": "/tmp/project",
+            "reason": "cleanup"
+        });
+        let incoming = map_server_request(
+            &RpcId::Number(7),
+            "item/commandExecution/requestApproval",
+            &params,
+        )
+        .unwrap();
+        let IncomingServerRequest::Supported { pending, .. } = incoming else {
+            panic!("expected supported");
+        };
+        let response = build_server_response(
+            &pending,
+            &params,
+            PendingResponse::Approval {
+                decision: "accept".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(response, json!({"decision": "accept"}));
+    }
+
+    #[test]
+    fn maps_user_input_request() {
+        let params = json!({
+            "threadId": "thread-1",
+            "turnId": "turn-1",
+            "itemId": "item-1",
+            "isBlocking": true,
+            "questions": [{
+                "id": "q1",
+                "header": "Target",
+                "question": "Which target?",
+                "options": [{"label": "dev", "description": "Development"}]
+            }]
+        });
+        let incoming =
+            map_server_request(&RpcId::Number(9), "item/tool/requestUserInput", &params).unwrap();
+        let IncomingServerRequest::Supported { pending, .. } = incoming else {
+            panic!("expected supported");
+        };
+        assert!(matches!(pending.kind, PendingRequestKind::UserInput { .. }));
+        let response = build_server_response(
+            &pending,
+            &params,
+            PendingResponse::UserInput {
+                answers: vec![crate::core::model::QuestionAnswer {
+                    question_id: "q1".into(),
+                    answers: vec!["dev".into()],
+                }],
+            },
+        )
+        .unwrap();
+        assert_eq!(response["answers"]["q1"]["answers"][0], "dev");
+    }
+
+    #[test]
+    fn preserves_codex_available_decisions_exactly() {
+        let params = json!({
+            "threadId": "thread-1",
+            "turnId": "turn-1",
+            "itemId": "item-1",
+            "command": "cargo test",
+            "availableDecisions": [
+                "accept",
+                {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["cargo", "test"]}},
+                "decline"
+            ]
+        });
+        let incoming = map_server_request(
+            &RpcId::Number(10),
+            "item/commandExecution/requestApproval",
+            &params,
+        )
+        .unwrap();
+        let IncomingServerRequest::Supported { pending, .. } = incoming else {
+            panic!("expected supported");
+        };
+        let PendingRequestKind::CommandApproval { decisions, .. } = &pending.kind else {
+            panic!("expected command approval");
+        };
+        assert_eq!(
+            decisions
+                .iter()
+                .map(|choice| choice.kind.as_str())
+                .collect::<Vec<_>>(),
+            ["accept", "acceptWithExecpolicyAmendment", "decline"]
+        );
+        let response = build_server_response(
+            &pending,
+            &params,
+            PendingResponse::Approval {
+                decision: decisions[1].id.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            response["decision"]["acceptWithExecpolicyAmendment"]["execpolicy_amendment"][1],
+            "test"
+        );
+        assert!(
+            build_server_response(
+                &pending,
+                &params,
+                PendingResponse::Approval {
+                    decision: "invented".into(),
+                },
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn maps_permissions_and_elicitation_responses() {
+        let params = json!({
+            "threadId": "thread-1",
+            "turnId": "turn-1",
+            "itemId": "item-1",
+            "cwd": "/tmp/project",
+            "permissions": {"network": {"hosts": ["example.com"]}}
+        });
+        let incoming = map_server_request(
+            &RpcId::Number(11),
+            "item/permissions/requestApproval",
+            &params,
+        )
+        .unwrap();
+        let IncomingServerRequest::Supported { pending, .. } = incoming else {
+            panic!("expected supported");
+        };
+        let granted = build_server_response(
+            &pending,
+            &params,
+            PendingResponse::Permissions {
+                decision: "acceptForSession".into(),
+                scope: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(granted["scope"], "session");
+        assert_eq!(granted["permissions"]["network"]["hosts"][0], "example.com");
+
+        let denied = build_server_response(
+            &pending,
+            &params,
+            PendingResponse::Permissions {
+                decision: "decline".into(),
+                scope: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(denied["permissions"], json!({}));
+
+        let elicitation = map_server_request(
+            &RpcId::Number(12),
+            "mcpServer/elicitation/request",
+            &json!({
+                "threadId": "thread-1",
+                "serverName": "demo",
+                "mode": "url",
+                "message": "Open the browser",
+                "url": "https://example.com",
+                "elicitationId": "el-1"
+            }),
+        )
+        .unwrap();
+        let IncomingServerRequest::Supported { pending, .. } = elicitation else {
+            panic!("expected supported");
+        };
+        let answer = build_server_response(
+            &pending,
+            &json!({}),
+            PendingResponse::Elicitation {
+                action: "accept".into(),
+                content_json: None,
+                meta_json: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(answer["action"], "accept");
+    }
+
+    #[test]
+    fn maps_structured_plan_updates() {
+        let mapped = map_notification(
+            "turn/plan/updated",
+            &json!({
+                "threadId": "thread-1",
+                "turnId": "turn-1",
+                "explanation": "Plan",
+                "plan": [
+                    {"step": "Implement", "status": "inProgress"},
+                    {"step": "Test", "status": "completed"}
+                ]
+            }),
+        )
+        .unwrap();
+        let MappedThreadEvent::PlanUpdated { text, .. } = mapped else {
+            panic!("expected plan update");
+        };
+        assert!(text.contains("- [ ] Implement"));
+        assert!(text.contains("- [x] Test"));
+    }
+}

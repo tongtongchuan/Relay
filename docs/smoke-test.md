@@ -1,0 +1,47 @@
+# Release manual smoke checklist
+
+Run this checklist on macOS, Windows, and Linux before promoting a release.
+
+## Install and onboarding
+
+- Install the package from the generated artifact.
+- Launch Relay with `codex` missing and with version 0.178.x. Each state shows the blocking onboarding page and a working redetect action.
+- With `codex login status` reporting `Not logged in` (for example when using an API key), confirm Relay still completes the app-server handshake and enters the workspace.
+- Set a custom Codex path in onboarding/settings and confirm detection succeeds with either CLI sign-in or API key/custom-provider configuration.
+- Confirm only one Relay instance can run; launching again focuses the existing window.
+
+## Projects and threads
+
+- Add a project, rename it, open it in the system file manager, and remove it. Re-add the same directory and confirm its Relay threads return.
+- Confirm Codex threads created in a TUI/CLI do not appear in Relay.
+- Create a draft, restart the app, and confirm the draft text and attachments survive.
+- Send the first message and confirm the Codex thread appears immediately in the sidebar. Type a new draft before the reply arrives and check that it survives when you return to New thread.
+- Open a slow thread and select New thread before it loads. Restart Relay and confirm it restores the draft.
+- Fork a thread and reopen it before the Codex index updates. Confirm that readable history stays available.
+
+## Timeline and controls
+
+- Exercise assistant streaming, collapsible reasoning, command output, inline file diff, MCP/dynamic tools, plan updates, compaction markers, and a subagent read-only view.
+- Open a reply with a wide Markdown table, task list, code block, and web link. Confirm horizontal scrolling stays inside the table and code block, copying the reply preserves Markdown, copying code omits the fence, and the link opens in the system browser.
+- Change model, reasoning effort, approval preset, and plan mode; confirm changes persist and apply on the next turn.
+- While running, queue a message, steer another, remove a queued chip, interrupt, and confirm queued messages merge into one turn after completion.
+- Restart with queued messages present and confirm they are retained but not auto-sent.
+- Archive and restore a thread with queued messages. Run `/compact` while idle and check that it leaves those messages queued.
+- During a turn, try `/compact` with Enter, Ctrl/Cmd+Enter and both delivery menu actions. Confirm each leaves the command in the editor and explains why it is rejected.
+- If a queued message shows **Delivery unknown**, check the timeline before resending. Confirm that Relay leaves it alone after restart and that clicking the label copies it into an empty editor for review.
+
+## Approvals, questions, archive, and layout
+
+- Trigger command, file, permissions, user-input, and MCP elicitation requests. Confirm choices come from Codex and responses unblock the turn.
+- With another thread selected or the app backgrounded, confirm OS notifications and sidebar unread/badge states appear.
+- Open a multi-turn thread from Archived. Check the first and last messages, expand a command or diff, and confirm the composer is absent. Reopen the archive and verify it stayed archived. Unarchive it and confirm the composer returns.
+- Rename, fork, archive, unarchive, delete, and clean up a missing thread. Confirm archive converges after an external Codex archive/unarchive change.
+- Confirm closing the window hides Relay to the tray while a turn continues. Tray Show returns to the window.
+- Quit with a running turn and confirm the warning, clean shutdown, and no automatic continuation after restart.
+
+## Settings and appearance
+
+- Verify light, dark, and system themes; Simplified Chinese, English, and system language; and fixed keyboard shortcuts.
+- Verify default approval preset only affects newly created sessions.
+- Check the updater panel reports the current version and handles both up-to-date and update-available responses.
+- With a turn running, install an available update and confirm Relay warns, stops all Codex processes, installs, and relaunches without auto-resuming the turn.
