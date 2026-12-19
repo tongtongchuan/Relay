@@ -927,19 +927,20 @@ async fn resync_recovers_lost_turn_completion_and_drains_queue() {
     assert!(synced.active_turn_id.is_none());
     assert!(!synced.last_interrupted);
 
-    let drained = wait_snapshot(
+    // The reply can finish streaming before turn/completed makes the thread idle.
+    wait_snapshot(
         &harness.runtime,
         &thread_id,
-        "queue drained after authoritative resync",
+        "queued turn completed after authoritative resync",
         |snapshot| {
-            snapshot.queue.is_empty()
+            snapshot.status == ThreadLifecycleStatus::Idle
+                && snapshot.queue.is_empty()
                 && assistant_texts(snapshot)
                     .iter()
                     .any(|text| text.contains("queued after lost completion"))
         },
     )
     .await;
-    assert_eq!(drained.status, ThreadLifecycleStatus::Idle);
     assert_eq!(requests(&harness.log_path, "turn/start").len(), 2);
     harness.runtime.close_all().await.unwrap();
 }
