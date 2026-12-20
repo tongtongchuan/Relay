@@ -3,6 +3,7 @@ import { create } from "zustand";
 import type {
   ThreadEvent,
   ThreadLifecycleStatus,
+  ThreadOptions,
   ThreadSnapshot,
   TimelineItem,
   TimelineItemKind,
@@ -165,6 +166,7 @@ export function reduceThreadEvent(
 interface ThreadStoreState {
   threads: Record<string, ThreadReplica>;
   upsertSnapshot: (snapshot: ThreadSnapshot) => void;
+  confirmOptions: (threadId: string, base: ThreadOptions, saved: ThreadOptions) => void,
   applyEvent: (threadId: string, seq: number, event: ThreadEvent) => ReduceOutcome;
   resyncFailed: (threadId: string, error: string) => void;
   clearError: (threadId: string) => void;
@@ -188,6 +190,17 @@ export const useThreadStore = create<ThreadStoreState>((set, get) => ({
           [snapshot.threadId]: createThreadReplica(snapshot),
         },
       };
+    });
+  },
+
+  // The reply can precede the event or be the only acknowledgement while
+  // disconnected. A newer snapshot or options event supersedes this reply.
+  confirmOptions: (threadId, base, saved) => {
+    set((state) => {
+      const replica = state.threads[threadId];
+      if (!replica || replica.snapshot.options !== base) return state;
+      const snapshot = { ...replica.snapshot, options: saved };
+      return { threads: { ...state.threads, [threadId]: { ...replica, snapshot } } };
     });
   },
 

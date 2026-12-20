@@ -120,4 +120,32 @@ it("prevents sending a partial paste when the second image is still saving", asy
   const sentEarly = vi.mocked(ipc.threadSend).mock.calls.length;
   await act(async () => secondSaved());
   expect(sentEarly).toBe(0);
+  await screen.findByText("second.png");
+  fireEvent.keyDown(editor, { key: "Enter" });
+  await waitFor(() => expect(ipc.threadSend).toHaveBeenCalledExactlyOnceWith(
+    "thread-1", "both images", [
+      expect.objectContaining({ name: "first.png" }),
+      expect.objectContaining({ name: "second.png" }),
+    ],
+  ));
+});
+
+it("reports a failed save and retains the unsaved input across navigation", async () => {
+  const ipc = createMockIpc({
+    projectsList: async () => [sampleProject, { ...sampleProject, id: 2, displayName: "Second" }],
+    sessionsList: async () => [],
+    draftsGet: async (projectId) => ({ projectId, text: "old", attachments: [], updatedAt: 1 }),
+    draftsSave: vi.fn(async () => { throw new Error("Draft could not be saved"); }),
+  });
+  const select = (id: number) => act(() => useAppStore.getState().selectProject(id));
+  select(1);
+  renderWithProviders(<Workspace />, { ipc });
+  const editor = await screen.findByDisplayValue("old");
+  fireEvent.change(editor, { target: { value: "unsaved" } });
+  select(2);
+  await waitFor(() => expect(useAppStore.getState().toast).toMatchObject({
+    tone: "error", message: "Draft could not be saved",
+  }));
+  select(1);
+  expect(await screen.findByDisplayValue("unsaved")).toBeInTheDocument();
 });

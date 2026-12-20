@@ -19,24 +19,20 @@ import {
   X,
 } from "lucide-react";
 
-import { useComposerInput } from "../hooks/useComposerInput";
+import { useComposerInteraction } from "../hooks/useComposerInteraction";
 import { useI18n } from "../i18n";
 import { cn } from "../lib/cn";
-import { errorMessage } from "../lib/errors";
 import { basename, isMacPlatform, truncateMiddle } from "../lib/format";
 import type {
   ApprovalPreset,
-  Attachment,
   CollaborationModeInfo,
   Draft,
   FileSearchResult,
   ModelInfo,
-  ThreadOptions,
   ThreadSnapshot,
 } from "../lib/ipc";
 import { useIpc } from "../lib/ipc/context";
 import { queryKeys } from "../lib/queries";
-import { isActiveTurnStatus } from "../stores/threadStore";
 import { Button } from "./ui/Button";
 import { DropdownMenu, type MenuAction } from "./ui/Menu";
 import { Spinner } from "./ui/Status";
@@ -79,22 +75,6 @@ export interface ComposerProps {
   collaborationModes?: CollaborationModeInfo[];
   defaultApprovalPreset?: ApprovalPreset;
   archived?: boolean;
-
-  onStartThread?: (text: string, attachments: Attachment[]) => Promise<void>;
-  onSend?: (text: string, attachments: Attachment[]) => Promise<void>;
-  onSteer?: (text: string, attachments: Attachment[], expectedTurnId: string) => Promise<void>;
-  onQueue?: (text: string, attachments: Attachment[], expectedTurnId: string) => Promise<void>;
-  onRemoveQueue?: (itemId: number) => Promise<void>;
-  onCompact?: () => Promise<void>;
-  onSetOptions?: (options: ThreadOptions) => Promise<void>;
-  onSetGoal?: (objective: string) => Promise<void>;
-  onClearGoal?: () => Promise<void>;
-  onStop?: () => Promise<void>;
-  onSaveDraft?: (text: string, attachments: Attachment[]) => Promise<void>;
-  onClearDraft?: () => Promise<void>;
-  onSearchFiles?: (query: string) => Promise<FileSearchResult[]>;
-  onPickImage?: () => Promise<string | null>;
-  onSaveImage?: (fileName: string, base64: string) => Promise<Attachment>;
 }
 
 function detectMention(value: string, caret: number): MentionState | null {
@@ -106,31 +86,6 @@ function detectMention(value: string, caret: number): MentionState | null {
   return { query, start: atIndex, end: caret };
 }
 
-function arrayBufferToBase64(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer);
-  const chunk = 0x8000;
-  let binary = "";
-  for (let offset = 0; offset < bytes.length; offset += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunk));
-  }
-  return btoa(binary);
-}
-
-async function fileToBase64(file: File): Promise<string> {
-  if (typeof file.arrayBuffer === "function") {
-    return arrayBufferToBase64(await file.arrayBuffer());
-  }
-  return new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(reader.error ?? new Error("Could not read image"));
-    reader.onload = () => {
-      const result = String(reader.result ?? "");
-      resolve(result.includes(",") ? result.slice(result.indexOf(",") + 1) : result);
-    };
-    reader.readAsDataURL(file);
-  });
-}
-
 export function Composer({
   projectId,
   snapshot,
@@ -139,36 +94,18 @@ export function Composer({
   collaborationModes = [],
   defaultApprovalPreset = "readOnly",
   archived = false,
-  onStartThread,
-  onSend,
-  onSteer,
-  onQueue,
-  onRemoveQueue,
-  onCompact,
-  onSetOptions,
-  onSetGoal,
-  onClearGoal,
-  onStop,
-  onSaveDraft,
-  onClearDraft,
-  onSearchFiles,
-  onPickImage,
-  onSaveImage,
 }: ComposerProps) {
   const { t } = useI18n();
   const modifier = isMacPlatform() ? "⌘" : "Ctrl";
   const ipc = useIpc();
   const queryClient = useQueryClient();
   const isDraft = snapshot == null;
-  const running = snapshot ? isActiveTurnStatus(snapshot.status) : false;
-
-  const input = useComposerInput(projectId, isDraft, draft, { onSaveDraft, onClearDraft, onStartThread });
+  const input = useComposerInteraction(projectId, snapshot, draft, archived);
   const { text, attachments } = input.value;
-  const [inlineError, setInlineError] = useState<string | null>(null);
-  const [busyAction, setBusyAction] = useState<
-    null | "send" | "steer" | "queue" | "compact" | "stop" | "goal" | "options" | "attach"
-  >(null);
-  const [removingQueueId, setRemovingQueueId] = useState<number | null>(null);
+  const {
+    running, busyAction, inlineError, dismissError, removingQueueId, removeQueueItem,
+    pickImage, pasteImages, changeOptions, changeGoal, stopTurn,
+  } = input;
   const [goalEditing, setGoalEditing] = useState(false);
   const [goalDraft, setGoalDraft] = useState(snapshot?.goal?.objective ?? "");
 
@@ -180,39 +117,6 @@ export function Composer({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const selectedMentionRef = useRef<HTMLButtonElement>(null);
   const mentionSeq = useRef(0);
-
-  const callbacksRef = useRef({
-    onSend,
-    onSteer,
-    onQueue,
-    onRemoveQueue,
-    onCompact,
-    onSetOptions,
-    onSetGoal,
-    onClearGoal,
-    onStop,
-    onSearchFiles,
-    onPickImage,
-    onSaveImage,
-    ipc,
-  });
-  useEffect(() => {
-    callbacksRef.current = {
-      onSend,
-      onSteer,
-      onQueue,
-      onRemoveQueue,
-      onCompact,
-      onSetOptions,
-      onSetGoal,
-      onClearGoal,
-      onStop,
-      onSearchFiles,
-      onPickImage,
-      onSaveImage,
-      ipc,
-    };
-  });
 
   useEffect(() => {
     const node = textareaRef.current;
@@ -232,9 +136,7 @@ export function Composer({
     const timer = setTimeout(() => {
       if (seq !== mentionSeq.current) return;
       setMentionLoading(true);
-      const cb = callbacksRef.current;
-      const search = cb.onSearchFiles ?? ((query: string) => cb.ipc.filesSearch(projectId, query));
-      void search(mention.query)
+      void ipc.filesSearch(projectId, mention.query)
         .then((results) => {
           if (seq !== mentionSeq.current) return;
           setMentionResults(results.slice(0, 12));
@@ -251,7 +153,7 @@ export function Composer({
     return () => clearTimeout(timer);
     // mentionKey is a stable serialization of the mention state.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mentionKey, projectId]);
+  }, [ipc, mentionKey, projectId]);
 
   const refreshModels = () => {
     void queryClient.refetchQueries(
@@ -303,136 +205,8 @@ export function Composer({
     }
   };
 
-  const clearInput = () => {
-    setMention(null);
-    setMentionResults([]);
-    setMentionLoading(false);
-    setMentionIndex(0);
-    setInlineError(null);
-  };
-
-  const runAction = async (
-    action: NonNullable<typeof busyAction>,
-    work: () => Promise<void>,
-    clearOnSuccess = true,
-  ) => {
-    if (busyAction) return;
-    setBusyAction(action);
-    setInlineError(null);
-    const submitted = input.value;
-    try {
-      await work();
-      if (clearOnSuccess && input.clearIfCurrent(submitted)) {
-        clearInput();
-      }
-    } catch (error) {
-      setInlineError(errorMessage(error, t));
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const submit = async (intent: "send" | "queue" | "steer" = "send") => {
-    if (archived) return;
-    const trimmed = text.trim();
-    if (!trimmed && attachments.length === 0) return;
-
-    if (trimmed === "/compact" && attachments.length === 0) {
-      if (!snapshot) {
-        setInlineError(t("composer.compactDraftError"));
-        return;
-      }
-      if (running) {
-        setInlineError(t("composer.compactRunningError"));
-        return;
-      }
-      await runAction("compact", async () => {
-        const cb = callbacksRef.current;
-        if (cb.onCompact) await cb.onCompact();
-        else await cb.ipc.threadCompact(snapshot.threadId);
-      });
-      return;
-    }
-
-    if (!snapshot) {
-      await runAction("send", input.startThread);
-      return;
-    }
-
-    const id = snapshot.threadId;
-    if (intent === "send") {
-      // The runtime decides whether to queue under the same lock as completion.
-      await runAction(intent, async () => {
-        const cb = callbacksRef.current;
-        if (cb.onSend) await cb.onSend(trimmed, attachments);
-        else await cb.ipc.threadSend(id, trimmed, attachments);
-      });
-      return;
-    }
-    const turnId = snapshot.activeTurnId;
-    if (!running || !turnId) {
-      setInlineError(t("composer.deliveryUnavailable"));
-      return;
-    }
-    await runAction(intent, async () => {
-      const cb = callbacksRef.current;
-      if (intent === "queue") {
-        if (cb.onQueue) await cb.onQueue(trimmed, attachments, turnId);
-        else await cb.ipc.threadQueueAdd(id, trimmed, attachments, turnId);
-      } else {
-        if (cb.onSteer) await cb.onSteer(trimmed, attachments, turnId);
-        else await cb.ipc.threadSteer(id, trimmed, attachments, turnId);
-      }
-    });
-  };
-
-  const stopTurn = async () => {
-    if (!snapshot || !running) return;
-    await runAction(
-      "stop",
-      async () => {
-        const cb = callbacksRef.current;
-        if (cb.onStop) await cb.onStop();
-        else await cb.ipc.threadInterrupt(snapshot.threadId);
-      },
-      false,
-    );
-  };
-
-  const addImageAttachment = async (file: File) => {
-    setBusyAction("attach");
-    setInlineError(null);
-    try {
-      const base64 = await fileToBase64(file);
-      const cb = callbacksRef.current;
-      const attachment = cb.onSaveImage
-        ? await cb.onSaveImage(file.name || "pasted-image.png", base64)
-        : await cb.ipc.attachmentSave(file.name || "pasted-image.png", base64);
-      input.edit(({ attachments }) => ({ attachments: [...attachments, attachment] }));
-    } catch (error) {
-      setInlineError(errorMessage(error, t));
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const pickImage = async () => {
-    if (archived || busyAction) return;
-    setInlineError(null);
-    try {
-      const cb = callbacksRef.current;
-      const path = cb.onPickImage ? await cb.onPickImage() : await cb.ipc.dialogPickImage();
-      if (!path) return;
-      const attachment: Attachment = {
-        id: `picked-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        path,
-        name: basename(path),
-        mimeType: null,
-      };
-      input.edit(({ attachments }) => ({ attachments: [...attachments, attachment] }));
-    } catch (error) {
-      setInlineError(errorMessage(error, t));
-    }
+  const submit = async (intent?: "send" | "queue" | "steer") => {
+    if (await input.submit(intent)) updateMentionFromCaret("", 0);
   };
 
   const onPaste = (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
@@ -442,9 +216,7 @@ export function Composer({
       .filter((file): file is File => file != null);
     if (files.length === 0) return;
     event.preventDefault();
-    for (const file of files) {
-      void addImageAttachment(file);
-    }
+    pasteImages(files);
   };
 
   const selectMention = (result: FileSearchResult) => {
@@ -509,73 +281,15 @@ export function Composer({
     void submit(running && (event.metaKey || event.ctrlKey) ? "steer" : "send");
   };
 
-  const changeOptions = async (patch: Partial<ThreadOptions>) => {
-    if (!snapshot || archived || busyAction) return;
-    const next: ThreadOptions = { ...snapshot.options, ...patch };
-    setBusyAction("options");
-    setInlineError(null);
-    try {
-      const cb = callbacksRef.current;
-      if (cb.onSetOptions) await cb.onSetOptions(next);
-      else await cb.ipc.threadSetOptions(snapshot.threadId, next);
-    } catch (error) {
-      setInlineError(errorMessage(error, t));
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
   const saveGoal = async () => {
-    if (!snapshot || archived || busyAction) return;
     const objective = goalDraft.trim();
-    if (!objective) {
-      if (snapshot.goal) await clearGoal();
-      else setGoalEditing(false);
-      return;
-    }
-    setBusyAction("goal");
-    setInlineError(null);
-    try {
-      const cb = callbacksRef.current;
-      const work = cb.onSetGoal ?? ((value: string) => cb.ipc.threadSetGoal(snapshot.threadId, value).then(() => undefined));
-      await work(objective);
-      setGoalEditing(false);
-    } catch (error) {
-      setInlineError(errorMessage(error, t));
-    } finally {
-      setBusyAction(null);
-    }
+    if ((!objective && !snapshot?.goal) || await changeGoal(objective)) setGoalEditing(false);
   };
 
   const clearGoal = async () => {
-    if (!snapshot || archived || busyAction) return;
-    setBusyAction("goal");
-    setInlineError(null);
-    try {
-      const cb = callbacksRef.current;
-      if (cb.onClearGoal) await cb.onClearGoal();
-      else await cb.ipc.threadClearGoal(snapshot.threadId);
+    if (await changeGoal("")) {
       setGoalEditing(false);
       setGoalDraft("");
-    } catch (error) {
-      setInlineError(errorMessage(error, t));
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const removeQueueItem = async (itemId: number) => {
-    if (!snapshot || removingQueueId != null) return;
-    setRemovingQueueId(itemId);
-    setInlineError(null);
-    try {
-      const cb = callbacksRef.current;
-      if (cb.onRemoveQueue) await cb.onRemoveQueue(itemId);
-      else await cb.ipc.threadQueueRemove(snapshot.threadId, itemId);
-    } catch (error) {
-      setInlineError(errorMessage(error, t));
-    } finally {
-      setRemovingQueueId(null);
     }
   };
 
@@ -820,7 +534,7 @@ export function Composer({
           onChange={(event) => {
             const next = event.target.value;
             input.edit({ text: next });
-            setInlineError(null);
+            dismissError();
             updateMentionFromCaret(next, event.target.selectionStart ?? next.length);
           }}
           onClick={(event) =>
@@ -1016,7 +730,7 @@ export function Composer({
           <span className="min-w-0 flex-1">{inlineError}</span>
           <button
             type="button"
-            onClick={() => setInlineError(null)}
+            onClick={() => dismissError()}
             aria-label={t("common.dismiss")}
             className="rounded p-0.5 opacity-70 hover:opacity-100"
           >

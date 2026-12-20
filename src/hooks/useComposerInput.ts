@@ -1,46 +1,89 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useSyncExternalStore } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 
-import type { Attachment, Draft, RelayIpc } from "../lib/ipc";
-import { useIpc } from "../lib/ipc/context";
+import { useI18n } from "../i18n";
+import { errorMessage } from "../lib/errors";
+import type { Draft, RelayIpc } from "../lib/ipc";
+import { queryKeys } from "../lib/queries";
+import { useAppStore } from "../stores/appStore";
 
 type Input = Pick<Draft, "text" | "attachments">;
-type DraftAction = (text: string, attachments: Attachment[]) => Promise<unknown>;
+type Write = (input: Input) => Promise<boolean>;
+const empty: Input = { text: "", attachments: [] };
 
-interface DraftActions {
-  onSaveDraft?: DraftAction;
-  onClearDraft?: () => Promise<unknown>;
-  onStartThread?: DraftAction;
-}
-
-// An editor can unmount and be replaced while its writes or first turn are pending.
-// Share ordering across editors, without retaining the draft contents after a write.
-class ProjectDraft {
+// A project can have successive editors while a save or first turn is in flight.
+// The input object identifies a revision, including an explicit empty edit.
+class ComposerInput {
+  private current: Input | null = null;
+  private dirty = false;
+  private submitting: Input | null = null;
+  private listeners = new Set<() => void>();
   private writes = Promise.resolve();
-  private revision = 0;
+  private pending?: () => void;
+  private timer?: ReturnType<typeof setTimeout>;
 
-  edit() {
-    return ++this.revision;
+  snapshot = () => this.current;
+
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+      if (!this.listeners.size && !this.dirty) this.current = null;
+    };
+  };
+
+  private publish(input: Input, dirty: boolean) {
+    this.dirty = dirty;
+    this.current = dirty || this.listeners.size ? input : null;
+    for (const listener of this.listeners) listener();
   }
 
-  save(revision: number, write: () => Promise<unknown>) {
-    if (revision !== this.revision) return;
-    this.writes = this.writes.then(async () => { await write(); }).catch(() => undefined);
+  edit(input: Input, write?: Write) {
+    this.publish(input, true);
+    if (!write) return;
+    clearTimeout(this.timer);
+    this.pending = () => {
+      this.writes = this.writes.then(async () => {
+        const saved = await write(input);
+        if (saved && input === this.current && input !== this.submitting) this.publish(input, false);
+      });
+    };
+    this.timer = setTimeout(this.flush, 350);
   }
 
-  async submit(start: () => Promise<unknown>, restore: () => Promise<unknown>) {
-    const revision = this.edit();
+  flush = () => {
+    clearTimeout(this.timer);
+    this.pending?.();
+    this.pending = undefined;
+  };
+
+  clearIfCurrent(input: Input) {
+    if (this.current !== input) return false;
+    this.publish(empty, false);
+    return true;
+  }
+
+  async submit(input: Input, start: () => Promise<unknown>, write: Write) {
+    clearTimeout(this.timer);
+    this.pending = undefined;
+    this.submitting = input;
+    this.publish(input, true);
     await this.writes;
     try {
       await start();
     } catch (error) {
-      // A different editor may already have saved or cleared a newer revision.
-      this.save(revision, restore);
+      if (this.current === input) {
+        this.edit(input, write);
+        this.flush();
+      }
       throw error;
+    } finally {
+      if (this.submitting === input) this.submitting = null;
     }
   }
 }
 
-const projects = new WeakMap<RelayIpc, Map<number, ProjectDraft>>();
+const projects = new WeakMap<RelayIpc, Map<number, ComposerInput>>();
 
 function projectDraft(ipc: RelayIpc, projectId: number) {
   let drafts = projects.get(ipc);
@@ -50,53 +93,30 @@ function projectDraft(ipc: RelayIpc, projectId: number) {
   }
   let draft = drafts.get(projectId);
   if (!draft) {
-    draft = new ProjectDraft();
+    draft = new ComposerInput();
     drafts.set(projectId, draft);
   }
   return draft;
 }
 
 export function useComposerInput(
+  ipc: RelayIpc,
   projectId: number,
   isDraft: boolean,
   draft: Draft | null,
-  actions: DraftActions,
 ) {
-  const ipc = useIpc();
-  const [value, setValue] = useState<Input>({ text: "", attachments: [] });
-  const current = useRef(value);
-  const initialized = useRef(false);
-  const pending = useRef<number | null>(null);
-  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const callbacks = useRef(actions);
-  useEffect(() => { callbacks.current = actions; });
-
-  useEffect(() => {
-    if (!isDraft || !draft || initialized.current) return;
-    initialized.current = true;
-    current.current = { text: draft.text, attachments: draft.attachments };
-    setValue(current.current);
-  }, [draft, isDraft]);
-
-  const persist = useCallback(({ text, attachments }: Input) => {
-    const { onSaveDraft, onClearDraft } = callbacks.current;
-    if (text.trim() || attachments.length) {
-      return onSaveDraft ? onSaveDraft(text, attachments) : ipc.draftsSave(projectId, text, attachments);
-    }
-    return onClearDraft ? onClearDraft() : ipc.draftsClear(projectId);
-  }, [ipc, projectId]);
-
-  const flush = useCallback(() => {
-    clearTimeout(timer.current);
-    const revision = pending.current;
-    if (revision === null) return;
-    pending.current = null;
-    const input = current.current;
-    projectDraft(ipc, projectId).save(revision, () => persist(input));
-  }, [ipc, persist, projectId]);
+  const { t } = useI18n();
+  const queryClient = useQueryClient();
+  const editor = useMemo(
+    () => isDraft ? projectDraft(ipc, projectId) : new ComposerInput(),
+    [ipc, isDraft, projectId],
+  );
+  const local = useSyncExternalStore(editor.subscribe, editor.snapshot);
+  const value = local ?? (isDraft ? draft : null) ?? empty;
 
   useEffect(() => {
     if (!isDraft) return;
+    const { flush } = editor;
     const onVisibilityChange = () => {
       if (document.visibilityState === "hidden") flush();
     };
@@ -107,38 +127,44 @@ export function useComposerInput(
       document.removeEventListener("visibilitychange", onVisibilityChange);
       flush();
     };
-  }, [flush, isDraft]);
+  }, [editor, isDraft]);
+
+  function cache(saved: Draft | null) {
+    const queryKey = queryKeys.draft(projectId);
+    void queryClient.cancelQueries({ queryKey });
+    queryClient.setQueryData(queryKey, saved);
+  }
+
+  const write: Write = async ({ text, attachments }) => {
+    try {
+      let saved = null;
+      if (text.trim() || attachments.length) saved = await ipc.draftsSave(projectId, text, attachments);
+      else await ipc.draftsClear(projectId);
+      cache(saved);
+      return true;
+    } catch (error) {
+      // A failed revision stays available when the user returns to the project.
+      useAppStore.getState().showToast(errorMessage(error, t), "error");
+      return false;
+    }
+  };
 
   function edit(change: Partial<Input> | ((input: Input) => Partial<Input>)) {
-    initialized.current = true;
-    const previous = current.current;
-    current.current = { ...previous, ...(typeof change === "function" ? change(previous) : change) };
-    setValue(current.current);
-    if (isDraft) {
-      pending.current = projectDraft(ipc, projectId).edit();
-      clearTimeout(timer.current);
-      timer.current = setTimeout(flush, 350);
-    }
+    const previous = editor.snapshot() ?? value;
+    const patch = typeof change === "function" ? change(previous) : change;
+    editor.edit({ ...previous, ...patch }, isDraft ? write : undefined);
   }
 
-  function startThread() {
-    const submitted = current.current;
-    const { onStartThread } = callbacks.current;
-    const start = onStartThread ?? ((text, files) => ipc.threadStart(projectId, text, files));
-    clearTimeout(timer.current);
-    pending.current = null;
-    return projectDraft(ipc, projectId).submit(
-      () => start(submitted.text.trim(), submitted.attachments),
-      () => persist(submitted),
-    );
-  }
-
-  function clearIfCurrent(submitted: Input) {
-    if (submitted !== current.current) return false;
-    current.current = { text: "", attachments: [] };
-    setValue(current.current);
+  function clearIfCurrent() {
+    if (!editor.clearIfCurrent(value)) return false;
+    if (isDraft) cache(null);
     return true;
   }
 
-  return { value, edit, startThread, clearIfCurrent };
+  return {
+    value,
+    edit,
+    clearIfCurrent,
+    startThread: (start: () => Promise<unknown>) => editor.submit(value, start, write),
+  };
 }

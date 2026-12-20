@@ -6,7 +6,6 @@ import { errorMessage } from "../lib/errors";
 import type {
   Attachment,
   PendingResponse,
-  SendOutcome,
   SessionSummary,
   ThreadOptions,
   ThreadSnapshot,
@@ -81,34 +80,9 @@ export function useThreadActions() {
         selectThread(projectId, snapshot.threadId);
       }
       invalidateSessions(projectId);
-      void queryClient.invalidateQueries({ queryKey: queryKeys.draft(projectId) });
       return snapshot;
     },
-    [invalidateSessions, ipc, selectThread, queryClient],
-  );
-
-  const send = useCallback(
-    (threadId: string, text: string, attachments: Attachment[]): Promise<SendOutcome> =>
-      ipc.threadSend(threadId, text, attachments),
-    [ipc],
-  );
-
-  const steer = useCallback(
-    (threadId: string, text: string, attachments: Attachment[], expectedTurnId: string) =>
-      ipc.threadSteer(threadId, text, attachments, expectedTurnId),
-    [ipc],
-  );
-
-  const queueAdd = useCallback(
-    async (threadId: string, text: string, attachments: Attachment[], expectedTurnId: string) => {
-      await ipc.threadQueueAdd(threadId, text, attachments, expectedTurnId);
-    },
-    [ipc],
-  );
-
-  const queueRemove = useCallback(
-    (threadId: string, itemId: number) => ipc.threadQueueRemove(threadId, itemId),
-    [ipc],
+    [invalidateSessions, ipc, selectThread],
   );
 
   const interrupt = useCallback(
@@ -119,16 +93,13 @@ export function useThreadActions() {
     [ipc, t],
   );
 
-  const compact = useCallback(
-    (threadId: string) => ipc.threadCompact(threadId),
-    [ipc],
-  );
-
-  // Only sequenced events and snapshots may change the replica. Command
-  // replies can arrive after newer changes to the same field.
   const setOptions = useCallback(
-    async (threadId: string, options: ThreadOptions) => {
-      await ipc.threadSetOptions(threadId, options);
+    async (snapshot: ThreadSnapshot, patch: Partial<ThreadOptions>) => {
+      const { threadId } = snapshot;
+      const store = useThreadStore.getState();
+      const base = store.threads[threadId]?.snapshot.options ?? snapshot.options;
+      const saved = await ipc.threadSetOptions(threadId, { ...base, ...patch });
+      store.confirmOptions(threadId, base, saved.options);
     },
     [ipc],
   );
@@ -238,22 +209,6 @@ export function useThreadActions() {
     [ipc],
   );
 
-  const saveDraft = useCallback(
-    async (projectId: number, text: string, attachments: Attachment[]) => {
-      const draft = await ipc.draftsSave(projectId, text, attachments);
-      queryClient.setQueryData(queryKeys.draft(projectId), draft);
-    },
-    [ipc, queryClient],
-  );
-
-  const clearDraft = useCallback(
-    async (projectId: number) => {
-      await ipc.draftsClear(projectId);
-      queryClient.setQueryData(queryKeys.draft(projectId), null);
-    },
-    [ipc, queryClient],
-  );
-
   const addProject = useCallback(
     async (path: string) => {
       const project = await ipc.projectsAdd(path);
@@ -290,12 +245,7 @@ export function useThreadActions() {
       openThread,
       resyncThread,
       startThread,
-      send,
-      steer,
-      queueAdd,
-      queueRemove,
       interrupt,
-      compact,
       setOptions,
       setGoal,
       clearGoal,
@@ -306,8 +256,6 @@ export function useThreadActions() {
       deleteThread,
       openSubagent,
       respondPending,
-      saveDraft,
-      clearDraft,
       addProject,
       clearCodexProbeCache,
       checkUpdates,
@@ -317,9 +265,7 @@ export function useThreadActions() {
       archiveThread,
       checkUpdates,
       clearCodexProbeCache,
-      clearDraft,
       clearGoal,
-      compact,
       deleteThread,
       forkThread,
       interrupt,
@@ -328,19 +274,14 @@ export function useThreadActions() {
       openSubagent,
       openThread,
       persistSettings,
-      queueAdd,
-      queueRemove,
       renameThread,
       respondPending,
       resyncThread,
-      saveDraft,
       selectProject,
       selectThread,
-      send,
       setGoal,
       setOptions,
       startThread,
-      steer,
       unarchiveThread,
     ],
   );

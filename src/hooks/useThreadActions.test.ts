@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppSettings, ThreadSnapshot } from "../lib/ipc";
 import { useAppStore } from "../stores/appStore";
 import { useThreadStore } from "../stores/threadStore";
-import { createMockIpc, makeSnapshot, sampleSettings } from "../test/mockIpc";
+import { createMockIpc, makeSession, makeSnapshot, sampleSettings } from "../test/mockIpc";
 import { createProviders } from "../test/render";
 import { useThreadActions } from "./useThreadActions";
 
@@ -30,6 +30,25 @@ describe("thread navigation", () => {
     expect(useThreadStore.getState().threads["thread-1"]).toBeDefined();
     expect(ipc.settingsUpdate).toHaveBeenCalledExactlyOnceWith({
       lastProjectId: 2, clearLastThread: true,
+    });
+  });
+
+  it("ignores a late options reply after a newer sequenced change", async () => {
+    const snapshot = makeSnapshot();
+    const store = useThreadStore.getState();
+    store.upsertSnapshot(snapshot);
+    const ipc = createMockIpc({
+      threadSetOptions: async (_, options) => makeSession({ options }),
+    });
+    const { result } = renderHook(useThreadActions, { wrapper: createProviders(ipc) });
+    const request = result.current.setOptions(snapshot, { planMode: true });
+    const options = { ...snapshot.options, model: "newer" };
+    store.applyEvent(snapshot.threadId, 2, {
+      type: "optionsChanged", options, effectiveModel: "newer", effectiveReasoningEffort: null,
+    });
+    await request;
+    expect(useThreadStore.getState().threads[snapshot.threadId]).toMatchObject({
+      snapshot: { seq: 2, options }, expectedSeq: 3,
     });
   });
 
