@@ -973,7 +973,19 @@ async fn an_earlier_lookup_cannot_undo_archive_in_codex() {
 
 #[tokio::test]
 async fn approval_remains_actionable_after_a_burst_during_resync() {
+    check_approval_burst(false).await;
+}
+
+#[tokio::test]
+async fn failed_overflow_read_keeps_the_turn_waiting_for_approval() {
+    check_approval_burst(true).await;
+}
+
+async fn check_approval_burst(fail_recovery: bool) {
     let (h, path) = harness("approval_burst").await;
+    if fail_recovery {
+        std::fs::write(h._dir.path().join("state/fail-recovery"), "").unwrap();
+    }
     let core = &h.core;
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
     let first = core.start_thread(project.id, "first", &[]).await.unwrap();
@@ -982,16 +994,20 @@ async fn approval_remains_actionable_after_a_burst_during_resync() {
     core.resync_thread(id).await.unwrap();
 
     // Wait until the event loop has consumed the end of the burst.
+    let mut recovery_notice = false;
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             match events.recv().await {
                 Ok(CoreEvent::Thread { event, .. })
                     if matches!(event.as_ref(), ThreadEvent::TitleChanged { title } if title == "after burst") => break,
+                Ok(CoreEvent::Thread { event, .. })
+                    if matches!(event.as_ref(), ThreadEvent::Notice { message } if message.contains("transient history read failure")) => recovery_notice = true,
                 Err(broadcast::error::RecvError::Closed) => panic!("event stream closed"),
                 _ => {}
             }
         }
     }).await.unwrap();
+    assert_eq!(recovery_notice, fail_recovery);
     let snapshot = core.open_thread(id).await.unwrap();
     assert_eq!(snapshot.status, ThreadLifecycleStatus::WaitingApproval);
     assert_eq!(snapshot.pending_requests.len(), 1, "no approval to answer");
@@ -1057,4 +1073,34 @@ async fn changing_options_after_a_crash_updates_the_thread_replica() {
         observed.is_ok(),
         "the persisted options never reached the thread event stream"
     );
+}
+
+#[tokio::test]
+async fn queued_open_must_not_join_new_project_registration() {
+    let (h, project_id, id) = closed_thread("paused_lookup").await;
+    let core = &h.core;
+    let first = begin_open(&h, &id);
+    wait_for_rpc(&h, "thread/list").await;
+
+    // Poll the second open until it is waiting for the first open to release the lock.
+    let queued = core.open_thread(&id);
+    tokio::pin!(queued);
+    tokio::select! {
+        biased;
+        result = &mut queued => panic!("unexpected early result {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+
+    core.remove_project(project_id).await.unwrap();
+    let path = h._dir.path().join("project");
+    let restored = core.add_project(path.to_str().unwrap()).await.unwrap();
+    assert_eq!(project_id, restored.id);
+    std::fs::write(h._dir.path().join("state/release-lookup"), "").unwrap();
+    assert_eq!(
+        first.await.unwrap().unwrap_err().code,
+        codes::PROJECT_NOT_FOUND
+    );
+    let result = queued.await;
+    core.shutdown().await.unwrap();
+    assert_eq!(result.unwrap_err().code, codes::PROJECT_NOT_FOUND);
 }

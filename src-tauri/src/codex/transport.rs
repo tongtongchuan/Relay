@@ -61,20 +61,9 @@ impl TransportEvents {
     fn send(&self, event: TransportEvent) {
         let mut queue = self.queue.lock();
         let recoverable = match &event {
-            TransportEvent::Notification { method, .. } => !matches!(
-                method.as_str(),
-                "serverRequest/resolved"
-                    | "turn/started"
-                    | "turn/completed"
-                    | "thread/status/changed"
-                    | "thread/name/updated"
-                    | "thread/goal/updated"
-                    | "thread/goal/cleared"
-                    | "thread/compacted"
-                    | "thread/archived"
-                    | "thread/unarchived"
-                    | "error"
-            ),
+            TransportEvent::Notification { method, .. } => {
+                super::mapping::history_update(method).is_some()
+            }
             TransportEvent::Malformed { .. } => true,
             _ => false,
         };

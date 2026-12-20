@@ -382,9 +382,35 @@ pub fn map_changes(changes: &[FileUpdateChange]) -> Vec<FileDiff> {
         .collect()
 }
 
-pub fn map_notification(method: &str, params: &Value) -> CoreResult<MappedThreadEvent> {
-    Ok(match method {
-        "item/started" => {
+// Only notifications decoded as history updates may be replaced by thread/read.
+// Unknown methods and new control messages default to ordered delivery.
+pub(crate) enum HistoryUpdate {
+    ItemStarted,
+    ItemCompleted,
+    ItemDelta,
+    ReasoningDelta(ReasoningPart),
+    FilePatch,
+    PlanUpdated,
+}
+
+pub(crate) fn history_update(method: &str) -> Option<HistoryUpdate> {
+    Some(match method {
+        "item/started" => HistoryUpdate::ItemStarted,
+        "item/completed" => HistoryUpdate::ItemCompleted,
+        "item/agentMessage/delta" | "item/plan/delta" | "item/commandExecution/outputDelta" => {
+            HistoryUpdate::ItemDelta
+        }
+        "item/reasoning/summaryTextDelta" => HistoryUpdate::ReasoningDelta(ReasoningPart::Summary),
+        "item/reasoning/textDelta" => HistoryUpdate::ReasoningDelta(ReasoningPart::Content),
+        "item/fileChange/patchUpdated" => HistoryUpdate::FilePatch,
+        "turn/plan/updated" => HistoryUpdate::PlanUpdated,
+        _ => return None,
+    })
+}
+
+fn map_history_update(update: HistoryUpdate, params: &Value) -> CoreResult<MappedThreadEvent> {
+    Ok(match update {
+        HistoryUpdate::ItemStarted => {
             let notification: ItemNotification = serde_json::from_value(params.clone())?;
             let created_at = notification.started_at_ms.unwrap_or_else(now_ms);
             MappedThreadEvent::ItemUpsert(map_item(
@@ -393,7 +419,7 @@ pub fn map_notification(method: &str, params: &Value) -> CoreResult<MappedThread
                 created_at,
             ))
         }
-        "item/completed" => {
+        HistoryUpdate::ItemCompleted => {
             let notification: ItemNotification = serde_json::from_value(params.clone())?;
             let created_at = notification.completed_at_ms.unwrap_or_else(now_ms);
             MappedThreadEvent::ItemUpsert(map_item(
@@ -402,21 +428,16 @@ pub fn map_notification(method: &str, params: &Value) -> CoreResult<MappedThread
                 created_at,
             ))
         }
-        "item/agentMessage/delta" | "item/plan/delta" | "item/commandExecution/outputDelta" => {
+        HistoryUpdate::ItemDelta => {
             let notification: protocol::DeltaNotification = serde_json::from_value(params.clone())?;
             MappedThreadEvent::ItemDelta {
                 item_id: notification.item_id,
                 delta: notification.delta,
             }
         }
-        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+        HistoryUpdate::ReasoningDelta(part) => {
             let notification: protocol::ReasoningDeltaNotification =
                 serde_json::from_value(params.clone())?;
-            let part = if method.ends_with("summaryTextDelta") {
-                ReasoningPart::Summary
-            } else {
-                ReasoningPart::Content
-            };
             MappedThreadEvent::ReasoningDelta {
                 item_id: notification.item_id,
                 turn_id: notification.turn_id,
@@ -424,7 +445,7 @@ pub fn map_notification(method: &str, params: &Value) -> CoreResult<MappedThread
                 delta: notification.delta,
             }
         }
-        "item/fileChange/patchUpdated" => {
+        HistoryUpdate::FilePatch => {
             let notification: FilePatchUpdatedNotification =
                 serde_json::from_value(params.clone())?;
             MappedThreadEvent::FilePatch {
@@ -433,15 +454,7 @@ pub fn map_notification(method: &str, params: &Value) -> CoreResult<MappedThread
                 changes: notification.changes,
             }
         }
-        "turn/started" => {
-            let notification: TurnNotification = serde_json::from_value(params.clone())?;
-            MappedThreadEvent::TurnStarted(notification.turn)
-        }
-        "turn/completed" => {
-            let notification: TurnNotification = serde_json::from_value(params.clone())?;
-            MappedThreadEvent::TurnCompleted(notification.turn)
-        }
-        "turn/plan/updated" => {
+        HistoryUpdate::PlanUpdated => {
             let notification: protocol::TurnPlanUpdatedNotification =
                 serde_json::from_value(params.clone())?;
             let mut text = notification.explanation.unwrap_or_default();
@@ -459,6 +472,22 @@ pub fn map_notification(method: &str, params: &Value) -> CoreResult<MappedThread
                 turn_id: notification.turn_id,
                 text,
             }
+        }
+    })
+}
+
+pub fn map_notification(method: &str, params: &Value) -> CoreResult<MappedThreadEvent> {
+    if let Some(update) = history_update(method) {
+        return map_history_update(update, params);
+    }
+    Ok(match method {
+        "turn/started" => {
+            let notification: TurnNotification = serde_json::from_value(params.clone())?;
+            MappedThreadEvent::TurnStarted(notification.turn)
+        }
+        "turn/completed" => {
+            let notification: TurnNotification = serde_json::from_value(params.clone())?;
+            MappedThreadEvent::TurnCompleted(notification.turn)
         }
         "thread/status/changed" => {
             let notification: ThreadStatusChangedNotification =
@@ -792,6 +821,26 @@ fn command_choice(index: usize, value: &Value) -> CoreResult<ApprovalChoice> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overflow_only_sheds_known_history_updates() {
+        for method in [
+            "item/commandExecution/outputDelta",
+            "item/completed",
+            "turn/plan/updated",
+        ] {
+            assert!(history_update(method).is_some(), "{method}");
+        }
+        for method in [
+            "serverRequest/resolved",
+            "turn/completed",
+            "thread/status/changed",
+            "error",
+            "item/newControlMethod",
+        ] {
+            assert!(history_update(method).is_none(), "{method}");
+        }
+    }
 
     #[test]
     fn maps_command_execution_item() {

@@ -530,6 +530,10 @@ def handle_request(request_id, method, params):
         return
 
     if method == "thread/read":
+        if (STATE_DIR / "burst").exists() and (STATE_DIR / "fail-recovery").exists():
+            (STATE_DIR / "fail-recovery").unlink()
+            respond_error(request_id, -32000, "transient history read failure")
+            return
         if SCENARIO == "approval_burst" and not (STATE_DIR / "burst").exists():
             # Emit a request between stream updates while Relay awaits this read.
             (STATE_DIR / "burst").touch()

@@ -247,29 +247,44 @@ impl RuntimeService {
         let shutdown_epoch = self.inner.shutdown_epoch.load(Ordering::SeqCst);
         let mut gate_cancel = gate.cancel.subscribe();
         let mut shutdown_cancel = self.inner.shutdown_cancel.subscribe();
-        let _open_guard = gate.lock.lock().await;
-        if self.inner.shutdown_in_progress.load(Ordering::SeqCst)
-            || !gate.is_current(generation)
-            || self.inner.shutdown_epoch.load(Ordering::SeqCst) != shutdown_epoch
-        {
-            return Err(open_cancelled_error(thread_id, "Thread open was cancelled"));
-        }
-        let session = self
+        // Capture the registration before waiting. A removed directory can be
+        // added again with the same project id while another open holds the gate.
+        let project_id = self
             .inner
             .store
             .get_session(thread_id)?
-            .ok_or_else(|| CoreError::not_found("Thread", thread_id))?;
-        if session.is_archived() {
-            return Err(CoreError::new(
-                codes::THREAD_NOT_READY,
-                "Unarchive this thread before opening it",
-            ));
-        }
-        if let Some(runtime) = self.live_runtime(thread_id).await {
-            return Ok(self.opened_snapshot(thread_id, &runtime).await);
-        }
+            .ok_or_else(|| CoreError::not_found("Thread", thread_id))?
+            .project_id;
+        let project = self.project_lifetime(project_id)?;
+        let open = async {
+            let _open_guard = gate.lock.lock().await;
+            if self.inner.shutdown_in_progress.load(Ordering::SeqCst)
+                || !gate.is_current(generation)
+                || self.inner.shutdown_epoch.load(Ordering::SeqCst) != shutdown_epoch
+            {
+                return Err(open_cancelled_error(thread_id, "Thread open was cancelled"));
+            }
+            let session = self
+                .inner
+                .store
+                .get_session(thread_id)?
+                .ok_or_else(|| CoreError::not_found("Thread", thread_id))?;
+            if session.is_archived() {
+                return Err(CoreError::new(
+                    codes::THREAD_NOT_READY,
+                    "Unarchive this thread before opening it",
+                ));
+            }
+            if let Some(runtime) = self.live_runtime(thread_id).await {
+                return Ok(self.opened_snapshot(thread_id, &runtime).await);
+            }
 
-        let project = self.project_lifetime(session.project_id)?;
+            // A catalog read can issue an archive correction. It belongs to
+            // the same cancellable operation as resume and registration.
+            let session = self.catalog.reconcile_archive(thread_id).await?;
+            self.open_thread_inner(&session, &gate, generation, shutdown_epoch, &project)
+                .await
+        };
         tokio::select! {
             biased;
             _ = wait_for_generation_change(&mut gate_cancel, generation) => {
@@ -278,12 +293,7 @@ impl RuntimeService {
             _ = wait_for_generation_change(&mut shutdown_cancel, shutdown_epoch) => {
                 Err(open_cancelled_error(thread_id, "Relay is shutting down"))
             }
-            // A catalog read can issue an archive correction. It belongs to
-            // the same cancellable operation as resume and registration.
-            result = project.run(async {
-                let session = self.catalog.reconcile_archive(thread_id).await?;
-                self.open_thread_inner(&session, &gate, generation, shutdown_epoch, &project).await
-            }) => result,
+            result = project.run(open) => result,
         }
     }
 
@@ -1537,7 +1547,10 @@ impl ThreadRuntime {
                 self.emit_state_event(&mut state, ThreadEvent::Notice { message });
                 drop(state);
                 if let Err(error) = self.resync_locked().await {
-                    self.mark_error(&error).await;
+                    // A failed history read says nothing about the active turn.
+                    let message = format!("Failed to refresh Codex history: {error}");
+                    let mut state = self.state.lock().await;
+                    self.emit_state_event(&mut state, ThreadEvent::Notice { message });
                 }
             }
             TransportEvent::Notification { method, params } => {
