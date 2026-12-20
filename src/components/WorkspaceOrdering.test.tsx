@@ -2,7 +2,7 @@ import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 
 import { useCoreEvents } from "../hooks/useCoreEvents";
-import type { CoreEvent, Draft } from "../lib/ipc";
+import type { CoreEvent, Draft, RelayIpc } from "../lib/ipc";
 import { useAppStore } from "../stores/appStore";
 import { useThreadStore } from "../stores/threadStore";
 import {
@@ -148,4 +148,91 @@ it("reports a failed save and retains the unsaved input across navigation", asyn
   }));
   select(1);
   expect(await screen.findByDisplayValue("unsaved")).toBeInTheDocument();
+});
+
+async function projectDraftWithPendingWork() {
+  let saved: Draft | null = null;
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => { finish = resolve; });
+  const ipc = createMockIpc({
+    projectsList: async () => [sampleProject, { ...sampleProject, id: 2, displayName: "Second" }],
+    sessionsList: async () => [],
+    draftsSave: vi.fn<RelayIpc["draftsSave"]>(async (projectId, text, attachments) => {
+      saved = { projectId, text, attachments, updatedAt: Date.now() };
+      return saved;
+    }),
+    draftsGet: async (id) => id === 1 ? saved : null,
+    attachmentSave: vi.fn(async (name: string) => {
+      await pending;
+      return { id: name, name, path: "/tmp/" + name, mimeType: "image/png" };
+    }),
+    threadStart: vi.fn(async () => {
+      await pending;
+      return makeSnapshot();
+    }),
+  });
+  const select = (id: number) => act(() => useAppStore.getState().selectProject(id));
+  select(1);
+  renderWithProviders(<Workspace />, { ipc });
+  const editor = await screen.findByRole("textbox", { name: "Message Codex…" });
+  fireEvent.change(editor, { target: { value: "message" } });
+
+  async function paste() {
+    const items = ["first.png", "second.png"].map((name) => ({
+      kind: "file",
+      type: "image/png",
+      getAsFile: () => new File(["data"], name, { type: "image/png" }),
+    }));
+    fireEvent.paste(editor, { clipboardData: { items } });
+    await waitFor(() => expect(ipc.attachmentSave).toHaveBeenCalledTimes(2));
+  }
+
+  async function returnToDraft() {
+    select(2);
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Message Codex…" })).toHaveValue(""));
+    select(1);
+    return screen.findByDisplayValue("message");
+  }
+
+  return { ipc, select, editor, paste, returnToDraft, finish };
+}
+
+it("preserves edits made after pasting when the images finish saving after navigation", async () => {
+  const { ipc, select, editor, paste, finish } = await projectDraftWithPendingWork();
+  await paste();
+  fireEvent.change(editor, { target: { value: "newer" } });
+  select(2);
+  await waitFor(() => expect(ipc.draftsSave).toHaveBeenLastCalledWith(1, "newer", []));
+  await act(async () => finish());
+  await waitFor(async () => expect(await ipc.draftsGet(1)).toMatchObject({
+    text: "newer", attachments: [{ name: "first.png" }, { name: "second.png" }],
+  }));
+});
+
+it("keeps delivery blocked after returning to a draft with a pending paste", async () => {
+  const { ipc, paste, returnToDraft, finish } = await projectDraftWithPendingWork();
+  await paste();
+  const returned = await returnToDraft();
+  await act(async () => { fireEvent.keyDown(returned, { key: "Enter" }); });
+  const earlyCalls = vi.mocked(ipc.threadStart).mock.calls.slice();
+  await act(async () => finish());
+  expect(earlyCalls).toEqual([]);
+  await screen.findByText("second.png");
+  fireEvent.keyDown(returned, { key: "Enter" });
+  await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledExactlyOnceWith(
+    1, "message", [
+      expect.objectContaining({ name: "first.png" }),
+      expect.objectContaining({ name: "second.png" }),
+    ],
+  ));
+});
+
+it("cannot start the same draft twice across project changes", async () => {
+  const { ipc, editor, returnToDraft, finish } = await projectDraftWithPendingWork();
+  fireEvent.keyDown(editor, { key: "Enter" });
+  await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledTimes(1));
+  const returned = await returnToDraft();
+  await act(async () => { fireEvent.keyDown(returned, { key: "Enter" }); });
+  await act(async () => finish());
+  expect(ipc.threadStart).toHaveBeenCalledExactlyOnceWith(1, "message", []);
 });

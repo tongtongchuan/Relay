@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useState } from "react";
 
 import { useI18n } from "../i18n";
 import { errorMessage } from "../lib/errors";
@@ -9,7 +9,7 @@ import { useComposerInput } from "./useComposerInput";
 import { useThreadActions } from "./useThreadActions";
 
 type Delivery = "send" | "queue" | "steer";
-type Action = Delivery | "compact" | "stop" | "goal" | "options" | "attach";
+type Action = Delivery | "compact" | "stop" | "goal" | "options";
 
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
@@ -50,12 +50,10 @@ export function useComposerInteraction(
   const [inlineError, setInlineError] = useState<string | null>(null);
   const [busy, setBusy] = useState<Action | null>(null);
   const [removingQueueId, setRemovingQueueId] = useState<number | null>(null);
-  const [attaching, setAttaching] = useState(false);
-  const pastes = useRef<Promise<void> | null>(null);
-  const busyAction = busy ?? (attaching ? "attach" : null);
+  const busyAction = busy ?? input.busy;
 
   async function run(action: Action, work: () => Promise<unknown>) {
-    if (archived || busyAction || pastes.current) return false;
+    if (archived || busyAction) return false;
     setBusy(action);
     setInlineError(null);
     try {
@@ -82,9 +80,13 @@ export function useComposerInteraction(
       }
       sent = await run("compact", () => ipc.threadCompact(snapshot.threadId));
     } else if (!snapshot) {
-      sent = await run("send", () => input.startThread(
-        () => actions.startThread(projectId, trimmed, attachments),
-      ));
+      setInlineError(null);
+      try {
+        return await input.startThread(() => actions.startThread(projectId, trimmed, attachments));
+      } catch (error) {
+        setInlineError(errorMessage(error, t));
+        return false;
+      }
     } else if (intent === "send") {
       // The runtime decides whether to queue under the same lock as completion.
       sent = await run("send", () => ipc.threadSend(snapshot.threadId, trimmed, attachments));
@@ -101,44 +103,28 @@ export function useComposerInteraction(
     return sent && input.clearIfCurrent();
   }
 
-  function append(images: Attachment[]) {
-    input.edit(({ attachments }) => ({ attachments: [...attachments, ...images] }));
+  async function attach(files: Promise<Attachment | null>[]) {
+    setInlineError(null);
+    const results = await input.attach(files);
+    const failure = results.find((result) => result.status === "rejected");
+    if (failure) setInlineError(errorMessage(failure.reason, t));
   }
 
   function pasteImages(files: File[]) {
     if (archived || !files.length) return;
-    setAttaching(true);
-    setInlineError(null);
-    // Save concurrently, but publish complete batches in clipboard order.
-    // An early failure must not unlock delivery while other files are saving.
-    const saves = Promise.allSettled(files.map(async (file) =>
+    void attach(files.map(async (file) =>
       ipc.attachmentSave(file.name || "pasted-image.png", await fileToBase64(file)),
     ));
-    const batch = Promise.all([pastes.current, saves]).then(([, results]) => {
-      const images = results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
-      if (images.length) append(images);
-      const failure = results.find((result) => result.status === "rejected");
-      if (failure) setInlineError(errorMessage(failure.reason, t));
-    }).finally(() => {
-      if (pastes.current === batch) {
-        pastes.current = null;
-        setAttaching(false);
-      }
-    });
-    pastes.current = batch;
   }
 
   function pickImage() {
-    return run("attach", async () => {
-      const path = await ipc.dialogPickImage();
-      if (!path) return;
-      append([{
-        id: `picked-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        path,
-        name: basename(path),
-        mimeType: null,
-      }]);
-    });
+    if (archived || busyAction) return;
+    return attach([ipc.dialogPickImage().then((path) => path ? {
+      id: `picked-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      path,
+      name: basename(path),
+      mimeType: null,
+    } : null)]);
   }
 
   async function removeQueueItem(itemId: number) {

@@ -3,7 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 
 import { useI18n } from "../i18n";
 import { errorMessage } from "../lib/errors";
-import type { Draft, RelayIpc } from "../lib/ipc";
+import type { Attachment, Draft, RelayIpc } from "../lib/ipc";
 import { queryKeys } from "../lib/queries";
 import { useAppStore } from "../stores/appStore";
 
@@ -14,7 +14,10 @@ const empty: Input = { text: "", attachments: [] };
 // A project can have successive editors while a save or first turn is in flight.
 // The input object identifies a revision, including an explicit empty edit.
 class ComposerInput {
-  private current: Input | null = null;
+  private state: { value: Input | null; busy: "attach" | "send" | null } = {
+    value: null, busy: null,
+  };
+  private attaching: Promise<void> | null = null;
   private dirty = false;
   private submitting: Input | null = null;
   private listeners = new Set<() => void>();
@@ -22,20 +25,48 @@ class ComposerInput {
   private pending?: () => void;
   private timer?: ReturnType<typeof setTimeout>;
 
-  snapshot = () => this.current;
+  snapshot = () => this.state;
 
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
-      if (!this.listeners.size && !this.dirty) this.current = null;
+      if (!this.listeners.size && !this.dirty && !this.state.busy) this.publish(null, false);
     };
   };
 
-  private publish(input: Input, dirty: boolean) {
+  private publish(input: Input | null, dirty: boolean) {
     this.dirty = dirty;
-    this.current = dirty || this.listeners.size ? input : null;
+    const busy = this.submitting ? "send" : this.attaching ? "attach" : null;
+    // A pending attachment still needs the latest text, even if its save
+    // finished after the last editor unmounted.
+    const value = dirty || busy || this.listeners.size ? input : null;
+    this.state = { value, busy };
     for (const listener of this.listeners) listener();
+  }
+
+  attach(input: Input, files: Promise<Attachment | null>[], write?: Write) {
+    // Start all saves immediately. Apply batches in paste order to the current
+    // revision, and keep the delivery guard until every file has settled.
+    const saves = Promise.allSettled(files);
+    const batch = Promise.all([this.attaching, saves]).then(([, results]) => {
+      const images = results.flatMap((result) =>
+        result.status === "fulfilled" && result.value ? [result.value] : [],
+      );
+      if (images.length) {
+        const latest = this.state.value ?? input;
+        this.edit({ ...latest, attachments: [...latest.attachments, ...images] }, write);
+        if (!this.listeners.size) this.flush();
+      }
+    }).finally(() => {
+      if (this.attaching === batch) {
+        this.attaching = null;
+        this.publish(this.state.value, this.dirty);
+      }
+    });
+    this.attaching = batch;
+    this.publish(this.state.value ?? input, this.dirty);
+    return saves;
   }
 
   edit(input: Input, write?: Write) {
@@ -45,7 +76,7 @@ class ComposerInput {
     this.pending = () => {
       this.writes = this.writes.then(async () => {
         const saved = await write(input);
-        if (saved && input === this.current && input !== this.submitting) this.publish(input, false);
+        if (saved && input === this.state.value && input !== this.submitting) this.publish(input, false);
       });
     };
     this.timer = setTimeout(this.flush, 350);
@@ -58,12 +89,13 @@ class ComposerInput {
   };
 
   clearIfCurrent(input: Input) {
-    if (this.current !== input) return false;
+    if (this.state.value !== input) return false;
     this.publish(empty, false);
     return true;
   }
 
   async submit(input: Input, start: () => Promise<unknown>, write: Write) {
+    if (this.state.busy || (this.state.value && input !== this.state.value)) return false;
     clearTimeout(this.timer);
     this.pending = undefined;
     this.submitting = input;
@@ -71,14 +103,16 @@ class ComposerInput {
     await this.writes;
     try {
       await start();
+      return this.clearIfCurrent(input);
     } catch (error) {
-      if (this.current === input) {
+      if (this.state.value === input) {
         this.edit(input, write);
         this.flush();
       }
       throw error;
     } finally {
-      if (this.submitting === input) this.submitting = null;
+      this.submitting = null;
+      this.publish(this.state.value, this.dirty);
     }
   }
 }
@@ -111,8 +145,8 @@ export function useComposerInput(
     () => isDraft ? projectDraft(ipc, projectId) : new ComposerInput(),
     [ipc, isDraft, projectId],
   );
-  const local = useSyncExternalStore(editor.subscribe, editor.snapshot);
-  const value = local ?? (isDraft ? draft : null) ?? empty;
+  const state = useSyncExternalStore(editor.subscribe, editor.snapshot);
+  const value = state.value ?? (isDraft ? draft : null) ?? empty;
 
   useEffect(() => {
     if (!isDraft) return;
@@ -150,21 +184,23 @@ export function useComposerInput(
   };
 
   function edit(change: Partial<Input> | ((input: Input) => Partial<Input>)) {
-    const previous = editor.snapshot() ?? value;
+    const previous = editor.snapshot().value ?? value;
     const patch = typeof change === "function" ? change(previous) : change;
     editor.edit({ ...previous, ...patch }, isDraft ? write : undefined);
   }
 
-  function clearIfCurrent() {
-    if (!editor.clearIfCurrent(value)) return false;
-    if (isDraft) cache(null);
-    return true;
+  async function startThread(start: () => Promise<unknown>) {
+    const cleared = await editor.submit(value, start, write);
+    if (cleared) cache(null);
+    return cleared;
   }
 
   return {
     value,
     edit,
-    clearIfCurrent,
-    startThread: (start: () => Promise<unknown>) => editor.submit(value, start, write),
+    busy: state.busy,
+    attach: (files: Promise<Attachment | null>[]) => editor.attach(value, files, isDraft ? write : undefined),
+    clearIfCurrent: () => editor.clearIfCurrent(value),
+    startThread,
   };
 }
