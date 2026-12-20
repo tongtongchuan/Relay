@@ -103,7 +103,7 @@ export function Composer({
   const input = useComposerInteraction(projectId, snapshot, draft, archived);
   const { text, attachments } = input.value;
   const {
-    running, busyAction, inlineError, dismissError, removingQueueId, removeQueueItem,
+    running, busyAction, deliveryBusy, inlineError, dismissError, removingQueueId, removeQueueItem,
     pickImage, pasteImages, changeOptions, changeGoal, stopTurn,
   } = input;
   const [goalEditing, setGoalEditing] = useState(false);
@@ -303,7 +303,7 @@ export function Composer({
           label: t("composer.queue"),
           icon: ListPlus,
           shortcut: "Enter",
-          disabled: !hasContent || busyAction !== null || archived,
+          disabled: !hasContent || deliveryBusy || archived,
           onSelect: () => void submit("queue"),
         },
         {
@@ -311,7 +311,7 @@ export function Composer({
           label: t("composer.steer"),
           icon: CornerDownRight,
           shortcut: `${modifier} Enter`,
-          disabled: !hasContent || busyAction !== null || archived,
+          disabled: !hasContent || deliveryBusy || archived,
           onSelect: () => void submit("steer"),
         },
       ]
@@ -690,7 +690,7 @@ export function Composer({
                 aria-label={sendLabel}
                 aria-keyshortcuts="Enter"
                 title={`${sendLabel} (Enter) · ${sendHint}`}
-                disabled={archived || busyAction !== null || !hasContent}
+                disabled={archived || deliveryBusy || !hasContent}
                 onClick={() => void submit()}
               >
                 {busyAction === "send" || busyAction === "queue" || busyAction === "compact" ? (
@@ -711,7 +711,7 @@ export function Composer({
                       size="sm"
                       className="h-[34px] rounded-l-none border-l border-panel/25 px-1.5 shadow-none disabled:bg-accent disabled:opacity-35"
                       aria-label={t("composer.sendMenu")}
-                      disabled={archived || busyAction !== null || !hasContent}
+                      disabled={archived || deliveryBusy || !hasContent}
                     >
                       <ChevronDown className="size-3.5" aria-hidden="true" />
                     </Button>

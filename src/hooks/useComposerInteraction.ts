@@ -7,7 +7,7 @@ import type { Attachment, Draft, ThreadOptions, ThreadSnapshot } from "../lib/ip
 import { useAppStore } from "../stores/appStore";
 import { isActiveTurnStatus } from "../stores/threadStore";
 import { useComposerInput } from "./useComposerInput";
-import { useThreadActions } from "./useThreadActions";
+import { useOptionsPending, useThreadActions } from "./useThreadActions";
 
 type Delivery = "send" | "queue" | "steer";
 type Action = Delivery | "compact" | "stop" | "goal" | "options";
@@ -52,6 +52,8 @@ export function useComposerInteraction(
   const [busy, setBusy] = useState<Action | null>(null);
   const [removingQueueId, setRemovingQueueId] = useState<number | null>(null);
   const busyAction = busy ?? input.busy;
+  const optionsPending = useOptionsPending(ipc, snapshot?.threadId);
+  const deliveryBusy = busyAction !== null || optionsPending;
 
   async function run(action: Action, work: () => Promise<unknown>) {
     if (archived || busyAction) return false;
@@ -79,20 +81,22 @@ export function useComposerInteraction(
         setInlineError(t(snapshot ? "composer.compactRunningError" : "composer.compactDraftError"));
         return false;
       }
+      if (deliveryBusy) {
+        setInlineError(t("composer.compactBusyError"));
+        return false;
+      }
       sent = await run("compact", () => ipc.threadCompact(snapshot.threadId));
     } else if (!snapshot) {
       if (busyAction) return false;
       setInlineError(null);
       // A queued draft write can outlive this editor before IPC even starts.
       const { navigationRevision } = useAppStore.getState();
-      try {
-        return await input.startThread(() =>
-          actions.startThread(projectId, trimmed, attachments, navigationRevision),
-        );
-      } catch (error) {
-        setInlineError(errorMessage(error, t));
-        return false;
-      }
+      return input.startThread(() =>
+        actions.startThread(projectId, trimmed, attachments, navigationRevision),
+      );
+    } else if (optionsPending) {
+      setInlineError(t("composer.optionsPending"));
+      return false;
     } else if (intent === "send") {
       // The runtime decides whether to queue under the same lock as completion.
       sent = await run("send", () => ipc.threadSend(snapshot.threadId, trimmed, attachments));
@@ -149,10 +153,11 @@ export function useComposerInteraction(
     edit: input.edit,
     running,
     busyAction,
-    inlineError: inlineError ?? input.attachmentError,
+    deliveryBusy,
+    inlineError: inlineError ?? input.inputError,
     dismissError: () => {
       setInlineError(null);
-      input.dismissAttachmentError();
+      input.dismissInputError();
     },
     submit,
     pickImage,

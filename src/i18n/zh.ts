@@ -291,6 +291,8 @@ export const zh: Record<TranslationKey, string> = {
   "composer.uncertainDelivery": "发送状态未知",
   "composer.uncertainHint": "请先确认会话记录，再决定是否重新发送。点击可复制到空输入框，此消息不会自动发送。",
   "composer.queueHint": "当前轮次结束后，排队消息会合并发送",
+  "composer.compactBusyError": "请等当前操作完成后再执行 /compact。",
+  "composer.optionsPending": "请等线程设置保存后再发送。",
   "composer.compactRunningError": "请等当前轮次结束后再执行 /compact。",
   "composer.compactDraftError": "请先开始会话，再执行 /compact。",
   "composer.compactSent": "已请求压缩上下文",

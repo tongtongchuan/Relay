@@ -4,9 +4,10 @@ import { beforeEach, expect, it, vi } from "vitest";
 import type { Draft, RelayIpc } from "../lib/ipc";
 import { useAppStore } from "../stores/appStore";
 import { useThreadStore } from "../stores/threadStore";
-import { createMockIpc, makeSnapshot, sampleProject, sampleSettings } from "../test/mockIpc";
+import { createMockIpc, makeSnapshot, sampleSettings } from "../test/mockIpc";
 import { pasteImages } from "../test/pasteImages";
 import { renderWithProviders } from "../test/render";
+import { findEditor, gate, openFirst, projectsList, select } from "../test/workspace";
 import { Workspace } from "./Workspace";
 
 beforeEach(() => {
@@ -14,17 +15,6 @@ beforeEach(() => {
   useThreadStore.getState().reset();
   useAppStore.getState().setSettings(sampleSettings);
 });
-
-function gate() {
-  let release!: () => void;
-  const wait = new Promise<void>((resolve) => { release = resolve; });
-  return { wait, release };
-}
-
-const select = (id: number) => act(() => useAppStore.getState().selectProject(id));
-const projectsList = async () => [sampleProject, { ...sampleProject, id: 2, displayName: "Second" }];
-const openFirst = () => act(() => useAppStore.getState().setActiveThreadId("thread-1", 1));
-const editor = () => screen.findByRole("textbox", { name: "Message Codex…" });
 
 it.each(["draft", "image"])("appends a paste to the stored draft when the %s loads first", async (first) => {
   const reading = gate();
@@ -42,7 +32,7 @@ it.each(["draft", "image"])("appends a paste to the stored draft when the %s loa
   });
   select(1);
   renderWithProviders(<Workspace />, { ipc });
-  const input = await editor();
+  const input = await findEditor();
   pasteImages(input, "pasted.png");
   await waitFor(() => expect(ipc.attachmentSave).toHaveBeenCalledOnce());
   if (first === "draft") {
@@ -75,7 +65,7 @@ it("keeps the selected project when a first send waits for a draft save before I
   });
   select(1);
   renderWithProviders(<Workspace />, { ipc });
-  const input = await editor();
+  const input = await findEditor();
   fireEvent.change(input, { target: { value: "first" } });
   fireEvent.blur(window);
   await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledOnce());
@@ -109,7 +99,7 @@ it("keeps Read only when an older Plan mode check finishes after leaving and ret
   fireEvent.click(plan);
   await waitFor(() => expect(ipc.threadSetOptions).toHaveBeenCalledOnce());
   select(2);
-  await editor();
+  await findEditor();
   openFirst();
   fireEvent.click(await screen.findByRole("button", { name: /Approval/ }));
   fireEvent.click(screen.getByRole("menuitemradio", { name: "Read only" }));
@@ -126,7 +116,7 @@ it("reports failed image saves after a project switch and return", async () => {
   });
   select(1);
   renderWithProviders(<Workspace />, { ipc });
-  const input = await editor();
+  const input = await findEditor();
   fireEvent.change(input, { target: { value: "message" } });
   pasteImages(input, "pasted.png");
   await waitFor(() => expect(ipc.attachmentSave).toHaveBeenCalledOnce());
@@ -157,7 +147,7 @@ it.each([
   await waitFor(() => expect(plan).toBeEnabled());
   fireEvent.click(plan);
   await waitFor(() => expect(ipc.threadSetOptions).toHaveBeenCalledOnce());
-  const input = await editor();
+  const input = await findEditor();
   fireEvent.change(input, { target: { value: "/compact" } });
   fireEvent.keyDown(input, { key: "Enter", ctrlKey, metaKey });
   const message = screen.queryByRole("alert")?.textContent;
@@ -167,4 +157,135 @@ it.each([
   expect(ipc.threadSend).not.toHaveBeenCalled();
   expect(ipc.threadSteer).not.toHaveBeenCalled();
   expect(message).toEqual("Wait for the current turn to finish before running /compact.");
+});
+
+it("keeps the saved attachment if the user types after pasting during the initial read", async () => {
+  const reading = gate();
+  const old: Draft = {
+    projectId: 1, text: "old text", updatedAt: 1,
+    attachments: [{ id: "old", path: "/tmp/old.png", name: "old.png", mimeType: "image/png" }],
+  };
+  const ipc = createMockIpc({
+    draftsGet: async () => { await reading.wait; return old; },
+  });
+  select(1);
+  renderWithProviders(<Workspace />, { ipc });
+  const input = await findEditor();
+  pasteImages(input, "new.png");
+  await waitFor(() => expect(ipc.attachmentSave).toHaveBeenCalledOnce());
+  fireEvent.change(input, { target: { value: "edited" } });
+  await act(async () => { fireEvent.blur(window); });
+  expect(ipc.draftsSave).not.toHaveBeenCalled();
+  await act(async () => reading.release());
+  await screen.findByText("new.png");
+  fireEvent.blur(window);
+  await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalled());
+  expect(ipc.draftsSave).toHaveBeenLastCalledWith(1, "edited", [
+    old.attachments[0], expect.objectContaining({ name: "new.png" }),
+  ]);
+});
+
+it("retries a failed initial read before saving more edits over stored images", async () => {
+  const reading = gate();
+  const image = { id: "old", path: "/tmp/old.png", name: "old.png", mimeType: "image/png" };
+  const ipc = createMockIpc({
+    draftsGet: vi.fn<RelayIpc["draftsGet"]>()
+      .mockImplementationOnce(async () => { await reading.wait; throw new Error("Read failed"); })
+      .mockResolvedValue({ projectId: 1, text: "old", attachments: [image], updatedAt: 1 }),
+  });
+  select(1);
+  renderWithProviders(<Workspace />, { ipc });
+  const input = await findEditor();
+  fireEvent.change(input, { target: { value: "editing" } });
+  await act(async () => reading.release());
+  expect(await screen.findByRole("alert")).toHaveTextContent("Read failed");
+  expect(ipc.draftsSave).not.toHaveBeenCalled();
+  fireEvent.change(input, { target: { value: "edited" } });
+  await screen.findByText("old.png");
+  fireEvent.blur(window);
+  await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledExactlyOnceWith(1, "edited", [image]));
+});
+
+it("reports uncertain delivery after returning to the draft before first send settles", async () => {
+  const starting = gate();
+  const ipc = createMockIpc({
+    projectsList,
+    threadStart: vi.fn(async () => {
+      await starting.wait;
+      throw { code: "thread.delivery_uncertain", message: "Delivery is uncertain.", detail: null };
+    }),
+  });
+  select(1);
+  renderWithProviders(<Workspace />, { ipc });
+  const input = await findEditor();
+  fireEvent.change(input, { target: { value: "message" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledOnce());
+  select(2);
+  await waitFor(() => expect(screen.getByRole("textbox", { name: "Message Codex…" })).toHaveValue(""));
+  select(1);
+  await screen.findByDisplayValue("message");
+  await act(async () => starting.release());
+  await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledOnce());
+  expect(screen.queryByRole("alert")?.textContent ?? useAppStore.getState().toast?.message)
+    .toEqual("Delivery is uncertain. Check the conversation before resending.");
+});
+
+it("explains an idle /compact blocked by a pending options change", async () => {
+  const saving = gate();
+  const ipc = createMockIpc({
+    threadSetOptions: vi.fn<RelayIpc["threadSetOptions"]>(async (_, options) => {
+      await saving.wait;
+      return { options, seq: 2 };
+    }),
+  });
+  useThreadStore.getState().upsertSnapshot(makeSnapshot({ status: "idle" }));
+  openFirst();
+  renderWithProviders(<Workspace />, { ipc });
+  const plan = await screen.findByRole("button", { name: "Plan mode" });
+  await waitFor(() => expect(plan).toBeEnabled());
+  fireEvent.click(plan);
+  await waitFor(() => expect(ipc.threadSetOptions).toHaveBeenCalledOnce());
+  const input = await findEditor();
+  fireEvent.change(input, { target: { value: "/compact" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  const feedback = screen.queryByRole("alert")?.textContent;
+  await act(async () => saving.release());
+  expect(input).toHaveValue("/compact");
+  expect(ipc.threadCompact).not.toHaveBeenCalled();
+  expect(feedback).toEqual("Wait for the current action to finish before running /compact.");
+});
+
+it("does not send under Workspace write while Read only is saving across remounts", async () => {
+  const validation = gate();
+  const snapshot = makeSnapshot();
+  snapshot.options = { ...snapshot.options, approvalPreset: "workspaceWrite", planMode: true };
+  let stored = snapshot.options;
+  const ipc = createMockIpc({
+    projectsList,
+    threadSetOptions: vi.fn<RelayIpc["threadSetOptions"]>(async (_, options) => {
+      await validation.wait;
+      stored = options;
+      return { options, seq: snapshot.seq + 1 };
+    }),
+  });
+  useThreadStore.getState().upsertSnapshot(snapshot);
+  openFirst();
+  renderWithProviders(<Workspace />, { ipc });
+  fireEvent.click(await screen.findByRole("button", { name: /Approval/ }));
+  fireEvent.click(screen.getByRole("menuitemradio", { name: "Read only" }));
+  await waitFor(() => expect(ipc.threadSetOptions).toHaveBeenCalledOnce());
+  select(2);
+  await findEditor();
+  openFirst();
+  const input = await findEditor();
+  fireEvent.change(input, { target: { value: "next" } });
+  await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
+  const earlyCalls = vi.mocked(ipc.threadSend).mock.calls.slice();
+  await act(async () => validation.release());
+  expect(stored.approvalPreset).toBe("readOnly");
+  expect(earlyCalls).toEqual([]);
+  expect(input).toHaveValue("next");
+  fireEvent.keyDown(input, { key: "Enter" });
+  await waitFor(() => expect(ipc.threadSend).toHaveBeenCalledExactlyOnceWith("thread-1", "next", []));
 });

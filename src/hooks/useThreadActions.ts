@@ -1,4 +1,5 @@
 import { useCallback, useMemo } from "react";
+import { createStore, useStore, type StoreApi } from "zustand";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { useI18n } from "../i18n";
@@ -19,28 +20,42 @@ import { useThreadStore } from "../stores/threadStore";
 
 // An editor can remount during Plan validation. Order edits by thread across
 // mounts and merge each patch only when the previous reply has been applied.
-const optionWrites = new WeakMap<RelayIpc, Map<string, Promise<void>>>();
+type OptionWrites = Map<string, Promise<void>>;
+const optionWrites = new WeakMap<RelayIpc, StoreApi<OptionWrites>>();
+
+function writesFor(ipc: RelayIpc) {
+  let writes = optionWrites.get(ipc);
+  if (!writes) {
+    writes = createStore<OptionWrites>(() => new Map());
+    optionWrites.set(ipc, writes);
+  }
+  return writes;
+}
+
+export function useOptionsPending(ipc: RelayIpc, threadId?: string) {
+  return useStore(writesFor(ipc), (writes) => !!threadId && writes.has(threadId));
+}
 
 async function editOptions(ipc: RelayIpc, snapshot: ThreadSnapshot, patch: Partial<ThreadOptions>) {
   const { threadId } = snapshot;
-  let writes = optionWrites.get(ipc);
-  if (!writes) {
-    writes = new Map();
-    optionWrites.set(ipc, writes);
-  }
+  const writes = writesFor(ipc);
   const commit = async () => {
     const store = useThreadStore.getState();
     const current = store.threads[threadId]?.snapshot ?? snapshot;
     const saved = await ipc.threadSetOptions(threadId, { ...current.options, ...patch });
     store.confirmOptions(threadId, saved);
   };
-  const previous = writes.get(threadId);
+  const previous = writes.getState().get(threadId);
   const next = previous ? previous.then(commit, commit) : commit();
-  writes.set(threadId, next);
+  writes.setState((current) => new Map(current).set(threadId, next), true);
   try {
     await next;
   } finally {
-    if (writes.get(threadId) === next) writes.delete(threadId);
+    if (writes.getState().get(threadId) === next) {
+      const remaining = new Map(writes.getState());
+      remaining.delete(threadId);
+      writes.setState(remaining, true);
+    }
   }
 }
 

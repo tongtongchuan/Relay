@@ -10,11 +10,11 @@ import {
   makeSession,
   makeSessionSummary,
   makeSnapshot,
-  sampleProject,
   sampleSettings,
 } from "../test/mockIpc";
 import { pasteImages } from "../test/pasteImages";
 import { renderWithProviders } from "../test/render";
+import { findEditor, gate, openFirst, projectsList, select } from "../test/workspace";
 import { Workspace } from "./Workspace";
 
 beforeEach(() => {
@@ -49,7 +49,7 @@ it("keeps the saved approval preset when the next edit only changes plan mode", 
   useThreadStore.getState().upsertSnapshot(makeSnapshot({
     status: "error", options: session.options,
   }));
-  useAppStore.getState().setActiveThreadId("thread-1", 1);
+  openFirst();
   renderWithProviders(<WorkspaceWithEvents />, { ipc });
 
   const plan = await screen.findByRole("button", { name: "Plan mode" });
@@ -65,10 +65,9 @@ it("keeps the saved approval preset when the next edit only changes plan mode", 
 
 it("shows the latest draft on a quick return to a project during a save", async () => {
   let saved: Draft = { projectId: 1, text: "before", attachments: [], updatedAt: 1 };
-  let finish!: () => void;
-  const pending = new Promise<void>((resolve) => { finish = resolve; });
+  const { wait: pending, release: finish } = gate();
   const ipc = createMockIpc({
-    projectsList: async () => [sampleProject, { ...sampleProject, id: 2, displayName: "Second" }],
+    projectsList,
     sessionsList: async () => [],
     draftsGet: async (id) => id === 1 ? saved : null,
     draftsSave: vi.fn(async (projectId, text, attachments) => {
@@ -77,45 +76,41 @@ it("shows the latest draft on a quick return to a project during a save", async 
       return saved;
     }),
   });
-  const select = (id: number) => act(() => useAppStore.getState().selectProject(id));
   select(1);
   renderWithProviders(<Workspace />, { ipc });
-  const editor = () => screen.findByRole("textbox", { name: "Message Codex…" });
-  const input = await editor();
+  const input = await findEditor();
   await waitFor(() => expect(input).toHaveValue("before"));
   fireEvent.change(input, { target: { value: "newer" } });
   select(2);
   await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(1, "newer", []));
   select(1);
-  const reloaded = await editor();
+  const reloaded = await findEditor();
   await act(async () => finish());
   expect(saved.text).toBe("newer");
   await waitFor(() => expect(reloaded).toHaveValue("newer"));
 });
 
 it("prevents sending a partial paste when the second image is still saving", async () => {
-  let firstSaved!: () => void;
-  let secondSaved!: () => void;
-  const first = new Promise<void>((resolve) => { firstSaved = resolve; });
-  const second = new Promise<void>((resolve) => { secondSaved = resolve; });
+  const first = gate();
+  const second = gate();
   const ipc = createMockIpc({
     attachmentSave: vi.fn(async (name) => {
-      await (name === "first.png" ? first : second);
+      await (name === "first.png" ? first : second).wait;
       return { id: name, name, path: "/tmp/" + name, mimeType: "image/png" };
     }),
   });
   useThreadStore.getState().upsertSnapshot(makeSnapshot());
-  useAppStore.getState().setActiveThreadId("thread-1", 1);
+  openFirst();
   renderWithProviders(<Workspace />, { ipc });
-  const editor = await screen.findByRole("textbox", { name: "Message Codex…" });
+  const editor = await findEditor();
   fireEvent.change(editor, { target: { value: "both images" } });
   pasteImages(editor, "first.png", "second.png");
   await waitFor(() => expect(ipc.attachmentSave).toHaveBeenCalledWith("first.png", expect.any(String)));
-  await act(async () => firstSaved());
+  await act(async () => first.release());
   await waitFor(() => expect(ipc.attachmentSave).toHaveBeenCalledTimes(2));
   fireEvent.keyDown(editor, { key: "Enter" });
   const sentEarly = vi.mocked(ipc.threadSend).mock.calls.length;
-  await act(async () => secondSaved());
+  await act(async () => second.release());
   expect(sentEarly).toBe(0);
   await screen.findByText("second.png");
   fireEvent.keyDown(editor, { key: "Enter" });
@@ -129,12 +124,11 @@ it("prevents sending a partial paste when the second image is still saving", asy
 
 it("reports a failed save and retains the unsaved input across navigation", async () => {
   const ipc = createMockIpc({
-    projectsList: async () => [sampleProject, { ...sampleProject, id: 2, displayName: "Second" }],
+    projectsList,
     sessionsList: async () => [],
     draftsGet: async (projectId) => ({ projectId, text: "old", attachments: [], updatedAt: 1 }),
     draftsSave: vi.fn(async () => { throw new Error("Draft could not be saved"); }),
   });
-  const select = (id: number) => act(() => useAppStore.getState().selectProject(id));
   select(1);
   renderWithProviders(<Workspace />, { ipc });
   const editor = await screen.findByDisplayValue("old");
@@ -149,10 +143,9 @@ it("reports a failed save and retains the unsaved input across navigation", asyn
 
 async function projectDraftWithPendingWork() {
   let saved: Draft | null = null;
-  let finish!: () => void;
-  const pending = new Promise<void>((resolve) => { finish = resolve; });
+  const { wait: pending, release: finish } = gate();
   const ipc = createMockIpc({
-    projectsList: async () => [sampleProject, { ...sampleProject, id: 2, displayName: "Second" }],
+    projectsList,
     sessionsList: async () => [],
     draftsSave: vi.fn<RelayIpc["draftsSave"]>(async (projectId, text, attachments) => {
       saved = { projectId, text, attachments, updatedAt: Date.now() };
@@ -168,10 +161,9 @@ async function projectDraftWithPendingWork() {
       return makeSnapshot();
     }),
   });
-  const select = (id: number) => act(() => useAppStore.getState().selectProject(id));
   select(1);
   renderWithProviders(<Workspace />, { ipc });
-  const editor = await screen.findByRole("textbox", { name: "Message Codex…" });
+  const editor = await findEditor();
   fireEvent.change(editor, { target: { value: "message" } });
 
   async function paste() {
@@ -186,11 +178,11 @@ async function projectDraftWithPendingWork() {
     return screen.findByDisplayValue("message");
   }
 
-  return { ipc, select, editor, paste, returnToDraft, finish };
+  return { ipc, editor, paste, returnToDraft, finish };
 }
 
 it("preserves edits made after pasting when the images finish saving after navigation", async () => {
-  const { ipc, select, editor, paste, finish } = await projectDraftWithPendingWork();
+  const { ipc, editor, paste, finish } = await projectDraftWithPendingWork();
   await paste();
   fireEvent.change(editor, { target: { value: "newer" } });
   select(2);

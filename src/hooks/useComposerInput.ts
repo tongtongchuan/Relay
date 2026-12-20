@@ -16,9 +16,11 @@ const empty: Input = { text: "", attachments: [] };
 class ComposerInput {
   private state: {
     value: Input | null;
-    busy: "attach" | "send" | null;
-    attachmentError: unknown;
-  } = { value: null, busy: null, attachmentError: null };
+    busy: "attach" | "send" | "load" | null;
+    inputError: unknown;
+  } = { value: null, busy: null, inputError: null };
+  private loading: Promise<boolean> | null = null;
+  private readFailed = false;
   private attaching: Promise<void> | null = null;
   private dirty = false;
   private submitting: Input | null = null;
@@ -37,35 +39,56 @@ class ComposerInput {
     };
   };
 
-  private publish(input: Input | null, dirty: boolean, attachmentError = this.state.attachmentError) {
+  private publish(input: Input | null, dirty: boolean, inputError = this.state.inputError) {
     this.dirty = dirty;
-    const busy = this.submitting ? "send" : this.attaching ? "attach" : null;
+    const busy = this.submitting ? "send" : this.attaching ? "attach" : this.loading ? "load" : null;
     // A pending attachment still needs the latest text, even if its save
     // finished after the last editor unmounted.
     const value = dirty || busy || this.listeners.size ? input : null;
-    this.state = { value, busy, attachmentError };
+    this.state = { value, busy, inputError };
     for (const listener of this.listeners) listener();
   }
 
-  dismissAttachmentError = () => {
-    if (this.state.attachmentError) this.publish(this.state.value, this.dirty, null);
+  dismissInputError = () => {
+    if (this.state.inputError) this.publish(this.state.value, this.dirty, null);
   };
 
-  attach(base: Promise<Input | null>, files: Promise<Attachment | null>[], write?: Write) {
+  load(loaded: boolean, read: () => Promise<Draft | null>, write: Write) {
+    if (this.loading || (!this.readFailed && (loaded || this.state.value))) return;
+    // Until the initial read finishes only text is editable. Hold writes
+    // and image batches so that placeholder attachments never reach disk.
+    this.loading = read().then((draft) => {
+      this.readFailed = false;
+      this.loading = null;
+      if (this.dirty && this.state.value) {
+        this.edit({ text: this.state.value.text, attachments: draft?.attachments ?? [] }, write);
+        if (!this.listeners.size) this.flush();
+      } else {
+        this.publish(draft, false);
+      }
+      return true;
+    }, (error) => {
+      // The text is still a partial edit. Retry on the next interaction
+      // before allowing it to replace a draft we could not read.
+      this.readFailed = true;
+      this.loading = null;
+      this.publish(this.state.value, this.dirty, error);
+      return false;
+    });
+    this.publish(this.state.value, this.dirty);
+  }
+
+  attach(base: Input, files: Promise<Attachment | null>[], write?: Write) {
     // Start all saves immediately. Apply batches in paste order to the current
     // revision, and keep the delivery guard until every file has settled.
     const saves = Promise.allSettled(files);
-    const loaded = Promise.allSettled([base]);
-    const batch = Promise.all([this.attaching, loaded, saves]).then(([, [draft], results]) => {
-      if (draft.status === "rejected") {
-        this.publish(this.state.value, this.dirty, draft.reason);
-        return;
-      }
+    const batch = Promise.all([this.attaching, this.loading, saves]).then(([, loaded, results]) => {
+      if (loaded === false) return;
       const images = results.flatMap((result) =>
         result.status === "fulfilled" && result.value ? [result.value] : [],
       );
       if (images.length) {
-        const latest = this.state.value ?? draft.value ?? empty;
+        const latest = this.state.value ?? base;
         this.edit({ ...latest, attachments: [...latest.attachments, ...images] }, write);
         if (!this.listeners.size) this.flush();
       }
@@ -83,7 +106,7 @@ class ComposerInput {
 
   edit(input: Input, write?: Write) {
     this.publish(input, true);
-    if (!write) return;
+    if (!write || this.loading) return;
     clearTimeout(this.timer);
     this.pending = () => {
       this.writes = this.writes.then(async () => {
@@ -111,7 +134,7 @@ class ComposerInput {
     clearTimeout(this.timer);
     this.pending = undefined;
     this.submitting = input;
-    this.publish(input, true);
+    this.publish(input, true, null);
     await this.writes;
     try {
       await start();
@@ -121,7 +144,8 @@ class ComposerInput {
         this.edit(input, write);
         this.flush();
       }
-      throw error;
+      this.publish(this.state.value, this.dirty, error);
+      return false;
     } finally {
       this.submitting = null;
       this.publish(this.state.value, this.dirty);
@@ -195,25 +219,31 @@ export function useComposerInput(
     }
   };
 
+  function loadInitialDraft() {
+    if (!isDraft) return;
+    const queryKey = queryKeys.draft(projectId);
+    const initial = queryClient.getQueryState<Draft | null>(queryKey);
+    const loaded = !!draft || !initial || initial.data === null;
+    editor.load(loaded, () => queryClient.ensureQueryData({
+      queryKey,
+      queryFn: () => ipc.draftsGet(projectId),
+    }), write);
+  }
+
   function edit(change: Partial<Input> | ((input: Input) => Partial<Input>)) {
+    loadInitialDraft();
     const previous = editor.snapshot().value ?? value;
     const patch = typeof change === "function" ? change(previous) : change;
     editor.edit({ ...previous, ...patch }, isDraft ? write : undefined);
   }
 
   function attach(files: Promise<Attachment | null>[]) {
-    // Share the workspace's initial read. An empty placeholder is not a
-    // loaded draft, and an upload may finish on either side of that read.
-    const base = isDraft && !state.value && !draft
-      ? queryClient.ensureQueryData({
-          queryKey: queryKeys.draft(projectId),
-          queryFn: () => ipc.draftsGet(projectId),
-        })
-      : Promise.resolve(value);
-    editor.attach(base, files, isDraft ? write : undefined);
+    loadInitialDraft();
+    editor.attach(value, files, isDraft ? write : undefined);
   }
 
   async function startThread(start: () => Promise<unknown>) {
+    loadInitialDraft();
     const cleared = await editor.submit(value, start, write);
     if (cleared) cache(null);
     return cleared;
@@ -224,8 +254,8 @@ export function useComposerInput(
     edit,
     busy: state.busy,
     attach,
-    attachmentError: state.attachmentError ? errorMessage(state.attachmentError, t) : null,
-    dismissAttachmentError: editor.dismissAttachmentError,
+    inputError: state.inputError ? errorMessage(state.inputError, t) : null,
+    dismissInputError: editor.dismissInputError,
     clearIfCurrent: () => editor.clearIfCurrent(value),
     startThread,
   };
