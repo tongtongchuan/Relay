@@ -876,3 +876,162 @@ async fn late_completion_and_stale_actions_cannot_affect_the_next_turn() {
     assert!(core.open_thread(id).await.unwrap().queue.is_empty());
     core.shutdown().await.unwrap();
 }
+
+async fn closed_thread(scenario: &str) -> (Harness, i64, String) {
+    let (h, path) = harness(scenario).await;
+    let core = &h.core;
+    let mut events = core.subscribe_events();
+    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let started = core.start_thread(project.id, "first", &[]).await.unwrap();
+    let id = started.thread_id;
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+    core.shutdown().await.unwrap();
+    (h, project.id, id)
+}
+
+fn begin_open(
+    h: &Harness,
+    id: &str,
+) -> tokio::task::JoinHandle<
+    relay_lib::core::errors::CoreResult<relay_lib::core::model::ThreadSnapshot>,
+> {
+    let core = h.core.clone();
+    let id = id.to_owned();
+    tokio::spawn(async move { core.open_thread(&id).await })
+}
+
+#[tokio::test]
+async fn reopen_honors_an_acknowledged_preset_change_on_the_next_turn() {
+    let (h, _, id) = closed_thread("slow_open").await;
+    let core = &h.core;
+    let writable = ThreadOptions {
+        approval_preset: ApprovalPreset::WorkspaceWrite,
+        ..ThreadOptions::default()
+    };
+    core.set_thread_options(&id, writable).await.unwrap();
+
+    let opening = begin_open(&h, &id);
+    wait_for_rpc(&h, "thread/resume").await;
+    let saved = core
+        .set_thread_options(&id, ThreadOptions::default())
+        .await
+        .unwrap();
+    let opened = opening.await.unwrap().unwrap();
+    core.send_message(&id, "second", &[]).await.unwrap();
+    core.shutdown().await.unwrap();
+
+    let log = std::fs::read_to_string(h._dir.path().join("fake-codex.jsonl")).unwrap();
+    let last_start = log
+        .lines()
+        .rev()
+        .find(|line| line.contains("\"turn/start\""))
+        .unwrap();
+    let request: serde_json::Value = serde_json::from_str(last_start).unwrap();
+    assert_eq!(
+        request["message"]["params"]["sandboxPolicy"]["type"],
+        "readOnly"
+    );
+    assert_eq!(opened.options, saved.options);
+}
+
+#[tokio::test]
+async fn shutdown_cancels_a_thread_open_still_reading_the_catalog() {
+    let (h, _, id) = closed_thread("paused_lookup").await;
+    let opening = begin_open(&h, &id);
+    wait_for_rpc(&h, "thread/list").await;
+    h.core.shutdown().await.unwrap();
+    std::fs::write(h._dir.path().join("state/release-lookup"), "").unwrap();
+    let result = opening.await.unwrap();
+    h.core.shutdown().await.unwrap();
+    assert!(
+        result.is_err(),
+        "the old open resumed after shutdown returned"
+    );
+}
+
+#[tokio::test]
+async fn an_earlier_lookup_cannot_undo_archive_in_codex() {
+    let (h, project_id, id) = closed_thread("paused_lookup").await;
+    let opening = begin_open(&h, &id);
+    wait_for_rpc(&h, "thread/list").await;
+    h.core.archive_thread(&id).await.unwrap();
+    std::fs::write(h._dir.path().join("state/release-lookup"), "").unwrap();
+    let result = opening.await.unwrap();
+    let list = h.core.list_sessions(project_id, true).await.unwrap();
+    h.core.shutdown().await.unwrap();
+
+    assert!(result.is_err());
+    assert!(list[0].session.is_archived());
+    assert!(!list[0].session.codex_archive_pending);
+    let state = h._dir.path().join("state").join(format!("{id}.json"));
+    let thread: serde_json::Value = serde_json::from_slice(&std::fs::read(state).unwrap()).unwrap();
+    assert_eq!(
+        thread["archived"], true,
+        "Relay and Codex disagree on archive state"
+    );
+}
+
+#[tokio::test]
+async fn approval_remains_actionable_after_a_burst_during_resync() {
+    let (h, path) = harness("approval_burst").await;
+    let core = &h.core;
+    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let first = core.start_thread(project.id, "first", &[]).await.unwrap();
+    let id = &first.thread_id;
+    let mut events = core.subscribe_events();
+    core.resync_thread(id).await.unwrap();
+
+    // Wait until the event loop has consumed the end of the burst.
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            match events.recv().await {
+                Ok(CoreEvent::Thread { event, .. })
+                    if matches!(event.as_ref(), ThreadEvent::TitleChanged { title } if title == "after burst") => break,
+                Err(broadcast::error::RecvError::Closed) => panic!("event stream closed"),
+                _ => {}
+            }
+        }
+    }).await.unwrap();
+    let snapshot = core.open_thread(id).await.unwrap();
+    core.shutdown().await.unwrap();
+    assert_eq!(snapshot.status, ThreadLifecycleStatus::WaitingApproval);
+    assert_eq!(snapshot.pending_requests.len(), 1, "no approval to answer");
+}
+
+#[tokio::test]
+async fn changing_options_after_a_crash_updates_the_thread_replica() {
+    let (h, path) = harness("crash").await;
+    let core = &h.core;
+    let mut events = core.subscribe_events();
+    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let first = core.start_thread(project.id, "first", &[]).await.unwrap();
+    let id = &first.thread_id;
+    wait_for_status(&mut events, id, ThreadLifecycleStatus::Error).await;
+    let mut events = core.subscribe_events();
+    let options = ThreadOptions {
+        approval_preset: ApprovalPreset::WorkspaceWrite,
+        ..ThreadOptions::default()
+    };
+    let saved = core.set_thread_options(id, options).await.unwrap();
+    let observed = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let CoreEvent::Thread { event, .. } = events.recv().await.unwrap() {
+                match event.as_ref() {
+                    ThreadEvent::OptionsChanged { options, .. } if *options == saved.options => {
+                        break;
+                    }
+                    ThreadEvent::Snapshot { snapshot } if snapshot.options == saved.options => {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await;
+    core.shutdown().await.unwrap();
+    assert!(
+        observed.is_ok(),
+        "the persisted options never reached the thread event stream"
+    );
+}

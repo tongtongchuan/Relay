@@ -276,7 +276,7 @@ def handle_turn_start(request_id, params):
 
     if turn_number == 1 and SCENARIO in (
         "hold_first", "steer_complete", "lag_index", "lost_queue_reply", "duplicate_completion",
-        "delayed_start",
+        "delayed_start", "approval_burst",
     ):
         return
 
@@ -530,6 +530,29 @@ def handle_request(request_id, method, params):
         return
 
     if method == "thread/read":
+        if SCENARIO == "approval_burst" and not (STATE_DIR / "burst").exists():
+            # Emit a request between stream updates while Relay awaits this read.
+            (STATE_DIR / "burst").touch()
+            thread = load_thread(params["threadId"])
+            thread["status"] = {"type": "active", "activeFlags": ["waitingOnApproval"]}
+            save_thread(thread)
+            update = {"threadId": thread["id"], "turnId": "turn-1", "itemId": "output-1", "delta": "x"}
+            notify("item/commandExecution/outputDelta", update)
+            send({
+                "jsonrpc": "2.0",
+                "id": 900,
+                "method": "item/commandExecution/requestApproval",
+                "params": {
+                    "threadId": thread["id"],
+                    "turnId": "turn-1",
+                    "itemId": "command-1",
+                    "command": "echo test",
+                    "cwd": thread["cwd"],
+                },
+            })
+            for _ in range(4200):
+                notify("item/commandExecution/outputDelta", update)
+            notify("thread/name/updated", {"threadId": thread["id"], "threadName": "after burst"})
         thread = load_thread(params.get("threadId"))
         if thread is None:
             respond_error(request_id, -32004, "thread not found")
@@ -541,6 +564,10 @@ def handle_request(request_id, method, params):
         return
 
     if method == "thread/list":
+        if SCENARIO == "paused_lookup":
+            deadline = time.monotonic() + 8
+            while not (STATE_DIR / "release-lookup").exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
         handle_thread_list(request_id, params)
         return
 
