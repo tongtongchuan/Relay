@@ -178,11 +178,22 @@ async fn facade_covers_draft_start_stream_compact_fork_goal_archive_and_delete()
         approval_preset: ApprovalPreset::WorkspaceWrite,
         plan_mode: true,
     };
+    let mut option_events = core.subscribe_events();
     let updated = core
         .set_thread_options(&thread_id, options.clone())
         .await
         .unwrap();
     assert_eq!(updated.options, options);
+    let mut option_seq = None;
+    while let Ok(update) = option_events.try_recv() {
+        if let CoreEvent::Thread { seq, event, .. } = update
+            && matches!(event.as_ref(), ThreadEvent::OptionsChanged { .. })
+        {
+            option_seq = Some(seq);
+            break;
+        }
+    }
+    assert_eq!(option_seq, Some(updated.seq));
 
     let goal = core
         .set_goal(&thread_id, "Finish the facade integration test")
@@ -1054,9 +1065,10 @@ async fn changing_options_after_a_crash_updates_the_thread_replica() {
     let saved = core.set_thread_options(id, options).await.unwrap();
     let observed = tokio::time::timeout(Duration::from_secs(1), async {
         loop {
-            if let CoreEvent::Thread { event, .. } = events.recv().await.unwrap() {
+            if let CoreEvent::Thread { event, seq, .. } = events.recv().await.unwrap() {
                 match event.as_ref() {
                     ThreadEvent::OptionsChanged { options, .. } if *options == saved.options => {
+                        assert_eq!(seq, saved.seq);
                         break;
                     }
                     ThreadEvent::Snapshot { snapshot } if snapshot.options == saved.options => {

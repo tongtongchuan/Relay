@@ -71,4 +71,50 @@ describe("thread navigation", () => {
     expect(ipc.settingsUpdate).toHaveBeenLastCalledWith({ lastProjectId: 1, clearLastThread: true });
     expect(useAppStore.getState().activeThreadId).toBeNull();
   });
+
+  it("uses the native acknowledgement sequence even when other events come first", async () => {
+    const snapshot = makeSnapshot();
+    snapshot.options.approvalPreset = "workspaceWrite";
+    const store = useThreadStore.getState();
+    store.upsertSnapshot(snapshot);
+    const ipc = createMockIpc({
+      threadSetOptions: async (_, options) => ({ options, seq: 5 }),
+    });
+    const { result } = renderHook(useThreadActions, { wrapper: createProviders(ipc) });
+    await result.current.setOptions(snapshot, { approvalPreset: "readOnly" });
+    store.applyEvent(snapshot.threadId, 2, { type: "titleChanged", title: "New title" });
+    store.applyEvent(snapshot.threadId, 3, {
+      type: "optionsChanged", options: snapshot.options, effectiveModel: "older", effectiveReasoningEffort: null,
+    });
+    expect(useThreadStore.getState().threads[snapshot.threadId]).toMatchObject({
+      expectedSeq: 4,
+      snapshot: { title: "New title", options: { approvalPreset: "readOnly" } },
+    });
+  });
+
+  it("keeps an acknowledged preset when an earlier model event arrives before a plan edit", async () => {
+    const snapshot = makeSnapshot();
+    snapshot.options.approvalPreset = "workspaceWrite";
+    const store = useThreadStore.getState();
+    store.upsertSnapshot(snapshot);
+    let saved = snapshot.options;
+    const ipc = createMockIpc({
+      threadSetOptions: async (_, options) => {
+        saved = options;
+        return makeSession({ options });
+      },
+    });
+    const { result } = renderHook(useThreadActions, { wrapper: createProviders(ipc) });
+    await result.current.setOptions(snapshot, { model: "gpt-5.2" });
+    const first = { ...saved };
+    await result.current.setOptions(snapshot, { approvalPreset: "readOnly" });
+    expect(saved.approvalPreset).toBe("readOnly");
+
+    // Replies and events travel independently. Only the first event has arrived.
+    store.applyEvent(snapshot.threadId, snapshot.seq + 1, {
+      type: "optionsChanged", options: first, effectiveModel: first.model, effectiveReasoningEffort: null,
+    });
+    await result.current.setOptions(snapshot, { planMode: true });
+    expect(saved).toMatchObject({ approvalPreset: "readOnly", planMode: true });
+  });
 });

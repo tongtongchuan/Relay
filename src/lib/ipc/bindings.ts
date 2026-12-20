@@ -25,7 +25,7 @@ export const commands = {
 	threadQueueAdd: (threadId: string, text: string, attachments: Attachment_Deserialize[], expectedTurnId: string, options?: InvokeOptions) => __TAURI_INVOKE<QueuedMessage_Serialize>("thread_queue_add", { threadId, text, attachments, expectedTurnId }, options),
 	threadQueueRemove: (threadId: string, itemId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_queue_remove", { threadId, itemId }, options),
 	threadInterrupt: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_interrupt", { threadId }, options),
-	threadSetOptions: (threadId: string, options: ThreadOptions_Deserialize, _options?: InvokeOptions) => __TAURI_INVOKE<Session_Serialize>("thread_set_options", { threadId, options }, _options),
+	threadSetOptions: (threadId: string, options: ThreadOptions_Deserialize, _options?: InvokeOptions) => __TAURI_INVOKE<ThreadOptionsUpdate_Serialize>("thread_set_options", { threadId, options }, _options),
 	threadRename: (threadId: string, name: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_rename", { threadId, name }, options),
 	threadArchive: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_archive", { threadId }, options),
 	threadUnarchive: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_unarchive", { threadId }, options),
@@ -506,6 +506,21 @@ export type ThreadGoal_Serialize = {
 export type ThreadLifecycleStatus = "idle" | "starting" | "running" | "waitingApproval" | "waitingInput" | "error" | "interrupted";
 
 export type ThreadOptions = ThreadOptions_Serialize | ThreadOptions_Deserialize;
+
+/**  Acknowledges one options edit at the sequence of its OptionsChanged event. */
+export type ThreadOptionsUpdate = ThreadOptionsUpdate_Serialize | ThreadOptionsUpdate_Deserialize;
+
+/**  Acknowledges one options edit at the sequence of its OptionsChanged event. */
+export type ThreadOptionsUpdate_Deserialize = {
+	options: ThreadOptions_Deserialize,
+	seq: number,
+};
+
+/**  Acknowledges one options edit at the sequence of its OptionsChanged event. */
+export type ThreadOptionsUpdate_Serialize = {
+	options: ThreadOptions_Serialize,
+	seq: number,
+};
 
 export type ThreadOptions_Deserialize = {
 	model?: string | null,

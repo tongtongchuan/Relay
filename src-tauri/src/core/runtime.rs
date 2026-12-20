@@ -29,8 +29,8 @@ use crate::core::events::{
 };
 use crate::core::model::{
     Attachment, PendingRequest, PendingRequestKind, PendingResponse, Project, QueuedMessage,
-    SendOutcome, Session, ThreadGoal, ThreadLifecycleStatus, ThreadOptions, ThreadSnapshot,
-    TimelineItem, TimelineItemKind,
+    SendOutcome, Session, ThreadGoal, ThreadLifecycleStatus, ThreadOptions, ThreadOptionsUpdate,
+    ThreadSnapshot, TimelineItem, TimelineItemKind,
 };
 use crate::store::Store;
 
@@ -759,7 +759,7 @@ impl RuntimeService {
         &self,
         thread_id: &str,
         options: ThreadOptions,
-    ) -> CoreResult<Session> {
+    ) -> CoreResult<ThreadOptionsUpdate> {
         if options.plan_mode {
             self.ensure_plan_mode_available().await?;
         }
@@ -772,7 +772,7 @@ impl RuntimeService {
             .inner
             .store
             .update_session_options(thread_id, &options)?;
-        self.emit_offline_edit(
+        let seq = self.emit_offline_edit(
             thread_id,
             ThreadEvent::OptionsChanged {
                 effective_model: options.model.clone(),
@@ -781,15 +781,20 @@ impl RuntimeService {
             },
         );
         self.inner.event_sink.sessions_changed(session.project_id);
-        Ok(session)
+        Ok(ThreadOptionsUpdate {
+            options: session.options,
+            seq,
+        })
     }
 
-    fn emit_offline_edit(&self, thread_id: &str, event: ThreadEvent) {
+    fn emit_offline_edit(&self, thread_id: &str, event: ThreadEvent) -> u64 {
+        let seq = self.seq_counter(thread_id).fetch_add(1, Ordering::SeqCst) + 1;
         self.inner.event_sink.emit(CoreEvent::Thread {
             thread_id: thread_id.to_owned(),
-            seq: self.seq_counter(thread_id).fetch_add(1, Ordering::SeqCst) + 1,
+            seq,
             event: Box::new(event),
         });
+        seq
     }
 
     pub async fn rename(&self, thread_id: &str, name: &str) -> CoreResult<()> {
@@ -2135,7 +2140,7 @@ impl ThreadRuntime {
         Ok(())
     }
 
-    async fn set_options(&self, options: ThreadOptions) -> CoreResult<Session> {
+    async fn set_options(&self, options: ThreadOptions) -> CoreResult<ThreadOptionsUpdate> {
         if self.read_only {
             return Err(CoreError::new(
                 codes::THREAD_READ_ONLY,
@@ -2162,7 +2167,7 @@ impl ThreadRuntime {
             .clone()
             .or_else(|| state.thread_reasoning_effort.clone());
         let options_for_event = state.options.clone();
-        self.emit_state_event(
+        let seq = self.emit_state_event(
             &mut state,
             ThreadEvent::OptionsChanged {
                 options: options_for_event,
@@ -2170,7 +2175,10 @@ impl ThreadRuntime {
                 effective_reasoning_effort,
             },
         );
-        Ok(session)
+        Ok(ThreadOptionsUpdate {
+            options: session.options,
+            seq,
+        })
     }
 
     async fn rename(&self, name: &str) -> CoreResult<()> {

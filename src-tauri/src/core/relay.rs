@@ -9,8 +9,8 @@ use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::{CoreEvent, CoreEventSink};
 use crate::core::model::{
     AppSettings, Attachment, CodexProbe, CollaborationModeInfo, Draft, FileSearchResult, ModelInfo,
-    PendingResponse, Project, QueuedMessage, SendOutcome, Session, SessionSummary, SettingsUpdate,
-    ThreadGoal, ThreadOptions, ThreadSnapshot, TimelineItem,
+    PendingResponse, Project, QueuedMessage, SendOutcome, SessionSummary, SettingsUpdate,
+    ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem,
 };
 use crate::core::runtime::RuntimeService;
 use crate::store::Store;
@@ -197,7 +197,7 @@ impl RelayCore {
         &self,
         thread_id: &str,
         options: ThreadOptions,
-    ) -> CoreResult<Session> {
+    ) -> CoreResult<ThreadOptionsUpdate> {
         self.runtime.set_options(thread_id, options).await
     }
 

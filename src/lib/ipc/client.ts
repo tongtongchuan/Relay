@@ -21,6 +21,7 @@ import type {
   SettingsUpdate,
   ThreadGoal,
   ThreadOptions,
+  ThreadOptionsUpdate,
   ThreadSnapshot,
   TimelineItem,
   UpdateCheckResult,
@@ -49,7 +50,7 @@ export interface RelayIpc {
   threadQueueAdd(threadId: string, text: string, attachments: Attachment[], expectedTurnId: string): Promise<QueuedMessage>;
   threadQueueRemove(threadId: string, itemId: number): Promise<void>;
   threadInterrupt(threadId: string): Promise<void>;
-  threadSetOptions(threadId: string, options: ThreadOptions): Promise<Session>;
+  threadSetOptions(threadId: string, options: ThreadOptions): Promise<ThreadOptionsUpdate | Session>;
   threadRename(threadId: string, name: string): Promise<void>;
   threadArchive(threadId: string): Promise<void>;
   threadUnarchive(threadId: string): Promise<void>;

@@ -146,6 +146,32 @@ describe("thread event reducer", () => {
 describe("thread store", () => {
   beforeEach(() => useThreadStore.getState().reset());
 
+  it("applies intervening timeline updates without rolling back confirmed options", () => {
+    const store = useThreadStore.getState();
+    const snapshot = makeSnapshot({ seq: 1 });
+    snapshot.options.approvalPreset = "workspaceWrite";
+    const { threadId } = snapshot;
+    store.upsertSnapshot(snapshot);
+    const options = { ...snapshot.options, approvalPreset: "readOnly" as const };
+    store.confirmOptions(threadId, { options, seq: 6 });
+    store.confirmOptions(threadId, { options: snapshot.options, seq: 4 });
+    expect(store.applyEvent(threadId, 2, { type: "titleChanged", title: "Renamed" })).toBe("applied");
+    store.upsertSnapshot({ ...snapshot, items: [assistantItem], seq: 3 });
+    store.applyEvent(threadId, 4, {
+      type: "optionsChanged", options: snapshot.options, effectiveModel: "old", effectiveReasoningEffort: null,
+    });
+    store.applyEvent(threadId, 5, { type: "timelineItemDelta", itemId: assistantItem.id, delta: "lo" });
+    expect(useThreadStore.getState().threads[threadId]).toMatchObject({
+      expectedSeq: 6, snapshot: { seq: 5, options, items: [{ kind: { text: "Hello" } }] },
+    });
+    store.applyEvent(threadId, 6, {
+      type: "optionsChanged", options, effectiveModel: "current", effectiveReasoningEffort: null,
+    });
+    expect(useThreadStore.getState().threads[threadId]).toMatchObject({
+      expectedSeq: 7, snapshot: { seq: 6, options, effectiveModel: "current" },
+    });
+  });
+
   it("creates a replica from a snapshot event for a previously unseen thread", () => {
     const store = useThreadStore.getState();
     const outcome = store.applyEvent("thread-9", 4, {

@@ -97,9 +97,13 @@ export function useThreadActions() {
     async (snapshot: ThreadSnapshot, patch: Partial<ThreadOptions>) => {
       const { threadId } = snapshot;
       const store = useThreadStore.getState();
-      const base = store.threads[threadId]?.snapshot.options ?? snapshot.options;
-      const saved = await ipc.threadSetOptions(threadId, { ...base, ...patch });
-      store.confirmOptions(threadId, base, saved.options);
+      const replica = store.threads[threadId];
+      const current = replica?.snapshot ?? snapshot;
+      const saved = await ipc.threadSetOptions(threadId, { ...current.options, ...patch });
+      // Older adapters return a Session. Each edit produces at least one
+      // event, so even an unsequenced reply is newer than its starting point.
+      const seq = "seq" in saved ? saved.seq : Math.max(current.seq, replica?.optionsSeq ?? 0) + 1;
+      store.confirmOptions(threadId, { options: saved.options, seq });
     },
     [ipc],
   );

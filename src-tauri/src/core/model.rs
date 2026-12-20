@@ -60,6 +60,14 @@ impl Default for ThreadOptions {
     }
 }
 
+/// Acknowledges one options edit at the sequence of its OptionsChanged event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadOptionsUpdate {
+    pub options: ThreadOptions,
+    pub seq: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {
