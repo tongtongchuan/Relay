@@ -1145,6 +1145,16 @@ async fn subagent_history_is_read_only_and_nested_children_open() {
         .unwrap();
     assert!(grandchild.read_only);
     assert_eq!(grandchild.parent_thread_id.as_deref(), Some("thread-child"));
+
+    harness.runtime.close_thread(&root.thread_id).await.unwrap();
+    assert!(harness.runtime.snapshot("thread-child").await.is_none());
+    assert!(
+        harness
+            .runtime
+            .snapshot("thread-grandchild")
+            .await
+            .is_none()
+    );
     harness.runtime.close_all().await.unwrap();
 }
 

@@ -18,6 +18,38 @@ struct Harness {
     core: Arc<RelayCore>,
 }
 
+impl Harness {
+    fn last_turn_start(&self) -> serde_json::Value {
+        let log = std::fs::read_to_string(self._dir.path().join("fake-codex.jsonl")).unwrap();
+        let last_start = log
+            .lines()
+            .rev()
+            .find(|line| line.contains("\"turn/start\""))
+            .unwrap();
+        serde_json::from_str(last_start).unwrap()
+    }
+
+    fn add_child(&self, id: &str) {
+        let state = self._dir.path().join("state");
+        let mut child: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(state.join(format!("{id}.json"))).unwrap())
+                .unwrap();
+        child["id"] = "thread-child".into();
+        child["sessionId"] = "thread-child".into();
+        child["parentThreadId"] = id.into();
+        std::fs::write(state.join("thread-child.json"), child.to_string()).unwrap();
+    }
+}
+
+// Poll once, leaving the operation suspended at its first await.
+async fn assert_pending<T: std::fmt::Debug>(operation: impl Future<Output = T>) {
+    tokio::select! {
+        biased;
+        result = operation => panic!("unexpected early result {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+}
+
 fn python_program() -> PathBuf {
     if cfg!(windows) {
         PathBuf::from("python")
@@ -932,13 +964,7 @@ async fn reopen_honors_an_acknowledged_preset_change_on_the_next_turn() {
     core.send_message(&id, "second", &[]).await.unwrap();
     core.shutdown().await.unwrap();
 
-    let log = std::fs::read_to_string(h._dir.path().join("fake-codex.jsonl")).unwrap();
-    let last_start = log
-        .lines()
-        .rev()
-        .find(|line| line.contains("\"turn/start\""))
-        .unwrap();
-    let request: serde_json::Value = serde_json::from_str(last_start).unwrap();
+    let request = h.last_turn_start();
     assert_eq!(
         request["message"]["params"]["sandboxPolicy"]["type"],
         "readOnly"
@@ -1098,11 +1124,7 @@ async fn queued_open_must_not_join_new_project_registration() {
     // Poll the second open until it is waiting for the first open to release the lock.
     let queued = core.open_thread(&id);
     tokio::pin!(queued);
-    tokio::select! {
-        biased;
-        result = &mut queued => panic!("unexpected early result {result:?}"),
-        _ = std::future::ready(()) => {}
-    }
+    assert_pending(queued.as_mut()).await;
 
     core.remove_project(project_id).await.unwrap();
     let path = h._dir.path().join("project");
@@ -1122,23 +1144,13 @@ async fn queued_open_must_not_join_new_project_registration() {
 async fn queued_child_open_must_not_join_new_registration() {
     let (h, project_id, id) = closed_thread("complete").await;
     let core = &h.core;
-    let state = h._dir.path().join("state");
-    let mut child: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(state.join(format!("{id}.json"))).unwrap()).unwrap();
-    child["id"] = "thread-child".into();
-    child["sessionId"] = "thread-child".into();
-    child["parentThreadId"] = id.clone().into();
-    std::fs::write(state.join("thread-child.json"), child.to_string()).unwrap();
+    h.add_child(&id);
 
     let first = core.open_subagent(&id, "thread-child");
     let queued = core.open_subagent(&id, "thread-child");
     tokio::pin!(first, queued);
-    for mut open in [first.as_mut(), queued.as_mut()] {
-        tokio::select! {
-            biased;
-            result = &mut open => panic!("unexpected early result {result:?}"),
-            _ = std::future::ready(()) => {}
-        }
+    for open in [first.as_mut(), queued.as_mut()] {
+        assert_pending(open).await;
     }
 
     core.remove_project(project_id).await.unwrap();
@@ -1171,11 +1183,7 @@ async fn plan_validation_must_not_overwrite_later_preset() {
         },
     );
     tokio::pin!(plan);
-    tokio::select! {
-        biased;
-        result = &mut plan => panic!("unexpected early result {result:?}"),
-        _ = std::future::ready(()) => {}
-    }
+    assert_pending(plan.as_mut()).await;
     // Poll the newer edit first while Plan validation is outstanding.
     let (later, first) = tokio::join!(
         biased;
@@ -1189,13 +1197,7 @@ async fn plan_validation_must_not_overwrite_later_preset() {
     first.unwrap();
     core.send_message(&id, "second", &[]).await.unwrap();
     core.shutdown().await.unwrap();
-    let log = std::fs::read_to_string(h._dir.path().join("fake-codex.jsonl")).unwrap();
-    let last = log
-        .lines()
-        .rev()
-        .find(|line| line.contains("\"turn/start\""))
-        .unwrap();
-    let request: serde_json::Value = serde_json::from_str(last).unwrap();
+    let request = h.last_turn_start();
     assert_eq!(
         request["message"]["params"]["sandboxPolicy"]["type"],
         "readOnly"
@@ -1294,5 +1296,253 @@ async fn exit_delivers_a_buffered_final_turn() {
     assert!(
         completed.is_ok(),
         "final turn/completed item was lost on exit"
+    );
+}
+
+#[tokio::test]
+async fn send_cannot_overtake_pending_read_only_change() {
+    let (h, _, id) = closed_thread("complete").await;
+    let core = &h.core;
+    core.open_thread(&id).await.unwrap();
+    let mut options = ThreadOptions {
+        approval_preset: ApprovalPreset::WorkspaceWrite,
+        plan_mode: true,
+        ..ThreadOptions::default()
+    };
+    core.set_thread_options(&id, options.clone()).await.unwrap();
+    options.approval_preset = ApprovalPreset::ReadOnly;
+    let edit = core.set_thread_options(&id, options);
+    tokio::pin!(edit);
+    // Begin validation. Model a send from a newly mounted editor before the reply.
+    assert_pending(edit.as_mut()).await;
+    let (send, saved) = tokio::join!(
+        biased;
+        core.send_message(&id, "second", &[]),
+        edit.as_mut()
+    );
+    send.unwrap();
+    assert_eq!(
+        saved.unwrap().options.approval_preset,
+        ApprovalPreset::ReadOnly
+    );
+    core.shutdown().await.unwrap();
+    let request = h.last_turn_start();
+    assert_eq!(
+        request["message"]["params"]["sandboxPolicy"]["type"],
+        "readOnly"
+    );
+}
+
+// Delimit a burst with a probe so the test can check everything the shell receives,
+// including notifications that might be replayed after a snapshot.
+async fn collect_after_burst(h: &Harness, project: i64, mut slow: EventBridge) -> Vec<CoreEvent> {
+    let core = &h.core;
+    let mut fast = core.subscribe_events();
+    let b = core
+        .start_thread(project, "stream-burst", &[])
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(CoreEvent::Thread { thread_id, event, .. }) = fast.recv().await
+                && thread_id == b.thread_id
+                && matches!(event.as_ref(), ThreadEvent::TitleChanged { title } if title == "after stream") {
+                break;
+            }
+        }
+    }).await.unwrap();
+    core.probe().await.unwrap();
+    let events = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut events = vec![];
+        while let Some(update) = slow.recv().await {
+            match update {
+                BridgeUpdate::Recovery(batch) => events.extend(batch),
+                BridgeUpdate::Event(CoreEvent::CodexStatus { .. }) => break,
+                BridgeUpdate::Event(event) => events.push(event),
+            }
+        }
+        events
+    })
+    .await
+    .unwrap();
+    core.shutdown().await.unwrap();
+    events
+}
+
+#[tokio::test]
+async fn recovery_clears_a_pending_approval_after_process_exit() {
+    let (h, path) = harness("approval").await;
+    let core = &h.core;
+    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let mut fast = core.subscribe_events();
+    let a = core
+        .start_thread(project.id, "exit-during-approval", &[])
+        .await
+        .unwrap();
+    let id = &a.thread_id;
+    wait_for_status(&mut fast, id, ThreadLifecycleStatus::WaitingApproval).await;
+    let slow = EventBridge::new(core.clone());
+    assert_eq!(
+        core.open_thread(id).await.unwrap().pending_requests.len(),
+        1
+    );
+    std::fs::write(h._dir.path().join("state/exit-now"), "").unwrap();
+    wait_for_status(&mut fast, id, ThreadLifecycleStatus::Error).await;
+    let events = collect_after_burst(&h, project.id, slow).await;
+    assert!(events.iter().any(|update| matches!(update,
+        CoreEvent::Thread { thread_id, event, .. } if thread_id == id && event.pending_count() == Some(0)
+    )), "shell still displays a request from a dead process");
+}
+
+#[tokio::test]
+async fn approval_notification_survives_bridge_lag() {
+    let (h, path) = harness("approval").await;
+    let core = &h.core;
+    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let mut fast = core.subscribe_events();
+    let slow = EventBridge::new(core.clone());
+    let a = core.start_thread(project.id, "first", &[]).await.unwrap();
+    let id = &a.thread_id;
+    wait_for_status(&mut fast, id, ThreadLifecycleStatus::WaitingApproval).await;
+    let events = collect_after_burst(&h, project.id, slow).await;
+    assert!(events.iter().any(|update| matches!(update,
+        CoreEvent::Thread { thread_id, event, .. } if thread_id == id && event.pending_count() == Some(1)
+    )));
+    assert_eq!(events.iter().filter(|update| matches!(update,
+        CoreEvent::Notification { notification } if &notification.thread_id == id && notification.request_id.is_some()
+    )).count(), 1, "missing the event for OS notifications and sidebar unread");
+}
+
+#[tokio::test]
+async fn bridge_recovery_does_not_repeat_a_delivered_approval() {
+    let (h, path) = harness("approval").await;
+    let core = &h.core;
+    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let mut slow = EventBridge::new(core.clone());
+    let a = core.start_thread(project.id, "first", &[]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(BridgeUpdate::Event(CoreEvent::Notification { notification })) =
+                slow.recv().await
+                && notification.thread_id == a.thread_id
+                && notification.request_id.is_some()
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let events = collect_after_burst(&h, project.id, slow).await;
+    assert!(!events.iter().any(|update| matches!(update,
+        CoreEvent::Notification { notification } if notification.thread_id == a.thread_id && notification.request_id.is_some()
+    )));
+}
+
+#[tokio::test]
+async fn child_open_does_not_outlive_parent_deletion() {
+    let (h, _, id) = closed_thread("complete").await;
+    let core = &h.core;
+    h.add_child(&id);
+
+    let deletion = core.delete_thread(&id);
+    tokio::pin!(deletion);
+    assert_pending(deletion.as_mut()).await;
+    let (during, deleted) = tokio::join!(
+        biased;
+        core.open_subagent(&id, "thread-child"),
+        &mut deletion
+    );
+    deleted.unwrap();
+    let later = core.open_subagent(&id, "thread-child").await;
+    core.shutdown().await.unwrap();
+    assert!(
+        during.is_err() && later.is_err(),
+        "opened child during delete: {} and after delete: {}",
+        during.is_ok(),
+        later.is_ok()
+    );
+}
+
+#[tokio::test]
+async fn queue_removal_before_completion_is_not_blocked_by_plan_validation() {
+    remove_during_plan_validation(false).await;
+}
+
+#[tokio::test]
+async fn queue_removal_after_completion_is_not_blocked_by_plan_validation() {
+    remove_during_plan_validation(true).await;
+}
+
+async fn remove_during_plan_validation(complete_first: bool) {
+    let (h, path) = harness("slow_plan").await;
+    let core = &h.core;
+    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let first = core.start_thread(project.id, "first", &[]).await.unwrap();
+    let id = &first.thread_id;
+    let queued = core
+        .queue_message(id, "cancel this message", &[], "turn-1")
+        .await
+        .unwrap();
+    // Keep another message in the batch to verify automatic delivery also
+    // observes the pending change from Workspace write to Read only.
+    core.queue_message(id, "keep this message", &[], "turn-1")
+        .await
+        .unwrap();
+    core.set_thread_options(
+        id,
+        ThreadOptions {
+            approval_preset: ApprovalPreset::WorkspaceWrite,
+            ..ThreadOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let validating = core.clone();
+    let thread = id.clone();
+    let plan = tokio::spawn(async move {
+        validating
+            .set_thread_options(
+                &thread,
+                ThreadOptions {
+                    plan_mode: true,
+                    ..ThreadOptions::default()
+                },
+            )
+            .await
+    });
+    wait_for_rpc(&h, "collaborationMode/list").await;
+    let mut events = core.subscribe_events();
+    let state = h._dir.path().join("state");
+    let complete = async {
+        std::fs::write(state.join("release-turn"), "").unwrap();
+        wait_for_status(&mut events, id, ThreadLifecycleStatus::Idle).await;
+    };
+    let remove = core.remove_queue_item(id, queued.id);
+    let removed = if complete_first {
+        complete.await;
+        tokio::time::timeout(Duration::from_secs(2), remove)
+            .await
+            .expect("a pending Plan check must not claim the queue")
+    } else {
+        // Start removal before permitting a normal completion of the first turn.
+        let (removed, ()) = tokio::join!(biased; remove, complete);
+        removed
+    };
+    std::fs::write(state.join("release-plan"), "").unwrap();
+    plan.await.unwrap().unwrap();
+    wait_for_status(&mut events, id, ThreadLifecycleStatus::Idle).await;
+    core.shutdown().await.unwrap();
+    let log = std::fs::read_to_string(h._dir.path().join("fake-codex.jsonl")).unwrap();
+    assert!(
+        !log.contains("cancel this message"),
+        "sent after removal was requested: {removed:?}"
+    );
+    removed.unwrap();
+    let start = h.last_turn_start();
+    assert!(start.to_string().contains("keep this message"));
+    assert_eq!(
+        start["message"]["params"]["sandboxPolicy"]["type"],
+        "readOnly"
     );
 }

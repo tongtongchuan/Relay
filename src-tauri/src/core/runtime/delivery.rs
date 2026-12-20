@@ -143,6 +143,21 @@ impl ThreadRuntime {
             .await
     }
 
+    pub(super) async fn queue_remove(&self, item_id: i64) -> CoreResult<()> {
+        if self.read_only {
+            return Err(CoreError::new(
+                codes::THREAD_READ_ONLY,
+                "Sub-agent timelines are read-only",
+            ));
+        }
+        let _guard = self.queue.lock().await;
+        let removed = self.store.remove_queue_item(&self.thread_id, item_id)?;
+        if !removed {
+            return Err(CoreError::invalid_request("Queued message was not found"));
+        }
+        self.refresh_queue_locked().await
+    }
+
     async fn require_conversation(
         &self,
         text: &str,
@@ -177,6 +192,7 @@ impl ThreadRuntime {
     ) -> CoreResult<QueuedMessage> {
         self.require_conversation(text, attachments, expected_turn_id)
             .await?;
+        let _queue = self.queue.lock().await;
         let item =
             self.store
                 .enqueue_message(&self.thread_id, text, attachments, mapping::now_ms())?;
@@ -249,6 +265,15 @@ impl ThreadRuntime {
         text: &str,
         attachments: &[Attachment],
     ) -> Result<String, RequestFailure> {
+        let _options = self.gate.options.lock().await;
+        self.start_turn_with_options(text, attachments).await
+    }
+
+    async fn start_turn_with_options(
+        &self,
+        text: &str,
+        attachments: &[Attachment],
+    ) -> Result<String, RequestFailure> {
         let (params, plan_mode) = self
             .prepare_turn_locked(text, attachments)
             .await
@@ -296,6 +321,13 @@ impl ThreadRuntime {
         if self.read_only || self.closing.load(Ordering::SeqCst) || self.state.lock().await.busy() {
             return;
         }
+        // A pending Plan check can outlast the previous turn. Leave messages
+        // removable until we have the options for the next turn.
+        let _options = self.gate.options.lock().await;
+        let _queue = self.queue.lock().await;
+        if self.closing.load(Ordering::SeqCst) {
+            return;
+        }
         let batch = match self.store.claim_queue(&self.thread_id) {
             Ok(Some(batch)) => batch,
             Ok(None) => return,
@@ -304,7 +336,7 @@ impl ThreadRuntime {
         // Commit the claim before crossing the process seam. A timeout, lost reply
         // or cancellation leaves a visible batch that cannot be auto-sent again.
         let result = match self
-            .start_turn_locked(&batch.text, &batch.attachments)
+            .start_turn_with_options(&batch.text, &batch.attachments)
             .await
         {
             Ok(_) => self.store.acknowledge_queue(batch),
@@ -319,7 +351,7 @@ impl ThreadRuntime {
         }
     }
 
-    pub(super) async fn refresh_queue_locked(&self) -> CoreResult<()> {
+    async fn refresh_queue_locked(&self) -> CoreResult<()> {
         let queue = self.store.list_queue(&self.thread_id)?;
         let mut state = self.state.lock().await;
         state.queue = queue.clone();

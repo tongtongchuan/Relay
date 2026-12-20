@@ -3,8 +3,8 @@ use specta::Type;
 use tauri_specta::Event;
 
 use super::model::{
-    CodexProbe, PendingRequest, QueuedMessage, ThreadGoal, ThreadLifecycleStatus, ThreadOptions,
-    ThreadSnapshot, TimelineItem,
+    CodexProbe, PendingRequest, PendingRequestKind, QueuedMessage, ThreadGoal,
+    ThreadLifecycleStatus, ThreadOptions, ThreadSnapshot, TimelineItem,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -33,6 +33,90 @@ pub struct AppNotification {
     pub title: String,
     pub body: String,
     pub request_id: Option<String>,
+}
+
+impl AppNotification {
+    pub(super) fn new(
+        thread_id: &str,
+        title: Option<&str>,
+        kind: NotificationKind,
+        body: String,
+        request_id: Option<String>,
+    ) -> Self {
+        let title = title
+            .map(str::to_owned)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| match kind {
+                NotificationKind::Approval => "Approval requested".to_string(),
+                NotificationKind::UserInput => "Input requested".to_string(),
+                NotificationKind::TurnCompleted => "Turn completed".to_string(),
+                NotificationKind::TurnFailed => "Turn failed".to_string(),
+            });
+        Self {
+            kind,
+            thread_id: thread_id.to_owned(),
+            title,
+            body,
+            request_id,
+        }
+    }
+
+    pub(crate) fn for_pending(
+        thread_id: &str,
+        title: Option<&str>,
+        pending: &PendingRequest,
+    ) -> Self {
+        let (kind, body) = notification_for_pending(pending);
+        Self::new(
+            thread_id,
+            title,
+            kind,
+            body,
+            Some(pending.request_id.clone()),
+        )
+    }
+}
+
+fn notification_for_pending(pending: &PendingRequest) -> (NotificationKind, String) {
+    match &pending.kind {
+        PendingRequestKind::CommandApproval {
+            command, reason, ..
+        } => (
+            NotificationKind::Approval,
+            if !command.trim().is_empty() {
+                command.clone()
+            } else {
+                reason
+                    .clone()
+                    .unwrap_or_else(|| "Command approval requested".to_string())
+            },
+        ),
+        PendingRequestKind::FileChangeApproval {
+            reason, grant_root, ..
+        } => (
+            NotificationKind::Approval,
+            reason
+                .clone()
+                .or_else(|| grant_root.clone())
+                .unwrap_or_else(|| "File change approval requested".to_string()),
+        ),
+        PendingRequestKind::PermissionsApproval { reason, .. } => (
+            NotificationKind::Approval,
+            reason
+                .clone()
+                .unwrap_or_else(|| "Additional permissions requested".to_string()),
+        ),
+        PendingRequestKind::UserInput { questions, .. } => (
+            NotificationKind::UserInput,
+            questions
+                .first()
+                .map(|question| question.question.clone())
+                .unwrap_or_else(|| "Codex is waiting for your answer".to_string()),
+        ),
+        PendingRequestKind::McpElicitation { message, .. } => {
+            (NotificationKind::Approval, message.clone())
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -85,9 +169,13 @@ pub enum ThreadEvent {
 impl ThreadEvent {
     /// Both full replicas and incremental updates replace the pending request list.
     pub fn pending_count(&self) -> Option<usize> {
+        self.pending_requests().map(<[_]>::len)
+    }
+
+    pub(crate) fn pending_requests(&self) -> Option<&[PendingRequest]> {
         match self {
-            Self::Snapshot { snapshot } => Some(snapshot.pending_requests.len()),
-            Self::PendingRequestsChanged { pending_requests } => Some(pending_requests.len()),
+            Self::Snapshot { snapshot } => Some(&snapshot.pending_requests),
+            Self::PendingRequestsChanged { pending_requests } => Some(pending_requests),
             _ => None,
         }
     }

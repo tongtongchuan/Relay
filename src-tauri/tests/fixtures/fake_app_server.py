@@ -289,6 +289,11 @@ def handle_turn_start(request_id, params):
         notify("thread/name/updated", {"threadId": thread["id"], "threadName": "after duplicate"})
         return
 
+    if turn_number == 1 and SCENARIO == "slow_plan":
+        deadline = time.monotonic() + 5
+        while not (STATE_DIR / "release-turn").exists() and time.monotonic() < deadline:
+            time.sleep(0.005)
+
     if turn_number == 1 and SCENARIO in (
         "hold_first", "steer_complete", "lag_index", "lost_queue_reply", "duplicate_completion",
         "delayed_start", "approval_burst",
@@ -344,6 +349,11 @@ def handle_turn_start(request_id, params):
                 },
             }
         )
+        if first_user_text(turn) == "exit-during-approval":
+            deadline = time.monotonic() + 5
+            while not (STATE_DIR / "exit-now").exists() and time.monotonic() < deadline:
+                time.sleep(0.001)
+            sys.exit(7)
         return
 
     if SCENARIO == "question":
@@ -793,6 +803,10 @@ def handle_request(request_id, method, params):
         return
 
     if method == "collaborationMode/list":
+        if SCENARIO == "slow_plan":
+            deadline = time.monotonic() + 5
+            while not (STATE_DIR / "release-plan").exists() and time.monotonic() < deadline:
+                time.sleep(0.005)
         modes = (
             []
             if SCENARIO == "no_plan"

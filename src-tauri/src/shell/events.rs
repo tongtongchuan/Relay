@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter, Manager};
@@ -8,7 +8,7 @@ use tokio::sync::broadcast::{Receiver, error::RecvError};
 
 use crate::core::RelayCore;
 
-use crate::core::events::{CatalogKind, CoreEvent};
+use crate::core::events::{AppNotification, CatalogKind, CoreEvent, ThreadEvent};
 
 use super::{
     i18n::{self, ShellLanguage},
@@ -50,6 +50,13 @@ pub struct EventBridge {
     core: Arc<RelayCore>,
     receiver: Receiver<CoreEvent>,
     recovered_through: HashMap<String, u64>,
+    pending: HashMap<String, HashMap<String, PendingAlert>>,
+    replay: VecDeque<AppNotification>,
+}
+
+struct PendingAlert {
+    created_at: i64,
+    delivered: bool,
 }
 
 pub enum BridgeUpdate {
@@ -63,20 +70,82 @@ impl EventBridge {
             receiver: core.subscribe_events(),
             core,
             recovered_through: HashMap::new(),
+            pending: HashMap::new(),
+            replay: VecDeque::new(),
         }
+    }
+
+    // Bound deduplication to outstanding requests. A restarted server may
+    // reuse a request ID, so also compare the request's creation time.
+    fn track_pending(&mut self, thread_id: &str, event: &ThreadEvent) {
+        let Some(requests) = event.pending_requests() else {
+            return;
+        };
+        let previous = self.pending.remove(thread_id).unwrap_or_default();
+        if requests.is_empty() {
+            return;
+        }
+        let mut current = HashMap::new();
+        for request in requests {
+            let delivered = previous
+                .get(&request.request_id)
+                .is_some_and(|old| old.created_at == request.created_at && old.delivered);
+            current.insert(
+                request.request_id.clone(),
+                PendingAlert {
+                    created_at: request.created_at,
+                    delivered,
+                },
+            );
+        }
+        self.pending.insert(thread_id.to_owned(), current);
+    }
+
+    fn should_deliver(&mut self, notification: &AppNotification) -> bool {
+        let Some(id) = &notification.request_id else {
+            return true;
+        };
+        let Some(alert) = self
+            .pending
+            .get_mut(&notification.thread_id)
+            .and_then(|requests| requests.get_mut(id))
+        else {
+            // A recovered snapshot has already cleared this buffered request.
+            return false;
+        };
+        !std::mem::replace(&mut alert.delivered, true)
     }
 
     pub async fn recv(&mut self) -> Option<BridgeUpdate> {
         loop {
-            match self.receiver.recv().await {
+            let received = match self.replay.pop_front() {
+                Some(notification) => Ok(CoreEvent::Notification { notification }),
+                None => self.receiver.recv().await,
+            };
+            match received {
                 Ok(event) => {
-                    if let CoreEvent::Thread { thread_id, seq, .. } = &event
-                        && let Some(recovered) = self.recovered_through.get(thread_id)
-                    {
-                        if seq <= recovered {
+                    match &event {
+                        CoreEvent::Thread {
+                            thread_id,
+                            seq,
+                            event,
+                        } => {
+                            if self
+                                .recovered_through
+                                .get(thread_id)
+                                .is_some_and(|last| seq <= last)
+                            {
+                                continue;
+                            }
+                            self.recovered_through.remove(thread_id);
+                            self.track_pending(thread_id, event);
+                        }
+                        CoreEvent::Notification { notification }
+                            if !self.should_deliver(notification) =>
+                        {
                             continue;
                         }
-                        self.recovered_through.remove(thread_id);
+                        _ => {}
                     }
                     return Some(BridgeUpdate::Event(event));
                 }
@@ -84,12 +153,28 @@ impl EventBridge {
                     let updates = self.core.recover_thread_events().await;
                     self.recovered_through.clear();
                     for update in &updates {
-                        if let CoreEvent::Thread { thread_id, seq, .. } = update {
+                        if let CoreEvent::Thread {
+                            thread_id,
+                            seq,
+                            event,
+                        } = update
+                            && let ThreadEvent::Snapshot { snapshot } = event.as_ref()
+                        {
                             self.recovered_through.insert(thread_id.clone(), *seq);
+                            self.track_pending(thread_id, event);
+                            for request in &snapshot.pending_requests {
+                                self.replay.push_back(AppNotification::for_pending(
+                                    thread_id,
+                                    snapshot.title.as_deref(),
+                                    request,
+                                ));
+                            }
                         }
                     }
+                    self.pending
+                        .retain(|id, _| self.recovered_through.contains_key(id));
                     log::warn!(
-                        "Relay event bridge skipped {skipped} events. Refreshed live snapshots."
+                        "Relay event bridge skipped {skipped} events. Refreshed thread snapshots."
                     );
                     return Some(BridgeUpdate::Recovery(updates));
                 }

@@ -99,11 +99,11 @@ impl RelayCore {
         let _ = self.probe().await;
     }
 
-    /// Repair a lagged subscription directly from live state. A quiet thread
+    /// Repair a lagged subscription from current and terminal state. A quiet thread
     /// may have no later delta to reveal a missing approval or resolution.
     pub(crate) async fn recover_thread_events(&self) -> Vec<CoreEvent> {
         self.runtime
-            .live_snapshots()
+            .recovery_snapshots()
             .await
             .into_iter()
             .map(|snapshot| CoreEvent::Thread {
