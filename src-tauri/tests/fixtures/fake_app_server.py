@@ -264,6 +264,21 @@ def handle_turn_start(request_id, params):
     respond(request_id, {"turn": turn})
     notify("turn/started", {"threadId": thread["id"], "turn": turn})
 
+    if SCENARIO == "burst_then_exit":
+        deadline = time.monotonic() + 4
+        while not (STATE_DIR / "exit-now").exists() and time.monotonic() < deadline:
+            time.sleep(0.001)
+        turn["status"] = "completed"
+        thread["status"] = {"type": "idle"}
+        turn["items"].append({"type": "agentMessage", "id": "item", "text": "x" * 1_000_000})
+        save_thread(thread)
+        update = {"threadId": thread["id"], "turnId": turn_id, "itemId": "item", "delta": "x" * 400}
+        lines = (json.dumps({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": update}) + "\n") * 2500
+        lines += json.dumps({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": thread["id"], "turn": turn}}) + "\n"
+        sys.stdout.write(lines)
+        sys.stdout.flush()
+        os._exit(7)
+
     if SCENARIO == "crash":
         sys.stderr.write("fake app-server crashed during turn\n")
         sys.stderr.flush()
@@ -278,6 +293,11 @@ def handle_turn_start(request_id, params):
         "hold_first", "steer_complete", "lag_index", "lost_queue_reply", "duplicate_completion",
         "delayed_start", "approval_burst",
     ):
+        return
+
+    if SCENARIO == "approval" and first_user_text(turn) == "stream-burst":
+        emit_assistant_stream(thread["id"], turn_id, "x" * 60000)
+        notify("thread/name/updated", {"threadId": thread["id"], "threadName": "after stream"})
         return
 
     if SCENARIO in ("approval", "approval_choices"):

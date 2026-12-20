@@ -6,7 +6,7 @@ use tokio::sync::broadcast;
 use crate::codex::ProcessCodexEngine;
 use crate::core::catalog::CatalogService;
 use crate::core::errors::{CoreError, CoreResult, codes};
-use crate::core::events::{CoreEvent, CoreEventSink};
+use crate::core::events::{CoreEvent, CoreEventSink, ThreadEvent};
 use crate::core::model::{
     AppSettings, Attachment, CodexProbe, CollaborationModeInfo, Draft, FileSearchResult, ModelInfo,
     PendingResponse, Project, QueuedMessage, SendOutcome, SessionSummary, SettingsUpdate,
@@ -99,8 +99,19 @@ impl RelayCore {
         let _ = self.probe().await;
     }
 
-    pub(crate) async fn pending_counts(&self) -> std::collections::HashMap<String, usize> {
-        self.runtime.pending_counts().await
+    /// Repair a lagged subscription directly from live state. A quiet thread
+    /// may have no later delta to reveal a missing approval or resolution.
+    pub(crate) async fn recover_thread_events(&self) -> Vec<CoreEvent> {
+        self.runtime
+            .live_snapshots()
+            .await
+            .into_iter()
+            .map(|snapshot| CoreEvent::Thread {
+                thread_id: snapshot.thread_id.clone(),
+                seq: snapshot.seq,
+                event: Box::new(ThreadEvent::Snapshot { snapshot }),
+            })
+            .collect()
     }
 
     pub async fn probe(&self) -> CoreResult<CodexProbe> {

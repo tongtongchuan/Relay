@@ -192,7 +192,7 @@ impl Transport {
             log,
         });
 
-        if let Some(stdout) = stdout {
+        let stdout_task = stdout.map(|stdout| {
             let inner_stdout = Arc::clone(&inner);
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
@@ -208,8 +208,8 @@ impl Transport {
                         }
                     }
                 }
-            });
-        }
+            })
+        });
 
         if let Some(stderr) = stderr {
             let inner_stderr = Arc::clone(&inner);
@@ -240,6 +240,18 @@ impl Transport {
                     child.wait().await.ok()
                 }
             };
+            // A reaped child can still have replies and a final completed turn
+            // in its pipe. Drain those before failing RPCs and publishing exit.
+            // A descendant may inherit stdout and keep the pipe open indefinitely.
+            if let Some(mut reader) = stdout_task
+                && tokio::time::timeout(Duration::from_secs(2), &mut reader)
+                    .await
+                    .is_err()
+            {
+                reader.abort();
+                let _ = reader.await;
+                log::warn!("Timed out draining Codex stdout after exit");
+            }
             let exit_code = status.and_then(|status| status.code());
             let success = status.map(|status| status.success()).unwrap_or(false);
             inner_exit.mark_closed(exit_code, success);

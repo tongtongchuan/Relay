@@ -9,6 +9,7 @@ use relay_lib::core::model::{
     ApprovalPreset, CodexProbe, SendOutcome, ThreadLifecycleStatus, ThreadOptions, TimelineItemKind,
 };
 use relay_lib::core::{RelayCore, RelayCoreConfig};
+use relay_lib::shell::events::{BridgeUpdate, EventBridge};
 use tempfile::TempDir;
 use tokio::sync::broadcast;
 
@@ -1115,4 +1116,183 @@ async fn queued_open_must_not_join_new_project_registration() {
     let result = queued.await;
     core.shutdown().await.unwrap();
     assert_eq!(result.unwrap_err().code, codes::PROJECT_NOT_FOUND);
+}
+
+#[tokio::test]
+async fn queued_child_open_must_not_join_new_registration() {
+    let (h, project_id, id) = closed_thread("complete").await;
+    let core = &h.core;
+    let state = h._dir.path().join("state");
+    let mut child: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(state.join(format!("{id}.json"))).unwrap()).unwrap();
+    child["id"] = "thread-child".into();
+    child["sessionId"] = "thread-child".into();
+    child["parentThreadId"] = id.clone().into();
+    std::fs::write(state.join("thread-child.json"), child.to_string()).unwrap();
+
+    let first = core.open_subagent(&id, "thread-child");
+    let queued = core.open_subagent(&id, "thread-child");
+    tokio::pin!(first, queued);
+    for mut open in [first.as_mut(), queued.as_mut()] {
+        tokio::select! {
+            biased;
+            result = &mut open => panic!("unexpected early result {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+    }
+
+    core.remove_project(project_id).await.unwrap();
+    let path = h._dir.path().join("project");
+    let restored = core.add_project(path.to_str().unwrap()).await.unwrap();
+    assert_eq!(project_id, restored.id);
+    assert_eq!(first.await.unwrap_err().code, codes::PROJECT_NOT_FOUND);
+    let result = queued.await;
+    core.shutdown().await.unwrap();
+    assert_eq!(result.unwrap_err().code, codes::PROJECT_NOT_FOUND);
+}
+
+#[tokio::test]
+async fn plan_validation_must_not_overwrite_later_preset() {
+    let (h, _, id) = closed_thread("complete").await;
+    let core = &h.core;
+    let writable = ThreadOptions {
+        approval_preset: ApprovalPreset::WorkspaceWrite,
+        ..ThreadOptions::default()
+    };
+    core.set_thread_options(&id, writable.clone())
+        .await
+        .unwrap();
+    core.open_thread(&id).await.unwrap();
+    let plan = core.set_thread_options(
+        &id,
+        ThreadOptions {
+            plan_mode: true,
+            ..writable
+        },
+    );
+    tokio::pin!(plan);
+    tokio::select! {
+        biased;
+        result = &mut plan => panic!("unexpected early result {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    // Poll the newer edit first while Plan validation is outstanding.
+    let (later, first) = tokio::join!(
+        biased;
+        core.set_thread_options(&id, ThreadOptions::default()),
+        plan.as_mut()
+    );
+    assert_eq!(
+        later.unwrap().options.approval_preset,
+        ApprovalPreset::ReadOnly
+    );
+    first.unwrap();
+    core.send_message(&id, "second", &[]).await.unwrap();
+    core.shutdown().await.unwrap();
+    let log = std::fs::read_to_string(h._dir.path().join("fake-codex.jsonl")).unwrap();
+    let last = log
+        .lines()
+        .rev()
+        .find(|line| line.contains("\"turn/start\""))
+        .unwrap();
+    let request: serde_json::Value = serde_json::from_str(last).unwrap();
+    assert_eq!(
+        request["message"]["params"]["sandboxPolicy"]["type"],
+        "readOnly"
+    );
+}
+
+#[tokio::test]
+async fn approval_reaches_a_slow_subscriber_after_another_threads_output_burst() {
+    let (h, path) = harness("approval").await;
+    let core = &h.core;
+    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let mut slow = EventBridge::new(core.clone());
+    let mut fast = core.subscribe_events();
+    let a = core.start_thread(project.id, "first", &[]).await.unwrap();
+    wait_for_status(
+        &mut fast,
+        &a.thread_id,
+        ThreadLifecycleStatus::WaitingApproval,
+    )
+    .await;
+    let b = core
+        .start_thread(project.id, "stream-burst", &[])
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(CoreEvent::Thread { thread_id, event, .. }) = fast.recv().await
+                && thread_id == b.thread_id
+                && matches!(event.as_ref(), ThreadEvent::TitleChanged { title } if title == "after stream") {
+                break;
+            }
+        }
+    }).await.unwrap();
+    // The production bridge must deliver A without waiting for A to emit again.
+    let received = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(update) = slow.recv().await {
+            match update {
+                BridgeUpdate::Recovery(updates) => {
+                    return updates.into_iter().any(|update| {
+                        matches!(update, CoreEvent::Thread { thread_id, event, .. }
+                            if thread_id == a.thread_id && matches!(event.as_ref(),
+                                ThreadEvent::Snapshot { snapshot }
+                                if snapshot.status == ThreadLifecycleStatus::WaitingApproval
+                                    && snapshot.pending_requests.len() == 1))
+                    });
+                }
+                BridgeUpdate::Event(CoreEvent::Thread {
+                    thread_id, event, ..
+                }) if thread_id == a.thread_id && event.pending_count() == Some(1) => return true,
+                _ => {}
+            }
+        }
+        false
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        core.open_thread(&a.thread_id)
+            .await
+            .unwrap()
+            .pending_requests
+            .len(),
+        1
+    );
+    core.shutdown().await.unwrap();
+    assert!(
+        received,
+        "approval is still outstanding, but the slow receiver lost the request"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exit_delivers_a_buffered_final_turn() {
+    let (h, path) = harness("burst_then_exit").await;
+    let core = &h.core;
+    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let a = core.start_thread(project.id, "first", &[]).await.unwrap();
+    let mut events = core.subscribe_events();
+    std::fs::write(h._dir.path().join("state/exit-now"), "").unwrap();
+
+    // Accept either ordering between process exit and the last stdout line,
+    // but the finished turn must eventually reach the timeline.
+    let completed = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(CoreEvent::Thread { thread_id, event, .. }) = events.recv().await
+                && thread_id == a.thread_id
+                && let ThreadEvent::TimelineItemUpsert { item } = event.as_ref()
+                && item.id == "item"
+                && matches!(&item.kind, TimelineItemKind::AssistantMessage { text } if text.len() == 1_000_000)
+            {
+                break;
+            }
+        }
+    }).await;
+    core.shutdown().await.unwrap();
+    assert!(
+        completed.is_ok(),
+        "final turn/completed item was lost on exit"
+    );
 }

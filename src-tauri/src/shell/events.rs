@@ -1,6 +1,12 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use tauri::{AppHandle, Emitter, Manager};
 
 use tauri_plugin_notification::NotificationExt;
+use tokio::sync::broadcast::{Receiver, error::RecvError};
+
+use crate::core::RelayCore;
 
 use crate::core::events::{CatalogKind, CoreEvent};
 
@@ -38,14 +44,69 @@ pub fn register_notification_actions(app: &AppHandle) {
     }
 }
 
+/// A lagged bridge must refresh quiet threads too. Keep buffered catalog
+/// events and notifications, but skip thread events covered by a snapshot.
+pub struct EventBridge {
+    core: Arc<RelayCore>,
+    receiver: Receiver<CoreEvent>,
+    recovered_through: HashMap<String, u64>,
+}
+
+pub enum BridgeUpdate {
+    Event(CoreEvent),
+    Recovery(Vec<CoreEvent>),
+}
+
+impl EventBridge {
+    pub fn new(core: Arc<RelayCore>) -> Self {
+        Self {
+            receiver: core.subscribe_events(),
+            core,
+            recovered_through: HashMap::new(),
+        }
+    }
+
+    pub async fn recv(&mut self) -> Option<BridgeUpdate> {
+        loop {
+            match self.receiver.recv().await {
+                Ok(event) => {
+                    if let CoreEvent::Thread { thread_id, seq, .. } = &event
+                        && let Some(recovered) = self.recovered_through.get(thread_id)
+                    {
+                        if seq <= recovered {
+                            continue;
+                        }
+                        self.recovered_through.remove(thread_id);
+                    }
+                    return Some(BridgeUpdate::Event(event));
+                }
+                Err(RecvError::Lagged(skipped)) => {
+                    let updates = self.core.recover_thread_events().await;
+                    self.recovered_through.clear();
+                    for update in &updates {
+                        if let CoreEvent::Thread { thread_id, seq, .. } = update {
+                            self.recovered_through.insert(thread_id.clone(), *seq);
+                        }
+                    }
+                    log::warn!(
+                        "Relay event bridge skipped {skipped} events. Refreshed live snapshots."
+                    );
+                    return Some(BridgeUpdate::Recovery(updates));
+                }
+                Err(RecvError::Closed) => return None,
+            }
+        }
+    }
+}
+
 pub fn spawn_event_bridge(app: AppHandle) {
     let state = app.state::<AppState>().inner().clone();
-    let mut receiver = state.core.subscribe_events();
+    let mut bridge = EventBridge::new(state.core.clone());
 
     tauri::async_runtime::spawn(async move {
-        loop {
-            match receiver.recv().await {
-                Ok(event) => {
+        while let Some(update) = bridge.recv().await {
+            match update {
+                BridgeUpdate::Event(event) => {
                     let _ = app.emit(CORE_EVENT, &event);
                     match &event {
                         CoreEvent::Thread {
@@ -83,16 +144,22 @@ pub fn spawn_event_bridge(app: AppHandle) {
                         _ => {}
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    let counts = state.core.pending_counts().await;
+                BridgeUpdate::Recovery(updates) => {
+                    let mut counts = HashMap::new();
+                    for update in updates {
+                        let _ = app.emit(CORE_EVENT, &update);
+                        if let CoreEvent::Thread {
+                            thread_id, event, ..
+                        } = update
+                            && let Some(pending) = event.pending_count().filter(|n| *n > 0)
+                        {
+                            counts.insert(thread_id, pending);
+                        }
+                    }
                     let total = counts.values().sum();
                     *state.pending_counts.write() = counts;
                     update_tray_badge(&app, total);
-                    log::warn!(
-                        "Relay event bridge lagged by {skipped} events; clients will resync"
-                    );
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     });

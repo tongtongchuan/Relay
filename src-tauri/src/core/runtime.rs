@@ -760,11 +760,13 @@ impl RuntimeService {
         thread_id: &str,
         options: ThreadOptions,
     ) -> CoreResult<ThreadOptionsUpdate> {
+        let gate = self.open_gate_for(thread_id);
+        // Validation is part of the edit. A later preset must not commit first
+        // and then be replaced by an older request that was waiting on Codex.
+        let _edits = gate.edits.lock().await;
         if options.plan_mode {
             self.ensure_plan_mode_available().await?;
         }
-        let gate = self.open_gate_for(thread_id);
-        let _edits = gate.edits.lock().await;
         if let Some(runtime) = self.live_runtime(thread_id).await {
             return runtime.set_options(options).await;
         }
@@ -911,16 +913,26 @@ impl RuntimeService {
         let shutdown_epoch = self.inner.shutdown_epoch.load(Ordering::SeqCst);
         let mut gate_cancel = gate.cancel.subscribe();
         let mut shutdown_cancel = self.inner.shutdown_cancel.subscribe();
-        let _open_guard = gate.lock.lock().await;
-        if self.inner.shutdown_in_progress.load(Ordering::SeqCst)
-            || !gate.is_current(generation)
-            || self.inner.shutdown_epoch.load(Ordering::SeqCst) != shutdown_epoch
-        {
-            return Err(open_cancelled_error(
-                child_thread_id,
-                "Thread open was cancelled",
-            ));
-        }
+        // A live child owns its registration, even when the supplied parent
+        // is invalid. Validate that relationship under the child's open gate.
+        // A nested parent may itself exist only in the live registry.
+        let lifetime = {
+            let runtimes = self.inner.runtimes.lock().await;
+            let registered = runtimes
+                .get(child_thread_id)
+                .or_else(|| runtimes.get(parent_thread_id));
+            let project_id = match registered {
+                Some(runtime) => runtime.project_id.ok_or_else(ProjectLifetime::removed)?,
+                None => {
+                    self.inner
+                        .store
+                        .get_session(parent_thread_id)?
+                        .ok_or_else(|| CoreError::not_found("Parent thread", parent_thread_id))?
+                        .project_id
+                }
+            };
+            self.project_lifetime(project_id)?
+        };
         tokio::select! {
             biased;
             _ = wait_for_generation_change(&mut gate_cancel, generation) => {
@@ -929,13 +941,14 @@ impl RuntimeService {
             _ = wait_for_generation_change(&mut shutdown_cancel, shutdown_epoch) => {
                 Err(open_cancelled_error(child_thread_id, "Relay is shutting down"))
             }
-            result = self.open_subagent_inner(
+            result = lifetime.run(self.open_subagent_inner(
                 parent_thread_id,
                 child_thread_id,
                 &gate,
                 generation,
                 shutdown_epoch,
-            ) => result,
+                &lifetime,
+            )) => result,
         }
     }
 
@@ -946,7 +959,18 @@ impl RuntimeService {
         gate: &Arc<OpenGate>,
         generation: u64,
         shutdown_epoch: u64,
+        lifetime: &ProjectLifetime,
     ) -> CoreResult<ThreadSnapshot> {
+        let _open_guard = gate.lock.lock().await;
+        if self.inner.shutdown_in_progress.load(Ordering::SeqCst)
+            || !gate.is_current(generation)
+            || self.inner.shutdown_epoch.load(Ordering::SeqCst) != shutdown_epoch
+        {
+            return Err(open_cancelled_error(
+                child_thread_id,
+                "Thread open was cancelled",
+            ));
+        }
         if let Some(runtime) = self.live_runtime(child_thread_id).await {
             if runtime.read_only && runtime.parent_thread_id.as_deref() == Some(parent_thread_id) {
                 return Ok(runtime.snapshot().await);
@@ -956,18 +980,13 @@ impl RuntimeService {
             ));
         }
 
-        let parent_runtime = self.live_runtime(parent_thread_id).await;
-        let (project_id, project_path, options) = if let Some(parent) = parent_runtime {
-            (
-                parent.project_id,
-                parent.project_path.clone(),
-                parent.state.lock().await.options.clone(),
-            )
+        let options = if let Some(parent) = self.live_runtime(parent_thread_id).await {
+            parent.state.lock().await.options.clone()
         } else {
-            let (session, project) = self
+            let session = self
                 .inner
                 .store
-                .get_session_with_project(parent_thread_id)?
+                .get_session(parent_thread_id)?
                 .ok_or_else(|| CoreError::not_found("Parent thread", parent_thread_id))?;
             if session.is_archived() {
                 return Err(CoreError::new(
@@ -975,34 +994,15 @@ impl RuntimeService {
                     "Unarchive this thread before opening its subagents",
                 ));
             }
-            (Some(session.project_id), project.path, session.options)
+            session.options
         };
-
-        if let Some(runtime) = self.live_runtime(child_thread_id).await {
-            if runtime.read_only && runtime.parent_thread_id.as_deref() == Some(parent_thread_id) {
-                return Ok(runtime.snapshot().await);
-            }
-            return Err(CoreError::invalid_request(
-                "Thread cannot be opened as a subagent of this parent",
-            ));
-        }
-
-        let lifetime = self.project_lifetime(project_id.ok_or_else(ProjectLifetime::removed)?)?;
-        let transport = lifetime
-            .run(
-                self.inner
-                    .engine
-                    .spawn_initialized(Some(PathBuf::from(&project_path))),
-            )
+        let project_path = lifetime.project.path.clone();
+        let transport = self
+            .inner
+            .engine
+            .spawn_initialized(Some(PathBuf::from(&project_path)))
             .await?;
-        let thread = match lifetime
-            .run(load_readonly_thread(
-                &transport,
-                child_thread_id,
-                &project_path,
-            ))
-            .await
-        {
+        let thread = match load_readonly_thread(&transport, child_thread_id, &project_path).await {
             Ok(thread) => thread,
             Err(error) => {
                 let _ = transport.close().await;
@@ -1035,7 +1035,7 @@ impl RuntimeService {
         );
         let runtime = Arc::new(ThreadRuntime::new(
             child_thread_id.to_string(),
-            project_id,
+            Some(lifetime.project.id),
             project_path,
             Some(parent_thread_id.to_string()),
             true,
@@ -1208,15 +1208,16 @@ impl RuntimeService {
         summaries
     }
 
-    pub(super) async fn pending_counts(&self) -> HashMap<String, usize> {
-        let mut counts = HashMap::new();
-        for runtime in self.live_roots(None).await {
-            let count = runtime.state.lock().await.pending.len();
-            if count > 0 {
-                counts.insert(runtime.thread_id.clone(), count);
+    pub(super) async fn live_snapshots(&self) -> Vec<ThreadSnapshot> {
+        let runtimes: Vec<_> = self.inner.runtimes.lock().await.values().cloned().collect();
+        let mut snapshots = Vec::with_capacity(runtimes.len());
+        for runtime in runtimes {
+            let snapshot = runtime.snapshot().await;
+            if !runtime.closing.load(Ordering::SeqCst) && !runtime.transport.is_closed() {
+                snapshots.push(snapshot);
             }
         }
-        counts
+        snapshots
     }
 
     pub async fn is_live(&self, thread_id: &str) -> bool {
