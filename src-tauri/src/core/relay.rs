@@ -109,7 +109,7 @@ impl RelayCore {
             .map(|snapshot| CoreEvent::Thread {
                 thread_id: snapshot.thread_id.clone(),
                 seq: snapshot.seq,
-                event: Box::new(ThreadEvent::Snapshot { snapshot }),
+                event: Box::new(ThreadEvent::snapshot(snapshot)),
             })
             .collect()
     }

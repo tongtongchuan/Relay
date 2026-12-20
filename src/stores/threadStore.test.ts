@@ -107,6 +107,21 @@ describe("thread event reducer", () => {
     expect(replica.snapshot.seq).toBe(events.length);
   });
 
+  it("restores crash details from recovery when the status event is skipped", () => {
+    const replica = createThreadReplica(makeSnapshot({ seq: 1, status: "waitingApproval" }));
+    const lastError = "Codex app-server exited unexpectedly";
+    const recovered = reduceThreadEvent(replica, 5, {
+      type: "snapshot",
+      snapshot: makeSnapshot({ seq: 5, status: "error", lastError }),
+    });
+    expect(recovered.replica.lastError).toBe(lastError);
+    const refreshed = reduceThreadEvent(recovered.replica, 6, {
+      type: "statusChanged", status: "idle", activeTurnId: null, error: null,
+    });
+    expect(refreshed.replica.lastError).toBeNull();
+    expect(refreshed.replica.snapshot.lastError).toBeNull();
+  });
+
   it("replaces a replica from a snapshot event and clears errors", () => {
     const replica = { ...createThreadReplica(makeSnapshot({ seq: 1 })), lastError: "boom" };
     const result = reduceThreadEvent(replica, 2, {

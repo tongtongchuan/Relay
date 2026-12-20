@@ -200,11 +200,7 @@ impl ThreadRuntime {
         Ok(item)
     }
 
-    async fn prepare_turn_locked(
-        &self,
-        text: &str,
-        attachments: &[Attachment],
-    ) -> CoreResult<(Value, bool)> {
+    async fn prepare_turn_locked(&self) -> CoreResult<(TurnStartParams, bool)> {
         if self.read_only {
             return Err(CoreError::new(
                 codes::THREAD_READ_ONLY,
@@ -248,7 +244,7 @@ impl ThreadRuntime {
 
         let params = TurnStartParams {
             thread_id: self.thread_id.clone(),
-            input: presets::build_user_input(text, attachments),
+            input: Vec::new(),
             model: options.model.clone(),
             effort: options.thinking.clone(),
             approval_policy: Some(wire.approval_policy),
@@ -257,7 +253,7 @@ impl ThreadRuntime {
             collaboration_mode,
             cwd: Some(self.project_path.clone()),
         };
-        Ok((serde_json::to_value(params)?, options.plan_mode))
+        Ok((params, options.plan_mode))
     }
 
     pub(super) async fn start_turn_locked(
@@ -266,18 +262,22 @@ impl ThreadRuntime {
         attachments: &[Attachment],
     ) -> Result<String, RequestFailure> {
         let _options = self.gate.options.lock().await;
-        self.start_turn_with_options(text, attachments).await
+        let prepared = self
+            .prepare_turn_locked()
+            .await
+            .map_err(RequestFailure::Rejected)?;
+        self.submit_turn_locked(prepared, text, attachments).await
     }
 
-    async fn start_turn_with_options(
+    async fn submit_turn_locked(
         &self,
+        (mut params, plan_mode): (TurnStartParams, bool),
         text: &str,
         attachments: &[Attachment],
     ) -> Result<String, RequestFailure> {
-        let (params, plan_mode) = self
-            .prepare_turn_locked(text, attachments)
-            .await
-            .map_err(RequestFailure::Rejected)?;
+        params.input = presets::build_user_input(text, attachments);
+        let params =
+            serde_json::to_value(params).map_err(|error| RequestFailure::Rejected(error.into()))?;
         if self.closing.load(Ordering::SeqCst) {
             return Err(RequestFailure::Rejected(shutting_down_error()));
         }
@@ -298,6 +298,9 @@ impl ThreadRuntime {
         submitted_plan_mode: Option<bool>,
     ) {
         let mut state = self.state.lock().await;
+        if self.closing.load(Ordering::SeqCst) {
+            return;
+        }
         let id = (!turn.id.is_empty()).then(|| turn.id.clone());
         if let Some(plan_mode) = submitted_plan_mode {
             state.plan_mode_active = plan_mode;
@@ -321,9 +324,19 @@ impl ThreadRuntime {
         if self.read_only || self.closing.load(Ordering::SeqCst) || self.state.lock().await.busy() {
             return;
         }
-        // A pending Plan check can outlast the previous turn. Leave messages
-        // removable until we have the options for the next turn.
+        // Listing also retries cleanup of previously accepted messages.
+        match self.store.list_queue(&self.thread_id) {
+            Ok(items) if items.iter().all(|item| item.delivery_uncertain) => return,
+            Err(error) => return self.mark_error(&error).await,
+            _ => {}
+        }
+        // Plan lookup can outlive this runtime. Do not leave a claim for a
+        // reopened thread to mistake for uncertain delivery during that wait.
         let _options = self.gate.options.lock().await;
+        let prepared = match self.prepare_turn_locked().await {
+            Ok(prepared) => prepared,
+            Err(error) => return self.mark_error(&error).await,
+        };
         let _queue = self.queue.lock().await;
         if self.closing.load(Ordering::SeqCst) {
             return;
@@ -336,13 +349,18 @@ impl ThreadRuntime {
         // Commit the claim before crossing the process seam. A timeout, lost reply
         // or cancellation leaves a visible batch that cannot be auto-sent again.
         let result = match self
-            .start_turn_with_options(&batch.text, &batch.attachments)
+            .submit_turn_locked(prepared, &batch.text, &batch.attachments)
             .await
         {
             Ok(_) => self.store.acknowledge_queue(batch),
             Err(RequestFailure::Rejected(error)) => self.store.release_queue(batch).and(Err(error)),
             Err(failure @ RequestFailure::Uncertain(_)) => Err(delivery_error(failure)),
         };
+        // Settle claims even during shutdown, but only the current runtime
+        // may publish errors and queue changes.
+        if self.closing.load(Ordering::SeqCst) {
+            return;
+        }
         if let Err(error) = result {
             self.mark_error(&error).await;
         }
@@ -354,6 +372,9 @@ impl ThreadRuntime {
     async fn refresh_queue_locked(&self) -> CoreResult<()> {
         let queue = self.store.list_queue(&self.thread_id)?;
         let mut state = self.state.lock().await;
+        if self.closing.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         state.queue = queue.clone();
         self.emit_state_event(&mut state, ThreadEvent::QueueChanged { items: queue });
         Ok(())

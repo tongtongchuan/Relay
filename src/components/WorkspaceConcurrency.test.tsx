@@ -289,3 +289,65 @@ it("does not send under Workspace write while Read only is saving across remount
   fireEvent.keyDown(input, { key: "Enter" });
   await waitFor(() => expect(ipc.threadSend).toHaveBeenCalledExactlyOnceWith("thread-1", "next", []));
 });
+
+it.each(["before failure", "during retry", "after retry"])(
+  "keeps a paste saved %s when typing retries a failed draft read", async (timing) => {
+    const reading = gate();
+    const retry = gate();
+    const upload = gate();
+    const image = { id: "old", path: "/tmp/old.png", name: "old.png", mimeType: "image/png" };
+    const ipc = createMockIpc({
+      draftsGet: vi.fn<RelayIpc["draftsGet"]>()
+        .mockImplementationOnce(async () => { await reading.wait; throw new Error("Read failed"); })
+        .mockImplementation(async () => {
+          await retry.wait;
+          return { projectId: 1, text: "old", attachments: [image], updatedAt: 1 };
+        }),
+      attachmentSave: vi.fn(async (name: string) => {
+        await upload.wait;
+        return { id: name, name, path: "/tmp/" + name, mimeType: "image/png" };
+      }),
+    });
+    select(1);
+    renderWithProviders(<Workspace />, { ipc });
+    const editor = await findEditor();
+    pasteImages(editor, "pasted.png");
+    await waitFor(() => expect(ipc.attachmentSave).toHaveBeenCalledOnce());
+    if (timing === "before failure") await act(async () => upload.release());
+    await act(async () => reading.release());
+    expect(await screen.findByRole("alert")).toHaveTextContent("Read failed");
+    fireEvent.change(editor, { target: { value: "new text" } });
+    await waitFor(() => expect(ipc.draftsGet).toHaveBeenCalledTimes(2));
+    if (timing === "during retry") await act(async () => upload.release());
+    expect(ipc.draftsSave).not.toHaveBeenCalled();
+    await act(async () => retry.release());
+    await screen.findByText("old.png");
+    if (timing === "after retry") await act(async () => upload.release());
+    await screen.findByText("pasted.png");
+    fireEvent.blur(window);
+    await waitFor(() => expect(ipc.draftsSave).toHaveBeenLastCalledWith(1, "new text", [
+      image, expect.objectContaining({ name: "pasted.png" }),
+    ]));
+  },
+);
+
+it("keeps Refresh history available after recovering a crash snapshot", async () => {
+  const ipc = createMockIpc({
+    threadResync: vi.fn(async () => makeSnapshot({ seq: 10, status: "idle" })),
+  });
+  const store = useThreadStore.getState();
+  store.upsertSnapshot(makeSnapshot({ seq: 1, status: "waitingApproval" }));
+  openFirst();
+  renderWithProviders(<Workspace />, { ipc });
+  await findEditor();
+  const lastError = "Codex app-server exited unexpectedly";
+  act(() => {
+    store.applyEvent("thread-1", 9, {
+      type: "snapshot", snapshot: makeSnapshot({ seq: 9, status: "error", lastError }),
+    });
+  });
+  expect(await screen.findByText(lastError)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Refresh history" }));
+  await waitFor(() => expect(screen.queryByText(lastError)).not.toBeInTheDocument());
+  expect(ipc.threadResync).toHaveBeenCalledExactlyOnceWith("thread-1");
+});

@@ -151,7 +151,7 @@ impl<'a> OpenOperation<'a> {
         inner.event_sink.emit(CoreEvent::Thread {
             thread_id: self.thread_id.to_owned(),
             seq: snapshot.seq,
-            event: Box::new(ThreadEvent::Snapshot { snapshot }),
+            event: Box::new(ThreadEvent::snapshot(snapshot)),
         });
         runtime.spawn_event_loop();
         if runtime.read_only {

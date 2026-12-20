@@ -19,7 +19,8 @@ class ComposerInput {
     busy: "attach" | "send" | "load" | null;
     inputError: unknown;
   } = { value: null, busy: null, inputError: null };
-  private loading: Promise<boolean> | null = null;
+  private loading: Promise<void> | null = null;
+  private pendingImages: Attachment[] = [];
   private readFailed = false;
   private attaching: Promise<void> | null = null;
   private dirty = false;
@@ -60,20 +61,22 @@ class ComposerInput {
     this.loading = read().then((draft) => {
       this.readFailed = false;
       this.loading = null;
-      if (this.dirty && this.state.value) {
-        this.edit({ text: this.state.value.text, attachments: draft?.attachments ?? [] }, write);
+      const stored = draft ?? empty;
+      if (this.dirty || this.pendingImages.length) {
+        const text = this.state.value?.text ?? stored.text;
+        const attachments = [...stored.attachments, ...this.pendingImages];
+        this.pendingImages = [];
+        this.edit({ text, attachments }, write);
         if (!this.listeners.size) this.flush();
       } else {
         this.publish(draft, false);
       }
-      return true;
     }, (error) => {
       // The text is still a partial edit. Retry on the next interaction
       // before allowing it to replace a draft we could not read.
       this.readFailed = true;
       this.loading = null;
       this.publish(this.state.value, this.dirty, error);
-      return false;
     });
     this.publish(this.state.value, this.dirty);
   }
@@ -82,12 +85,15 @@ class ComposerInput {
     // Start all saves immediately. Apply batches in paste order to the current
     // revision, and keep the delivery guard until every file has settled.
     const saves = Promise.allSettled(files);
-    const batch = Promise.all([this.attaching, this.loading, saves]).then(([, loaded, results]) => {
-      if (loaded === false) return;
+    const batch = Promise.all([this.attaching, this.loading, saves]).then(([, , results]) => {
       const images = results.flatMap((result) =>
         result.status === "fulfilled" && result.value ? [result.value] : [],
       );
-      if (images.length) {
+      // An upload can finish before, during, or after the retry. Keep
+      // successful images in paste order until we have a complete draft.
+      if (this.readFailed || this.loading) {
+        this.pendingImages.push(...images);
+      } else if (images.length) {
         const latest = this.state.value ?? base;
         this.edit({ ...latest, attachments: [...latest.attachments, ...images] }, write);
         if (!this.listeners.size) this.flush();

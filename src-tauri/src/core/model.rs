@@ -522,6 +522,7 @@ pub struct ThreadSnapshot {
     pub queue: Vec<QueuedMessage>,
     pub active_turn_id: Option<String>,
     pub last_interrupted: bool,
+    pub last_error: Option<String>,
     pub seq: u64,
 }
 

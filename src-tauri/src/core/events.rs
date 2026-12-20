@@ -124,7 +124,7 @@ fn notification_for_pending(pending: &PendingRequest) -> (NotificationKind, Stri
 #[serde(rename_all_fields = "camelCase")]
 pub enum ThreadEvent {
     Snapshot {
-        snapshot: ThreadSnapshot,
+        snapshot: Box<ThreadSnapshot>,
     },
     TimelineItemUpsert {
         item: TimelineItem,
@@ -167,6 +167,12 @@ pub enum ThreadEvent {
 }
 
 impl ThreadEvent {
+    pub(super) fn snapshot(snapshot: ThreadSnapshot) -> Self {
+        Self::Snapshot {
+            snapshot: Box::new(snapshot),
+        }
+    }
+
     /// Both full replicas and incremental updates replace the pending request list.
     pub fn pending_count(&self) -> Option<usize> {
         self.pending_requests().map(<[_]>::len)

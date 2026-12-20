@@ -33,7 +33,7 @@ export function createThreadReplica(snapshot: ThreadSnapshot, previous?: ThreadR
     optionsSeq: newer?.optionsSeq ?? snapshot.seq,
     expectedSeq: snapshot.seq + 1,
     needsResync: false,
-    lastError: null,
+    lastError: snapshot.lastError ?? null,
     notice: null,
   };
 }
@@ -89,6 +89,7 @@ function applyToSnapshot(snapshot: ThreadSnapshot, event: ThreadEvent, seq: numb
         status: event.status,
         activeTurnId: event.activeTurnId,
         lastInterrupted: event.status === "interrupted",
+        lastError: event.error ?? null,
         seq,
       };
     case "pendingRequestsChanged":

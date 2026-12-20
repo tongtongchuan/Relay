@@ -120,6 +120,7 @@ export function makeSnapshot(overrides: Partial<ThreadSnapshot> = {}): ThreadSna
     queue: [],
     activeTurnId: null,
     lastInterrupted: false,
+    lastError: null,
     seq: 1,
     ...overrides,
   };

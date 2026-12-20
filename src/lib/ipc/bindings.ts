@@ -554,6 +554,7 @@ export type ThreadSnapshot_Deserialize = {
 	queue: QueuedMessage_Deserialize[],
 	activeTurnId?: string | null,
 	lastInterrupted: boolean,
+	lastError?: string | null,
 	seq: number,
 };
 
@@ -573,6 +574,7 @@ export type ThreadSnapshot_Serialize = {
 	queue: QueuedMessage_Serialize[],
 	activeTurnId: string | null,
 	lastInterrupted: boolean,
+	lastError: string | null,
 	seq: number,
 };
 

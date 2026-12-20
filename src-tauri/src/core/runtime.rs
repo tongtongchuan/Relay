@@ -52,7 +52,7 @@ struct RuntimeInner {
     engine: Arc<ProcessCodexEngine>,
     event_sink: Arc<dyn CoreEventSink>,
     runtimes: AsyncMutex<HashMap<String, Arc<ThreadRuntime>>>,
-    projects: SyncMutex<HashMap<i64, watch::Sender<()>>>,
+    projects: SyncMutex<ProjectRegistrations>,
     open_gates: SyncMutex<HashMap<String, Arc<OpenGate>>>,
     shutdown_lock: AsyncMutex<()>,
     shutdown_in_progress: AtomicBool,
@@ -60,14 +60,45 @@ struct RuntimeInner {
     shutdown_cancel: watch::Sender<u64>,
 }
 
+// A nested agent's project is unknown until we can read its ancestry.
+// Stamp removals so an operation can check its own project after that wait,
+// without cancelling opens in unrelated projects.
+#[derive(Default)]
+struct ProjectRegistrations {
+    revision: u64,
+    registrations: HashMap<i64, watch::Sender<u64>>,
+}
+
+impl ProjectRegistrations {
+    fn subscribe(&mut self, project_id: i64) -> watch::Receiver<u64> {
+        self.registrations
+            .entry(project_id)
+            .or_insert_with(|| watch::channel(0).0)
+            .subscribe()
+    }
+
+    fn remove(&mut self, project_id: i64) {
+        self.revision += 1;
+        self.registrations
+            .insert(project_id, watch::channel(self.revision).0);
+    }
+}
+
 // Dropping the project's sole sender cancels operations that have no runtime
 // yet. Re-adding the same directory reuses the id but starts a new lifetime.
 struct ProjectLifetime {
     project: Project,
-    cancel: watch::Receiver<()>,
+    cancel: watch::Receiver<u64>,
 }
 
 impl ProjectLifetime {
+    fn check_registration(&self, started: u64) -> CoreResult<()> {
+        if *self.cancel.borrow() > started {
+            return Err(Self::removed());
+        }
+        self.check()
+    }
+
     fn check(&self) -> CoreResult<()> {
         self.cancel
             .has_changed()
@@ -202,7 +233,7 @@ impl RuntimeService {
                 engine,
                 event_sink,
                 runtimes: AsyncMutex::new(HashMap::new()),
-                projects: SyncMutex::new(HashMap::new()),
+                projects: SyncMutex::new(ProjectRegistrations::default()),
                 open_gates: SyncMutex::new(HashMap::new()),
                 shutdown_lock: AsyncMutex::new(()),
                 shutdown_in_progress: AtomicBool::new(false),
@@ -219,12 +250,9 @@ impl RuntimeService {
     fn project_lifetime(&self, project_id: i64) -> CoreResult<ProjectLifetime> {
         let mut projects = self.inner.projects.lock();
         let project = self.inner.store.get_project(project_id)?;
-        let sender = projects
-            .entry(project_id)
-            .or_insert_with(|| watch::channel(()).0);
         Ok(ProjectLifetime {
             project,
-            cancel: sender.subscribe(),
+            cancel: projects.subscribe(project_id),
         })
     }
 
@@ -235,7 +263,7 @@ impl RuntimeService {
             let mut runtimes = self.inner.runtimes.lock().await;
             let mut projects = self.inner.projects.lock();
             self.catalog.projects_remove(project_id)?;
-            projects.remove(&project_id);
+            projects.remove(project_id);
             runtimes
                 .extract_if(|_, runtime| runtime.project_id == Some(project_id))
                 .map(|(_, runtime)| {
@@ -560,9 +588,7 @@ impl RuntimeService {
         self.inner.event_sink.emit(CoreEvent::Thread {
             thread_id: thread_id.clone(),
             seq: initial_snapshot.seq,
-            event: Box::new(ThreadEvent::Snapshot {
-                snapshot: initial_snapshot,
-            }),
+            event: Box::new(ThreadEvent::snapshot(initial_snapshot)),
         });
         runtime.spawn_event_loop();
 
@@ -643,9 +669,8 @@ impl RuntimeService {
 
     pub async fn queue_remove(&self, thread_id: &str, item_id: i64) -> CoreResult<()> {
         let gate = self.open_gate_for(thread_id);
-        let publication = gate.publication.lock().await;
-        if let Some(runtime) = self.live_runtime(thread_id).await {
-            drop(publication);
+        let _publication = gate.publication.lock().await;
+        if let Some(runtime) = self.registered_runtime(thread_id).await {
             runtime.queue_remove(item_id).await
         } else {
             let removed = self.inner.store.remove_queue_item(thread_id, item_id)?;
@@ -686,8 +711,14 @@ impl RuntimeService {
             self.ensure_plan_mode_available().await?;
         }
         let _publication = gate.publication.lock().await;
-        if let Some(runtime) = self.live_runtime(thread_id).await {
-            return runtime.set_options(options).await;
+        if let Some(runtime) = self.registered_runtime(thread_id).await {
+            let update = runtime.set_options(options).await?;
+            if runtime.transport.is_closed()
+                && let Some(project_id) = runtime.project_id
+            {
+                self.inner.event_sink.sessions_changed(project_id);
+            }
+            return Ok(update);
         }
         let session = self
             .inner
@@ -814,6 +845,7 @@ impl RuntimeService {
         parent_thread_id: &str,
         child_thread_id: &str,
     ) -> CoreResult<ThreadSnapshot> {
+        let started = self.inner.projects.lock().revision;
         if parent_thread_id == child_thread_id {
             return Err(CoreError::invalid_request(
                 "A thread cannot be opened as its own subagent",
@@ -849,6 +881,7 @@ impl RuntimeService {
             ancestors
         };
         let open = OpenOperation::new(self, child_thread_id, ancestors)?;
+        open.lifetime.check_registration(started)?;
         open.run(async |root| {
             let options = if let Some(parent) = self.live_runtime(parent_thread_id).await {
                 parent.state.lock().await.options.clone()
@@ -1121,16 +1154,22 @@ impl RuntimeService {
             .ok_or_else(|| CoreError::not_found("Thread", thread_id))
     }
 
-    async fn live_runtime(&self, thread_id: &str) -> Option<Arc<ThreadRuntime>> {
+    // Local edits must advance the same replica used for bridge recovery,
+    // even after its transport has exited. Only RPCs require a live process.
+    async fn registered_runtime(&self, thread_id: &str) -> Option<Arc<ThreadRuntime>> {
         self.inner
             .runtimes
             .lock()
             .await
             .get(thread_id)
-            .filter(|runtime| {
-                !runtime.transport.is_closed() && !runtime.closing.load(Ordering::SeqCst)
-            })
+            .filter(|runtime| !runtime.closing.load(Ordering::SeqCst))
             .cloned()
+    }
+
+    async fn live_runtime(&self, thread_id: &str) -> Option<Arc<ThreadRuntime>> {
+        self.registered_runtime(thread_id)
+            .await
+            .filter(|runtime| !runtime.transport.is_closed())
     }
 
     async fn ensure_plan_mode_available(&self) -> CoreResult<()> {
@@ -1221,6 +1260,7 @@ impl ThreadRuntime {
             queue: state.queue.clone(),
             active_turn_id: state.active_turn_id.clone(),
             last_interrupted: state.last_interrupted,
+            last_error: state.last_error.clone(),
             seq: state.seq,
         }
     }
@@ -1891,7 +1931,7 @@ impl ThreadRuntime {
         let seq = self.gate.seq.fetch_add(1, Ordering::SeqCst) + 1;
         state.seq = seq;
         let snapshot = self.build_snapshot(&state);
-        self.emit_thread(seq, ThreadEvent::Snapshot { snapshot });
+        self.emit_thread(seq, ThreadEvent::snapshot(snapshot));
     }
 
     async fn interrupt(&self) -> CoreResult<()> {
@@ -2134,12 +2174,7 @@ impl ThreadRuntime {
         let seq = self.gate.seq.fetch_add(1, Ordering::SeqCst) + 1;
         state.seq = seq;
         let snapshot = self.build_snapshot(&state);
-        self.emit_thread(
-            seq,
-            ThreadEvent::Snapshot {
-                snapshot: snapshot.clone(),
-            },
-        );
+        self.emit_thread(seq, ThreadEvent::snapshot(snapshot.clone()));
         drop(state);
         if release_queue {
             self.drain_queue_locked().await;
@@ -2191,6 +2226,9 @@ impl ThreadRuntime {
 
     async fn mark_error(&self, error: &CoreError) {
         let mut state = self.state.lock().await;
+        if self.closing.load(Ordering::SeqCst) {
+            return;
+        }
         state.last_error = Some(error.to_string());
         let active_turn_id = state.active_turn_id.clone();
         self.set_status(
