@@ -993,9 +993,32 @@ async fn approval_remains_actionable_after_a_burst_during_resync() {
         }
     }).await.unwrap();
     let snapshot = core.open_thread(id).await.unwrap();
-    core.shutdown().await.unwrap();
     assert_eq!(snapshot.status, ThreadLifecycleStatus::WaitingApproval);
     assert_eq!(snapshot.pending_requests.len(), 1, "no approval to answer");
+
+    use relay_lib::core::model::{PendingRequestKind, PendingResponse};
+    let request = &snapshot.pending_requests[0];
+    let PendingRequestKind::CommandApproval { decisions, .. } = &request.kind else {
+        panic!("expected a command approval")
+    };
+    core.respond_pending(
+        id,
+        &request.request_id,
+        PendingResponse::Approval {
+            decision: decisions[0].id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    wait_for_status(&mut events, id, ThreadLifecycleStatus::Idle).await;
+    assert!(
+        core.open_thread(id)
+            .await
+            .unwrap()
+            .pending_requests
+            .is_empty()
+    );
+    core.shutdown().await.unwrap();
 }
 
 #[tokio::test]

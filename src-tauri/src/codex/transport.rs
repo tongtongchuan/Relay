@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
-use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot, watch};
 
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::logging::RollingFileLog;
@@ -24,6 +24,9 @@ pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone)]
 pub enum TransportEvent {
+    Lagged {
+        dropped: usize,
+    },
     Notification {
         method: String,
         params: Value,
@@ -42,6 +45,60 @@ pub enum TransportEvent {
         line: String,
         error: String,
     },
+}
+
+// A transport has one runtime reader. Keep wire order for requests, resolutions,
+// turn transitions and exit. Limit the backlog of streaming updates and noise.
+// The stdout task must never await space here: the reader can be waiting for an
+// RPC reply further down that same pipe.
+#[derive(Default)]
+pub(crate) struct TransportEvents {
+    queue: Mutex<VecDeque<TransportEvent>>,
+    ready: Notify,
+}
+
+impl TransportEvents {
+    fn send(&self, event: TransportEvent) {
+        let mut queue = self.queue.lock();
+        let recoverable = match &event {
+            TransportEvent::Notification { method, .. } => !matches!(
+                method.as_str(),
+                "serverRequest/resolved"
+                    | "turn/started"
+                    | "turn/completed"
+                    | "thread/status/changed"
+                    | "thread/name/updated"
+                    | "thread/goal/updated"
+                    | "thread/goal/cleared"
+                    | "thread/compacted"
+                    | "thread/archived"
+                    | "thread/unarchived"
+                    | "error"
+            ),
+            TransportEvent::Malformed { .. } => true,
+            _ => false,
+        };
+        if recoverable && queue.len() >= EVENT_CHANNEL_CAPACITY {
+            if let Some(TransportEvent::Lagged { dropped }) = queue.back_mut() {
+                *dropped += 1;
+                return;
+            }
+            queue.push_back(TransportEvent::Lagged { dropped: 1 });
+        } else {
+            queue.push_back(event);
+        }
+        drop(queue);
+        self.ready.notify_one();
+    }
+
+    pub(crate) async fn recv(&self) -> TransportEvent {
+        loop {
+            if let Some(event) = self.queue.lock().pop_front() {
+                return event;
+            }
+            self.ready.notified().await;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -88,7 +145,7 @@ struct TransportInner {
     stdin: AsyncMutex<Option<ChildStdin>>,
     pending: Mutex<HashMap<RpcId, PendingRequest>>,
     next_id: AtomicU64,
-    events: broadcast::Sender<TransportEvent>,
+    events: Arc<TransportEvents>,
     closed: AtomicBool,
     closed_notify: Notify,
     shutdown_tx: watch::Sender<bool>,
@@ -131,7 +188,6 @@ impl Transport {
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let log = config.stderr_log.map(RollingFileLog::new);
 
@@ -139,7 +195,7 @@ impl Transport {
             stdin: AsyncMutex::new(stdin),
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
-            events: events.clone(),
+            events: Arc::default(),
             closed: AtomicBool::new(false),
             closed_notify: Notify::new(),
             shutdown_tx,
@@ -203,8 +259,8 @@ impl Transport {
         Ok(Self { inner })
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<TransportEvent> {
-        self.inner.events.subscribe()
+    pub(crate) fn events(&self) -> Arc<TransportEvents> {
+        self.inner.events.clone()
     }
 
     pub fn is_closed(&self) -> bool {
@@ -399,7 +455,7 @@ impl TransportInner {
         let value: Value = match serde_json::from_str(&line) {
             Ok(value) => value,
             Err(error) => {
-                let _ = self.events.send(TransportEvent::Malformed {
+                self.events.send(TransportEvent::Malformed {
                     line: truncate(&line, 512),
                     error: error.to_string(),
                 });
@@ -419,8 +475,7 @@ impl TransportInner {
 
         match (id, method) {
             (Some(id), Some(method)) => {
-                let _ = self
-                    .events
+                self.events
                     .send(TransportEvent::ServerRequest { id, method, params });
             }
             (Some(id), None) => {
@@ -442,12 +497,11 @@ impl TransportInner {
                 let _ = pending.responder.send(result);
             }
             (None, Some(method)) => {
-                let _ = self
-                    .events
+                self.events
                     .send(TransportEvent::Notification { method, params });
             }
             (None, None) => {
-                let _ = self.events.send(TransportEvent::Malformed {
+                self.events.send(TransportEvent::Malformed {
                     line: truncate(&line, 512),
                     error: "JSON-RPC message has neither id nor method".into(),
                 });
@@ -473,7 +527,7 @@ impl TransportInner {
                 data: error.data.clone(),
             }));
         }
-        let _ = self.events.send(TransportEvent::Exited {
+        self.events.send(TransportEvent::Exited {
             exit_code,
             success,
             stderr_tail: tail,

@@ -804,7 +804,7 @@ def handle_request(request_id, method, params):
 
 def handle_client_response(message):
     request_id = message.get("id")
-    if request_id == 900 and SCENARIO in ("approval", "approval_choices"):
+    if request_id == 900 and SCENARIO in ("approval", "approval_choices", "approval_burst"):
         current = get_active()
         if not current:
             return
