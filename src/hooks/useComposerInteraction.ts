@@ -4,6 +4,7 @@ import { useI18n } from "../i18n";
 import { errorMessage } from "../lib/errors";
 import { basename } from "../lib/format";
 import type { Attachment, Draft, ThreadOptions, ThreadSnapshot } from "../lib/ipc";
+import { useAppStore } from "../stores/appStore";
 import { isActiveTurnStatus } from "../stores/threadStore";
 import { useComposerInput } from "./useComposerInput";
 import { useThreadActions } from "./useThreadActions";
@@ -70,7 +71,7 @@ export function useComposerInteraction(
   async function submit(intent: Delivery = "send") {
     const { text, attachments } = input.value;
     const trimmed = text.trim();
-    if (archived || busyAction || (!trimmed && !attachments.length)) return false;
+    if (archived || (!trimmed && !attachments.length)) return false;
 
     let sent: boolean;
     if (trimmed === "/compact" && !attachments.length) {
@@ -80,9 +81,14 @@ export function useComposerInteraction(
       }
       sent = await run("compact", () => ipc.threadCompact(snapshot.threadId));
     } else if (!snapshot) {
+      if (busyAction) return false;
       setInlineError(null);
+      // A queued draft write can outlive this editor before IPC even starts.
+      const { navigationRevision } = useAppStore.getState();
       try {
-        return await input.startThread(() => actions.startThread(projectId, trimmed, attachments));
+        return await input.startThread(() =>
+          actions.startThread(projectId, trimmed, attachments, navigationRevision),
+        );
       } catch (error) {
         setInlineError(errorMessage(error, t));
         return false;
@@ -103,16 +109,14 @@ export function useComposerInteraction(
     return sent && input.clearIfCurrent();
   }
 
-  async function attach(files: Promise<Attachment | null>[]) {
+  function attach(files: Promise<Attachment | null>[]) {
     setInlineError(null);
-    const results = await input.attach(files);
-    const failure = results.find((result) => result.status === "rejected");
-    if (failure) setInlineError(errorMessage(failure.reason, t));
+    input.attach(files);
   }
 
   function pasteImages(files: File[]) {
     if (archived || !files.length) return;
-    void attach(files.map(async (file) =>
+    attach(files.map(async (file) =>
       ipc.attachmentSave(file.name || "pasted-image.png", await fileToBase64(file)),
     ));
   }
@@ -145,8 +149,11 @@ export function useComposerInteraction(
     edit: input.edit,
     running,
     busyAction,
-    inlineError,
-    dismissError: () => setInlineError(null),
+    inlineError: inlineError ?? input.attachmentError,
+    dismissError: () => {
+      setInlineError(null);
+      input.dismissAttachmentError();
+    },
     submit,
     pickImage,
     pasteImages,

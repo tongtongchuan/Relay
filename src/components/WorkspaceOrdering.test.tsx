@@ -13,6 +13,7 @@ import {
   sampleProject,
   sampleSettings,
 } from "../test/mockIpc";
+import { pasteImages } from "../test/pasteImages";
 import { renderWithProviders } from "../test/render";
 import { Workspace } from "./Workspace";
 
@@ -29,6 +30,7 @@ function WorkspaceWithEvents() {
 
 it("keeps the saved approval preset when the next edit only changes plan mode", async () => {
   let session = makeSession();
+  let seq = 1;
   session.options.approvalPreset = "workspaceWrite";
   let publish!: (event: CoreEvent) => void;
   const ipc = createMockIpc({
@@ -39,9 +41,9 @@ it("keeps the saved approval preset when the next edit only changes plan mode", 
     sessionsList: async () => [makeSessionSummary({ session })],
     threadSetOptions: vi.fn(async (_, options) => {
       session = { ...session, options };
-      // A disconnected runtime currently emits only this event.
+      // The options event has not reached the editor yet.
       publish({ type: "sessionsChanged", projectId: 1 });
-      return session;
+      return { options, seq: ++seq };
     }),
   });
   useThreadStore.getState().upsertSnapshot(makeSnapshot({
@@ -107,12 +109,7 @@ it("prevents sending a partial paste when the second image is still saving", asy
   renderWithProviders(<Workspace />, { ipc });
   const editor = await screen.findByRole("textbox", { name: "Message Codex…" });
   fireEvent.change(editor, { target: { value: "both images" } });
-  const items = ["first.png", "second.png"].map((name) => ({
-    kind: "file",
-    type: "image/png",
-    getAsFile: () => new File(["data"], name, { type: "image/png" }),
-  }));
-  fireEvent.paste(editor, { clipboardData: { items } });
+  pasteImages(editor, "first.png", "second.png");
   await waitFor(() => expect(ipc.attachmentSave).toHaveBeenCalledWith("first.png", expect.any(String)));
   await act(async () => firstSaved());
   await waitFor(() => expect(ipc.attachmentSave).toHaveBeenCalledTimes(2));
@@ -178,12 +175,7 @@ async function projectDraftWithPendingWork() {
   fireEvent.change(editor, { target: { value: "message" } });
 
   async function paste() {
-    const items = ["first.png", "second.png"].map((name) => ({
-      kind: "file",
-      type: "image/png",
-      getAsFile: () => new File(["data"], name, { type: "image/png" }),
-    }));
-    fireEvent.paste(editor, { clipboardData: { items } });
+    pasteImages(editor, "first.png", "second.png");
     await waitFor(() => expect(ipc.attachmentSave).toHaveBeenCalledTimes(2));
   }
 

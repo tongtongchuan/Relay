@@ -14,9 +14,11 @@ const empty: Input = { text: "", attachments: [] };
 // A project can have successive editors while a save or first turn is in flight.
 // The input object identifies a revision, including an explicit empty edit.
 class ComposerInput {
-  private state: { value: Input | null; busy: "attach" | "send" | null } = {
-    value: null, busy: null,
-  };
+  private state: {
+    value: Input | null;
+    busy: "attach" | "send" | null;
+    attachmentError: unknown;
+  } = { value: null, busy: null, attachmentError: null };
   private attaching: Promise<void> | null = null;
   private dirty = false;
   private submitting: Input | null = null;
@@ -35,29 +37,40 @@ class ComposerInput {
     };
   };
 
-  private publish(input: Input | null, dirty: boolean) {
+  private publish(input: Input | null, dirty: boolean, attachmentError = this.state.attachmentError) {
     this.dirty = dirty;
     const busy = this.submitting ? "send" : this.attaching ? "attach" : null;
     // A pending attachment still needs the latest text, even if its save
     // finished after the last editor unmounted.
     const value = dirty || busy || this.listeners.size ? input : null;
-    this.state = { value, busy };
+    this.state = { value, busy, attachmentError };
     for (const listener of this.listeners) listener();
   }
 
-  attach(input: Input, files: Promise<Attachment | null>[], write?: Write) {
+  dismissAttachmentError = () => {
+    if (this.state.attachmentError) this.publish(this.state.value, this.dirty, null);
+  };
+
+  attach(base: Promise<Input | null>, files: Promise<Attachment | null>[], write?: Write) {
     // Start all saves immediately. Apply batches in paste order to the current
     // revision, and keep the delivery guard until every file has settled.
     const saves = Promise.allSettled(files);
-    const batch = Promise.all([this.attaching, saves]).then(([, results]) => {
+    const loaded = Promise.allSettled([base]);
+    const batch = Promise.all([this.attaching, loaded, saves]).then(([, [draft], results]) => {
+      if (draft.status === "rejected") {
+        this.publish(this.state.value, this.dirty, draft.reason);
+        return;
+      }
       const images = results.flatMap((result) =>
         result.status === "fulfilled" && result.value ? [result.value] : [],
       );
       if (images.length) {
-        const latest = this.state.value ?? input;
+        const latest = this.state.value ?? draft.value ?? empty;
         this.edit({ ...latest, attachments: [...latest.attachments, ...images] }, write);
         if (!this.listeners.size) this.flush();
       }
+      const failure = results.find((result) => result.status === "rejected");
+      if (failure) this.publish(this.state.value, this.dirty, failure.reason);
     }).finally(() => {
       if (this.attaching === batch) {
         this.attaching = null;
@@ -65,8 +78,7 @@ class ComposerInput {
       }
     });
     this.attaching = batch;
-    this.publish(this.state.value ?? input, this.dirty);
-    return saves;
+    this.publish(this.state.value, this.dirty, null);
   }
 
   edit(input: Input, write?: Write) {
@@ -189,6 +201,18 @@ export function useComposerInput(
     editor.edit({ ...previous, ...patch }, isDraft ? write : undefined);
   }
 
+  function attach(files: Promise<Attachment | null>[]) {
+    // Share the workspace's initial read. An empty placeholder is not a
+    // loaded draft, and an upload may finish on either side of that read.
+    const base = isDraft && !state.value && !draft
+      ? queryClient.ensureQueryData({
+          queryKey: queryKeys.draft(projectId),
+          queryFn: () => ipc.draftsGet(projectId),
+        })
+      : Promise.resolve(value);
+    editor.attach(base, files, isDraft ? write : undefined);
+  }
+
   async function startThread(start: () => Promise<unknown>) {
     const cleared = await editor.submit(value, start, write);
     if (cleared) cache(null);
@@ -199,7 +223,9 @@ export function useComposerInput(
     value,
     edit,
     busy: state.busy,
-    attach: (files: Promise<Attachment | null>[]) => editor.attach(value, files, isDraft ? write : undefined),
+    attach,
+    attachmentError: state.attachmentError ? errorMessage(state.attachmentError, t) : null,
+    dismissAttachmentError: editor.dismissAttachmentError,
     clearIfCurrent: () => editor.clearIfCurrent(value),
     startThread,
   };

@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppSettings, ThreadSnapshot } from "../lib/ipc";
 import { useAppStore } from "../stores/appStore";
 import { useThreadStore } from "../stores/threadStore";
-import { createMockIpc, makeSession, makeSnapshot, sampleSettings } from "../test/mockIpc";
+import { createMockIpc, makeSnapshot, sampleSettings } from "../test/mockIpc";
 import { createProviders } from "../test/render";
 import { useThreadActions } from "./useThreadActions";
 
@@ -38,7 +38,7 @@ describe("thread navigation", () => {
     const store = useThreadStore.getState();
     store.upsertSnapshot(snapshot);
     const ipc = createMockIpc({
-      threadSetOptions: async (_, options) => makeSession({ options }),
+      threadSetOptions: async (_, options) => ({ options, seq: 2 }),
     });
     const { result } = renderHook(useThreadActions, { wrapper: createProviders(ipc) });
     const request = result.current.setOptions(snapshot, { planMode: true });
@@ -98,10 +98,11 @@ describe("thread navigation", () => {
     const store = useThreadStore.getState();
     store.upsertSnapshot(snapshot);
     let saved = snapshot.options;
+    let seq = snapshot.seq;
     const ipc = createMockIpc({
       threadSetOptions: async (_, options) => {
         saved = options;
-        return makeSession({ options });
+        return { options, seq: ++seq };
       },
     });
     const { result } = renderHook(useThreadActions, { wrapper: createProviders(ipc) });
@@ -116,5 +117,26 @@ describe("thread navigation", () => {
     });
     await result.current.setOptions(snapshot, { planMode: true });
     expect(saved).toMatchObject({ approvalPreset: "readOnly", planMode: true });
+  });
+
+  it("keeps the confirmed preset across an intervening title event", async () => {
+    const snapshot = makeSnapshot();
+    snapshot.options.approvalPreset = "workspaceWrite";
+    const store = useThreadStore.getState();
+    store.upsertSnapshot(snapshot);
+    let seq = 2; // The title occupies sequence 2.
+    const ipc = createMockIpc({
+      threadSetOptions: async (_, options) => ({ options, seq: ++seq }),
+    });
+    const { result } = renderHook(useThreadActions, { wrapper: createProviders(ipc) });
+    await result.current.setOptions(snapshot, { model: "gpt-5.2" });
+    await result.current.setOptions(snapshot, { approvalPreset: "readOnly" });
+    store.applyEvent(snapshot.threadId, 2, { type: "titleChanged", title: "Title" });
+    store.applyEvent(snapshot.threadId, 3, {
+      type: "optionsChanged", options: { ...snapshot.options, model: "gpt-5.2" },
+      effectiveModel: "gpt-5.2", effectiveReasoningEffort: null,
+    });
+    expect(useThreadStore.getState().threads[snapshot.threadId].snapshot.options.approvalPreset)
+      .toBe("readOnly");
   });
 });

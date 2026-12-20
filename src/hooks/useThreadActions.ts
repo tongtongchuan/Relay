@@ -6,6 +6,7 @@ import { errorMessage } from "../lib/errors";
 import type {
   Attachment,
   PendingResponse,
+  RelayIpc,
   SessionSummary,
   ThreadOptions,
   ThreadSnapshot,
@@ -15,6 +16,33 @@ import { useIpc } from "../lib/ipc/context";
 import { queryKeys, useUpdateSettings } from "../lib/queries";
 import { useAppStore } from "../stores/appStore";
 import { useThreadStore } from "../stores/threadStore";
+
+// An editor can remount during Plan validation. Order edits by thread across
+// mounts and merge each patch only when the previous reply has been applied.
+const optionWrites = new WeakMap<RelayIpc, Map<string, Promise<void>>>();
+
+async function editOptions(ipc: RelayIpc, snapshot: ThreadSnapshot, patch: Partial<ThreadOptions>) {
+  const { threadId } = snapshot;
+  let writes = optionWrites.get(ipc);
+  if (!writes) {
+    writes = new Map();
+    optionWrites.set(ipc, writes);
+  }
+  const commit = async () => {
+    const store = useThreadStore.getState();
+    const current = store.threads[threadId]?.snapshot ?? snapshot;
+    const saved = await ipc.threadSetOptions(threadId, { ...current.options, ...patch });
+    store.confirmOptions(threadId, saved);
+  };
+  const previous = writes.get(threadId);
+  const next = previous ? previous.then(commit, commit) : commit();
+  writes.set(threadId, next);
+  try {
+    await next;
+  } finally {
+    if (writes.get(threadId) === next) writes.delete(threadId);
+  }
+}
 
 export function useThreadActions() {
   const ipc = useIpc();
@@ -72,8 +100,12 @@ export function useThreadActions() {
   );
 
   const startThread = useCallback(
-    async (projectId: number, text: string, attachments: Attachment[]) => {
-      const { navigationRevision } = useAppStore.getState();
+    async (
+      projectId: number,
+      text: string,
+      attachments: Attachment[],
+      navigationRevision = useAppStore.getState().navigationRevision,
+    ) => {
       const snapshot = await ipc.threadStart(projectId, text, attachments);
       useThreadStore.getState().upsertSnapshot(snapshot);
       if (useAppStore.getState().navigationRevision === navigationRevision) {
@@ -94,17 +126,7 @@ export function useThreadActions() {
   );
 
   const setOptions = useCallback(
-    async (snapshot: ThreadSnapshot, patch: Partial<ThreadOptions>) => {
-      const { threadId } = snapshot;
-      const store = useThreadStore.getState();
-      const replica = store.threads[threadId];
-      const current = replica?.snapshot ?? snapshot;
-      const saved = await ipc.threadSetOptions(threadId, { ...current.options, ...patch });
-      // Older adapters return a Session. Each edit produces at least one
-      // event, so even an unsequenced reply is newer than its starting point.
-      const seq = "seq" in saved ? saved.seq : Math.max(current.seq, replica?.optionsSeq ?? 0) + 1;
-      store.confirmOptions(threadId, { options: saved.options, seq });
-    },
+    (snapshot: ThreadSnapshot, patch: Partial<ThreadOptions>) => editOptions(ipc, snapshot, patch),
     [ipc],
   );
 
