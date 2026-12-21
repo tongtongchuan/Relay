@@ -758,12 +758,16 @@ impl RuntimeService {
         if name.is_empty() {
             return Err(CoreError::invalid_request("Thread title cannot be empty"));
         }
+        // A reopen reads the title from Codex. Keep it from replacing the
+        // snapshot between the rename request and the title update.
+        let gate = self.open_gate_for(thread_id);
+        let _open_guard = gate.lock.read().await;
         let session = self
             .inner
             .store
             .get_session(thread_id)?
             .ok_or_else(|| CoreError::not_found("Thread", thread_id))?;
-        if let Some(runtime) = self.live_runtime(thread_id).await {
+        if let Some(runtime) = self.registered_runtime(thread_id).await {
             runtime.rename(name).await?;
         } else {
             self.inner.engine.rename_thread(thread_id, name).await?;
@@ -2041,14 +2045,24 @@ impl ThreadRuntime {
             ));
         }
         let _guard = self.op.lock().await;
-        self.transport
-            .request_value(
-                "thread/name/set",
-                json!({ "threadId": self.thread_id, "name": name }),
-                Some(COMMAND_TIMEOUT),
-            )
-            .await?;
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(shutting_down_error());
+        }
+        if self.transport.is_closed() {
+            self.engine.rename_thread(&self.thread_id, name).await?;
+        } else {
+            self.transport
+                .request_value(
+                    "thread/name/set",
+                    json!({ "threadId": self.thread_id, "name": name }),
+                    Some(COMMAND_TIMEOUT),
+                )
+                .await?;
+        }
         let mut state = self.state.lock().await;
+        if self.closing.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         state.title = Some(name.to_string());
         self.emit_state_event(
             &mut state,
