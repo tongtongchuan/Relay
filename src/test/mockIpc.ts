@@ -120,12 +120,14 @@ export function makeSnapshot(overrides: Partial<ThreadSnapshot> = {}): ThreadSna
     queue: [],
     activeTurnId: null,
     lastInterrupted: false,
+    lastError: null,
     seq: 1,
     ...overrides,
   };
 }
 
 export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
+  let optionsSeq = 1;
   const base = {
     appInfo: vi.fn(async () => sampleAppInfo),
     codexProbe: vi.fn(async () => sampleProbe),
@@ -159,7 +161,7 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
     })),
     threadQueueRemove: vi.fn(async () => undefined),
     threadInterrupt: vi.fn(async () => undefined),
-    threadSetOptions: vi.fn(async () => makeSession()),
+    threadSetOptions: vi.fn<RelayIpc["threadSetOptions"]>(async (_, options) => ({ options, seq: ++optionsSeq })),
     threadRename: vi.fn(async () => undefined),
     threadArchive: vi.fn(async () => undefined),
     threadUnarchive: vi.fn(async () => undefined),

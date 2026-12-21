@@ -302,6 +302,8 @@ export const en = {
   "composer.uncertainDelivery": "Delivery unknown",
   "composer.uncertainHint": "Check the conversation before resending. Click to copy into an empty composer. This message will not send automatically.",
   "composer.queueHint": "Queued messages run together when this turn ends",
+  "composer.compactBusyError": "Wait for the current action to finish before running /compact.",
+  "composer.optionsPending": "Wait for thread settings to save before sending.",
   "composer.compactRunningError":
     "Wait for the current turn to finish before running /compact.",
   "composer.compactDraftError": "Start the thread before running /compact.",

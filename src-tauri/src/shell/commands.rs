@@ -11,8 +11,9 @@ use uuid::Uuid;
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{
     AppInfo, AppSettings, Attachment, CodexProbe, CollaborationModeInfo, Draft, FileSearchResult,
-    ModelInfo, PendingResponse, Project, QueuedMessage, SendOutcome, Session, SessionSummary,
-    SettingsUpdate, ThreadGoal, ThreadOptions, ThreadSnapshot, TimelineItem, UpdateCheckResult,
+    ModelInfo, PendingResponse, Project, QueuedMessage, SendOutcome, SessionSummary,
+    SettingsUpdate, ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem,
+    UpdateCheckResult,
 };
 
 use super::{
@@ -186,7 +187,7 @@ pub async fn thread_set_options(
     state: State<'_, AppState>,
     thread_id: String,
     options: ThreadOptions,
-) -> CoreResult<Session> {
+) -> CoreResult<ThreadOptionsUpdate> {
     state.core.set_thread_options(&thread_id, options).await
 }
 

@@ -9,12 +9,45 @@ use relay_lib::core::model::{
     ApprovalPreset, CodexProbe, SendOutcome, ThreadLifecycleStatus, ThreadOptions, TimelineItemKind,
 };
 use relay_lib::core::{RelayCore, RelayCoreConfig};
+use relay_lib::shell::events::{BridgeUpdate, EventBridge};
 use tempfile::TempDir;
 use tokio::sync::broadcast;
 
 struct Harness {
     _dir: TempDir,
     core: Arc<RelayCore>,
+}
+
+impl Harness {
+    fn last_turn_start(&self) -> serde_json::Value {
+        let log = std::fs::read_to_string(self._dir.path().join("fake-codex.jsonl")).unwrap();
+        let last_start = log
+            .lines()
+            .rev()
+            .find(|line| line.contains("\"turn/start\""))
+            .unwrap();
+        serde_json::from_str(last_start).unwrap()
+    }
+
+    fn add_child(&self, id: &str) {
+        let state = self._dir.path().join("state");
+        let mut child: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(state.join(format!("{id}.json"))).unwrap())
+                .unwrap();
+        child["id"] = "thread-child".into();
+        child["sessionId"] = "thread-child".into();
+        child["parentThreadId"] = id.into();
+        std::fs::write(state.join("thread-child.json"), child.to_string()).unwrap();
+    }
+}
+
+// Poll once, leaving the operation suspended at its first await.
+async fn assert_pending<T: std::fmt::Debug>(operation: impl Future<Output = T>) {
+    tokio::select! {
+        biased;
+        result = operation => panic!("unexpected early result {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
 }
 
 fn python_program() -> PathBuf {
@@ -178,11 +211,22 @@ async fn facade_covers_draft_start_stream_compact_fork_goal_archive_and_delete()
         approval_preset: ApprovalPreset::WorkspaceWrite,
         plan_mode: true,
     };
+    let mut option_events = core.subscribe_events();
     let updated = core
         .set_thread_options(&thread_id, options.clone())
         .await
         .unwrap();
     assert_eq!(updated.options, options);
+    let mut option_seq = None;
+    while let Ok(update) = option_events.try_recv() {
+        if let CoreEvent::Thread { seq, event, .. } = update
+            && matches!(event.as_ref(), ThreadEvent::OptionsChanged { .. })
+        {
+            option_seq = Some(seq);
+            break;
+        }
+    }
+    assert_eq!(option_seq, Some(updated.seq));
 
     let goal = core
         .set_goal(&thread_id, "Finish the facade integration test")
@@ -875,4 +919,859 @@ async fn late_completion_and_stale_actions_cannot_affect_the_next_turn() {
     );
     assert!(core.open_thread(id).await.unwrap().queue.is_empty());
     core.shutdown().await.unwrap();
+}
+
+async fn closed_thread(scenario: &str) -> (Harness, i64, String) {
+    let (h, path) = harness(scenario).await;
+    let core = &h.core;
+    let mut events = core.subscribe_events();
+    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let started = core.start_thread(project.id, "first", &[]).await.unwrap();
+    let id = started.thread_id;
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+    core.shutdown().await.unwrap();
+    (h, project.id, id)
+}
+
+fn begin_open(
+    h: &Harness,
+    id: &str,
+) -> tokio::task::JoinHandle<
+    relay_lib::core::errors::CoreResult<relay_lib::core::model::ThreadSnapshot>,
+> {
+    let core = h.core.clone();
+    let id = id.to_owned();
+    tokio::spawn(async move { core.open_thread(&id).await })
+}
+
+#[tokio::test]
+async fn reopen_honors_an_acknowledged_preset_change_on_the_next_turn() {
+    let (h, _, id) = closed_thread("slow_open").await;
+    let core = &h.core;
+    let writable = ThreadOptions {
+        approval_preset: ApprovalPreset::WorkspaceWrite,
+        ..ThreadOptions::default()
+    };
+    core.set_thread_options(&id, writable).await.unwrap();
+
+    let opening = begin_open(&h, &id);
+    wait_for_rpc(&h, "thread/resume").await;
+    let saved = core
+        .set_thread_options(&id, ThreadOptions::default())
+        .await
+        .unwrap();
+    let opened = opening.await.unwrap().unwrap();
+    core.send_message(&id, "second", &[]).await.unwrap();
+    core.shutdown().await.unwrap();
+
+    let request = h.last_turn_start();
+    assert_eq!(
+        request["message"]["params"]["sandboxPolicy"]["type"],
+        "readOnly"
+    );
+    assert_eq!(opened.options, saved.options);
+}
+
+#[tokio::test]
+async fn shutdown_cancels_a_thread_open_still_reading_the_catalog() {
+    let (h, _, id) = closed_thread("paused_lookup").await;
+    let opening = begin_open(&h, &id);
+    wait_for_rpc(&h, "thread/list").await;
+    h.core.shutdown().await.unwrap();
+    std::fs::write(h._dir.path().join("state/release-lookup"), "").unwrap();
+    let result = opening.await.unwrap();
+    h.core.shutdown().await.unwrap();
+    assert!(
+        result.is_err(),
+        "the old open resumed after shutdown returned"
+    );
+}
+
+#[tokio::test]
+async fn an_earlier_lookup_cannot_undo_archive_in_codex() {
+    let (h, project_id, id) = closed_thread("paused_lookup").await;
+    let opening = begin_open(&h, &id);
+    wait_for_rpc(&h, "thread/list").await;
+    h.core.archive_thread(&id).await.unwrap();
+    std::fs::write(h._dir.path().join("state/release-lookup"), "").unwrap();
+    let result = opening.await.unwrap();
+    let list = h.core.list_sessions(project_id, true).await.unwrap();
+    h.core.shutdown().await.unwrap();
+
+    assert!(result.is_err());
+    assert!(list[0].session.is_archived());
+    assert!(!list[0].session.codex_archive_pending);
+    let state = h._dir.path().join("state").join(format!("{id}.json"));
+    let thread: serde_json::Value = serde_json::from_slice(&std::fs::read(state).unwrap()).unwrap();
+    assert_eq!(
+        thread["archived"], true,
+        "Relay and Codex disagree on archive state"
+    );
+}
+
+#[tokio::test]
+async fn approval_remains_actionable_after_a_burst_during_resync() {
+    check_approval_burst(false).await;
+}
+
+#[tokio::test]
+async fn failed_overflow_read_keeps_the_turn_waiting_for_approval() {
+    check_approval_burst(true).await;
+}
+
+async fn check_approval_burst(fail_recovery: bool) {
+    let (h, path) = harness("approval_burst").await;
+    if fail_recovery {
+        std::fs::write(h._dir.path().join("state/fail-recovery"), "").unwrap();
+    }
+    let core = &h.core;
+    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let first = core.start_thread(project.id, "first", &[]).await.unwrap();
+    let id = &first.thread_id;
+    let mut events = core.subscribe_events();
+    core.resync_thread(id).await.unwrap();
+
+    // Wait until the event loop has consumed the end of the burst.
+    let mut recovery_notice = false;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            match events.recv().await {
+                Ok(CoreEvent::Thread { event, .. })
+                    if matches!(event.as_ref(), ThreadEvent::TitleChanged { title } if title == "after burst") => break,
+                Ok(CoreEvent::Thread { event, .. })
+                    if matches!(event.as_ref(), ThreadEvent::Notice { message } if message.contains("transient history read failure")) => recovery_notice = true,
+                Err(broadcast::error::RecvError::Closed) => panic!("event stream closed"),
+                _ => {}
+            }
+        }
+    }).await.unwrap();
+    assert_eq!(recovery_notice, fail_recovery);
+    let snapshot = core.open_thread(id).await.unwrap();
+    assert_eq!(snapshot.status, ThreadLifecycleStatus::WaitingApproval);
+    assert_eq!(snapshot.pending_requests.len(), 1, "no approval to answer");
+
+    use relay_lib::core::model::{PendingRequestKind, PendingResponse};
+    let request = &snapshot.pending_requests[0];
+    let PendingRequestKind::CommandApproval { decisions, .. } = &request.kind else {
+        panic!("expected a command approval")
+    };
+    core.respond_pending(
+        id,
+        &request.request_id,
+        PendingResponse::Approval {
+            decision: decisions[0].id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    wait_for_status(&mut events, id, ThreadLifecycleStatus::Idle).await;
+    assert!(
+        core.open_thread(id)
+            .await
+            .unwrap()
+            .pending_requests
+            .is_empty()
+    );
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn changing_options_after_a_crash_updates_the_thread_replica() {
+    let (h, path) = harness("crash").await;
+    let core = &h.core;
+    let mut events = core.subscribe_events();
+    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let first = core.start_thread(project.id, "first", &[]).await.unwrap();
+    let id = &first.thread_id;
+    wait_for_status(&mut events, id, ThreadLifecycleStatus::Error).await;
+    let mut events = core.subscribe_events();
+    let options = ThreadOptions {
+        approval_preset: ApprovalPreset::WorkspaceWrite,
+        ..ThreadOptions::default()
+    };
+    let saved = core.set_thread_options(id, options).await.unwrap();
+    let observed = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let CoreEvent::Thread { event, seq, .. } = events.recv().await.unwrap() {
+                match event.as_ref() {
+                    ThreadEvent::OptionsChanged { options, .. } if *options == saved.options => {
+                        assert_eq!(seq, saved.seq);
+                        break;
+                    }
+                    ThreadEvent::Snapshot { snapshot } if snapshot.options == saved.options => {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await;
+    core.shutdown().await.unwrap();
+    assert!(
+        observed.is_ok(),
+        "the persisted options never reached the thread event stream"
+    );
+}
+
+#[tokio::test]
+async fn queued_open_must_not_join_new_project_registration() {
+    let (h, project_id, id) = closed_thread("paused_lookup").await;
+    let core = &h.core;
+    let first = begin_open(&h, &id);
+    wait_for_rpc(&h, "thread/list").await;
+
+    // Poll the second open until it is waiting for the first open to release the lock.
+    let queued = core.open_thread(&id);
+    tokio::pin!(queued);
+    assert_pending(queued.as_mut()).await;
+
+    core.remove_project(project_id).await.unwrap();
+    let path = h._dir.path().join("project");
+    let restored = core.add_project(path.to_str().unwrap()).await.unwrap();
+    assert_eq!(project_id, restored.id);
+    std::fs::write(h._dir.path().join("state/release-lookup"), "").unwrap();
+    assert_eq!(
+        first.await.unwrap().unwrap_err().code,
+        codes::PROJECT_NOT_FOUND
+    );
+    let result = queued.await;
+    core.shutdown().await.unwrap();
+    assert_eq!(result.unwrap_err().code, codes::PROJECT_NOT_FOUND);
+}
+
+#[tokio::test]
+async fn queued_child_open_must_not_join_new_registration() {
+    let (h, project_id, id) = closed_thread("complete").await;
+    let core = &h.core;
+    h.add_child(&id);
+
+    let first = core.open_subagent(&id, "thread-child");
+    let queued = core.open_subagent(&id, "thread-child");
+    tokio::pin!(first, queued);
+    for open in [first.as_mut(), queued.as_mut()] {
+        assert_pending(open).await;
+    }
+
+    core.remove_project(project_id).await.unwrap();
+    let path = h._dir.path().join("project");
+    let restored = core.add_project(path.to_str().unwrap()).await.unwrap();
+    assert_eq!(project_id, restored.id);
+    assert_eq!(first.await.unwrap_err().code, codes::PROJECT_NOT_FOUND);
+    let result = queued.await;
+    core.shutdown().await.unwrap();
+    assert_eq!(result.unwrap_err().code, codes::PROJECT_NOT_FOUND);
+}
+
+#[tokio::test]
+async fn plan_validation_must_not_overwrite_later_preset() {
+    let (h, _, id) = closed_thread("complete").await;
+    let core = &h.core;
+    let writable = ThreadOptions {
+        approval_preset: ApprovalPreset::WorkspaceWrite,
+        ..ThreadOptions::default()
+    };
+    core.set_thread_options(&id, writable.clone())
+        .await
+        .unwrap();
+    core.open_thread(&id).await.unwrap();
+    let plan = core.set_thread_options(
+        &id,
+        ThreadOptions {
+            plan_mode: true,
+            ..writable
+        },
+    );
+    tokio::pin!(plan);
+    assert_pending(plan.as_mut()).await;
+    // Poll the newer edit first while Plan validation is outstanding.
+    let (later, first) = tokio::join!(
+        biased;
+        core.set_thread_options(&id, ThreadOptions::default()),
+        plan.as_mut()
+    );
+    assert_eq!(
+        later.unwrap().options.approval_preset,
+        ApprovalPreset::ReadOnly
+    );
+    first.unwrap();
+    core.send_message(&id, "second", &[]).await.unwrap();
+    core.shutdown().await.unwrap();
+    let request = h.last_turn_start();
+    assert_eq!(
+        request["message"]["params"]["sandboxPolicy"]["type"],
+        "readOnly"
+    );
+}
+
+#[tokio::test]
+async fn approval_reaches_a_slow_subscriber_after_another_threads_output_burst() {
+    let (h, path) = harness("approval").await;
+    let core = &h.core;
+    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let mut slow = EventBridge::new(core.clone());
+    let mut fast = core.subscribe_events();
+    let a = core.start_thread(project.id, "first", &[]).await.unwrap();
+    wait_for_status(
+        &mut fast,
+        &a.thread_id,
+        ThreadLifecycleStatus::WaitingApproval,
+    )
+    .await;
+    let b = core
+        .start_thread(project.id, "stream-burst", &[])
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(CoreEvent::Thread { thread_id, event, .. }) = fast.recv().await
+                && thread_id == b.thread_id
+                && matches!(event.as_ref(), ThreadEvent::TitleChanged { title } if title == "after stream") {
+                break;
+            }
+        }
+    }).await.unwrap();
+    // The production bridge must deliver A without waiting for A to emit again.
+    let received = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(update) = slow.recv().await {
+            match update {
+                BridgeUpdate::Recovery(updates) => {
+                    return updates.into_iter().any(|update| {
+                        matches!(update, CoreEvent::Thread { thread_id, event, .. }
+                            if thread_id == a.thread_id && matches!(event.as_ref(),
+                                ThreadEvent::Snapshot { snapshot }
+                                if snapshot.status == ThreadLifecycleStatus::WaitingApproval
+                                    && snapshot.pending_requests.len() == 1))
+                    });
+                }
+                BridgeUpdate::Event(CoreEvent::Thread {
+                    thread_id, event, ..
+                }) if thread_id == a.thread_id && event.pending_count() == Some(1) => return true,
+                _ => {}
+            }
+        }
+        false
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        core.open_thread(&a.thread_id)
+            .await
+            .unwrap()
+            .pending_requests
+            .len(),
+        1
+    );
+    core.shutdown().await.unwrap();
+    assert!(
+        received,
+        "approval is still outstanding, but the slow receiver lost the request"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exit_delivers_a_buffered_final_turn() {
+    let (h, path) = harness("burst_then_exit").await;
+    let core = &h.core;
+    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let a = core.start_thread(project.id, "first", &[]).await.unwrap();
+    let mut events = core.subscribe_events();
+    std::fs::write(h._dir.path().join("state/exit-now"), "").unwrap();
+
+    // Accept either ordering between process exit and the last stdout line,
+    // but the finished turn must eventually reach the timeline.
+    let completed = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(CoreEvent::Thread { thread_id, event, .. }) = events.recv().await
+                && thread_id == a.thread_id
+                && let ThreadEvent::TimelineItemUpsert { item } = event.as_ref()
+                && item.id == "item"
+                && matches!(&item.kind, TimelineItemKind::AssistantMessage { text } if text.len() == 1_000_000)
+            {
+                break;
+            }
+        }
+    }).await;
+    core.shutdown().await.unwrap();
+    assert!(
+        completed.is_ok(),
+        "final turn/completed item was lost on exit"
+    );
+}
+
+#[tokio::test]
+async fn send_cannot_overtake_pending_read_only_change() {
+    let (h, _, id) = closed_thread("complete").await;
+    let core = &h.core;
+    core.open_thread(&id).await.unwrap();
+    let mut options = ThreadOptions {
+        approval_preset: ApprovalPreset::WorkspaceWrite,
+        plan_mode: true,
+        ..ThreadOptions::default()
+    };
+    core.set_thread_options(&id, options.clone()).await.unwrap();
+    options.approval_preset = ApprovalPreset::ReadOnly;
+    let edit = core.set_thread_options(&id, options);
+    tokio::pin!(edit);
+    // Begin validation. Model a send from a newly mounted editor before the reply.
+    assert_pending(edit.as_mut()).await;
+    let (send, saved) = tokio::join!(
+        biased;
+        core.send_message(&id, "second", &[]),
+        edit.as_mut()
+    );
+    send.unwrap();
+    assert_eq!(
+        saved.unwrap().options.approval_preset,
+        ApprovalPreset::ReadOnly
+    );
+    core.shutdown().await.unwrap();
+    let request = h.last_turn_start();
+    assert_eq!(
+        request["message"]["params"]["sandboxPolicy"]["type"],
+        "readOnly"
+    );
+}
+
+async fn wait_for_stream_burst(
+    core: &RelayCore,
+    project: i64,
+    fast: &mut broadcast::Receiver<CoreEvent>,
+) {
+    let b = core
+        .start_thread(project, "stream-burst", &[])
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(CoreEvent::Thread { thread_id, event, .. }) = fast.recv().await
+                && thread_id == b.thread_id
+                && matches!(event.as_ref(), ThreadEvent::TitleChanged { title } if title == "after stream") {
+                break;
+            }
+        }
+    }).await.unwrap();
+}
+
+// Delimit a burst with a probe so the test can check everything the shell receives,
+// including notifications that might be replayed after a snapshot.
+async fn collect_after_burst(h: &Harness, project: i64, mut slow: EventBridge) -> Vec<CoreEvent> {
+    let core = &h.core;
+    let mut fast = core.subscribe_events();
+    wait_for_stream_burst(core, project, &mut fast).await;
+    core.probe().await.unwrap();
+    let events = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut events = vec![];
+        while let Some(update) = slow.recv().await {
+            match update {
+                BridgeUpdate::Recovery(batch) => events.extend(batch),
+                BridgeUpdate::Event(CoreEvent::CodexStatus { .. }) => break,
+                BridgeUpdate::Event(event) => events.push(event),
+            }
+        }
+        events
+    })
+    .await
+    .unwrap();
+    core.shutdown().await.unwrap();
+    events
+}
+
+#[tokio::test]
+async fn recovery_clears_a_pending_approval_after_process_exit() {
+    let (h, path) = harness("approval").await;
+    let core = &h.core;
+    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let mut fast = core.subscribe_events();
+    let a = core
+        .start_thread(project.id, "exit-during-approval", &[])
+        .await
+        .unwrap();
+    let id = &a.thread_id;
+    wait_for_status(&mut fast, id, ThreadLifecycleStatus::WaitingApproval).await;
+    let slow = EventBridge::new(core.clone());
+    assert_eq!(
+        core.open_thread(id).await.unwrap().pending_requests.len(),
+        1
+    );
+    std::fs::write(h._dir.path().join("state/exit-now"), "").unwrap();
+    wait_for_status(&mut fast, id, ThreadLifecycleStatus::Error).await;
+    let events = collect_after_burst(&h, project.id, slow).await;
+    assert!(events.iter().any(|update| matches!(update,
+        CoreEvent::Thread { thread_id, event, .. } if thread_id == id && event.pending_count() == Some(0)
+    )), "shell still displays a request from a dead process");
+}
+
+#[tokio::test]
+async fn approval_notification_survives_bridge_lag() {
+    let (h, path) = harness("approval").await;
+    let core = &h.core;
+    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let mut fast = core.subscribe_events();
+    let slow = EventBridge::new(core.clone());
+    let a = core.start_thread(project.id, "first", &[]).await.unwrap();
+    let id = &a.thread_id;
+    wait_for_status(&mut fast, id, ThreadLifecycleStatus::WaitingApproval).await;
+    let events = collect_after_burst(&h, project.id, slow).await;
+    assert!(events.iter().any(|update| matches!(update,
+        CoreEvent::Thread { thread_id, event, .. } if thread_id == id && event.pending_count() == Some(1)
+    )));
+    assert_eq!(events.iter().filter(|update| matches!(update,
+        CoreEvent::Notification { notification } if &notification.thread_id == id && notification.request_id.is_some()
+    )).count(), 1, "missing the event for OS notifications and sidebar unread");
+}
+
+#[tokio::test]
+async fn bridge_recovery_does_not_repeat_a_delivered_approval() {
+    let (h, path) = harness("approval").await;
+    let core = &h.core;
+    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let mut slow = EventBridge::new(core.clone());
+    let a = core.start_thread(project.id, "first", &[]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(BridgeUpdate::Event(CoreEvent::Notification { notification })) =
+                slow.recv().await
+                && notification.thread_id == a.thread_id
+                && notification.request_id.is_some()
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let events = collect_after_burst(&h, project.id, slow).await;
+    assert!(!events.iter().any(|update| matches!(update,
+        CoreEvent::Notification { notification } if notification.thread_id == a.thread_id && notification.request_id.is_some()
+    )));
+}
+
+#[tokio::test]
+async fn child_open_does_not_outlive_parent_deletion() {
+    let (h, _, id) = closed_thread("complete").await;
+    let core = &h.core;
+    h.add_child(&id);
+
+    let deletion = core.delete_thread(&id);
+    tokio::pin!(deletion);
+    assert_pending(deletion.as_mut()).await;
+    let (during, deleted) = tokio::join!(
+        biased;
+        core.open_subagent(&id, "thread-child"),
+        &mut deletion
+    );
+    deleted.unwrap();
+    let later = core.open_subagent(&id, "thread-child").await;
+    core.shutdown().await.unwrap();
+    assert!(
+        during.is_err() && later.is_err(),
+        "opened child during delete: {} and after delete: {}",
+        during.is_ok(),
+        later.is_ok()
+    );
+}
+
+#[tokio::test]
+async fn queue_removal_before_completion_is_not_blocked_by_plan_validation() {
+    remove_during_plan_validation(false).await;
+}
+
+#[tokio::test]
+async fn queue_removal_after_completion_is_not_blocked_by_plan_validation() {
+    remove_during_plan_validation(true).await;
+}
+
+async fn remove_during_plan_validation(complete_first: bool) {
+    let (h, path) = harness("slow_plan").await;
+    let core = &h.core;
+    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let first = core.start_thread(project.id, "first", &[]).await.unwrap();
+    let id = &first.thread_id;
+    let queued = core
+        .queue_message(id, "cancel this message", &[], "turn-1")
+        .await
+        .unwrap();
+    // Keep another message in the batch to verify automatic delivery also
+    // observes the pending change from Workspace write to Read only.
+    core.queue_message(id, "keep this message", &[], "turn-1")
+        .await
+        .unwrap();
+    core.set_thread_options(
+        id,
+        ThreadOptions {
+            approval_preset: ApprovalPreset::WorkspaceWrite,
+            ..ThreadOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let validating = core.clone();
+    let thread = id.clone();
+    let plan = tokio::spawn(async move {
+        validating
+            .set_thread_options(
+                &thread,
+                ThreadOptions {
+                    plan_mode: true,
+                    ..ThreadOptions::default()
+                },
+            )
+            .await
+    });
+    wait_for_rpc(&h, "collaborationMode/list").await;
+    let mut events = core.subscribe_events();
+    let state = h._dir.path().join("state");
+    let complete = async {
+        std::fs::write(state.join("release-turn"), "").unwrap();
+        wait_for_status(&mut events, id, ThreadLifecycleStatus::Idle).await;
+    };
+    let remove = core.remove_queue_item(id, queued.id);
+    let removed = if complete_first {
+        complete.await;
+        tokio::time::timeout(Duration::from_secs(2), remove)
+            .await
+            .expect("a pending Plan check must not claim the queue")
+    } else {
+        // Start removal before permitting a normal completion of the first turn.
+        let (removed, ()) = tokio::join!(biased; remove, complete);
+        removed
+    };
+    std::fs::write(state.join("release-plan"), "").unwrap();
+    plan.await.unwrap().unwrap();
+    wait_for_status(&mut events, id, ThreadLifecycleStatus::Idle).await;
+    core.shutdown().await.unwrap();
+    let log = std::fs::read_to_string(h._dir.path().join("fake-codex.jsonl")).unwrap();
+    assert!(
+        !log.contains("cancel this message"),
+        "sent after removal was requested: {removed:?}"
+    );
+    removed.unwrap();
+    let start = h.last_turn_start();
+    assert!(start.to_string().contains("keep this message"));
+    assert_eq!(
+        start["message"]["params"]["sandboxPolicy"]["type"],
+        "readOnly"
+    );
+}
+
+// Stop the second Plan lookup, after the first turn ends but before the next turn/start.
+async fn paused_delivery_plan_check() -> (Harness, String) {
+    let (h, path) = harness("slow_plan").await;
+    let core = &h.core;
+    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let first = core.start_thread(project.id, "first", &[]).await.unwrap();
+    let id = &first.thread_id;
+    core.queue_message(id, "keep me", &[], "turn-1")
+        .await
+        .unwrap();
+    let state = h._dir.path().join("state");
+    std::fs::write(state.join("release-plan"), "").unwrap();
+    core.set_thread_options(
+        id,
+        ThreadOptions {
+            plan_mode: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    std::fs::remove_file(state.join("release-plan")).unwrap();
+    let mut events = core.subscribe_events();
+    std::fs::write(state.join("release-turn"), "").unwrap();
+    wait_for_status(&mut events, id, ThreadLifecycleStatus::Idle).await;
+    // Separate the option edit's validation from auto-delivery's second lookup.
+    let log = h._dir.path().join("fake-codex.jsonl");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while std::fs::read_to_string(&log)
+            .unwrap()
+            .matches("\"collaborationMode/list\"")
+            .count()
+            < 2
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    (h, first.thread_id)
+}
+
+#[tokio::test]
+async fn recovery_includes_queue_removal_after_exit() {
+    let (h, path) = harness("approval").await;
+    let core = &h.core;
+    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let mut fast = core.subscribe_events();
+    let first = core
+        .start_thread(project.id, "exit-during-approval", &[])
+        .await
+        .unwrap();
+    let id = &first.thread_id;
+    wait_for_status(&mut fast, id, ThreadLifecycleStatus::WaitingApproval).await;
+    let cancel = core
+        .queue_message(id, "remove after exit", &[], "turn-1")
+        .await
+        .unwrap();
+    std::fs::write(h._dir.path().join("state/exit-now"), "").unwrap();
+    wait_for_status(&mut fast, id, ThreadLifecycleStatus::Error).await;
+    let slow = EventBridge::new(core.clone());
+    core.remove_queue_item(id, cancel.id).await.unwrap();
+    let events = collect_after_burst(&h, project.id, slow).await;
+    let queue = events
+        .iter()
+        .filter_map(|update| match update {
+            CoreEvent::Thread {
+                thread_id, event, ..
+            } if thread_id == id => match event.as_ref() {
+                ThreadEvent::Snapshot { snapshot } => Some(&snapshot.queue),
+                ThreadEvent::QueueChanged { items } => Some(items),
+                _ => None,
+            },
+            _ => None,
+        })
+        .next_back()
+        .expect("missing recovered queue");
+    assert!(queue.is_empty(), "removed items in recovery: {queue:?}");
+}
+
+#[tokio::test]
+async fn child_open_suspended_at_first_lock_cannot_join_a_new_registration() {
+    let (h, project, id) = closed_thread("complete").await;
+    h.add_child(&id);
+    let core = &h.core;
+    let removal = core.remove_project(project);
+    let open = core.open_subagent(&id, "thread-child");
+    tokio::pin!(removal, open);
+    // Suspend removal after reserving the runtime-map mutex and before
+    // unregistering the project. The child open must wait for that mutex.
+    for _ in 0..1024 {
+        if !tokio::task::coop::has_budget_remaining() {
+            break;
+        }
+        tokio::task::consume_budget().await;
+    }
+    assert!(!tokio::task::coop::has_budget_remaining());
+    std::future::poll_fn(|cx| {
+        assert!(removal.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    tokio::task::yield_now().await;
+    assert_pending(open.as_mut()).await;
+    removal.await.unwrap();
+    let path = h._dir.path().join("project");
+    let restored = core.add_project(path.to_str().unwrap()).await.unwrap();
+    assert_eq!(project, restored.id);
+    let outcome = open.await;
+    core.shutdown().await.unwrap();
+    assert_eq!(outcome.unwrap_err().code, codes::PROJECT_NOT_FOUND);
+}
+
+#[tokio::test]
+async fn lag_does_not_suppress_a_buffered_exit_error() {
+    let (h, path) = harness("approval").await;
+    let core = &h.core;
+    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let mut fast = core.subscribe_events();
+    let first = core
+        .start_thread(project.id, "exit-during-approval", &[])
+        .await
+        .unwrap();
+    let id = &first.thread_id;
+    wait_for_status(&mut fast, id, ThreadLifecycleStatus::WaitingApproval).await;
+    let mut slow = EventBridge::new(core.clone());
+    wait_for_stream_burst(core, project.id, &mut fast).await;
+    // The crash is AFTER the burst. Its error is still in the broadcast buffer.
+    let mut control = core.subscribe_events();
+    std::fs::write(h._dir.path().join("state/exit-now"), "").unwrap();
+    wait_for_status(&mut fast, id, ThreadLifecycleStatus::Error).await;
+    core.probe().await.unwrap();
+    let has_detail = |event: &CoreEvent| {
+        let CoreEvent::Thread {
+            thread_id, event, ..
+        } = event
+        else {
+            return false;
+        };
+        if thread_id != id {
+            return false;
+        }
+        let error = match event.as_ref() {
+            ThreadEvent::Snapshot { snapshot } => snapshot.last_error.as_deref(),
+            ThreadEvent::StatusChanged { error, .. } => error.as_deref(),
+            _ => None,
+        };
+        error.is_some_and(|message| message.contains("exited unexpectedly"))
+    };
+    let mut original = false;
+    while let Ok(event) = control.try_recv() {
+        original |= has_detail(&event);
+    }
+    assert!(original, "fixture did not send the crash detail");
+    let detail = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(update) = slow.recv().await {
+            match update {
+                BridgeUpdate::Recovery(batch) if batch.iter().any(has_detail) => return true,
+                BridgeUpdate::Event(CoreEvent::CodexStatus { .. }) => break,
+                BridgeUpdate::Event(event) if has_detail(&event) => return true,
+                _ => {}
+            }
+        }
+        false
+    })
+    .await
+    .unwrap();
+    core.shutdown().await.unwrap();
+    assert!(
+        detail,
+        "the thread lost its buffered failure detail and retry banner"
+    );
+}
+
+#[tokio::test]
+async fn closed_drain_must_not_publish_errors_into_a_reopened_thread() {
+    let (h, id) = paused_delivery_plan_check().await;
+    let core = &h.core;
+    let id = &id;
+    let state = h._dir.path().join("state");
+    core.archive_thread(id).await.unwrap();
+    core.unarchive_thread(id).await.unwrap();
+    let reopened = core.open_thread(id).await.unwrap();
+    assert_eq!(reopened.status, ThreadLifecycleStatus::Idle);
+    assert_eq!(reopened.queue.len(), 1);
+    assert_eq!(reopened.queue[0].text, "keep me");
+    assert!(!reopened.queue[0].delivery_uncertain);
+    let mut late = core.subscribe_events();
+    std::fs::write(state.join("release-plan"), "").unwrap();
+    // Let the old check and its queue cleanup finish before inspecting the stream.
+    core.set_thread_options(id, ThreadOptions::default())
+        .await
+        .unwrap();
+    let mut stale = None;
+    while let Ok(update) = late.try_recv() {
+        if let CoreEvent::Thread {
+            thread_id,
+            seq,
+            event,
+        } = update
+            && &thread_id == id
+            && seq > reopened.seq
+            && matches!(
+                event.as_ref(),
+                ThreadEvent::StatusChanged {
+                    status: ThreadLifecycleStatus::Error,
+                    ..
+                } | ThreadEvent::QueueChanged { .. }
+            )
+        {
+            stale = Some((seq, event));
+        }
+    }
+    core.shutdown().await.unwrap();
+    assert!(
+        stale.is_none(),
+        "old runtime overtook new snapshot {}: {stale:?}",
+        reopened.seq
+    );
 }

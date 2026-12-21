@@ -417,6 +417,46 @@ async fn user_question_response_is_sent() {
 }
 
 #[tokio::test]
+async fn rename_after_exit_updates_the_retained_snapshot_and_emits_the_new_title() {
+    let h = harness("lost_queue_reply").await;
+    let runtime = &h.runtime;
+    let id = runtime
+        .start_thread(h.project_id, "first", &[])
+        .await
+        .unwrap()
+        .thread_id;
+    runtime.rename(&id, "Original").await.unwrap();
+    // The fixture exits when the queued turn starts.
+    runtime.send(&id, "second", &[]).await.unwrap();
+    runtime.interrupt(&id).await.unwrap();
+    let exited = wait_snapshot(runtime, &id, "process exit", |snapshot| {
+        snapshot
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("exited unexpectedly"))
+    })
+    .await;
+    assert_eq!(exited.title.as_deref(), Some("Original"));
+
+    runtime.rename(&id, "  Renamed  ").await.unwrap();
+    assert!(!runtime.is_live(&id).await);
+    let retained = runtime.snapshot(&id).await.unwrap();
+    assert_eq!(retained.title.as_deref(), Some("Renamed"));
+    assert_eq!(retained.last_error, exited.last_error);
+    assert_eq!(retained.seq, exited.seq + 1);
+    assert!(h.sink.events().iter().any(|update| matches!(update,
+        CoreEvent::Thread { thread_id, seq, event }
+            if thread_id == &id && *seq == retained.seq
+                && matches!(event.as_ref(), ThreadEvent::TitleChanged { title } if title == "Renamed")
+    )));
+    assert_eq!(
+        runtime.open_thread(&id).await.unwrap().title,
+        retained.title
+    );
+    runtime.close_all().await.unwrap();
+}
+
+#[tokio::test]
 async fn queue_merges_in_order_after_interrupt() {
     let harness = harness("hold_first").await;
     let snapshot = harness
@@ -1145,6 +1185,16 @@ async fn subagent_history_is_read_only_and_nested_children_open() {
         .unwrap();
     assert!(grandchild.read_only);
     assert_eq!(grandchild.parent_thread_id.as_deref(), Some("thread-child"));
+
+    harness.runtime.close_thread(&root.thread_id).await.unwrap();
+    assert!(harness.runtime.snapshot("thread-child").await.is_none());
+    assert!(
+        harness
+            .runtime
+            .snapshot("thread-grandchild")
+            .await
+            .is_none()
+    );
     harness.runtime.close_all().await.unwrap();
 }
 

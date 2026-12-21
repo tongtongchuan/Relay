@@ -2,6 +2,7 @@ import { fireEvent, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useAppStore } from "../stores/appStore";
+import { createThreadReplica } from "../stores/threadStore";
 import { makeSessionSummary, makeSnapshot, sampleProject, sampleSettings } from "../test/mockIpc";
 import { renderWithProviders } from "../test/render";
 import { Sidebar, type SidebarProps } from "./Sidebar";
@@ -158,10 +159,7 @@ describe("Sidebar", () => {
       unreadThreads: { "thread-1": true },
       activeThreadId: "thread-1",
       threadStates: {
-        "thread-1": {
-          snapshot: makeSnapshot({ status: "running" }),
-          expectedSeq: 2, needsResync: false, lastError: null, notice: null,
-        },
+        "thread-1": createThreadReplica(makeSnapshot({ status: "running" })),
       },
     });
     const { rerender } = renderWithProviders(<Sidebar {...props} />);
@@ -198,31 +196,25 @@ describe("Sidebar", () => {
     const props = makeProps({
       sessionsByProject: { 1: [summary] },
       threadStates: {
-        "thread-1": {
-          snapshot: makeSnapshot({
-            status: "waitingApproval",
-            activeTurnId: "turn-1",
-            pendingRequests: [
-              {
-                requestId: "req-1",
-                createdAt: 1,
-                kind: {
-                  type: "commandApproval",
-                  itemId: "item-1",
-                  turnId: "turn-1",
-                  command: "ls",
-                  cwd: null,
-                  reason: null,
-                  decisions: ["accept", "decline"].map((kind) => ({ id: kind, kind, description: null })),
-                },
+        "thread-1": createThreadReplica(makeSnapshot({
+          status: "waitingApproval",
+          activeTurnId: "turn-1",
+          pendingRequests: [
+            {
+              requestId: "req-1",
+              createdAt: 1,
+              kind: {
+                type: "commandApproval",
+                itemId: "item-1",
+                turnId: "turn-1",
+                command: "ls",
+                cwd: null,
+                reason: null,
+                decisions: ["accept", "decline"].map((kind) => ({ id: kind, kind, description: null })),
               },
-            ],
-          }),
-          expectedSeq: 2,
-          needsResync: false,
-          lastError: null,
-          notice: null,
-        },
+            },
+          ],
+        })),
       },
     });
     renderWithProviders(<Sidebar {...props} />);

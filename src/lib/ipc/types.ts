@@ -36,6 +36,7 @@ export type {
   ThreadGoal_Serialize as ThreadGoal,
   ThreadLifecycleStatus,
   ThreadOptions_Serialize as ThreadOptions,
+  ThreadOptionsUpdate_Serialize as ThreadOptionsUpdate,
   ThreadSnapshot_Serialize as ThreadSnapshot,
   TimelineItem_Serialize as TimelineItem,
   TimelineItemKind_Serialize as TimelineItemKind,

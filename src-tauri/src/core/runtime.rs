@@ -1,4 +1,7 @@
 mod delivery;
+mod open;
+
+use open::OpenOperation;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -8,7 +11,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex as SyncMutex;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
+use tokio::sync::{Mutex as AsyncMutex, RwLock, watch};
 
 use crate::codex::engine::{HISTORY_TIMEOUT, goal_set_params};
 use crate::codex::mapping::{self, IncomingServerRequest, MappedThreadEvent, ReasoningPart};
@@ -29,8 +32,8 @@ use crate::core::events::{
 };
 use crate::core::model::{
     Attachment, PendingRequest, PendingRequestKind, PendingResponse, Project, QueuedMessage,
-    SendOutcome, Session, ThreadGoal, ThreadLifecycleStatus, ThreadOptions, ThreadSnapshot,
-    TimelineItem, TimelineItemKind,
+    SendOutcome, Session, ThreadGoal, ThreadLifecycleStatus, ThreadOptions, ThreadOptionsUpdate,
+    ThreadSnapshot, TimelineItem, TimelineItemKind,
 };
 use crate::store::Store;
 
@@ -41,6 +44,7 @@ const GOAL_TIMEOUT: Duration = Duration::from_secs(15);
 #[derive(Clone)]
 pub struct RuntimeService {
     inner: Arc<RuntimeInner>,
+    pub(super) catalog: Arc<CatalogService>,
 }
 
 struct RuntimeInner {
@@ -48,23 +52,53 @@ struct RuntimeInner {
     engine: Arc<ProcessCodexEngine>,
     event_sink: Arc<dyn CoreEventSink>,
     runtimes: AsyncMutex<HashMap<String, Arc<ThreadRuntime>>>,
-    projects: SyncMutex<HashMap<i64, watch::Sender<()>>>,
+    projects: SyncMutex<ProjectRegistrations>,
     open_gates: SyncMutex<HashMap<String, Arc<OpenGate>>>,
-    seq_counters: SyncMutex<HashMap<String, Arc<AtomicU64>>>,
     shutdown_lock: AsyncMutex<()>,
     shutdown_in_progress: AtomicBool,
     shutdown_epoch: AtomicU64,
     shutdown_cancel: watch::Sender<u64>,
 }
 
+// A nested agent's project is unknown until we can read its ancestry.
+// Stamp removals so an operation can check its own project after that wait,
+// without cancelling opens in unrelated projects.
+#[derive(Default)]
+struct ProjectRegistrations {
+    revision: u64,
+    registrations: HashMap<i64, watch::Sender<u64>>,
+}
+
+impl ProjectRegistrations {
+    fn subscribe(&mut self, project_id: i64) -> watch::Receiver<u64> {
+        self.registrations
+            .entry(project_id)
+            .or_insert_with(|| watch::channel(0).0)
+            .subscribe()
+    }
+
+    fn remove(&mut self, project_id: i64) {
+        self.revision += 1;
+        self.registrations
+            .insert(project_id, watch::channel(self.revision).0);
+    }
+}
+
 // Dropping the project's sole sender cancels operations that have no runtime
 // yet. Re-adding the same directory reuses the id but starts a new lifetime.
-pub(super) struct ProjectLifetime {
+struct ProjectLifetime {
     project: Project,
-    cancel: watch::Receiver<()>,
+    cancel: watch::Receiver<u64>,
 }
 
 impl ProjectLifetime {
+    fn check_registration(&self, started: u64) -> CoreResult<()> {
+        if *self.cancel.borrow() > started {
+            return Err(Self::removed());
+        }
+        self.check()
+    }
+
     fn check(&self) -> CoreResult<()> {
         self.cancel
             .has_changed()
@@ -76,7 +110,7 @@ impl ProjectLifetime {
         CoreError::new(codes::PROJECT_NOT_FOUND, "Project was removed")
     }
 
-    pub(super) async fn run<T>(&self, work: impl Future<Output = CoreResult<T>>) -> CoreResult<T> {
+    async fn run<T>(&self, work: impl Future<Output = CoreResult<T>>) -> CoreResult<T> {
         let mut cancel = self.cancel.clone();
         tokio::select! {
             biased;
@@ -87,7 +121,14 @@ impl ProjectLifetime {
 }
 
 struct OpenGate {
-    lock: AsyncMutex<()>,
+    lock: RwLock<()>,
+    // Local edits can proceed during slow Codex I/O. Only publication must
+    // be serialized with the choice between a stored and a live edit.
+    publication: AsyncMutex<()>,
+    // Option validation and turn starts must run in order. Queue edits do
+    // not depend on validation and must stay available while it runs.
+    options: AsyncMutex<()>,
+    seq: AtomicU64,
     generation: AtomicU64,
     cancel: watch::Sender<u64>,
 }
@@ -96,7 +137,10 @@ impl OpenGate {
     fn new() -> Self {
         let (cancel, _) = watch::channel(0);
         Self {
-            lock: AsyncMutex::new(()),
+            lock: RwLock::new(()),
+            publication: AsyncMutex::new(()),
+            options: AsyncMutex::new(()),
+            seq: AtomicU64::new(0),
             generation: AtomicU64::new(0),
             cancel,
         }
@@ -155,7 +199,7 @@ struct ThreadRuntime {
     thread_id: String,
     project_id: Option<i64>,
     project_path: String,
-    parent_thread_id: Option<String>,
+    ancestors: Vec<String>,
     read_only: bool,
     store: Arc<Store>,
     engine: Arc<ProcessCodexEngine>,
@@ -163,9 +207,12 @@ struct ThreadRuntime {
     transport: Arc<Transport>,
     state: AsyncMutex<RuntimeState>,
     op: AsyncMutex<()>,
+    // Queue removal only needs to exclude a queue mutation or an in-flight
+    // claim. Delivery acquires op, options, then queue in that order.
+    queue: AsyncMutex<()>,
     pending_raw: SyncMutex<HashMap<String, PendingEntry>>,
     closing: AtomicBool,
-    seq_counter: Arc<AtomicU64>,
+    gate: Arc<OpenGate>,
 }
 
 impl RuntimeService {
@@ -176,14 +223,18 @@ impl RuntimeService {
     ) -> Self {
         let (shutdown_cancel, _) = watch::channel(0);
         Self {
+            catalog: Arc::new(CatalogService::new(
+                store.clone(),
+                engine.clone(),
+                event_sink.clone(),
+            )),
             inner: Arc::new(RuntimeInner {
                 store,
                 engine,
                 event_sink,
                 runtimes: AsyncMutex::new(HashMap::new()),
-                projects: SyncMutex::new(HashMap::new()),
+                projects: SyncMutex::new(ProjectRegistrations::default()),
                 open_gates: SyncMutex::new(HashMap::new()),
-                seq_counters: SyncMutex::new(HashMap::new()),
                 shutdown_lock: AsyncMutex::new(()),
                 shutdown_in_progress: AtomicBool::new(false),
                 shutdown_epoch: AtomicU64::new(0),
@@ -196,30 +247,23 @@ impl RuntimeService {
         Arc::clone(&self.inner.engine)
     }
 
-    pub(super) fn project_lifetime(&self, project_id: i64) -> CoreResult<ProjectLifetime> {
+    fn project_lifetime(&self, project_id: i64) -> CoreResult<ProjectLifetime> {
         let mut projects = self.inner.projects.lock();
         let project = self.inner.store.get_project(project_id)?;
-        let sender = projects
-            .entry(project_id)
-            .or_insert_with(|| watch::channel(()).0);
         Ok(ProjectLifetime {
             project,
-            cancel: sender.subscribe(),
+            cancel: projects.subscribe(project_id),
         })
     }
 
-    pub(super) async fn remove_project(
-        &self,
-        project_id: i64,
-        catalog: &CatalogService,
-    ) -> CoreResult<()> {
+    pub(super) async fn remove_project(&self, project_id: i64) -> CoreResult<()> {
         // Registration checks its lifetime under this same lock. Either we cancel
         // an unfinished open/start or we take ownership of its registered runtime.
         let removed = {
             let mut runtimes = self.inner.runtimes.lock().await;
             let mut projects = self.inner.projects.lock();
-            catalog.projects_remove(project_id)?;
-            projects.remove(&project_id);
+            self.catalog.projects_remove(project_id)?;
+            projects.remove(project_id);
             runtimes
                 .extract_if(|_, runtime| runtime.project_id == Some(project_id))
                 .map(|(_, runtime)| {
@@ -233,45 +277,18 @@ impl RuntimeService {
     }
 
     pub async fn open_thread(&self, thread_id: &str) -> CoreResult<ThreadSnapshot> {
-        if self.inner.shutdown_in_progress.load(Ordering::SeqCst) {
-            return Err(open_cancelled_error(thread_id, "Relay is shutting down"));
-        }
-        if let Some(runtime) = self.live_runtime(thread_id).await {
-            return Ok(self.opened_snapshot(thread_id, &runtime).await);
-        }
-
-        let gate = self.open_gate_for(thread_id);
-        let generation = gate.generation.load(Ordering::SeqCst);
-        let shutdown_epoch = self.inner.shutdown_epoch.load(Ordering::SeqCst);
-        let mut gate_cancel = gate.cancel.subscribe();
-        let mut shutdown_cancel = self.inner.shutdown_cancel.subscribe();
-        let _open_guard = gate.lock.lock().await;
-        if self.inner.shutdown_in_progress.load(Ordering::SeqCst)
-            || !gate.is_current(generation)
-            || self.inner.shutdown_epoch.load(Ordering::SeqCst) != shutdown_epoch
-        {
-            return Err(open_cancelled_error(thread_id, "Thread open was cancelled"));
-        }
-        if let Some(runtime) = self.live_runtime(thread_id).await {
-            return Ok(self.opened_snapshot(thread_id, &runtime).await);
-        }
-
-        let session = self
-            .inner
-            .store
-            .get_session(thread_id)?
-            .ok_or_else(|| CoreError::not_found("Thread", thread_id))?;
-        let project = self.project_lifetime(session.project_id)?;
-        tokio::select! {
-            biased;
-            _ = wait_for_generation_change(&mut gate_cancel, generation) => {
-                Err(open_cancelled_error(thread_id, "Thread open was cancelled"))
+        let open = OpenOperation::new(self, thread_id, Vec::new())?;
+        open.run(async |session| {
+            if let Some(runtime) = self.live_runtime(thread_id).await {
+                return Ok(self.opened_snapshot(thread_id, &runtime).await);
             }
-            _ = wait_for_generation_change(&mut shutdown_cancel, shutdown_epoch) => {
-                Err(open_cancelled_error(thread_id, "Relay is shutting down"))
-            }
-            result = project.run(self.open_thread_inner(&session, &gate, generation, shutdown_epoch, &project)) => result,
-        }
+
+            // A catalog read can issue an archive correction. It belongs to
+            // the same cancellable operation as resume and registration.
+            let session = self.catalog.reconcile_archive(&session.thread_id).await?;
+            self.open_thread_inner(&session, &open).await
+        })
+        .await
     }
 
     async fn opened_snapshot(
@@ -289,13 +306,10 @@ impl RuntimeService {
     async fn open_thread_inner(
         &self,
         session: &Session,
-        gate: &Arc<OpenGate>,
-        generation: u64,
-        shutdown_epoch: u64,
-        lifetime: &ProjectLifetime,
+        open: &OpenOperation<'_>,
     ) -> CoreResult<ThreadSnapshot> {
         let thread_id = session.thread_id.as_str();
-        let project = &lifetime.project;
+        let project = &open.lifetime.project;
         if session.is_archived() {
             return Err(CoreError::new(
                 codes::THREAD_NOT_READY,
@@ -308,7 +322,6 @@ impl RuntimeService {
             .engine
             .spawn_initialized(Some(PathBuf::from(&project.path)))
             .await?;
-        let rx = transport.subscribe();
 
         let wire = presets::approval_wire(session.options.approval_preset, &project.path);
         let mut resume_params = ThreadResumeParams {
@@ -421,10 +434,16 @@ impl RuntimeService {
             .unwrap_or(false);
 
         let goal = fetch_goal(&transport, thread_id).await;
+        let _publication = open.gate.publication.lock().await;
+        let latest = self
+            .inner
+            .store
+            .get_session(thread_id)?
+            .ok_or_else(|| CoreError::not_found("Thread", thread_id))?;
         let queue = self.inner.store.list_queue(thread_id)?;
         let runtime_state = state_from_thread(
             &thread,
-            session.options.clone(),
+            latest.options,
             thread_model,
             thread_reasoning_effort,
             goal,
@@ -432,49 +451,7 @@ impl RuntimeService {
             plan_mode_active,
         );
 
-        let runtime = Arc::new(ThreadRuntime::new(
-            thread_id.to_string(),
-            Some(session.project_id),
-            project.path.clone(),
-            None,
-            false,
-            Arc::clone(&self.inner.store),
-            Arc::clone(&self.inner.engine),
-            Arc::clone(&self.inner.event_sink),
-            Arc::new(transport),
-            runtime_state,
-            self.seq_counter(thread_id),
-        ));
-
-        let snapshot = runtime.snapshot().await;
-        {
-            let mut runtimes = self.inner.runtimes.lock().await;
-            lifetime.check()?;
-            if self.inner.shutdown_in_progress.load(Ordering::SeqCst)
-                || !gate.is_current(generation)
-                || self.inner.shutdown_epoch.load(Ordering::SeqCst) != shutdown_epoch
-            {
-                drop(runtimes);
-                let _ = runtime.transport.close().await;
-                return Err(open_cancelled_error(thread_id, "Thread open was cancelled"));
-            }
-            runtimes.insert(thread_id.to_string(), Arc::clone(&runtime));
-        }
-        // Emit the initial snapshot before starting the live loop so every subsequent
-        // thread event has a strictly greater seq.
-        self.inner.event_sink.emit(CoreEvent::Thread {
-            thread_id: thread_id.to_string(),
-            seq: snapshot.seq,
-            event: Box::new(ThreadEvent::Snapshot {
-                snapshot: snapshot.clone(),
-            }),
-        });
-        runtime.spawn_event_loop(rx);
-        let _ = self
-            .inner
-            .store
-            .touch_session_opened(thread_id, mapping::now_ms());
-        Ok(runtime.snapshot().await)
+        open.register(transport, runtime_state).await
     }
 
     pub async fn start_thread(
@@ -517,7 +494,6 @@ impl RuntimeService {
             let _ = transport.close().await;
             return Err(shutting_down_error());
         }
-        let rx = transport.subscribe();
         let wire = presets::approval_wire(options.approval_preset, &project.path);
         let params = ThreadStartParams {
             model: options.model.clone(),
@@ -585,17 +561,13 @@ impl RuntimeService {
         runtime_state.status = ThreadLifecycleStatus::Starting;
 
         let runtime = Arc::new(ThreadRuntime::new(
+            &self.inner,
             thread_id.clone(),
-            Some(project_id),
-            project.path.clone(),
-            None,
-            false,
-            Arc::clone(&self.inner.store),
-            Arc::clone(&self.inner.engine),
-            Arc::clone(&self.inner.event_sink),
-            Arc::new(transport),
+            project,
+            Vec::new(),
+            transport,
             runtime_state,
-            self.seq_counter(&thread_id),
+            self.open_gate_for(&thread_id),
         ));
         let initial_snapshot = runtime.snapshot().await;
         // The initial turn owns the runtime before other commands can see it.
@@ -616,11 +588,9 @@ impl RuntimeService {
         self.inner.event_sink.emit(CoreEvent::Thread {
             thread_id: thread_id.clone(),
             seq: initial_snapshot.seq,
-            event: Box::new(ThreadEvent::Snapshot {
-                snapshot: initial_snapshot,
-            }),
+            event: Box::new(ThreadEvent::snapshot(initial_snapshot)),
         });
-        runtime.spawn_event_loop(rx);
+        runtime.spawn_event_loop();
 
         match runtime.start_turn_locked(text, attachments).await {
             Ok(_) => {
@@ -698,13 +668,17 @@ impl RuntimeService {
     }
 
     pub async fn queue_remove(&self, thread_id: &str, item_id: i64) -> CoreResult<()> {
-        if let Some(runtime) = self.live_runtime(thread_id).await {
+        let gate = self.open_gate_for(thread_id);
+        let _publication = gate.publication.lock().await;
+        if let Some(runtime) = self.registered_runtime(thread_id).await {
             runtime.queue_remove(item_id).await
         } else {
             let removed = self.inner.store.remove_queue_item(thread_id, item_id)?;
             if !removed {
                 return Err(CoreError::invalid_request("Queued message was not found"));
             }
+            let items = self.inner.store.list_queue(thread_id)?;
+            self.emit_offline_edit(thread_id, ThreadEvent::QueueChanged { items });
             Ok(())
         }
     }
@@ -728,19 +702,55 @@ impl RuntimeService {
         &self,
         thread_id: &str,
         options: ThreadOptions,
-    ) -> CoreResult<Session> {
+    ) -> CoreResult<ThreadOptionsUpdate> {
+        let gate = self.open_gate_for(thread_id);
+        // Validation is part of the edit. A later preset must not commit first
+        // and then be replaced by an older request that was waiting on Codex.
+        let _options = gate.options.lock().await;
         if options.plan_mode {
             self.ensure_plan_mode_available().await?;
         }
-        if let Some(runtime) = self.live_runtime(thread_id).await {
-            return runtime.set_options(options).await;
+        let _publication = gate.publication.lock().await;
+        if let Some(runtime) = self.registered_runtime(thread_id).await {
+            let update = runtime.set_options(options).await?;
+            if runtime.transport.is_closed()
+                && let Some(project_id) = runtime.project_id
+            {
+                self.inner.event_sink.sessions_changed(project_id);
+            }
+            return Ok(update);
         }
         let session = self
             .inner
             .store
             .update_session_options(thread_id, &options)?;
+        let seq = self.emit_offline_edit(
+            thread_id,
+            ThreadEvent::OptionsChanged {
+                effective_model: options.model.clone(),
+                effective_reasoning_effort: options.thinking.clone(),
+                options,
+            },
+        );
         self.inner.event_sink.sessions_changed(session.project_id);
-        Ok(session)
+        Ok(ThreadOptionsUpdate {
+            options: session.options,
+            seq,
+        })
+    }
+
+    fn emit_offline_edit(&self, thread_id: &str, event: ThreadEvent) -> u64 {
+        let seq = self
+            .open_gate_for(thread_id)
+            .seq
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
+        self.inner.event_sink.emit(CoreEvent::Thread {
+            thread_id: thread_id.to_owned(),
+            seq,
+            event: Box::new(event),
+        });
+        seq
     }
 
     pub async fn rename(&self, thread_id: &str, name: &str) -> CoreResult<()> {
@@ -748,12 +758,16 @@ impl RuntimeService {
         if name.is_empty() {
             return Err(CoreError::invalid_request("Thread title cannot be empty"));
         }
+        // A reopen reads the title from Codex. Keep it from replacing the
+        // snapshot between the rename request and the title update.
+        let gate = self.open_gate_for(thread_id);
+        let _open_guard = gate.lock.read().await;
         let session = self
             .inner
             .store
             .get_session(thread_id)?
             .ok_or_else(|| CoreError::not_found("Thread", thread_id))?;
-        if let Some(runtime) = self.live_runtime(thread_id).await {
+        if let Some(runtime) = self.registered_runtime(thread_id).await {
             runtime.rename(name).await?;
         } else {
             self.inner.engine.rename_thread(thread_id, name).await?;
@@ -835,6 +849,7 @@ impl RuntimeService {
         parent_thread_id: &str,
         child_thread_id: &str,
     ) -> CoreResult<ThreadSnapshot> {
+        let started = self.inner.projects.lock().revision;
         if parent_thread_id == child_thread_id {
             return Err(CoreError::invalid_request(
                 "A thread cannot be opened as its own subagent",
@@ -846,110 +861,67 @@ impl RuntimeService {
             ));
         }
 
-        if self.inner.shutdown_in_progress.load(Ordering::SeqCst) {
-            return Err(open_cancelled_error(
-                child_thread_id,
-                "Relay is shutting down",
-            ));
-        }
-        let gate = self.open_gate_for(child_thread_id);
-        let generation = gate.generation.load(Ordering::SeqCst);
-        let shutdown_epoch = self.inner.shutdown_epoch.load(Ordering::SeqCst);
-        let mut gate_cancel = gate.cancel.subscribe();
-        let mut shutdown_cancel = self.inner.shutdown_cancel.subscribe();
-        let _open_guard = gate.lock.lock().await;
-        if self.inner.shutdown_in_progress.load(Ordering::SeqCst)
-            || !gate.is_current(generation)
-            || self.inner.shutdown_epoch.load(Ordering::SeqCst) != shutdown_epoch
-        {
-            return Err(open_cancelled_error(
-                child_thread_id,
-                "Thread open was cancelled",
-            ));
-        }
-        tokio::select! {
-            biased;
-            _ = wait_for_generation_change(&mut gate_cancel, generation) => {
-                Err(open_cancelled_error(child_thread_id, "Thread open was cancelled"))
+        // Only root threads have catalog rows. Retain the verified chain
+        // so nested agents can share the same deletion and archive checks.
+        let ancestors = {
+            let runtimes = self.inner.runtimes.lock().await;
+            if let Some(child) = runtimes.get(child_thread_id)
+                && child.ancestors.last().map(String::as_str) != Some(parent_thread_id)
+            {
+                return Err(CoreError::invalid_request(
+                    "Thread cannot be opened as a subagent of this parent",
+                ));
             }
-            _ = wait_for_generation_change(&mut shutdown_cancel, shutdown_epoch) => {
-                Err(open_cancelled_error(child_thread_id, "Relay is shutting down"))
+            let mut ancestors = runtimes
+                .get(parent_thread_id)
+                .map(|parent| parent.ancestors.clone())
+                .unwrap_or_default();
+            if ancestors.iter().any(|id| id == child_thread_id) {
+                return Err(CoreError::invalid_request(
+                    "A thread cannot be its own ancestor",
+                ));
             }
-            result = self.open_subagent_inner(
-                parent_thread_id,
-                child_thread_id,
-                &gate,
-                generation,
-                shutdown_epoch,
-            ) => result,
-        }
+            ancestors.push(parent_thread_id.to_owned());
+            ancestors
+        };
+        let open = OpenOperation::new(self, child_thread_id, ancestors)?;
+        open.lifetime.check_registration(started)?;
+        open.run(async |root| {
+            let options = if let Some(parent) = self.live_runtime(parent_thread_id).await {
+                parent.state.lock().await.options.clone()
+            } else if root.thread_id == parent_thread_id {
+                root.options
+            } else {
+                return Err(CoreError::not_found("Parent thread", parent_thread_id));
+            };
+            if let Some(child) = self.live_runtime(child_thread_id).await {
+                if child.ancestors != open.ancestors {
+                    return Err(CoreError::invalid_request(
+                        "Thread cannot be opened as a subagent of this parent",
+                    ));
+                }
+                return Ok(child.snapshot().await);
+            }
+            self.open_subagent_inner(&open, parent_thread_id, options)
+                .await
+        })
+        .await
     }
 
     async fn open_subagent_inner(
         &self,
+        open: &OpenOperation<'_>,
         parent_thread_id: &str,
-        child_thread_id: &str,
-        gate: &Arc<OpenGate>,
-        generation: u64,
-        shutdown_epoch: u64,
+        options: ThreadOptions,
     ) -> CoreResult<ThreadSnapshot> {
-        if let Some(runtime) = self.live_runtime(child_thread_id).await {
-            if runtime.read_only && runtime.parent_thread_id.as_deref() == Some(parent_thread_id) {
-                return Ok(runtime.snapshot().await);
-            }
-            return Err(CoreError::invalid_request(
-                "Thread cannot be opened as a subagent of this parent",
-            ));
-        }
-
-        let parent_runtime = self.live_runtime(parent_thread_id).await;
-        let (project_id, project_path, options) = if let Some(parent) = parent_runtime {
-            (
-                parent.project_id,
-                parent.project_path.clone(),
-                parent.state.lock().await.options.clone(),
-            )
-        } else {
-            let (session, project) = self
-                .inner
-                .store
-                .get_session_with_project(parent_thread_id)?
-                .ok_or_else(|| CoreError::not_found("Parent thread", parent_thread_id))?;
-            if session.is_archived() {
-                return Err(CoreError::new(
-                    codes::THREAD_NOT_READY,
-                    "Unarchive this thread before opening its subagents",
-                ));
-            }
-            (Some(session.project_id), project.path, session.options)
-        };
-
-        if let Some(runtime) = self.live_runtime(child_thread_id).await {
-            if runtime.read_only && runtime.parent_thread_id.as_deref() == Some(parent_thread_id) {
-                return Ok(runtime.snapshot().await);
-            }
-            return Err(CoreError::invalid_request(
-                "Thread cannot be opened as a subagent of this parent",
-            ));
-        }
-
-        let lifetime = self.project_lifetime(project_id.ok_or_else(ProjectLifetime::removed)?)?;
-        let transport = lifetime
-            .run(
-                self.inner
-                    .engine
-                    .spawn_initialized(Some(PathBuf::from(&project_path))),
-            )
+        let child_thread_id = open.thread_id;
+        let project_path = &open.lifetime.project.path;
+        let transport = self
+            .inner
+            .engine
+            .spawn_initialized(Some(PathBuf::from(project_path)))
             .await?;
-        let rx = transport.subscribe();
-        let thread = match lifetime
-            .run(load_readonly_thread(
-                &transport,
-                child_thread_id,
-                &project_path,
-            ))
-            .await
-        {
+        let thread = match load_readonly_thread(&transport, child_thread_id, project_path).await {
             Ok(thread) => thread,
             Err(error) => {
                 let _ = transport.close().await;
@@ -980,63 +952,36 @@ impl RuntimeService {
             Vec::new(),
             false,
         );
-        let runtime = Arc::new(ThreadRuntime::new(
-            child_thread_id.to_string(),
-            project_id,
-            project_path,
-            Some(parent_thread_id.to_string()),
-            true,
-            Arc::clone(&self.inner.store),
-            Arc::clone(&self.inner.engine),
-            Arc::clone(&self.inner.event_sink),
-            Arc::new(transport),
-            runtime_state,
-            self.seq_counter(child_thread_id),
-        ));
-        let snapshot = runtime.snapshot().await;
-        {
-            let mut runtimes = self.inner.runtimes.lock().await;
-            if self.inner.shutdown_in_progress.load(Ordering::SeqCst)
-                || !gate.is_current(generation)
-                || self.inner.shutdown_epoch.load(Ordering::SeqCst) != shutdown_epoch
-            {
-                drop(runtimes);
-                let _ = runtime.transport.close().await;
-                return Err(open_cancelled_error(
-                    child_thread_id,
-                    "Thread open was cancelled",
-                ));
-            }
-            lifetime.check()?;
-            runtimes.insert(child_thread_id.to_string(), Arc::clone(&runtime));
-        }
-        self.inner.event_sink.emit(CoreEvent::Thread {
-            thread_id: child_thread_id.to_string(),
-            seq: snapshot.seq,
-            event: Box::new(ThreadEvent::Snapshot {
-                snapshot: snapshot.clone(),
-            }),
-        });
-        runtime.spawn_event_loop(rx);
-        Ok(runtime.snapshot().await)
+        open.register(transport, runtime_state).await
     }
 
     pub async fn close_thread(&self, thread_id: &str) -> CoreResult<()> {
+        self.with_closed_thread(thread_id, async { Ok(()) }).await
+    }
+
+    // Keep subsequent opens outside the gate until the catalog mutation commits.
+    pub(super) async fn with_closed_thread<T>(
+        &self,
+        thread_id: &str,
+        work: impl Future<Output = CoreResult<T>>,
+    ) -> CoreResult<T> {
         let gate = self.open_gate_for(thread_id);
         gate.cancel();
-        let _open_guard = gate.lock.lock().await;
-        let runtime = {
+        let _open_guard = gate.lock.write().await;
+        let removed = {
             let mut runtimes = self.inner.runtimes.lock().await;
-            let runtime = runtimes.remove(thread_id);
-            if let Some(runtime) = &runtime {
-                runtime.closing.store(true, Ordering::SeqCst);
-            }
-            runtime
+            runtimes
+                .extract_if(|id, runtime| {
+                    id == thread_id || runtime.ancestors.iter().any(|a| a == thread_id)
+                })
+                .map(|(_, runtime)| {
+                    runtime.closing.store(true, Ordering::SeqCst);
+                    runtime
+                })
+                .collect()
         };
-        if let Some(runtime) = runtime {
-            Self::shutdown_runtime(&runtime).await;
-        }
-        Ok(())
+        Self::shutdown_group(removed).await;
+        work.await
     }
 
     pub async fn close_all(&self) -> CoreResult<()> {
@@ -1055,7 +1000,7 @@ impl RuntimeService {
         }
         self.shutdown_runtimes().await;
         for gate in gates {
-            let _gate_guard = gate.lock.lock().await;
+            let _gate_guard = gate.lock.write().await;
         }
         // An open that raced with cancellation may have inserted its runtime just before
         // releasing the gate. Drain once more after every open has settled.
@@ -1146,15 +1091,18 @@ impl RuntimeService {
         summaries
     }
 
-    pub(super) async fn pending_counts(&self) -> HashMap<String, usize> {
-        let mut counts = HashMap::new();
-        for runtime in self.live_roots(None).await {
-            let count = runtime.state.lock().await.pending.len();
-            if count > 0 {
-                counts.insert(runtime.thread_id.clone(), count);
+    pub(super) async fn recovery_snapshots(&self) -> Vec<ThreadSnapshot> {
+        let runtimes: Vec<_> = self.inner.runtimes.lock().await.values().cloned().collect();
+        let mut snapshots = Vec::with_capacity(runtimes.len());
+        for runtime in runtimes {
+            let snapshot = runtime.snapshot().await;
+            // An unexpected exit clears pending requests. Keep its final
+            // snapshot recoverable until a replacement or explicit close.
+            if !runtime.closing.load(Ordering::SeqCst) {
+                snapshots.push(snapshot);
             }
         }
-        counts
+        snapshots
     }
 
     pub async fn is_live(&self, thread_id: &str) -> bool {
@@ -1210,15 +1158,22 @@ impl RuntimeService {
             .ok_or_else(|| CoreError::not_found("Thread", thread_id))
     }
 
+    // Local edits must advance the same replica used for bridge recovery,
+    // even after its transport has exited. Only RPCs require a live process.
+    async fn registered_runtime(&self, thread_id: &str) -> Option<Arc<ThreadRuntime>> {
+        self.inner
+            .runtimes
+            .lock()
+            .await
+            .get(thread_id)
+            .filter(|runtime| !runtime.closing.load(Ordering::SeqCst))
+            .cloned()
+    }
+
     async fn live_runtime(&self, thread_id: &str) -> Option<Arc<ThreadRuntime>> {
-        let mut runtimes = self.inner.runtimes.lock().await;
-        if let Some(runtime) = runtimes.get(thread_id) {
-            if !runtime.transport.is_closed() && !runtime.closing.load(Ordering::SeqCst) {
-                return Some(Arc::clone(runtime));
-            }
-            runtimes.remove(thread_id);
-        }
-        None
+        self.registered_runtime(thread_id)
+            .await
+            .filter(|runtime| !runtime.transport.is_closed())
     }
 
     async fn ensure_plan_mode_available(&self) -> CoreResult<()> {
@@ -1237,15 +1192,6 @@ impl RuntimeService {
             || self.inner.shutdown_epoch.load(Ordering::SeqCst) != epoch
     }
 
-    fn seq_counter(&self, thread_id: &str) -> Arc<AtomicU64> {
-        let mut counters = self.inner.seq_counters.lock();
-        Arc::clone(
-            counters
-                .entry(thread_id.to_string())
-                .or_insert_with(|| Arc::new(AtomicU64::new(0))),
-        )
-    }
-
     fn open_gate_for(&self, thread_id: &str) -> Arc<OpenGate> {
         let mut gates = self.inner.open_gates.lock();
         Arc::clone(
@@ -1257,36 +1203,32 @@ impl RuntimeService {
 }
 
 impl ThreadRuntime {
-    #[allow(clippy::too_many_arguments)]
     fn new(
+        inner: &RuntimeInner,
         thread_id: String,
-        project_id: Option<i64>,
-        project_path: String,
-        parent_thread_id: Option<String>,
-        read_only: bool,
-        store: Arc<Store>,
-        engine: Arc<ProcessCodexEngine>,
-        event_sink: Arc<dyn CoreEventSink>,
-        transport: Arc<Transport>,
+        project: &Project,
+        ancestors: Vec<String>,
+        transport: Transport,
         mut state: RuntimeState,
-        seq_counter: Arc<AtomicU64>,
+        gate: Arc<OpenGate>,
     ) -> Self {
-        state.seq = seq_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        state.seq = gate.seq.fetch_add(1, Ordering::SeqCst) + 1;
         Self {
             thread_id,
-            project_id,
-            project_path,
-            parent_thread_id,
-            read_only,
-            store,
-            engine,
-            event_sink,
-            transport,
+            project_id: Some(project.id),
+            project_path: project.path.clone(),
+            read_only: !ancestors.is_empty(),
+            ancestors,
+            store: Arc::clone(&inner.store),
+            engine: Arc::clone(&inner.engine),
+            event_sink: Arc::clone(&inner.event_sink),
+            transport: Arc::new(transport),
             state: AsyncMutex::new(state),
             op: AsyncMutex::new(()),
+            queue: AsyncMutex::new(()),
             pending_raw: SyncMutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
-            seq_counter,
+            gate,
         }
     }
 
@@ -1309,7 +1251,7 @@ impl ThreadRuntime {
         ThreadSnapshot {
             thread_id: self.thread_id.clone(),
             project_id: self.project_id,
-            parent_thread_id: self.parent_thread_id.clone(),
+            parent_thread_id: self.ancestors.last().cloned(),
             read_only: self.read_only,
             title: state.title.clone(),
             status: state.status,
@@ -1322,6 +1264,7 @@ impl ThreadRuntime {
             queue: state.queue.clone(),
             active_turn_id: state.active_turn_id.clone(),
             last_interrupted: state.last_interrupted,
+            last_error: state.last_error.clone(),
             seq: state.seq,
         }
     }
@@ -1335,37 +1278,21 @@ impl ThreadRuntime {
     }
 
     fn emit_state_event(&self, state: &mut RuntimeState, event: ThreadEvent) -> u64 {
-        let seq = self.seq_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let seq = self.gate.seq.fetch_add(1, Ordering::SeqCst) + 1;
         state.seq = seq;
         self.emit_thread(seq, event);
         seq
     }
 
-    fn emit_notification(
-        &self,
-        state: &RuntimeState,
-        kind: NotificationKind,
-        body: String,
-        request_id: Option<String>,
-    ) {
-        let title = state
-            .title
-            .clone()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| match kind {
-                NotificationKind::Approval => "Approval requested".to_string(),
-                NotificationKind::UserInput => "Input requested".to_string(),
-                NotificationKind::TurnCompleted => "Turn completed".to_string(),
-                NotificationKind::TurnFailed => "Turn failed".to_string(),
-            });
+    fn emit_notification(&self, state: &RuntimeState, kind: NotificationKind, body: String) {
         self.event_sink.emit(CoreEvent::Notification {
-            notification: AppNotification {
+            notification: AppNotification::new(
+                &self.thread_id,
+                state.title.as_deref(),
                 kind,
-                thread_id: self.thread_id.clone(),
-                title,
                 body,
-                request_id,
-            },
+                None,
+            ),
         });
     }
 
@@ -1455,28 +1382,12 @@ impl ThreadRuntime {
         }
     }
 
-    fn spawn_event_loop(self: &Arc<Self>, mut rx: broadcast::Receiver<TransportEvent>) {
+    fn spawn_event_loop(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
+        let events = self.transport.events();
         tokio::spawn(async move {
             loop {
-                let event = match rx.recv().await {
-                    Ok(event) => event,
-                    Err(broadcast::error::RecvError::Lagged(dropped)) => {
-                        let Some(runtime) = weak.upgrade() else {
-                            break;
-                        };
-                        let _guard = runtime.op.lock().await;
-                        let mut state = runtime.state.lock().await;
-                        let message = format!(
-                            "Codex emitted events faster than Relay could consume ({dropped} dropped); resyncing"
-                        );
-                        runtime.emit_state_event(&mut state, ThreadEvent::Notice { message });
-                        drop(state);
-                        let _ = runtime.resync_locked().await;
-                        continue;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                };
+                let event = events.recv().await;
                 let Some(runtime) = weak.upgrade() else {
                     break;
                 };
@@ -1487,13 +1398,31 @@ impl ThreadRuntime {
                     continue;
                 }
                 let _guard = runtime.op.lock().await;
+                let exited = matches!(event, TransportEvent::Exited { .. });
                 runtime.handle_transport_event_locked(event).await;
+                if exited {
+                    break;
+                }
             }
         });
     }
 
     async fn handle_transport_event_locked(&self, event: TransportEvent) {
         match event {
+            TransportEvent::Lagged { dropped } => {
+                let mut state = self.state.lock().await;
+                let message = format!(
+                    "Codex emitted {dropped} updates faster than Relay could consume. Resyncing."
+                );
+                self.emit_state_event(&mut state, ThreadEvent::Notice { message });
+                drop(state);
+                if let Err(error) = self.resync_locked().await {
+                    // A failed history read says nothing about the active turn.
+                    let message = format!("Failed to refresh Codex history: {error}");
+                    let mut state = self.state.lock().await;
+                    self.emit_state_event(&mut state, ThreadEvent::Notice { message });
+                }
+            }
             TransportEvent::Notification { method, params } => {
                 self.handle_notification_locked(&method, params).await;
             }
@@ -1839,7 +1768,7 @@ impl ThreadRuntime {
             };
             let should_notify = !self.read_only && !self.closing.load(Ordering::SeqCst);
             if should_notify {
-                self.emit_notification(&state, kind, body, None);
+                self.emit_notification(&state, kind, body);
             }
             release_queue
         };
@@ -1908,8 +1837,13 @@ impl ThreadRuntime {
             ThreadEvent::PendingRequestsChanged { pending_requests },
         );
         self.recompute_pending_status(&mut state);
-        let (kind, body) = notification_for_pending(&pending);
-        self.emit_notification(&state, kind, body, Some(request_id));
+        self.event_sink.emit(CoreEvent::Notification {
+            notification: AppNotification::for_pending(
+                &self.thread_id,
+                state.title.as_deref(),
+                &pending,
+            ),
+        });
     }
 
     async fn handle_exit_locked(
@@ -1954,7 +1888,7 @@ impl ThreadRuntime {
             },
         );
         if had_active_turn {
-            self.emit_notification(&state, NotificationKind::TurnFailed, message, None);
+            self.emit_notification(&state, NotificationKind::TurnFailed, message);
         }
     }
 
@@ -1998,25 +1932,10 @@ impl ThreadRuntime {
         state.status = ThreadLifecycleStatus::Interrupted;
         state.last_interrupted = true;
         state.last_error = None;
-        let seq = self.seq_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let seq = self.gate.seq.fetch_add(1, Ordering::SeqCst) + 1;
         state.seq = seq;
         let snapshot = self.build_snapshot(&state);
-        self.emit_thread(seq, ThreadEvent::Snapshot { snapshot });
-    }
-
-    async fn queue_remove(&self, item_id: i64) -> CoreResult<()> {
-        if self.read_only {
-            return Err(CoreError::new(
-                codes::THREAD_READ_ONLY,
-                "Sub-agent timelines are read-only",
-            ));
-        }
-        let _guard = self.op.lock().await;
-        let removed = self.store.remove_queue_item(&self.thread_id, item_id)?;
-        if !removed {
-            return Err(CoreError::invalid_request("Queued message was not found"));
-        }
-        self.refresh_queue_locked().await
+        self.emit_thread(seq, ThreadEvent::snapshot(snapshot));
     }
 
     async fn interrupt(&self) -> CoreResult<()> {
@@ -2076,18 +1995,22 @@ impl ThreadRuntime {
         Ok(())
     }
 
-    async fn set_options(&self, options: ThreadOptions) -> CoreResult<Session> {
+    async fn set_options(&self, options: ThreadOptions) -> CoreResult<ThreadOptionsUpdate> {
         if self.read_only {
             return Err(CoreError::new(
                 codes::THREAD_READ_ONLY,
                 "Sub-agent timelines are read-only",
             ));
         }
-        let _guard = self.op.lock().await;
+        // The caller owns gate.options. Never wait on op here: a turn
+        // already holding op may be waiting for this edit to commit.
+        let mut state = self.state.lock().await;
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(CoreError::new(codes::THREAD_NOT_READY, "Thread is closing"));
+        }
         let session = self
             .store
             .update_session_options(&self.thread_id, &options)?;
-        let mut state = self.state.lock().await;
         state.options = options;
         let effective_model = state
             .options
@@ -2100,7 +2023,7 @@ impl ThreadRuntime {
             .clone()
             .or_else(|| state.thread_reasoning_effort.clone());
         let options_for_event = state.options.clone();
-        self.emit_state_event(
+        let seq = self.emit_state_event(
             &mut state,
             ThreadEvent::OptionsChanged {
                 options: options_for_event,
@@ -2108,7 +2031,10 @@ impl ThreadRuntime {
                 effective_reasoning_effort,
             },
         );
-        Ok(session)
+        Ok(ThreadOptionsUpdate {
+            options: session.options,
+            seq,
+        })
     }
 
     async fn rename(&self, name: &str) -> CoreResult<()> {
@@ -2119,14 +2045,24 @@ impl ThreadRuntime {
             ));
         }
         let _guard = self.op.lock().await;
-        self.transport
-            .request_value(
-                "thread/name/set",
-                json!({ "threadId": self.thread_id, "name": name }),
-                Some(COMMAND_TIMEOUT),
-            )
-            .await?;
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(shutting_down_error());
+        }
+        if self.transport.is_closed() {
+            self.engine.rename_thread(&self.thread_id, name).await?;
+        } else {
+            self.transport
+                .request_value(
+                    "thread/name/set",
+                    json!({ "threadId": self.thread_id, "name": name }),
+                    Some(COMMAND_TIMEOUT),
+                )
+                .await?;
+        }
         let mut state = self.state.lock().await;
+        if self.closing.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         state.title = Some(name.to_string());
         self.emit_state_event(
             &mut state,
@@ -2249,15 +2185,10 @@ impl ThreadRuntime {
             self.pending_raw.lock().clear();
             state.pending.clear();
         }
-        let seq = self.seq_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let seq = self.gate.seq.fetch_add(1, Ordering::SeqCst) + 1;
         state.seq = seq;
         let snapshot = self.build_snapshot(&state);
-        self.emit_thread(
-            seq,
-            ThreadEvent::Snapshot {
-                snapshot: snapshot.clone(),
-            },
-        );
+        self.emit_thread(seq, ThreadEvent::snapshot(snapshot.clone()));
         drop(state);
         if release_queue {
             self.drain_queue_locked().await;
@@ -2309,6 +2240,9 @@ impl ThreadRuntime {
 
     async fn mark_error(&self, error: &CoreError) {
         let mut state = self.state.lock().await;
+        if self.closing.load(Ordering::SeqCst) {
+            return;
+        }
         state.last_error = Some(error.to_string());
         let active_turn_id = state.active_turn_id.clone();
         self.set_status(
@@ -2538,48 +2472,6 @@ async fn resolve_collaboration_model(
                 "Codex did not advertise a model for collaboration mode",
             )
         })
-}
-
-fn notification_for_pending(pending: &PendingRequest) -> (NotificationKind, String) {
-    match &pending.kind {
-        PendingRequestKind::CommandApproval {
-            command, reason, ..
-        } => (
-            NotificationKind::Approval,
-            if !command.trim().is_empty() {
-                command.clone()
-            } else {
-                reason
-                    .clone()
-                    .unwrap_or_else(|| "Command approval requested".to_string())
-            },
-        ),
-        PendingRequestKind::FileChangeApproval {
-            reason, grant_root, ..
-        } => (
-            NotificationKind::Approval,
-            reason
-                .clone()
-                .or_else(|| grant_root.clone())
-                .unwrap_or_else(|| "File change approval requested".to_string()),
-        ),
-        PendingRequestKind::PermissionsApproval { reason, .. } => (
-            NotificationKind::Approval,
-            reason
-                .clone()
-                .unwrap_or_else(|| "Additional permissions requested".to_string()),
-        ),
-        PendingRequestKind::UserInput { questions, .. } => (
-            NotificationKind::UserInput,
-            questions
-                .first()
-                .map(|question| question.question.clone())
-                .unwrap_or_else(|| "Codex is waiting for your answer".to_string()),
-        ),
-        PendingRequestKind::McpElicitation { message, .. } => {
-            (NotificationKind::Approval, message.clone())
-        }
-    }
 }
 
 fn is_archived_error(error: &CoreError) -> bool {

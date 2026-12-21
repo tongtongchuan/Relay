@@ -1,4 +1,5 @@
 import { useCallback, useMemo } from "react";
+import { createStore, useStore, type StoreApi } from "zustand";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { useI18n } from "../i18n";
@@ -6,7 +7,7 @@ import { errorMessage } from "../lib/errors";
 import type {
   Attachment,
   PendingResponse,
-  SendOutcome,
+  RelayIpc,
   SessionSummary,
   ThreadOptions,
   ThreadSnapshot,
@@ -16,6 +17,47 @@ import { useIpc } from "../lib/ipc/context";
 import { queryKeys, useUpdateSettings } from "../lib/queries";
 import { useAppStore } from "../stores/appStore";
 import { useThreadStore } from "../stores/threadStore";
+
+// An editor can remount during Plan validation. Order edits by thread across
+// mounts and merge each patch only when the previous reply has been applied.
+type OptionWrites = Map<string, Promise<void>>;
+const optionWrites = new WeakMap<RelayIpc, StoreApi<OptionWrites>>();
+
+function writesFor(ipc: RelayIpc) {
+  let writes = optionWrites.get(ipc);
+  if (!writes) {
+    writes = createStore<OptionWrites>(() => new Map());
+    optionWrites.set(ipc, writes);
+  }
+  return writes;
+}
+
+export function useOptionsPending(ipc: RelayIpc, threadId?: string) {
+  return useStore(writesFor(ipc), (writes) => !!threadId && writes.has(threadId));
+}
+
+async function editOptions(ipc: RelayIpc, snapshot: ThreadSnapshot, patch: Partial<ThreadOptions>) {
+  const { threadId } = snapshot;
+  const writes = writesFor(ipc);
+  const commit = async () => {
+    const store = useThreadStore.getState();
+    const current = store.threads[threadId]?.snapshot ?? snapshot;
+    const saved = await ipc.threadSetOptions(threadId, { ...current.options, ...patch });
+    store.confirmOptions(threadId, saved);
+  };
+  const previous = writes.getState().get(threadId);
+  const next = previous ? previous.then(commit, commit) : commit();
+  writes.setState((current) => new Map(current).set(threadId, next), true);
+  try {
+    await next;
+  } finally {
+    if (writes.getState().get(threadId) === next) {
+      const remaining = new Map(writes.getState());
+      remaining.delete(threadId);
+      writes.setState(remaining, true);
+    }
+  }
+}
 
 export function useThreadActions() {
   const ipc = useIpc();
@@ -73,42 +115,21 @@ export function useThreadActions() {
   );
 
   const startThread = useCallback(
-    async (projectId: number, text: string, attachments: Attachment[]) => {
-      const { navigationRevision } = useAppStore.getState();
+    async (
+      projectId: number,
+      text: string,
+      attachments: Attachment[],
+      navigationRevision = useAppStore.getState().navigationRevision,
+    ) => {
       const snapshot = await ipc.threadStart(projectId, text, attachments);
       useThreadStore.getState().upsertSnapshot(snapshot);
       if (useAppStore.getState().navigationRevision === navigationRevision) {
         selectThread(projectId, snapshot.threadId);
       }
       invalidateSessions(projectId);
-      void queryClient.invalidateQueries({ queryKey: queryKeys.draft(projectId) });
       return snapshot;
     },
-    [invalidateSessions, ipc, selectThread, queryClient],
-  );
-
-  const send = useCallback(
-    (threadId: string, text: string, attachments: Attachment[]): Promise<SendOutcome> =>
-      ipc.threadSend(threadId, text, attachments),
-    [ipc],
-  );
-
-  const steer = useCallback(
-    (threadId: string, text: string, attachments: Attachment[], expectedTurnId: string) =>
-      ipc.threadSteer(threadId, text, attachments, expectedTurnId),
-    [ipc],
-  );
-
-  const queueAdd = useCallback(
-    async (threadId: string, text: string, attachments: Attachment[], expectedTurnId: string) => {
-      await ipc.threadQueueAdd(threadId, text, attachments, expectedTurnId);
-    },
-    [ipc],
-  );
-
-  const queueRemove = useCallback(
-    (threadId: string, itemId: number) => ipc.threadQueueRemove(threadId, itemId),
-    [ipc],
+    [invalidateSessions, ipc, selectThread],
   );
 
   const interrupt = useCallback(
@@ -119,17 +140,8 @@ export function useThreadActions() {
     [ipc, t],
   );
 
-  const compact = useCallback(
-    (threadId: string) => ipc.threadCompact(threadId),
-    [ipc],
-  );
-
-  // Only sequenced events and snapshots may change the replica. Command
-  // replies can arrive after newer changes to the same field.
   const setOptions = useCallback(
-    async (threadId: string, options: ThreadOptions) => {
-      await ipc.threadSetOptions(threadId, options);
-    },
+    (snapshot: ThreadSnapshot, patch: Partial<ThreadOptions>) => editOptions(ipc, snapshot, patch),
     [ipc],
   );
 
@@ -238,22 +250,6 @@ export function useThreadActions() {
     [ipc],
   );
 
-  const saveDraft = useCallback(
-    async (projectId: number, text: string, attachments: Attachment[]) => {
-      const draft = await ipc.draftsSave(projectId, text, attachments);
-      queryClient.setQueryData(queryKeys.draft(projectId), draft);
-    },
-    [ipc, queryClient],
-  );
-
-  const clearDraft = useCallback(
-    async (projectId: number) => {
-      await ipc.draftsClear(projectId);
-      queryClient.setQueryData(queryKeys.draft(projectId), null);
-    },
-    [ipc, queryClient],
-  );
-
   const addProject = useCallback(
     async (path: string) => {
       const project = await ipc.projectsAdd(path);
@@ -290,12 +286,7 @@ export function useThreadActions() {
       openThread,
       resyncThread,
       startThread,
-      send,
-      steer,
-      queueAdd,
-      queueRemove,
       interrupt,
-      compact,
       setOptions,
       setGoal,
       clearGoal,
@@ -306,8 +297,6 @@ export function useThreadActions() {
       deleteThread,
       openSubagent,
       respondPending,
-      saveDraft,
-      clearDraft,
       addProject,
       clearCodexProbeCache,
       checkUpdates,
@@ -317,9 +306,7 @@ export function useThreadActions() {
       archiveThread,
       checkUpdates,
       clearCodexProbeCache,
-      clearDraft,
       clearGoal,
-      compact,
       deleteThread,
       forkThread,
       interrupt,
@@ -328,19 +315,14 @@ export function useThreadActions() {
       openSubagent,
       openThread,
       persistSettings,
-      queueAdd,
-      queueRemove,
       renameThread,
       respondPending,
       resyncThread,
-      saveDraft,
       selectProject,
       selectThread,
-      send,
       setGoal,
       setOptions,
       startThread,
-      steer,
       unarchiveThread,
     ],
   );

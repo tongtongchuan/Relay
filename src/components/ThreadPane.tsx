@@ -260,20 +260,6 @@ export function ThreadPane({
             models={models}
             collaborationModes={collaborationModes}
             defaultApprovalPreset={defaultApprovalPreset}
-            onSend={(text, attachments) =>
-              actions.send(snapshot.threadId, text, attachments).then(() => undefined)
-            }
-            onSteer={(text, attachments, turnId) => actions.steer(snapshot.threadId, text, attachments, turnId)}
-            onQueue={(text, attachments, turnId) => actions.queueAdd(snapshot.threadId, text, attachments, turnId)}
-            onRemoveQueue={(itemId) => actions.queueRemove(snapshot.threadId, itemId)}
-            onCompact={() => actions.compact(snapshot.threadId)}
-            onSetOptions={(options) => actions.setOptions(snapshot.threadId, options)}
-            onSetGoal={(objective) => actions.setGoal(snapshot.threadId, objective)}
-            onClearGoal={() => actions.clearGoal(snapshot.threadId)}
-            onStop={() => actions.interrupt(snapshot.threadId)}
-            onSearchFiles={(query) => actions.ipc.filesSearch(projectId, query)}
-            onPickImage={() => actions.ipc.dialogPickImage()}
-            onSaveImage={(fileName, base64) => actions.ipc.attachmentSave(fileName, base64)}
           />
         ) : null}
       </div>
@@ -310,14 +296,6 @@ export function ThreadPane({
             models={models}
             collaborationModes={collaborationModes}
             defaultApprovalPreset={defaultApprovalPreset}
-            onStartThread={async (text, attachments) => {
-              await actions.startThread(project.id, text, attachments);
-            }}
-            onSaveDraft={(text, attachments) => actions.saveDraft(project.id, text, attachments)}
-            onClearDraft={() => actions.clearDraft(project.id)}
-            onSearchFiles={(query) => actions.ipc.filesSearch(project.id, query)}
-            onPickImage={() => actions.ipc.dialogPickImage()}
-            onSaveImage={(fileName, base64) => actions.ipc.attachmentSave(fileName, base64)}
           />
         </div>
       </div>

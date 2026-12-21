@@ -264,6 +264,21 @@ def handle_turn_start(request_id, params):
     respond(request_id, {"turn": turn})
     notify("turn/started", {"threadId": thread["id"], "turn": turn})
 
+    if SCENARIO == "burst_then_exit":
+        deadline = time.monotonic() + 4
+        while not (STATE_DIR / "exit-now").exists() and time.monotonic() < deadline:
+            time.sleep(0.001)
+        turn["status"] = "completed"
+        thread["status"] = {"type": "idle"}
+        turn["items"].append({"type": "agentMessage", "id": "item", "text": "x" * 1_000_000})
+        save_thread(thread)
+        update = {"threadId": thread["id"], "turnId": turn_id, "itemId": "item", "delta": "x" * 400}
+        lines = (json.dumps({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": update}) + "\n") * 2500
+        lines += json.dumps({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": thread["id"], "turn": turn}}) + "\n"
+        sys.stdout.write(lines)
+        sys.stdout.flush()
+        os._exit(7)
+
     if SCENARIO == "crash":
         sys.stderr.write("fake app-server crashed during turn\n")
         sys.stderr.flush()
@@ -274,10 +289,20 @@ def handle_turn_start(request_id, params):
         notify("thread/name/updated", {"threadId": thread["id"], "threadName": "after duplicate"})
         return
 
+    if turn_number == 1 and SCENARIO == "slow_plan":
+        deadline = time.monotonic() + 5
+        while not (STATE_DIR / "release-turn").exists() and time.monotonic() < deadline:
+            time.sleep(0.005)
+
     if turn_number == 1 and SCENARIO in (
         "hold_first", "steer_complete", "lag_index", "lost_queue_reply", "duplicate_completion",
-        "delayed_start",
+        "delayed_start", "approval_burst",
     ):
+        return
+
+    if SCENARIO == "approval" and first_user_text(turn) == "stream-burst":
+        emit_assistant_stream(thread["id"], turn_id, "x" * 60000)
+        notify("thread/name/updated", {"threadId": thread["id"], "threadName": "after stream"})
         return
 
     if SCENARIO in ("approval", "approval_choices"):
@@ -324,6 +349,11 @@ def handle_turn_start(request_id, params):
                 },
             }
         )
+        if first_user_text(turn) == "exit-during-approval":
+            deadline = time.monotonic() + 5
+            while not (STATE_DIR / "exit-now").exists() and time.monotonic() < deadline:
+                time.sleep(0.001)
+            sys.exit(7)
         return
 
     if SCENARIO == "question":
@@ -530,6 +560,33 @@ def handle_request(request_id, method, params):
         return
 
     if method == "thread/read":
+        if (STATE_DIR / "burst").exists() and (STATE_DIR / "fail-recovery").exists():
+            (STATE_DIR / "fail-recovery").unlink()
+            respond_error(request_id, -32000, "transient history read failure")
+            return
+        if SCENARIO == "approval_burst" and not (STATE_DIR / "burst").exists():
+            # Emit a request between stream updates while Relay awaits this read.
+            (STATE_DIR / "burst").touch()
+            thread = load_thread(params["threadId"])
+            thread["status"] = {"type": "active", "activeFlags": ["waitingOnApproval"]}
+            save_thread(thread)
+            update = {"threadId": thread["id"], "turnId": "turn-1", "itemId": "output-1", "delta": "x"}
+            notify("item/commandExecution/outputDelta", update)
+            send({
+                "jsonrpc": "2.0",
+                "id": 900,
+                "method": "item/commandExecution/requestApproval",
+                "params": {
+                    "threadId": thread["id"],
+                    "turnId": "turn-1",
+                    "itemId": "command-1",
+                    "command": "echo test",
+                    "cwd": thread["cwd"],
+                },
+            })
+            for _ in range(4200):
+                notify("item/commandExecution/outputDelta", update)
+            notify("thread/name/updated", {"threadId": thread["id"], "threadName": "after burst"})
         thread = load_thread(params.get("threadId"))
         if thread is None:
             respond_error(request_id, -32004, "thread not found")
@@ -541,6 +598,10 @@ def handle_request(request_id, method, params):
         return
 
     if method == "thread/list":
+        if SCENARIO == "paused_lookup":
+            deadline = time.monotonic() + 8
+            while not (STATE_DIR / "release-lookup").exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
         handle_thread_list(request_id, params)
         return
 
@@ -742,6 +803,10 @@ def handle_request(request_id, method, params):
         return
 
     if method == "collaborationMode/list":
+        if SCENARIO == "slow_plan":
+            deadline = time.monotonic() + 5
+            while not (STATE_DIR / "release-plan").exists() and time.monotonic() < deadline:
+                time.sleep(0.005)
         modes = (
             []
             if SCENARIO == "no_plan"
@@ -777,7 +842,7 @@ def handle_request(request_id, method, params):
 
 def handle_client_response(message):
     request_id = message.get("id")
-    if request_id == 900 and SCENARIO in ("approval", "approval_choices"):
+    if request_id == 900 and SCENARIO in ("approval", "approval_choices", "approval_burst"):
         current = get_active()
         if not current:
             return

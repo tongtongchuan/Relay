@@ -3,14 +3,14 @@ use std::sync::Arc;
 
 use tokio::sync::broadcast;
 
-use crate::codex::{CodexCatalog, ProcessCodexEngine};
+use crate::codex::ProcessCodexEngine;
 use crate::core::catalog::CatalogService;
 use crate::core::errors::{CoreError, CoreResult, codes};
-use crate::core::events::{CoreEvent, CoreEventSink};
+use crate::core::events::{CoreEvent, CoreEventSink, ThreadEvent};
 use crate::core::model::{
     AppSettings, Attachment, CodexProbe, CollaborationModeInfo, Draft, FileSearchResult, ModelInfo,
-    PendingResponse, Project, QueuedMessage, SendOutcome, Session, SessionSummary, SettingsUpdate,
-    ThreadGoal, ThreadOptions, ThreadSnapshot, TimelineItem,
+    PendingResponse, Project, QueuedMessage, SendOutcome, SessionSummary, SettingsUpdate,
+    ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem,
 };
 use crate::core::runtime::RuntimeService;
 use crate::store::Store;
@@ -72,10 +72,8 @@ impl RelayCore {
         let sink = Arc::new(BroadcastEventSink {
             sender: events_tx.clone(),
         });
-        let events: Arc<dyn CoreEventSink> = sink.clone();
-        let catalog_codex: Arc<dyn CodexCatalog> = engine.clone();
-        let catalog = Arc::new(CatalogService::new(store.clone(), catalog_codex, events));
         let runtime = Arc::new(RuntimeService::new(store.clone(), engine.clone(), sink));
+        let catalog = runtime.catalog.clone();
 
         Ok(Self {
             store,
@@ -101,8 +99,19 @@ impl RelayCore {
         let _ = self.probe().await;
     }
 
-    pub(crate) async fn pending_counts(&self) -> std::collections::HashMap<String, usize> {
-        self.runtime.pending_counts().await
+    /// Repair a lagged subscription from current and terminal state. A quiet thread
+    /// may have no later delta to reveal a missing approval or resolution.
+    pub(crate) async fn recover_thread_events(&self) -> Vec<CoreEvent> {
+        self.runtime
+            .recovery_snapshots()
+            .await
+            .into_iter()
+            .map(|snapshot| CoreEvent::Thread {
+                thread_id: snapshot.thread_id.clone(),
+                seq: snapshot.seq,
+                event: Box::new(ThreadEvent::snapshot(snapshot)),
+            })
+            .collect()
     }
 
     pub async fn probe(&self) -> CoreResult<CodexProbe> {
@@ -134,7 +143,7 @@ impl RelayCore {
     }
 
     pub async fn remove_project(&self, project_id: i64) -> CoreResult<()> {
-        self.runtime.remove_project(project_id, &self.catalog).await
+        self.runtime.remove_project(project_id).await
     }
 
     pub async fn list_sessions(
@@ -199,7 +208,7 @@ impl RelayCore {
         &self,
         thread_id: &str,
         options: ThreadOptions,
-    ) -> CoreResult<Session> {
+    ) -> CoreResult<ThreadOptionsUpdate> {
         self.runtime.set_options(thread_id, options).await
     }
 
@@ -220,8 +229,9 @@ impl RelayCore {
     }
 
     pub async fn archive_thread(&self, thread_id: &str) -> CoreResult<()> {
-        self.stop_runtime_for(thread_id).await;
-        self.catalog.thread_archive(thread_id).await?;
+        self.runtime
+            .with_closed_thread(thread_id, self.catalog.thread_archive(thread_id))
+            .await?;
         Ok(())
     }
 
@@ -238,8 +248,9 @@ impl RelayCore {
     }
 
     pub async fn delete_thread(&self, thread_id: &str) -> CoreResult<()> {
-        self.stop_runtime_for(thread_id).await;
-        self.catalog.thread_delete(thread_id).await
+        self.runtime
+            .with_closed_thread(thread_id, self.catalog.thread_delete(thread_id))
+            .await
     }
 
     pub async fn rename_thread(&self, thread_id: &str, name: &str) -> CoreResult<()> {
@@ -258,25 +269,7 @@ impl RelayCore {
     }
 
     pub async fn open_thread(&self, thread_id: &str) -> CoreResult<ThreadSnapshot> {
-        let session = self
-            .store
-            .get_session(thread_id)?
-            .ok_or_else(|| CoreError::new(codes::SESSION_NOT_FOUND, "Thread was not found"))?;
-        if session.archived_at.is_some() {
-            return Err(CoreError::new(
-                codes::THREAD_NOT_READY,
-                "Unarchive this thread before opening it",
-            ));
-        }
-        self.runtime
-            .project_lifetime(session.project_id)?
-            .run(async {
-                if !self.runtime.is_live(thread_id).await {
-                    self.catalog.reconcile_archive(thread_id).await?;
-                }
-                self.runtime.open_thread(thread_id).await
-            })
-            .await
+        self.runtime.open_thread(thread_id).await
     }
 
     pub async fn start_thread(
@@ -356,9 +349,5 @@ impl RelayCore {
         response: PendingResponse,
     ) -> CoreResult<()> {
         self.runtime.respond(thread_id, request_id, response).await
-    }
-
-    async fn stop_runtime_for(&self, thread_id: &str) {
-        let _ = self.runtime.close_thread(thread_id).await;
     }
 }

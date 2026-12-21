@@ -70,6 +70,10 @@ export function createThreadSync(ipc: RelayIpc, invalidateSessions: (projectId: 
   function receive(update: ThreadUpdate) {
     const { threadId } = update;
     let recovery = pending.get(threadId);
+    // Stored edits are also published without a live runtime. They should
+    // update an existing replica, never launch Codex for a closed thread.
+    if (!recovery && !useThreadStore.getState().threads[threadId] &&
+        (update.event.type === "optionsChanged" || update.event.type === "queueChanged")) return;
     const outcome = apply(update);
     if (outcome === "gap") {
       if (!recovery) {

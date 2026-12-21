@@ -3,6 +3,7 @@ import { create } from "zustand";
 import type {
   ThreadEvent,
   ThreadLifecycleStatus,
+  ThreadOptionsUpdate,
   ThreadSnapshot,
   TimelineItem,
   TimelineItemKind,
@@ -11,6 +12,8 @@ import type {
 export interface ThreadReplica {
   snapshot: ThreadSnapshot;
   expectedSeq: number;
+  // A command reply may confirm options ahead of the rest of the stream.
+  optionsSeq: number;
   needsResync: boolean;
   lastError: string | null;
   notice: string | null;
@@ -23,12 +26,14 @@ export interface ReduceResult {
   outcome: ReduceOutcome;
 }
 
-export function createThreadReplica(snapshot: ThreadSnapshot): ThreadReplica {
+export function createThreadReplica(snapshot: ThreadSnapshot, previous?: ThreadReplica): ThreadReplica {
+  const newer = previous && previous.optionsSeq > snapshot.seq ? previous : null;
   return {
-    snapshot,
+    snapshot: newer ? { ...snapshot, options: newer.snapshot.options } : snapshot,
+    optionsSeq: newer?.optionsSeq ?? snapshot.seq,
     expectedSeq: snapshot.seq + 1,
     needsResync: false,
-    lastError: null,
+    lastError: snapshot.lastError ?? null,
     notice: null,
   };
 }
@@ -84,6 +89,7 @@ function applyToSnapshot(snapshot: ThreadSnapshot, event: ThreadEvent, seq: numb
         status: event.status,
         activeTurnId: event.activeTurnId,
         lastInterrupted: event.status === "interrupted",
+        lastError: event.error ?? null,
         seq,
       };
     case "pendingRequestsChanged":
@@ -118,13 +124,7 @@ export function reduceThreadEvent(
   }
   if (event.type === "snapshot") {
     return {
-      replica: {
-        snapshot: { ...event.snapshot, seq },
-        expectedSeq: seq + 1,
-        needsResync: false,
-        lastError: null,
-        notice: null,
-      },
+      replica: createThreadReplica({ ...event.snapshot, seq }, replica),
       outcome: "applied",
     };
   }
@@ -135,7 +135,10 @@ export function reduceThreadEvent(
     };
   }
 
-  const snapshot = applyToSnapshot(replica.snapshot, event, seq);
+  const isOptions = event.type === "optionsChanged";
+  const snapshot = isOptions && seq < replica.optionsSeq
+    ? { ...replica.snapshot, seq }
+    : applyToSnapshot(replica.snapshot, event, seq);
   let lastError = replica.needsResync ? null : replica.lastError;
   let notice = replica.notice;
 
@@ -153,6 +156,7 @@ export function reduceThreadEvent(
   return {
     replica: {
       snapshot,
+      optionsSeq: isOptions ? Math.max(seq, replica.optionsSeq) : replica.optionsSeq,
       expectedSeq: seq + 1,
       needsResync: false,
       lastError,
@@ -165,6 +169,7 @@ export function reduceThreadEvent(
 interface ThreadStoreState {
   threads: Record<string, ThreadReplica>;
   upsertSnapshot: (snapshot: ThreadSnapshot) => void;
+  confirmOptions: (threadId: string, update: ThreadOptionsUpdate) => void;
   applyEvent: (threadId: string, seq: number, event: ThreadEvent) => ReduceOutcome;
   resyncFailed: (threadId: string, error: string) => void;
   clearError: (threadId: string) => void;
@@ -185,8 +190,21 @@ export const useThreadStore = create<ThreadStoreState>((set, get) => ({
       return {
         threads: {
           ...state.threads,
-          [snapshot.threadId]: createThreadReplica(snapshot),
+          [snapshot.threadId]: createThreadReplica(snapshot, existing),
         },
+      };
+    });
+  },
+
+  // Do not advance expectedSeq here. Timeline and lifecycle events between
+  // the last snapshot and the acknowledgement still need to be applied.
+  confirmOptions: (threadId, { options, seq }) => {
+    set((state) => {
+      const replica = state.threads[threadId];
+      if (!replica || seq <= replica.optionsSeq) return state;
+      const snapshot = { ...replica.snapshot, options };
+      return {
+        threads: { ...state.threads, [threadId]: { ...replica, snapshot, optionsSeq: seq } },
       };
     });
   },
