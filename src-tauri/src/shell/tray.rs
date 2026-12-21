@@ -16,9 +16,36 @@ pub const TRAY_ID: &str = "relay-tray";
 const MENU_SHOW: &str = "relay.show";
 const MENU_QUIT: &str = "relay.quit";
 
+// GNOME reads the menu layout and labels in separate DBusMenu requests.
+// Keep the same item IDs for the full lifetime of the indicator.
+struct TrayItems<R: Runtime> {
+    show: MenuItem<R>,
+    quit: MenuItem<R>,
+}
+
 pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
-    let language = *app.state::<AppState>().language.read();
-    let menu = build_menu(app, language)?;
+    let state = app.state::<AppState>();
+    let language = tauri::async_runtime::block_on(state.core.get_settings())
+        .map(|settings| i18n::resolve(settings.language))
+        .unwrap_or_else(|_| *state.language.read());
+    *state.language.write() = language;
+    let items = TrayItems {
+        show: MenuItem::with_id(
+            app,
+            MENU_SHOW,
+            i18n::show_relay_label(language),
+            true,
+            None::<&str>,
+        )?,
+        quit: MenuItem::with_id(
+            app,
+            MENU_QUIT,
+            i18n::quit_label(language),
+            true,
+            None::<&str>,
+        )?,
+    };
+    let menu = Menu::with_items(app, &[&items.show, &items.quit])?;
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
@@ -44,36 +71,15 @@ pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
         builder = builder.icon(icon);
     }
     builder.build(app)?;
-
-    let state = app.state::<AppState>().inner().clone();
-    let app_handle = app.handle().clone();
-    tauri::async_runtime::spawn(async move {
-        if let Ok(settings) = state.core.get_settings().await {
-            set_tray_language(&app_handle, &state, settings.language);
-        }
-    });
+    app.manage(items);
     Ok(())
 }
 
-fn build_menu<R: Runtime, M: Manager<R>>(
-    manager: &M,
-    language: ShellLanguage,
-) -> tauri::Result<Menu<R>> {
-    let show_item = MenuItem::with_id(
-        manager,
-        MENU_SHOW,
-        i18n::show_relay_label(language),
-        true,
-        None::<&str>,
-    )?;
-    let quit_item = MenuItem::with_id(
-        manager,
-        MENU_QUIT,
-        i18n::quit_label(language),
-        true,
-        None::<&str>,
-    )?;
-    Menu::with_items(manager, &[&show_item, &quit_item])
+impl<R: Runtime> TrayItems<R> {
+    fn set_language(&self, language: ShellLanguage) -> tauri::Result<()> {
+        self.show.set_text(i18n::show_relay_label(language))?;
+        self.quit.set_text(i18n::quit_label(language))
+    }
 }
 
 pub fn set_tray_language<R: Runtime>(app: &AppHandle<R>, state: &AppState, language: Language) {
@@ -81,13 +87,11 @@ pub fn set_tray_language<R: Runtime>(app: &AppHandle<R>, state: &AppState, langu
     if *state.language.read() == resolved {
         return;
     }
-    *state.language.write() = resolved;
-    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+    if let Err(error) = app.state::<TrayItems<R>>().set_language(resolved) {
+        log::warn!("Could not update tray menu labels: {error}");
         return;
-    };
-    if let Ok(menu) = build_menu(app, resolved) {
-        let _ = tray.set_menu(Some(menu));
     }
+    *state.language.write() = resolved;
     let pending: usize = state.pending_counts.read().values().sum();
     update_tray_badge(app, pending);
 }

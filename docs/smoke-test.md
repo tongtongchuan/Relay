@@ -40,6 +40,7 @@ Run this checklist on macOS, Windows, and Linux before promoting a release.
 - Open a multi-turn thread from Archived. Check the first and last messages, expand a command or diff, and confirm the composer is absent. Reopen the archive and verify it stayed archived. Unarchive it and confirm the composer returns.
 - Rename, fork, archive, unarchive, delete, and clean up a missing thread. Confirm archive converges after an external Codex archive/unarchive change.
 - Confirm closing the window hides Relay to the tray while a turn continues. Tray Show returns to the window.
+- On Ubuntu, check that the tray menu shows both labels on startup and after switching between English and Chinese, including when the saved language differs from the desktop language.
 - Quit with a running turn and confirm the warning, clean shutdown, and no automatic continuation after restart.
 
 ## Settings and appearance
