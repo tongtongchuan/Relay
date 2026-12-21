@@ -36,7 +36,7 @@ const LANGUAGE_OPTIONS: Array<{ value: Language; key: string }> = [
   { value: "en", key: "settings.language.en" },
 ];
 
-const APPROVAL_PRESETS: ApprovalPreset[] = ["readOnly", "workspaceWrite", "autoReview", "fullAccess"];
+const APPROVAL_PRESETS: ApprovalPreset[] = ["codexDefault", "readOnly", "workspaceWrite", "autoReview", "fullAccess"];
 
 export function SettingsModal() {
   const { t } = useI18n();
@@ -88,6 +88,7 @@ export function SettingsModal() {
       setCodexProbe(probe);
       queryClient.setQueryData(queryKeys.codexProbe, probe);
       await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.codexDefaults }),
         queryClient.invalidateQueries({ queryKey: queryKeys.models }),
         queryClient.invalidateQueries({ queryKey: queryKeys.collaborationModes }),
       ]);

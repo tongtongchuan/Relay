@@ -70,9 +70,9 @@ it("shows the latest draft on a quick return to a project during a save", async 
     projectsList,
     sessionsList: async () => [],
     draftsGet: async (id) => id === 1 ? saved : null,
-    draftsSave: vi.fn(async (projectId, text, attachments) => {
+    draftsSave: vi.fn<RelayIpc["draftsSave"]>(async (projectId, text, attachments, options) => {
       await pending;
-      saved = { projectId, text, attachments, updatedAt: 2 };
+      saved = { projectId, text, attachments, options: options ?? undefined, updatedAt: 2 };
       return saved;
     }),
   });
@@ -81,13 +81,24 @@ it("shows the latest draft on a quick return to a project during a save", async 
   const input = await findEditor();
   await waitFor(() => expect(input).toHaveValue("before"));
   fireEvent.change(input, { target: { value: "newer" } });
+  const plan = () => screen.getByRole("button", { name: "Plan mode" });
+  await waitFor(() => expect(plan()).toBeEnabled());
+  fireEvent.click(plan());
   select(2);
-  await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(1, "newer", []));
+  await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(1, "newer", [],
+    expect.objectContaining({ planMode: true })));
+  await waitFor(() => expect(plan()).toBeEnabled());
+  expect(plan()).toHaveAttribute("aria-pressed", "false");
   select(1);
   const reloaded = await findEditor();
   await act(async () => finish());
   expect(saved.text).toBe("newer");
   await waitFor(() => expect(reloaded).toHaveValue("newer"));
+  expect(plan()).toHaveAttribute("aria-pressed", "true");
+  fireEvent.change(reloaded, { target: { value: "  " } });
+  expect(plan()).toHaveAttribute("aria-pressed", "false");
+  fireEvent.blur(window);
+  await waitFor(() => expect(ipc.draftsClear).toHaveBeenCalledWith(1));
 });
 
 it("prevents sending a partial paste when the second image is still saving", async () => {
@@ -186,7 +197,7 @@ it("preserves edits made after pasting when the images finish saving after navig
   await paste();
   fireEvent.change(editor, { target: { value: "newer" } });
   select(2);
-  await waitFor(() => expect(ipc.draftsSave).toHaveBeenLastCalledWith(1, "newer", []));
+  await waitFor(() => expect(ipc.draftsSave).toHaveBeenLastCalledWith(1, "newer", [], null));
   await act(async () => finish());
   await waitFor(async () => expect(await ipc.draftsGet(1)).toMatchObject({
     text: "newer", attachments: [{ name: "first.png" }, { name: "second.png" }],
@@ -207,7 +218,7 @@ it("keeps delivery blocked after returning to a draft with a pending paste", asy
     1, "message", [
       expect.objectContaining({ name: "first.png" }),
       expect.objectContaining({ name: "second.png" }),
-    ],
+    ], null,
   ));
 });
 
@@ -218,5 +229,5 @@ it("cannot start the same draft twice across project changes", async () => {
   const returned = await returnToDraft();
   await act(async () => { fireEvent.keyDown(returned, { key: "Enter" }); });
   await act(async () => finish());
-  expect(ipc.threadStart).toHaveBeenCalledExactlyOnceWith(1, "message", []);
+  expect(ipc.threadStart).toHaveBeenCalledExactlyOnceWith(1, "message", [], null);
 });

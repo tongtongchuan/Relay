@@ -8,9 +8,10 @@ use crate::core::catalog::CatalogService;
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::{CoreEvent, CoreEventSink, ThreadEvent};
 use crate::core::model::{
-    AppSettings, Attachment, CodexProbe, CollaborationModeInfo, Draft, FileSearchResult, ModelInfo,
-    PendingResponse, Project, QueuedMessage, SendOutcome, SessionSummary, SettingsUpdate,
-    ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem,
+    AppSettings, Attachment, CodexDefaults, CodexProbe, CollaborationModeInfo, Draft, DraftOptions,
+    FileSearchResult, ModelInfo, PendingResponse, Project, QueuedMessage, SendOutcome,
+    SessionSummary, SettingsUpdate, ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot,
+    TimelineItem,
 };
 use crate::core::runtime::RuntimeService;
 use crate::store::Store;
@@ -166,12 +167,19 @@ impl RelayCore {
         project_id: i64,
         text: &str,
         attachments: &[Attachment],
+        options: Option<DraftOptions>,
     ) -> CoreResult<Draft> {
-        self.catalog.draft_save(project_id, text, attachments)
+        self.catalog
+            .draft_save(project_id, text, attachments, options)
     }
 
     pub async fn clear_draft(&self, project_id: i64) -> CoreResult<()> {
         self.catalog.draft_clear(project_id)
+    }
+
+    pub async fn codex_defaults(&self, project_id: i64) -> CoreResult<CodexDefaults> {
+        let project = self.store.get_project(project_id)?;
+        self.engine.read_defaults(&project.path).await
     }
 
     pub async fn list_models(&self) -> CoreResult<Vec<ModelInfo>> {
@@ -278,8 +286,19 @@ impl RelayCore {
         text: &str,
         attachments: &[Attachment],
     ) -> CoreResult<ThreadSnapshot> {
+        self.start_thread_with_options(project_id, text, attachments, DraftOptions::default())
+            .await
+    }
+
+    pub async fn start_thread_with_options(
+        &self,
+        project_id: i64,
+        text: &str,
+        attachments: &[Attachment],
+        options: DraftOptions,
+    ) -> CoreResult<ThreadSnapshot> {
         self.runtime
-            .start_thread(project_id, text, attachments)
+            .start_thread_with_options(project_id, text, attachments, options)
             .await
     }
 

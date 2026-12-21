@@ -68,6 +68,10 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         ALTER TABLE queue_items ADD COLUMN accepted INTEGER NOT NULL DEFAULT 0;
     "#,
     },
+    Migration {
+        version: 3,
+        sql: "ALTER TABLE drafts ADD COLUMN options_json TEXT;",
+    },
 ];
 
 pub(crate) fn configure(conn: &Connection, in_memory: bool) -> CoreResult<()> {
@@ -98,7 +102,47 @@ pub(crate) fn apply(conn: &mut Connection) -> CoreResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::model::{ApprovalPreset, DraftOptions};
     use crate::store::Store;
+
+    #[test]
+    fn draft_upgrade_preserves_content_and_cleanup_checks_option_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relay.sqlite");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(MIGRATIONS[0].sql).unwrap();
+        conn.execute_batch(MIGRATIONS[1].sql).unwrap();
+        conn.execute_batch(
+            r#"PRAGMA user_version = 2;
+               INSERT INTO projects VALUES (1, '/project', 'Project', 0, NULL);
+               INSERT INTO drafts VALUES (1, 'draft', '[{"id":"1","path":"/image.png","name":null,"mimeType":null}]', 10);"#
+        ).unwrap();
+        drop(conn);
+        let store = Store::open(&path).unwrap();
+        let old = store.get_draft(1).unwrap().unwrap();
+        assert_eq!(old.text, "draft");
+        assert_eq!(old.attachments[0].path, "/image.png");
+        assert!(old.options.is_none());
+        let mut options = DraftOptions {
+            model: Some("gpt-5".into()),
+            thinking: Some("high".into()),
+            approval_preset: Some(ApprovalPreset::WorkspaceWrite),
+            plan_mode: true,
+        };
+        let sent = store
+            .save_draft(1, &old.text, &old.attachments, Some(options.clone()), 11)
+            .unwrap();
+        options.plan_mode = false;
+        let newer = store
+            .save_draft(1, &old.text, &old.attachments, Some(options), 11)
+            .unwrap();
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        reopened.clear_submitted_draft(&sent).unwrap();
+        assert_eq!(reopened.get_draft(1).unwrap(), Some(newer.clone()));
+        reopened.clear_submitted_draft(&newer).unwrap();
+        assert!(reopened.get_draft(1).unwrap().is_none());
+    }
 
     #[test]
     fn upgrade_preserves_queued_messages_in_order_and_claims_survive_restart() {

@@ -6,10 +6,12 @@ import type {
   AppInfo,
   AppSettings,
   Attachment,
+  CodexDefaults,
   CodexProbe,
   CollaborationModeInfo,
   CoreEvent,
   Draft,
+  DraftOptions,
   FileSearchResult,
   ModelInfo,
   PendingResponse,
@@ -29,6 +31,7 @@ import type {
 export interface RelayIpc {
   appInfo(): Promise<AppInfo>;
   codexProbe(): Promise<CodexProbe>;
+  codexDefaults(projectId: number): Promise<CodexDefaults>;
 
   projectsList(): Promise<Project[]>;
   projectsAdd(path: string): Promise<Project>;
@@ -37,12 +40,12 @@ export interface RelayIpc {
 
   sessionsList(projectId: number, includeArchived?: boolean): Promise<SessionSummary[]>;
   draftsGet(projectId: number): Promise<Draft | null>;
-  draftsSave(projectId: number, text: string, attachments: Attachment[]): Promise<Draft>;
+  draftsSave(projectId: number, text: string, attachments: Attachment[], options: DraftOptions | null): Promise<Draft>;
   draftsClear(projectId: number): Promise<void>;
 
   threadOpen(threadId: string): Promise<ThreadSnapshot>;
   threadReadArchived(threadId: string): Promise<TimelineItem[]>;
-  threadStart(projectId: number, text: string, attachments: Attachment[]): Promise<ThreadSnapshot>;
+  threadStart(projectId: number, text: string, attachments: Attachment[], options: DraftOptions | null): Promise<ThreadSnapshot>;
   threadResync(threadId: string): Promise<ThreadSnapshot>;
   threadSend(threadId: string, text: string, attachments: Attachment[]): Promise<SendOutcome>;
   threadSteer(threadId: string, text: string, attachments: Attachment[], expectedTurnId: string): Promise<void>;
@@ -92,6 +95,7 @@ function voidCommand<T>(promise: Promise<T>): Promise<void> {
 export const tauriIpc: RelayIpc = {
   appInfo: () => commands.appInfo(),
   codexProbe: () => commands.codexProbe(),
+  codexDefaults: (projectId) => commands.codexDefaults(projectId),
 
   projectsList: () => commands.projectsList(),
   projectsAdd: (path) => commands.projectsAdd(path),
@@ -102,14 +106,14 @@ export const tauriIpc: RelayIpc = {
   sessionsList: (projectId, includeArchived = false) =>
     commands.sessionsList(projectId, includeArchived),
   draftsGet: (projectId) => commands.draftsGet(projectId),
-  draftsSave: (projectId, text, attachments) =>
-    commands.draftsSave(projectId, text, attachments),
+  draftsSave: (projectId, text, attachments, options) =>
+    commands.draftsSave(projectId, text, attachments, options),
   draftsClear: (projectId) => voidCommand(commands.draftsClear(projectId)),
 
   threadOpen: (threadId) => commands.threadOpen(threadId),
   threadReadArchived: (threadId) => commands.threadReadArchived(threadId),
-  threadStart: (projectId, text, attachments) =>
-    commands.threadStart(projectId, text, attachments),
+  threadStart: (projectId, text, attachments, options) =>
+    commands.threadStart(projectId, text, attachments, options),
   threadResync: (threadId) => commands.threadResync(threadId),
   threadSend: (threadId, text, attachments) =>
     commands.threadSend(threadId, text, attachments),

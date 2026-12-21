@@ -36,15 +36,15 @@ describe("Workspace", () => {
     const input = await editor();
     fireEvent.change(input, { target: { value: "first" } });
     fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(1, "first", []));
+    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(1, "first", [], null));
 
     select(2);
     select(1);
     fireEvent.change(await editor(), { target: { value: "newer" } });
     select(2);
-    await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(1, "newer", []));
+    await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(1, "newer", [], null));
     await act(async () => reject(new Error("first rejected")));
-    expect(ipc.draftsSave).toHaveBeenLastCalledWith(1, "newer", []);
+    expect(ipc.draftsSave).toHaveBeenLastCalledWith(1, "newer", [], null);
   });
 
   it("opens the selected thread once and renders its timeline", async () => {

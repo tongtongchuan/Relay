@@ -6,6 +6,7 @@ import { useI18n } from "../i18n";
 import { errorMessage } from "../lib/errors";
 import type {
   Attachment,
+  DraftOptions,
   PendingResponse,
   RelayIpc,
   SessionSummary,
@@ -119,9 +120,10 @@ export function useThreadActions() {
       projectId: number,
       text: string,
       attachments: Attachment[],
+      options: DraftOptions | null = null,
       navigationRevision = useAppStore.getState().navigationRevision,
     ) => {
-      const snapshot = await ipc.threadStart(projectId, text, attachments);
+      const snapshot = await ipc.threadStart(projectId, text, attachments, options);
       useThreadStore.getState().upsertSnapshot(snapshot);
       if (useAppStore.getState().navigationRevision === navigationRevision) {
         selectThread(projectId, snapshot.threadId);

@@ -7,8 +7,9 @@ use relay_lib::codex::{CodexCatalog, ProcessCodexEngine};
 use relay_lib::core::errors::{CoreError, codes};
 use relay_lib::core::events::{CoreEvent, CoreEventSink, NotificationKind, ThreadEvent};
 use relay_lib::core::model::{
-    CodexProbe, PendingRequestKind, PendingResponse, QuestionAnswer, SendOutcome,
-    ThreadLifecycleStatus, ThreadOptions, ThreadSnapshot, TimelineItemKind,
+    ApprovalPreset, CodexProbe, DraftOptions, PendingRequestKind, PendingResponse, QuestionAnswer,
+    SendOutcome, SettingsUpdate, ThreadLifecycleStatus, ThreadOptions, ThreadSnapshot,
+    TimelineItemKind,
 };
 use relay_lib::core::runtime::RuntimeService;
 use relay_lib::store::Store;
@@ -204,6 +205,13 @@ fn thread_state_path(state_dir: &Path, thread_id: &str) -> PathBuf {
 #[tokio::test]
 async fn start_thread_streams_timeline_and_resume_keeps_history() {
     let harness = harness("complete").await;
+    harness
+        .store
+        .update_settings(&SettingsUpdate {
+            default_approval_preset: Some(ApprovalPreset::ReadOnly),
+            ..Default::default()
+        })
+        .unwrap();
     let snapshot = harness
         .runtime
         .start_thread(harness.project_id, "hello world", &[])
@@ -784,8 +792,154 @@ async fn goal_fork_and_plan_mode_round_trip() {
 }
 
 #[tokio::test]
+async fn first_turn_uses_submitted_options_and_reopening_keeps_them() {
+    let harness = harness("complete").await;
+    let options = DraftOptions {
+        model: Some("gpt-5".into()),
+        thinking: Some("high".into()),
+        approval_preset: Some(ApprovalPreset::WorkspaceWrite),
+        plan_mode: true,
+    };
+    // The editor can send a newer selection before the debounced save fires.
+    harness
+        .store
+        .save_draft(harness.project_id, "plan", &[], None, now_ms())
+        .unwrap();
+    let first = harness
+        .runtime
+        .start_thread_with_options(harness.project_id, "plan", &[], options.clone())
+        .await
+        .unwrap();
+    let id = &first.thread_id;
+    assert_eq!(first.options, options.resolve(ApprovalPreset::ReadOnly));
+    assert!(
+        harness
+            .store
+            .get_draft(harness.project_id)
+            .unwrap()
+            .is_none()
+    );
+    let starts = requests(&harness.log_path, "thread/start");
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0]["params"]["model"], "gpt-5");
+    assert_eq!(starts[0]["params"]["sandbox"], "workspace-write");
+    assert_eq!(
+        requests(&harness.log_path, "collaborationMode/list").len(),
+        1
+    );
+    wait_snapshot(&harness.runtime, id, "first turn", |s| {
+        s.status == ThreadLifecycleStatus::Idle
+    })
+    .await;
+    harness.runtime.close_thread(id).await.unwrap();
+    let reopened = harness.runtime.open_thread(id).await.unwrap();
+    assert_eq!(reopened.options, first.options);
+    harness.runtime.send(id, "continue", &[]).await.unwrap();
+    let turns = requests(&harness.log_path, "turn/start");
+    assert_eq!(turns.len(), 2);
+    for turn in turns {
+        let params = &turn["params"];
+        assert_eq!(params["model"], "gpt-5");
+        assert_eq!(params["effort"], "high");
+        assert_eq!(params["sandboxPolicy"]["type"], "workspaceWrite");
+        assert_eq!(params["collaborationMode"]["mode"], "plan");
+        assert_eq!(params["collaborationMode"]["settings"]["model"], "gpt-5");
+        assert_eq!(
+            params["collaborationMode"]["settings"]["reasoning_effort"],
+            "high"
+        );
+    }
+    harness.runtime.close_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn codex_defaults_do_not_inject_overrides_on_start_turn_or_resume() {
+    let h = harness("complete").await;
+    let first = h
+        .runtime
+        .start_thread(h.project_id, "use config", &[])
+        .await
+        .unwrap();
+    assert_eq!(first.options.approval_preset, ApprovalPreset::CodexDefault);
+    assert_eq!(first.codex_approval_preset, Some(ApprovalPreset::ReadOnly));
+    let id = &first.thread_id;
+    wait_snapshot(&h.runtime, id, "first turn", |s| {
+        s.status == ThreadLifecycleStatus::Idle
+    })
+    .await;
+    h.runtime.close_thread(id).await.unwrap();
+    let reopened = h.runtime.open_thread(id).await.unwrap();
+    assert_eq!(reopened.options, first.options);
+    assert_eq!(reopened.codex_approval_preset, first.codex_approval_preset);
+    h.runtime.send(id, "more", &[]).await.unwrap();
+    for (method, count) in [("thread/start", 1), ("turn/start", 2), ("thread/resume", 1)] {
+        let calls = requests(&h.log_path, method);
+        assert_eq!(calls.len(), count);
+        for call in calls {
+            for key in [
+                "model",
+                "effort",
+                "approvalPolicy",
+                "approvalsReviewer",
+                "sandbox",
+                "sandboxPolicy",
+            ] {
+                assert!(call["params"].get(key).is_none(), "{method} overrode {key}");
+            }
+        }
+    }
+    h.runtime.close_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn only_an_explicit_approval_selection_overrides_the_app_default() {
+    let harness = harness("complete").await;
+    harness
+        .store
+        .update_settings(&SettingsUpdate {
+            default_approval_preset: Some(ApprovalPreset::WorkspaceWrite),
+            ..Default::default()
+        })
+        .unwrap();
+    for (preset, expected) in [
+        (Some(ApprovalPreset::ReadOnly), "read-only"),
+        (None, "workspace-write"),
+    ] {
+        let options = DraftOptions {
+            thinking: Some("high".into()),
+            approval_preset: preset,
+            ..Default::default()
+        };
+        let snapshot = harness
+            .runtime
+            .start_thread_with_options(harness.project_id, "hello", &[], options)
+            .await
+            .unwrap();
+        assert_eq!(
+            snapshot.options.approval_preset,
+            preset.unwrap_or(ApprovalPreset::WorkspaceWrite)
+        );
+        let starts = requests(&harness.log_path, "thread/start");
+        assert_eq!(starts.last().unwrap()["params"]["sandbox"], expected);
+    }
+    harness.runtime.close_all().await.unwrap();
+}
+
+#[tokio::test]
 async fn plan_mode_is_rejected_when_codex_does_not_advertise_it() {
     let harness = harness("no_plan").await;
+    let options = DraftOptions {
+        plan_mode: true,
+        ..Default::default()
+    };
+    let error = harness
+        .runtime
+        .start_thread_with_options(harness.project_id, "plan", &[], options)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, codes::INVALID_REQUEST);
+    assert!(requests(&harness.log_path, "thread/start").is_empty());
+    assert!(requests(&harness.log_path, "turn/start").is_empty());
     let snapshot = harness
         .runtime
         .start_thread(harness.project_id, "hello", &[])
@@ -1374,14 +1528,24 @@ async fn closing_pending_thread_emits_empty_pending_requests() {
 #[tokio::test]
 async fn failed_first_turn_rolls_back_session_and_preserves_draft() {
     let harness = harness("turn_start_error").await;
+    let options = DraftOptions {
+        model: Some("gpt-5".into()),
+        ..Default::default()
+    };
     harness
         .store
-        .save_draft(harness.project_id, "keep this draft", &[], now_ms())
+        .save_draft(
+            harness.project_id,
+            "keep this draft",
+            &[],
+            Some(options.clone()),
+            now_ms(),
+        )
         .unwrap();
 
     let error = harness
         .runtime
-        .start_thread(harness.project_id, "keep this draft", &[])
+        .start_thread_with_options(harness.project_id, "keep this draft", &[], options.clone())
         .await
         .unwrap_err();
     assert_eq!(error.code, codes::CODEX_PROTOCOL_ERROR);
@@ -1398,6 +1562,7 @@ async fn failed_first_turn_rolls_back_session_and_preserves_draft() {
         .unwrap()
         .unwrap();
     assert_eq!(draft.text, "keep this draft");
+    assert_eq!(draft.options, Some(options));
     assert_eq!(requests(&harness.log_path, "thread/delete").len(), 1);
     assert!(harness.runtime.running_thread_ids().await.is_empty());
     harness.runtime.close_all().await.unwrap();

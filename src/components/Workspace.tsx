@@ -308,9 +308,9 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
           project={activeProject}
           sessions={activeSessions}
           models={modelsQuery.data ?? []}
-          collaborationModes={modesQuery.data ?? []}
+          collaborationModes={modesQuery.isPending ? undefined : modesQuery.data ?? []}
           draft={draftQuery.data}
-          defaultApprovalPreset={settings?.defaultApprovalPreset ?? "readOnly"}
+          defaultApprovalPreset={settings?.defaultApprovalPreset ?? "codexDefault"}
           actions={actions}
           onRequestAddProject={() => void handleAddProject()}
           onRequestDeleteThread={(threadId, title) =>

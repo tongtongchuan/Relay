@@ -237,7 +237,7 @@ async fn projects_remove_hides_sessions_and_readd_restores_them() {
     let db_path = temp.path().join("relay.sqlite");
 
     let store = Arc::new(Store::open(&db_path).unwrap());
-    assert_eq!(store.schema_version().unwrap(), 2);
+    assert_eq!(store.schema_version().unwrap(), 3);
     let codex = Arc::new(FakeCodex::default());
     let sink = Arc::new(RecordingSink::default());
     let service = new_service(store.clone(), codex.clone(), sink.clone());
@@ -254,7 +254,7 @@ async fn projects_remove_hides_sessions_and_readd_restores_them() {
     let session = seed_session(&store, project.id, "thread-1");
     codex.add_thread("thread-1", Some("First"), "preview", 2_000);
     service
-        .draft_save(project.id, "draft text", &[attachment("paste.png")])
+        .draft_save(project.id, "draft text", &[attachment("paste.png")], None)
         .unwrap();
     store
         .enqueue_message(&session.thread_id, "queued", &[attachment("queued.png")], 1)
@@ -290,7 +290,7 @@ async fn projects_remove_hides_sessions_and_readd_restores_them() {
     drop(store);
 
     let reopened = Store::open(&db_path).unwrap();
-    assert_eq!(reopened.schema_version().unwrap(), 2);
+    assert_eq!(reopened.schema_version().unwrap(), 3);
     assert_eq!(reopened.list_projects().unwrap().len(), 1);
     assert_eq!(reopened.list_queue("thread-1").unwrap().len(), 1);
     assert_eq!(
@@ -499,7 +499,7 @@ async fn drafts_and_settings_roundtrip() {
     let project = add_project(&service, &project_dir, "Project");
     let draft_attachments = vec![attachment("one.png"), attachment("two.png")];
     let saved = service
-        .draft_save(project.id, "hello", &draft_attachments)
+        .draft_save(project.id, "hello", &draft_attachments, None)
         .unwrap();
     assert_eq!(saved.attachments, draft_attachments);
     assert_eq!(service.draft_get(project.id).unwrap().unwrap(), saved);

@@ -15,8 +15,10 @@ pub struct ApprovalWire {
     pub sandbox_policy: SandboxPolicy,
 }
 
-pub fn approval_wire(preset: ApprovalPreset, cwd: &str) -> ApprovalWire {
-    match preset {
+pub fn approval_wire(preset: ApprovalPreset, cwd: &str) -> Option<ApprovalWire> {
+    Some(match preset {
+        // Omitting the complete group lets Codex apply project and managed policies.
+        ApprovalPreset::CodexDefault => return None,
         ApprovalPreset::ReadOnly => ApprovalWire {
             sandbox_mode: SandboxMode::ReadOnly,
             approval_policy: AskForApproval::OnRequest,
@@ -53,7 +55,7 @@ pub fn approval_wire(preset: ApprovalPreset, cwd: &str) -> ApprovalWire {
             approvals_reviewer: ApprovalsReviewer::User,
             sandbox_policy: SandboxPolicy::DangerFullAccess,
         },
-    }
+    })
 }
 
 pub fn plan_mode_available(modes: &[CollaborationModeInfo]) -> bool {
@@ -144,16 +146,17 @@ mod tests {
 
     #[test]
     fn maps_all_approval_presets() {
-        let readonly = approval_wire(ApprovalPreset::ReadOnly, "/tmp/p");
+        assert!(approval_wire(ApprovalPreset::CodexDefault, "/tmp/p").is_none());
+        let readonly = approval_wire(ApprovalPreset::ReadOnly, "/tmp/p").unwrap();
         assert_eq!(readonly.sandbox_mode, SandboxMode::ReadOnly);
         assert_eq!(readonly.approval_policy, AskForApproval::OnRequest);
         assert_eq!(readonly.approvals_reviewer, ApprovalsReviewer::User);
 
-        let auto = approval_wire(ApprovalPreset::AutoReview, "/tmp/p");
+        let auto = approval_wire(ApprovalPreset::AutoReview, "/tmp/p").unwrap();
         assert_eq!(auto.sandbox_mode, SandboxMode::WorkspaceWrite);
         assert_eq!(auto.approvals_reviewer, ApprovalsReviewer::AutoReview);
 
-        let full = approval_wire(ApprovalPreset::FullAccess, "/tmp/p");
+        let full = approval_wire(ApprovalPreset::FullAccess, "/tmp/p").unwrap();
         assert_eq!(full.sandbox_mode, SandboxMode::DangerFullAccess);
         assert_eq!(full.approval_policy, AskForApproval::Never);
     }

@@ -649,10 +649,22 @@ impl ThreadItem {
 // Response envelopes
 // ---------------------------------------------------------------------------
 
+// Permission shapes may vary with Codex versions and custom profiles. An
+// unrecognized policy must never prevent a thread from starting or resuming.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ThreadPermissions {
+    pub approval_policy: Value,
+    pub approvals_reviewer: Value,
+    pub sandbox: Value,
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadStartResponse {
     pub thread: Thread,
+    #[serde(flatten)]
+    pub permissions: ThreadPermissions,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
@@ -663,6 +675,8 @@ pub struct ThreadStartResponse {
 #[serde(rename_all = "camelCase")]
 pub struct ThreadResumeResponse {
     pub thread: Thread,
+    #[serde(flatten)]
+    pub permissions: ThreadPermissions,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]

@@ -52,7 +52,7 @@ export interface ThreadPaneProps {
   project: Project | null;
   sessions: SessionSummary[];
   models: ModelInfo[];
-  collaborationModes: CollaborationModeInfo[];
+  collaborationModes: CollaborationModeInfo[] | undefined;
   draft: Draft | null | undefined;
   defaultApprovalPreset: ApprovalPreset;
   actions: ReturnType<typeof useThreadActions>;
@@ -293,6 +293,7 @@ export function ThreadPane({
             projectId={project.id}
             snapshot={null}
             draft={draft ?? null}
+            draftLoading={draft === undefined}
             models={models}
             collaborationModes={collaborationModes}
             defaultApprovalPreset={defaultApprovalPreset}

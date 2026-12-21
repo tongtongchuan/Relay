@@ -4,9 +4,10 @@ use serde_json::{Value, json};
 
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{
-    ApprovalChoice, Attachment, CollaborationModeInfo, FileDiff, FileSearchResult, ModelInfo,
-    PendingRequest, PendingRequestKind, PendingResponse, QuestionOption, ReasoningEffortOption,
-    SubAgentState, ThreadGoal, ThreadMetadata, TimelineItem, TimelineItemKind, UserQuestion,
+    ApprovalChoice, ApprovalPreset, Attachment, CodexDefaults, CollaborationModeInfo, FileDiff,
+    FileSearchResult, ModelInfo, PendingRequest, PendingRequestKind, PendingResponse,
+    QuestionOption, ReasoningEffortOption, SubAgentState, ThreadGoal, ThreadMetadata, TimelineItem,
+    TimelineItemKind, UserQuestion,
 };
 
 use super::protocol::{
@@ -108,6 +109,68 @@ pub fn map_thread_metadata(thread: &Thread, archived: Option<bool>) -> ThreadMet
             .unwrap_or("unknown")
             .to_string(),
         archived,
+    }
+}
+
+pub(super) fn map_defaults(config: &Value) -> CodexDefaults {
+    let profile = config["profile"]
+        .as_str()
+        .and_then(|name| config["profiles"].get(name));
+    let get = |key: &str| {
+        profile
+            .and_then(|p| p.get(key))
+            .filter(|v| !v.is_null())
+            .unwrap_or(&config[key])
+    };
+    let text = |key| get(key).as_str().map(str::trim).filter(|s| !s.is_empty());
+
+    // A custom permissions profile or granular policy has no exact Relay preset.
+    // Keep the native policy even when we can describe it with a familiar label.
+    let approval_preset = if get("default_permissions").is_null() {
+        approval_hint(
+            text("sandbox_mode"),
+            text("approval_policy"),
+            text("approvals_reviewer"),
+        )
+    } else {
+        None
+    };
+    CodexDefaults {
+        model: text("model").map(str::to_owned),
+        thinking: text("model_reasoning_effort").map(str::to_owned),
+        approval_preset,
+    }
+}
+
+pub(crate) fn thread_approval_hint(
+    permissions: &protocol::ThreadPermissions,
+) -> Option<ApprovalPreset> {
+    approval_hint(
+        permissions
+            .sandbox
+            .get("type")
+            .unwrap_or(&permissions.sandbox)
+            .as_str(),
+        permissions.approval_policy.as_str(),
+        permissions.approvals_reviewer.as_str(),
+    )
+}
+
+fn approval_hint(
+    sandbox: Option<&str>,
+    policy: Option<&str>,
+    reviewer: Option<&str>,
+) -> Option<ApprovalPreset> {
+    match (sandbox?, policy?, reviewer.unwrap_or("user")) {
+        ("read-only" | "readOnly", "on-request", "user") => Some(ApprovalPreset::ReadOnly),
+        ("workspace-write" | "workspaceWrite", "on-request", "user") => {
+            Some(ApprovalPreset::WorkspaceWrite)
+        }
+        ("workspace-write" | "workspaceWrite", "on-request", "auto_review") => {
+            Some(ApprovalPreset::AutoReview)
+        }
+        ("danger-full-access" | "dangerFullAccess", "never", _) => Some(ApprovalPreset::FullAccess),
+        _ => None,
     }
 }
 
@@ -821,6 +884,38 @@ fn command_choice(index: usize, value: &Value) -> CoreResult<ApprovalChoice> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_model_and_effort_are_independent_of_catalog_defaults() {
+        let config = json!({
+            "model": "base", "model_reasoning_effort": "medium", "profile": "work",
+            "profiles": { "work": { "model": "project", "model_reasoning_effort": "xhigh" } },
+            "sandbox_mode": "read-only", "approval_policy": "on-request"
+        });
+        let defaults = map_defaults(&config);
+        assert_eq!(defaults.model.as_deref(), Some("project"));
+        assert_eq!(defaults.thinking.as_deref(), Some("xhigh"));
+        assert_eq!(defaults.approval_preset, Some(ApprovalPreset::ReadOnly));
+        assert_eq!(map_defaults(&json!({})), CodexDefaults::default());
+        let custom =
+            json!({"sandbox_mode": "workspace-write", "approval_policy": {"granular": {}}});
+        assert!(map_defaults(&custom).approval_preset.is_none());
+    }
+
+    #[test]
+    fn thread_permissions_are_only_labeled_for_recognized_policies() {
+        let mut permissions = protocol::ThreadPermissions {
+            sandbox: json!({"type": "workspaceWrite", "networkAccess": false}),
+            approval_policy: json!("on-request"),
+            approvals_reviewer: json!("auto_review"),
+        };
+        assert_eq!(
+            thread_approval_hint(&permissions),
+            Some(ApprovalPreset::AutoReview)
+        );
+        permissions.approval_policy = json!({"granular": {}});
+        assert!(thread_approval_hint(&permissions).is_none());
+    }
 
     #[test]
     fn overflow_only_sheds_known_history_updates() {

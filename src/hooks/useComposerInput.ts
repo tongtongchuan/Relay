@@ -7,9 +7,13 @@ import type { Attachment, Draft, RelayIpc } from "../lib/ipc";
 import { queryKeys } from "../lib/queries";
 import { useAppStore } from "../stores/appStore";
 
-type Input = Pick<Draft, "text" | "attachments">;
+type Input = Pick<Draft, "text" | "attachments" | "options">;
 type Write = (input: Input) => Promise<boolean>;
 const empty: Input = { text: "", attachments: [] };
+
+function hasContent(input: Input) {
+  return input.text.trim().length > 0 || input.attachments.length > 0;
+}
 
 // A project can have successive editors while a save or first turn is in flight.
 // The input object identifies a revision, including an explicit empty edit.
@@ -66,7 +70,7 @@ class ComposerInput {
         const text = this.state.value?.text ?? stored.text;
         const attachments = [...stored.attachments, ...this.pendingImages];
         this.pendingImages = [];
-        this.edit({ text, attachments }, write);
+        this.edit({ text, attachments, options: stored.options }, write, stored);
         if (!this.listeners.size) this.flush();
       } else {
         this.publish(draft, false);
@@ -110,7 +114,29 @@ class ComposerInput {
     this.publish(this.state.value, this.dirty, null);
   }
 
-  edit(input: Input, write?: Write) {
+  edit(input: Input, write?: Write, previous = this.state.value) {
+    if (write && !this.loading && !hasContent(input)) {
+      // Before the first keystroke, choices belong only to this mounted editor.
+      if (!previous || !hasContent(previous)) {
+        this.publish(input, false);
+        return;
+      }
+      // A pending paste may be replacing the last text or attachment.
+      if (this.attaching) {
+        this.publish(input, true);
+        void this.attaching.then(() => {
+          const latest = this.state.value;
+          if (latest && !hasContent(latest)) this.edit(latest, write, previous);
+          if (!this.listeners.size) this.flush();
+        });
+        return;
+      }
+      input = { ...input, options: undefined };
+    }
+    if (this.submitting && previous === this.submitting && input !== this.submitting) {
+      // A new draft typed during submission must not inherit the old permissions.
+      input = { ...input, options: undefined };
+    }
     this.publish(input, true);
     if (!write || this.loading) return;
     clearTimeout(this.timer);
@@ -211,12 +237,15 @@ export function useComposerInput(
     queryClient.setQueryData(queryKey, saved);
   }
 
-  const write: Write = async ({ text, attachments }) => {
+  const write: Write = async (input) => {
     try {
-      let saved = null;
-      if (text.trim() || attachments.length) saved = await ipc.draftsSave(projectId, text, attachments);
-      else await ipc.draftsClear(projectId);
-      cache(saved);
+      if (hasContent(input)) {
+        const { text, attachments, options } = input;
+        cache(await ipc.draftsSave(projectId, text, attachments, options ?? null));
+      } else {
+        await ipc.draftsClear(projectId);
+        cache(null);
+      }
       return true;
     } catch (error) {
       // A failed revision stays available when the user returns to the project.
@@ -240,7 +269,7 @@ export function useComposerInput(
     loadInitialDraft();
     const previous = editor.snapshot().value ?? value;
     const patch = typeof change === "function" ? change(previous) : change;
-    editor.edit({ ...previous, ...patch }, isDraft ? write : undefined);
+    editor.edit({ ...previous, ...patch }, isDraft ? write : undefined, previous);
   }
 
   function attach(files: Promise<Attachment | null>[]) {

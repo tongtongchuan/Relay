@@ -7,8 +7,8 @@ use crate::codex::CodexCatalog;
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::{CatalogKind, CoreEvent, CoreEventSink};
 use crate::core::model::{
-    Attachment, CollaborationModeInfo, Draft, FileSearchResult, ModelInfo, Project, Session,
-    SessionSummary, SettingsUpdate, ThreadMetadata,
+    Attachment, CollaborationModeInfo, Draft, DraftOptions, FileSearchResult, ModelInfo, Project,
+    Session, SessionSummary, SettingsUpdate, ThreadMetadata,
 };
 use crate::store::Store;
 
@@ -499,10 +499,11 @@ impl CatalogService {
         project_id: i64,
         text: &str,
         attachments: &[Attachment],
+        options: Option<DraftOptions>,
     ) -> CoreResult<Draft> {
         self.require_project(project_id)?;
         self.store
-            .save_draft(project_id, text, attachments, now_ms())
+            .save_draft(project_id, text, attachments, options, now_ms())
     }
 
     pub fn draft_clear(&self, project_id: i64) -> CoreResult<()> {

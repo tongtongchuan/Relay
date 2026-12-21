@@ -15,6 +15,7 @@ pub struct Project {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum ApprovalPreset {
+    CodexDefault,
     #[default]
     ReadOnly,
     WorkspaceWrite,
@@ -107,12 +108,44 @@ pub struct Attachment {
     pub mime_type: Option<String>,
 }
 
+/// Only presentation hints from Codex. Never send these as explicit overrides.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexDefaults {
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+    pub approval_preset: Option<ApprovalPreset>,
+}
+
+/// An unset preset follows the app setting until the first message is sent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DraftOptions {
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+    pub approval_preset: Option<ApprovalPreset>,
+    pub plan_mode: bool,
+}
+
+impl DraftOptions {
+    pub fn resolve(self, default_approval_preset: ApprovalPreset) -> ThreadOptions {
+        ThreadOptions {
+            model: self.model,
+            thinking: self.thinking,
+            approval_preset: self.approval_preset.unwrap_or(default_approval_preset),
+            plan_mode: self.plan_mode,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct Draft {
     pub project_id: i64,
     pub text: String,
     pub attachments: Vec<Attachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<DraftOptions>,
     pub updated_at: i64,
 }
 
@@ -146,7 +179,7 @@ impl Default for AppSettings {
         Self {
             theme: Theme::System,
             language: Language::System,
-            default_approval_preset: ApprovalPreset::ReadOnly,
+            default_approval_preset: ApprovalPreset::CodexDefault,
             codex_path: None,
             last_project_id: None,
             last_thread_id: None,
@@ -516,6 +549,9 @@ pub struct ThreadSnapshot {
     pub options: ThreadOptions,
     pub effective_model: Option<String>,
     pub effective_reasoning_effort: Option<String>,
+    /// Permissions reported by Codex when starting or resuming the thread.
+    /// A presentation hint only, never an override for a subsequent turn.
+    pub codex_approval_preset: Option<ApprovalPreset>,
     pub goal: Option<ThreadGoal>,
     pub items: Vec<TimelineItem>,
     pub pending_requests: Vec<PendingRequest>,

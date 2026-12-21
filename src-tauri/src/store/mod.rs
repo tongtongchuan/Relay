@@ -10,8 +10,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{
-    AppSettings, ApprovalPreset, Attachment, Draft, Language, Project, Session, SettingsUpdate,
-    Theme, ThreadOptions,
+    AppSettings, ApprovalPreset, Attachment, Draft, DraftOptions, Language, Project, Session,
+    SettingsUpdate, Theme, ThreadOptions,
 };
 
 /// Concrete SQLite store owned by Relay.
@@ -35,6 +35,7 @@ fn now_ms() -> i64 {
 
 fn approval_preset_to_str(preset: ApprovalPreset) -> &'static str {
     match preset {
+        ApprovalPreset::CodexDefault => "codexDefault",
         ApprovalPreset::ReadOnly => "readOnly",
         ApprovalPreset::WorkspaceWrite => "workspaceWrite",
         ApprovalPreset::AutoReview => "autoReview",
@@ -44,6 +45,7 @@ fn approval_preset_to_str(preset: ApprovalPreset) -> &'static str {
 
 fn approval_preset_from_str(value: &str) -> ApprovalPreset {
     match value {
+        "codexDefault" => ApprovalPreset::CodexDefault,
         "workspaceWrite" => ApprovalPreset::WorkspaceWrite,
         "autoReview" => ApprovalPreset::AutoReview,
         "fullAccess" => ApprovalPreset::FullAccess,
@@ -495,18 +497,22 @@ impl Store {
 
     pub fn get_draft(&self, project_id: i64) -> CoreResult<Option<Draft>> {
         let conn = self.conn.lock();
-        let row: Option<(String, String, i64)> = conn
+        let row: Option<(String, String, Option<String>, i64)> = conn
             .query_row(
-                "SELECT text, attachments_json, updated_at FROM drafts WHERE project_id = ?1",
+                "SELECT text, attachments_json, options_json, updated_at FROM drafts WHERE project_id = ?1",
                 params![project_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
-        row.map(|(text, attachments_json, updated_at)| {
+        row.map(|(text, attachments_json, options_json, updated_at)| {
             Ok(Draft {
                 project_id,
                 text,
                 attachments: decode_attachments(&attachments_json)?,
+                options: options_json
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()?,
                 updated_at,
             })
         })
@@ -518,23 +524,27 @@ impl Store {
         project_id: i64,
         text: &str,
         attachments: &[Attachment],
+        options: Option<DraftOptions>,
         now: i64,
     ) -> CoreResult<Draft> {
         let json = encode_attachments(attachments)?;
+        let options_json = options.as_ref().map(serde_json::to_string).transpose()?;
         let conn = self.conn.lock();
         conn.execute(
-            "INSERT INTO drafts (project_id, text, attachments_json, updated_at) \
-             VALUES (?1, ?2, ?3, ?4) \
+            "INSERT INTO drafts (project_id, text, attachments_json, options_json, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5) \
              ON CONFLICT(project_id) DO UPDATE SET \
                 text = excluded.text, \
                 attachments_json = excluded.attachments_json, \
+                options_json = excluded.options_json, \
                 updated_at = excluded.updated_at",
-            params![project_id, text, json, now],
+            params![project_id, text, json, options_json, now],
         )?;
         Ok(Draft {
             project_id,
             text: text.to_string(),
             attachments: attachments.to_vec(),
+            options,
             updated_at: now,
         })
     }
@@ -543,12 +553,17 @@ impl Store {
         // A new editor can save a different draft while Codex starts the first turn.
         self.conn.lock().execute(
             "DELETE FROM drafts WHERE project_id = ?1 AND updated_at = ?2
-             AND text = ?3 AND attachments_json = ?4",
+             AND text = ?3 AND attachments_json = ?4 AND options_json IS ?5",
             params![
                 draft.project_id,
                 draft.updated_at,
                 draft.text,
-                encode_attachments(&draft.attachments)?
+                encode_attachments(&draft.attachments)?,
+                draft
+                    .options
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?
             ],
         )?;
         Ok(())

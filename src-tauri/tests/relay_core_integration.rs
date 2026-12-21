@@ -6,7 +6,8 @@ use relay_lib::codex::{CodexLaunch, ProcessCodexEngine};
 use relay_lib::core::errors::codes;
 use relay_lib::core::events::{CoreEvent, ThreadEvent};
 use relay_lib::core::model::{
-    ApprovalPreset, CodexProbe, SendOutcome, ThreadLifecycleStatus, ThreadOptions, TimelineItemKind,
+    ApprovalPreset, CodexProbe, DraftOptions, SendOutcome, ThreadLifecycleStatus, ThreadOptions,
+    TimelineItemKind,
 };
 use relay_lib::core::{RelayCore, RelayCoreConfig};
 use relay_lib::shell::events::{BridgeUpdate, EventBridge};
@@ -147,6 +148,24 @@ async fn wait_for_status(
 }
 
 #[tokio::test]
+async fn project_defaults_are_read_without_creating_a_thread_or_returning_the_full_config() {
+    let (h, path) = harness("complete").await;
+    let project = h.core.add_project(path.to_str().unwrap()).await.unwrap();
+    let defaults = h.core.codex_defaults(project.id).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(defaults).unwrap(),
+        serde_json::json!({
+            "model": "gpt-5-mini", "thinking": "xhigh", "approvalPreset": "autoReview"
+        })
+    );
+    let log = std::fs::read_to_string(h._dir.path().join("fake-codex.jsonl")).unwrap();
+    assert!(!log.contains("thread/start"));
+    assert!(!log.contains("turn/start"));
+    assert!(h.core.codex_defaults(project.id + 1).await.is_err());
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn facade_covers_draft_start_stream_compact_fork_goal_archive_and_delete() {
     let (harness, project_dir) = harness("complete").await;
     let core = &harness.core;
@@ -156,7 +175,9 @@ async fn facade_covers_draft_start_stream_compact_fork_goal_archive_and_delete()
         .add_project(project_dir.to_str().unwrap())
         .await
         .unwrap();
-    core.save_draft(project.id, "draft", &[]).await.unwrap();
+    core.save_draft(project.id, "draft", &[], None)
+        .await
+        .unwrap();
     assert_eq!(
         core.get_draft(project.id).await.unwrap().unwrap().text,
         "draft"
@@ -813,17 +834,25 @@ async fn lost_first_reply_keeps_completed_history_and_draft_without_resending() 
     let (harness, path) = harness("lost_first_reply").await;
     let core = &harness.core;
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
-    core.save_draft(project.id, "first", &[]).await.unwrap();
+    let options = DraftOptions {
+        approval_preset: Some(ApprovalPreset::WorkspaceWrite),
+        ..Default::default()
+    };
+    let draft = core
+        .save_draft(project.id, "first", &[], Some(options.clone()))
+        .await
+        .unwrap();
     let error = core
-        .start_thread(project.id, "first", &[])
+        .start_thread_with_options(project.id, "first", &[], options)
         .await
         .unwrap_err();
     let sessions = core.list_sessions(project.id, true).await.unwrap();
     assert_eq!(sessions.len(), 1, "the first turn may already have run");
     assert_eq!(error.code, codes::DELIVERY_UNCERTAIN);
+    assert_eq!(core.get_draft(project.id).await.unwrap(), Some(draft));
     assert_eq!(
-        core.get_draft(project.id).await.unwrap().unwrap().text,
-        "first"
+        sessions[0].session.options.approval_preset,
+        ApprovalPreset::WorkspaceWrite
     );
     let id = &sessions[0].session.thread_id;
     let refreshed = core.resync_thread(id).await.unwrap();

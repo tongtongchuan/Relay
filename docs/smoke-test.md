@@ -14,7 +14,10 @@ Run this checklist on macOS, Windows, and Linux before promoting a release.
 
 - Add a project, rename it, open it in the system file manager, and remove it. Re-add the same directory and confirm its Relay threads return.
 - Confirm Codex threads created in a TUI/CLI do not appear in Relay.
-- Create a draft, restart the app, and confirm the draft text and attachments survive.
+- With a project-specific Codex model and extra-high reasoning configured, confirm New thread displays both before sending and the values remain consistent after the first turn. Verify that an explicit Relay approval preset wins and selecting Codex default delegates permissions to Codex.
+- In New thread, choose a model, reasoning effort, approval preset, and Plan mode before typing. Switch projects and back. Confirm the empty editor returns to defaults.
+- Repeat with text or an attachment. Switch projects and restart Relay. Confirm the draft and its four settings return only for that project. Removing the last content resets the settings.
+- Send a configured first message. Check that the first turn uses the selected settings, the reopened thread keeps them, and New thread starts with defaults. If sending fails, check that the draft keeps its settings.
 - Send the first message and confirm the Codex thread appears immediately in the sidebar. Type a new draft before the reply arrives and check that it survives when you return to New thread.
 - Open a slow thread and select New thread before it loads. Restart Relay and confirm it restores the draft.
 - Fork a thread and reopen it before the Codex index updates. Confirm that readable history stays available.

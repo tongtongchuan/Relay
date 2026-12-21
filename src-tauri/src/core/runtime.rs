@@ -31,9 +31,9 @@ use crate::core::events::{
     AppNotification, CoreEvent, CoreEventSink, NotificationKind, ThreadEvent,
 };
 use crate::core::model::{
-    Attachment, PendingRequest, PendingRequestKind, PendingResponse, Project, QueuedMessage,
-    SendOutcome, Session, ThreadGoal, ThreadLifecycleStatus, ThreadOptions, ThreadOptionsUpdate,
-    ThreadSnapshot, TimelineItem, TimelineItemKind,
+    ApprovalPreset, Attachment, DraftOptions, PendingRequest, PendingRequestKind, PendingResponse,
+    Project, QueuedMessage, SendOutcome, Session, ThreadGoal, ThreadLifecycleStatus, ThreadOptions,
+    ThreadOptionsUpdate, ThreadSnapshot, TimelineItem, TimelineItemKind,
 };
 use crate::store::Store;
 
@@ -175,6 +175,7 @@ struct RuntimeState {
     options: ThreadOptions,
     thread_model: Option<String>,
     thread_reasoning_effort: Option<String>,
+    codex_approval_preset: Option<ApprovalPreset>,
     goal: Option<ThreadGoal>,
     title: Option<String>,
     items: Vec<TimelineItem>,
@@ -328,9 +329,9 @@ impl RuntimeService {
             thread_id: thread_id.to_string(),
             model: session.options.model.clone(),
             cwd: Some(project.path.clone()),
-            approval_policy: Some(wire.approval_policy),
-            approvals_reviewer: Some(wire.approvals_reviewer),
-            sandbox: Some(wire.sandbox_mode),
+            approval_policy: wire.as_ref().map(|w| w.approval_policy),
+            approvals_reviewer: wire.as_ref().map(|w| w.approvals_reviewer),
+            sandbox: wire.map(|w| w.sandbox_mode),
             // Resume for live state only; thread/read below is the authoritative history.
             exclude_turns: Some(true),
         };
@@ -441,7 +442,7 @@ impl RuntimeService {
             .get_session(thread_id)?
             .ok_or_else(|| CoreError::not_found("Thread", thread_id))?;
         let queue = self.inner.store.list_queue(thread_id)?;
-        let runtime_state = state_from_thread(
+        let mut runtime_state = state_from_thread(
             &thread,
             latest.options,
             thread_model,
@@ -450,6 +451,7 @@ impl RuntimeService {
             queue,
             plan_mode_active,
         );
+        runtime_state.codex_approval_preset = mapping::thread_approval_hint(&resume.permissions);
 
         open.register(transport, runtime_state).await
     }
@@ -459,6 +461,17 @@ impl RuntimeService {
         project_id: i64,
         text: &str,
         attachments: &[Attachment],
+    ) -> CoreResult<ThreadSnapshot> {
+        self.start_thread_with_options(project_id, text, attachments, DraftOptions::default())
+            .await
+    }
+
+    pub async fn start_thread_with_options(
+        &self,
+        project_id: i64,
+        text: &str,
+        attachments: &[Attachment],
+        draft_options: DraftOptions,
     ) -> CoreResult<ThreadSnapshot> {
         validate_message(text, attachments)?;
         if self.inner.shutdown_in_progress.load(Ordering::SeqCst) {
@@ -475,20 +488,18 @@ impl RuntimeService {
         let project = &lifetime.project;
         let submitted_draft = self.inner.store.get_draft(project_id)?;
         let settings = self.inner.store.get_settings()?;
-        let options = ThreadOptions {
-            approval_preset: settings.default_approval_preset,
-            ..ThreadOptions::default()
-        };
-
+        let options = draft_options.resolve(settings.default_approval_preset);
         let transport = tokio::select! {
             biased;
             _ = wait_for_generation_change(&mut shutdown_cancel, shutdown_epoch) => {
                 return Err(shutting_down_error());
             }
-            result = lifetime.run(self
-                .inner
-                .engine
-                .spawn_initialized(Some(PathBuf::from(&project.path)))) => result?,
+            result = lifetime.run(async {
+                if options.plan_mode {
+                    ensure_plan_mode_available(&self.inner.engine).await?;
+                }
+                self.inner.engine.spawn_initialized(Some(PathBuf::from(&project.path))).await
+            }) => result?,
         };
         if self.shutdown_started(shutdown_epoch) {
             let _ = transport.close().await;
@@ -498,9 +509,9 @@ impl RuntimeService {
         let params = ThreadStartParams {
             model: options.model.clone(),
             cwd: Some(project.path.clone()),
-            approval_policy: Some(wire.approval_policy),
-            approvals_reviewer: Some(wire.approvals_reviewer),
-            sandbox: Some(wire.sandbox_mode),
+            approval_policy: wire.as_ref().map(|w| w.approval_policy),
+            approvals_reviewer: wire.as_ref().map(|w| w.approvals_reviewer),
+            sandbox: wire.map(|w| w.sandbox_mode),
             ephemeral: None,
         };
         let response = match lifetime
@@ -519,6 +530,7 @@ impl RuntimeService {
         };
         let ThreadStartResponse {
             thread,
+            permissions,
             model: response_model,
             reasoning_effort: response_reasoning_effort,
         } = response;
@@ -559,6 +571,7 @@ impl RuntimeService {
             false,
         );
         runtime_state.status = ThreadLifecycleStatus::Starting;
+        runtime_state.codex_approval_preset = mapping::thread_approval_hint(&permissions);
 
         let runtime = Arc::new(ThreadRuntime::new(
             &self.inner,
@@ -708,7 +721,7 @@ impl RuntimeService {
         // and then be replaced by an older request that was waiting on Codex.
         let _options = gate.options.lock().await;
         if options.plan_mode {
-            self.ensure_plan_mode_available().await?;
+            ensure_plan_mode_available(&self.inner.engine).await?;
         }
         let _publication = gate.publication.lock().await;
         if let Some(runtime) = self.registered_runtime(thread_id).await {
@@ -1176,17 +1189,6 @@ impl RuntimeService {
             .filter(|runtime| !runtime.transport.is_closed())
     }
 
-    async fn ensure_plan_mode_available(&self) -> CoreResult<()> {
-        let modes = self.inner.engine.list_collaboration_modes().await?;
-        if presets::plan_mode_available(&modes) {
-            Ok(())
-        } else {
-            Err(CoreError::invalid_request(
-                "Plan mode is not offered by this Codex installation",
-            ))
-        }
-    }
-
     fn shutdown_started(&self, epoch: u64) -> bool {
         self.inner.shutdown_in_progress.load(Ordering::SeqCst)
             || self.inner.shutdown_epoch.load(Ordering::SeqCst) != epoch
@@ -1258,6 +1260,7 @@ impl ThreadRuntime {
             options: state.options.clone(),
             effective_model,
             effective_reasoning_effort,
+            codex_approval_preset: state.codex_approval_preset,
             goal: state.goal.clone(),
             items: state.items.clone(),
             pending_requests: state.pending.clone(),
@@ -2375,6 +2378,7 @@ fn state_from_thread(
         options,
         thread_model,
         thread_reasoning_effort,
+        codex_approval_preset: None,
         goal,
         title: thread.name.clone(),
         items: mapping::map_history(thread),
@@ -2444,6 +2448,17 @@ async fn load_readonly_thread(
     match read_result {
         Ok(read) => Ok(read.thread),
         Err(error) => Err(error),
+    }
+}
+
+async fn ensure_plan_mode_available(engine: &ProcessCodexEngine) -> CoreResult<()> {
+    let modes = engine.list_collaboration_modes().await?;
+    if presets::plan_mode_available(&modes) {
+        Ok(())
+    } else {
+        Err(CoreError::invalid_request(
+            "Plan mode is not offered by this Codex installation",
+        ))
     }
 }
 
