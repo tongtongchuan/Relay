@@ -1,61 +1,84 @@
 use std::path::Path;
 
-use crate::core::model::{ApprovalPreset, Attachment, CollaborationModeInfo};
+use crate::core::model::{ApprovalPreset, Attachment, CollaborationModeInfo, ThreadOptions};
 
 use super::protocol::{
     ApprovalsReviewer, AskForApproval, CollaborationMode, CollaborationSettings, SandboxMode,
-    SandboxPolicy, UserInput,
+    SandboxPolicy, ThreadApproval, ThreadConfig, ThreadOverrides, TurnApproval, UserInput,
 };
 
-#[derive(Debug, Clone)]
-pub struct ApprovalWire {
-    pub sandbox_mode: SandboxMode,
-    pub approval_policy: AskForApproval,
-    pub approvals_reviewer: ApprovalsReviewer,
-    pub sandbox_policy: SandboxPolicy,
+fn thread_approval(preset: ApprovalPreset) -> Option<ThreadApproval> {
+    use ApprovalPreset::*;
+    use ApprovalsReviewer::{AutoReview as Auto, User};
+    use AskForApproval::{Never, OnRequest};
+    let (sandbox, approval_policy, approvals_reviewer) = match preset {
+        CodexDefault => return None,
+        ReadOnly => (SandboxMode::ReadOnly, OnRequest, User),
+        WorkspaceWrite => (SandboxMode::WorkspaceWrite, OnRequest, User),
+        AutoReview => (SandboxMode::WorkspaceWrite, OnRequest, Auto),
+        FullAccess => (SandboxMode::DangerFullAccess, Never, User),
+    };
+    Some(ThreadApproval {
+        sandbox,
+        approval_policy,
+        approvals_reviewer,
+    })
 }
 
-pub fn approval_wire(preset: ApprovalPreset, cwd: &str) -> Option<ApprovalWire> {
-    Some(match preset {
-        // Omitting the complete group lets Codex apply project and managed policies.
-        ApprovalPreset::CodexDefault => return None,
-        ApprovalPreset::ReadOnly => ApprovalWire {
-            sandbox_mode: SandboxMode::ReadOnly,
-            approval_policy: AskForApproval::OnRequest,
-            approvals_reviewer: ApprovalsReviewer::User,
-            sandbox_policy: SandboxPolicy::ReadOnly {
-                network_access: false,
-            },
+pub fn thread_overrides(options: &ThreadOptions) -> ThreadOverrides {
+    ThreadOverrides {
+        model: options.model.clone(),
+        config: options
+            .thinking
+            .clone()
+            .map(|model_reasoning_effort| ThreadConfig {
+                model_reasoning_effort,
+            }),
+        approval: thread_approval(options.approval_preset),
+    }
+}
+
+pub fn turn_approval(preset: ApprovalPreset, cwd: &str) -> Option<TurnApproval> {
+    let ThreadApproval {
+        sandbox,
+        approval_policy,
+        approvals_reviewer,
+    } = thread_approval(preset)?;
+    let sandbox_policy = match sandbox {
+        SandboxMode::ReadOnly => SandboxPolicy::ReadOnly {
+            network_access: false,
         },
-        ApprovalPreset::WorkspaceWrite => ApprovalWire {
-            sandbox_mode: SandboxMode::WorkspaceWrite,
-            approval_policy: AskForApproval::OnRequest,
-            approvals_reviewer: ApprovalsReviewer::User,
-            sandbox_policy: SandboxPolicy::WorkspaceWrite {
-                writable_roots: vec![cwd.to_string()],
-                network_access: false,
-                exclude_tmpdir_env_var: false,
-                exclude_slash_tmp: false,
-            },
+        SandboxMode::WorkspaceWrite => SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![cwd.to_string()],
+            network_access: false,
+            exclude_tmpdir_env_var: false,
+            exclude_slash_tmp: false,
         },
-        ApprovalPreset::AutoReview => ApprovalWire {
-            sandbox_mode: SandboxMode::WorkspaceWrite,
-            approval_policy: AskForApproval::OnRequest,
-            approvals_reviewer: ApprovalsReviewer::AutoReview,
-            sandbox_policy: SandboxPolicy::WorkspaceWrite {
-                writable_roots: vec![cwd.to_string()],
-                network_access: false,
-                exclude_tmpdir_env_var: false,
-                exclude_slash_tmp: false,
-            },
-        },
-        ApprovalPreset::FullAccess => ApprovalWire {
-            sandbox_mode: SandboxMode::DangerFullAccess,
-            approval_policy: AskForApproval::Never,
-            approvals_reviewer: ApprovalsReviewer::User,
-            sandbox_policy: SandboxPolicy::DangerFullAccess,
-        },
+        SandboxMode::DangerFullAccess => SandboxPolicy::DangerFullAccess,
+    };
+    Some(TurnApproval {
+        approval_policy,
+        approvals_reviewer,
+        sandbox_policy,
     })
+}
+
+pub(super) fn approval_hint(
+    sandbox: Option<&str>,
+    policy: Option<&str>,
+    reviewer: Option<&str>,
+) -> Option<ApprovalPreset> {
+    match (sandbox?, policy?, reviewer.unwrap_or("user")) {
+        ("read-only" | "readOnly", "on-request", "user") => Some(ApprovalPreset::ReadOnly),
+        ("workspace-write" | "workspaceWrite", "on-request", "user") => {
+            Some(ApprovalPreset::WorkspaceWrite)
+        }
+        ("workspace-write" | "workspaceWrite", "on-request", "auto_review") => {
+            Some(ApprovalPreset::AutoReview)
+        }
+        ("danger-full-access" | "dangerFullAccess", "never", _) => Some(ApprovalPreset::FullAccess),
+        _ => None,
+    }
 }
 
 pub fn plan_mode_available(modes: &[CollaborationModeInfo]) -> bool {
@@ -145,20 +168,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn maps_all_approval_presets() {
-        assert!(approval_wire(ApprovalPreset::CodexDefault, "/tmp/p").is_none());
-        let readonly = approval_wire(ApprovalPreset::ReadOnly, "/tmp/p").unwrap();
-        assert_eq!(readonly.sandbox_mode, SandboxMode::ReadOnly);
-        assert_eq!(readonly.approval_policy, AskForApproval::OnRequest);
-        assert_eq!(readonly.approvals_reviewer, ApprovalsReviewer::User);
+    fn approval_presets_round_trip_through_thread_and_turn_permissions() {
+        use super::super::mapping::thread_approval_hint;
+        use super::super::protocol::ThreadPermissions;
+        use serde_json::to_value;
 
-        let auto = approval_wire(ApprovalPreset::AutoReview, "/tmp/p").unwrap();
-        assert_eq!(auto.sandbox_mode, SandboxMode::WorkspaceWrite);
-        assert_eq!(auto.approvals_reviewer, ApprovalsReviewer::AutoReview);
-
-        let full = approval_wire(ApprovalPreset::FullAccess, "/tmp/p").unwrap();
-        assert_eq!(full.sandbox_mode, SandboxMode::DangerFullAccess);
-        assert_eq!(full.approval_policy, AskForApproval::Never);
+        assert!(thread_approval(ApprovalPreset::CodexDefault).is_none());
+        assert!(turn_approval(ApprovalPreset::CodexDefault, "/tmp/p").is_none());
+        for preset in [
+            ApprovalPreset::ReadOnly,
+            ApprovalPreset::WorkspaceWrite,
+            ApprovalPreset::AutoReview,
+            ApprovalPreset::FullAccess,
+        ] {
+            let thread = to_value(thread_approval(preset)).unwrap();
+            let turn = to_value(turn_approval(preset, "/tmp/p")).unwrap();
+            let mut permissions: ThreadPermissions = serde_json::from_value(thread).unwrap();
+            assert_eq!(thread_approval_hint(&permissions), Some(preset));
+            assert_eq!(turn["approvalPolicy"], permissions.approval_policy);
+            assert_eq!(turn["approvalsReviewer"], permissions.approvals_reviewer);
+            permissions.sandbox = turn["sandboxPolicy"].clone();
+            assert_eq!(thread_approval_hint(&permissions), Some(preset));
+        }
     }
 
     #[test]

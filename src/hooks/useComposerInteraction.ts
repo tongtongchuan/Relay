@@ -77,8 +77,8 @@ export function useComposerInteraction(
     }
   }
 
-  async function submit(intent: Delivery = "send") {
-    const { text, attachments, options } = input.value;
+  async function submit(intent: Delivery = "send", options?: DraftOptions) {
+    const { text, attachments } = input.value;
     const trimmed = text.trim();
     if (archived || (!trimmed && !attachments.length)) return false;
 
@@ -99,7 +99,7 @@ export function useComposerInteraction(
       // A queued draft write can outlive this editor before IPC even starts.
       const { navigationRevision } = useAppStore.getState();
       return input.startThread(() =>
-        actions.startThread(projectId, trimmed, attachments, options ?? null, navigationRevision),
+        actions.startThread(projectId, { text: trimmed, attachments, options }, navigationRevision),
       );
     } else if (optionsPending) {
       setInlineError(t("composer.optionsPending"));

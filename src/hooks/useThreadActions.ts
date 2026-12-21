@@ -5,8 +5,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useI18n } from "../i18n";
 import { errorMessage } from "../lib/errors";
 import type {
-  Attachment,
-  DraftOptions,
+  DraftInput,
   PendingResponse,
   RelayIpc,
   SessionSummary,
@@ -118,12 +117,10 @@ export function useThreadActions() {
   const startThread = useCallback(
     async (
       projectId: number,
-      text: string,
-      attachments: Attachment[],
-      options: DraftOptions | null = null,
+      input: DraftInput,
       navigationRevision = useAppStore.getState().navigationRevision,
     ) => {
-      const snapshot = await ipc.threadStart(projectId, text, attachments, options);
+      const snapshot = await ipc.threadStart(projectId, input);
       useThreadStore.getState().upsertSnapshot(snapshot);
       if (useAppStore.getState().navigationRevision === navigationRevision) {
         selectThread(projectId, snapshot.threadId);

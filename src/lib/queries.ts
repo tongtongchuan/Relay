@@ -83,13 +83,13 @@ export function useDraftQuery(projectId: number | null, enabled = true) {
   });
 }
 
-export function useCodexDefaultsQuery(projectId: number, enabled: boolean) {
+export function useCodexDefaultsQuery(projectId: number | null) {
   const ipc = useIpc();
   const executable = useAppStore((state) => state.settings?.codexPath);
   return useQuery({
     queryKey: [...queryKeys.codexDefaults, projectId, executable],
-    queryFn: () => ipc.codexDefaults(projectId),
-    enabled,
+    queryFn: () => ipc.codexDefaults(projectId as number),
+    enabled: projectId != null,
     retry: false,
     staleTime: 0,
     refetchOnWindowFocus: true,

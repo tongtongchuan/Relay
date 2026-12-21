@@ -14,6 +14,7 @@ export type {
   CoreError_Serialize as CoreError,
   CoreEvent_Serialize as CoreEvent,
   Draft_Serialize as Draft,
+  DraftInput_Serialize as DraftInput,
   DraftOptions_Serialize as DraftOptions,
   FileDiff,
   FileSearchResult_Serialize as FileSearchResult,

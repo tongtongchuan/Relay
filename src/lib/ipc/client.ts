@@ -11,7 +11,7 @@ import type {
   CollaborationModeInfo,
   CoreEvent,
   Draft,
-  DraftOptions,
+  DraftInput,
   FileSearchResult,
   ModelInfo,
   PendingResponse,
@@ -40,12 +40,12 @@ export interface RelayIpc {
 
   sessionsList(projectId: number, includeArchived?: boolean): Promise<SessionSummary[]>;
   draftsGet(projectId: number): Promise<Draft | null>;
-  draftsSave(projectId: number, text: string, attachments: Attachment[], options: DraftOptions | null): Promise<Draft>;
+  draftsSave(projectId: number, input: DraftInput): Promise<Draft>;
   draftsClear(projectId: number): Promise<void>;
 
   threadOpen(threadId: string): Promise<ThreadSnapshot>;
   threadReadArchived(threadId: string): Promise<TimelineItem[]>;
-  threadStart(projectId: number, text: string, attachments: Attachment[], options: DraftOptions | null): Promise<ThreadSnapshot>;
+  threadStart(projectId: number, input: DraftInput): Promise<ThreadSnapshot>;
   threadResync(threadId: string): Promise<ThreadSnapshot>;
   threadSend(threadId: string, text: string, attachments: Attachment[]): Promise<SendOutcome>;
   threadSteer(threadId: string, text: string, attachments: Attachment[], expectedTurnId: string): Promise<void>;
@@ -106,14 +106,12 @@ export const tauriIpc: RelayIpc = {
   sessionsList: (projectId, includeArchived = false) =>
     commands.sessionsList(projectId, includeArchived),
   draftsGet: (projectId) => commands.draftsGet(projectId),
-  draftsSave: (projectId, text, attachments, options) =>
-    commands.draftsSave(projectId, text, attachments, options),
+  draftsSave: (projectId, input) => commands.draftsSave(projectId, input),
   draftsClear: (projectId) => voidCommand(commands.draftsClear(projectId)),
 
   threadOpen: (threadId) => commands.threadOpen(threadId),
   threadReadArchived: (threadId) => commands.threadReadArchived(threadId),
-  threadStart: (projectId, text, attachments, options) =>
-    commands.threadStart(projectId, text, attachments, options),
+  threadStart: (projectId, input) => commands.threadStart(projectId, input),
   threadResync: (threadId) => commands.threadResync(threadId),
   threadSend: (threadId, text, attachments) =>
     commands.threadSend(threadId, text, attachments),

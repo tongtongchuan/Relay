@@ -12,6 +12,8 @@ function baseProps(overrides: Partial<ComposerProps> = {}): ComposerProps {
   return {
     projectId: 1,
     snapshot: makeSnapshot(),
+    draft: null,
+    defaults: { model: null, thinking: null, approvalPreset: null },
     models: sampleModels,
     collaborationModes: sampleModes,
     ...overrides,
@@ -137,7 +139,7 @@ describe("Composer", () => {
     expect(input).toHaveValue("saved draft");
     fireEvent.change(input, { target: { value: "first message" } });
     fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(1, "first message", [], null));
+    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(1, { text: "first message", attachments: [] }));
   });
 
   it("previews project defaults without converting them into draft or first-turn overrides", async () => {
@@ -147,23 +149,21 @@ describe("Composer", () => {
         ...sampleModels[0].supportedReasoningEfforts, { reasoningEffort: "xhigh", description: "Extra high" },
       ],
     };
-    const ipc = createMockIpc({
-      codexDefaults: vi.fn(async () => ({
-        model: "configured", thinking: "xhigh", approvalPreset: "autoReview" as const,
-      })),
+    const props = baseProps({
+      snapshot: null, models: [...sampleModels, configured],
+      defaults: { model: "configured", thinking: "xhigh", approvalPreset: "autoReview" },
     });
-    const props = baseProps({ snapshot: null, models: [...sampleModels, configured] });
-    const view = renderWithProviders(<Composer {...props} />, { ipc });
+    const view = renderWithProviders(<Composer {...props} />);
+    const { ipc } = view;
     expect(await screen.findByRole("button", { name: "Model, Configured model" })).toBeEnabled();
-    expect(ipc.codexDefaults).toHaveBeenCalledWith(1);
     expect(screen.getByRole("button", { name: "Thinking level, Extra high" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Approval, Approve for me · Codex default" })).toBeEnabled();
     const input = screen.getByRole("textbox");
     fireEvent.change(input, { target: { value: "first" } });
     fireEvent.blur(window);
-    await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(1, "first", [], null));
+    await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(1, { text: "first", attachments: [] }));
     fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(1, "first", [], null));
+    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(1, { text: "first", attachments: [] }));
     const snapshot = makeSnapshot({
       effectiveModel: "configured",
       effectiveReasoningEffort: "xhigh",
@@ -176,50 +176,41 @@ describe("Composer", () => {
     expect(screen.getByRole("button", { name: "Approval, Approve for me · Codex default" })).toBeEnabled();
   });
 
-  it("does not show another project's defaults or block sending when config cannot be read", async () => {
-    const ipc = createMockIpc({
-      codexDefaults: vi.fn(async (projectId: number) => {
-        if (projectId === 2) throw new Error("config/read unavailable");
-        return { model: "custom", thinking: "xhigh", approvalPreset: null };
-      }),
-    });
-    const props = baseProps({ snapshot: null });
-    const view = renderWithProviders(<Composer {...props} />, { ipc });
-    expect(await screen.findByRole("button", { name: "Model, custom" })).toBeEnabled();
-    view.rerender(<Composer {...props} projectId={2} />);
-    await waitFor(() => expect(ipc.codexDefaults).toHaveBeenCalledWith(2));
-    expect(screen.getByRole("button", { name: "Model, Codex default" })).toBeEnabled();
-    expect(screen.getByRole("button", { name: "Thinking level, Codex default" })).toBeEnabled();
-    fireEvent.change(screen.getByRole("textbox"), { target: { value: "first" } });
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(2, "first", [], null));
-  });
-
   it("keeps manual choices when config arrives late and respects an explicit Relay approval default", async () => {
-    let resolve!: () => void;
-    const pending = new Promise<void>((done) => { resolve = done; });
-    const ipc = createMockIpc({
-      codexDefaults: async () => {
-        await pending;
-        return { model: "configured", thinking: "xhigh", approvalPreset: "workspaceWrite" };
-      },
-    });
-    const props = baseProps({ snapshot: null, defaultApprovalPreset: "readOnly" });
-    renderWithProviders(<Composer {...props} />, { ipc });
+    const props = baseProps({ snapshot: null, defaults: undefined, defaultApprovalPreset: "readOnly" });
+    const { ipc, rerender } = renderWithProviders(<Composer {...props} />);
     expect(screen.getByRole("button", { name: "Thinking level, Codex default" })).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: /Model/ }));
     fireEvent.click(screen.getByRole("menuitemradio", { name: "GPT-5.2" }));
     fireEvent.click(screen.getByRole("button", { name: /Thinking level/ }));
     fireEvent.click(screen.getByRole("menuitemradio", { name: "High" }));
-    await act(async () => resolve());
+    rerender(<Composer {...props} defaults={{
+      model: "configured", thinking: "xhigh", approvalPreset: "workspaceWrite",
+    }} />);
     fireEvent.click(screen.getByRole("button", { name: "Approval, Read only" }));
     fireEvent.click(await screen.findByRole("menuitemradio", { name: "Workspace write · Codex default" }));
     expect(screen.getByRole("button", { name: "Model, GPT-5.2" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Thinking level, High" })).toBeEnabled();
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "first" } });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(1, "first", [], {
+    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(1, { text: "first", attachments: [], options: {
       model: "gpt-5.2", thinking: "high", approvalPreset: "codexDefault", planMode: false,
+    } }));
+  });
+
+  it("sends the displayed effort when the chosen model cannot use the project effort", async () => {
+    const props = baseProps({
+      snapshot: null, defaults: { model: "configured", thinking: "xhigh", approvalPreset: null },
+    });
+    const { ipc } = renderWithProviders(<Composer {...props} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Model, configured" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "GPT-5.2" }));
+    expect(screen.getByRole("button", { name: "Thinking level, Medium" })).toBeEnabled();
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "first" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(1, {
+      text: "first", attachments: [],
+      options: expect.objectContaining({ model: "gpt-5.2", thinking: "medium" }),
     }));
   });
 
@@ -239,9 +230,9 @@ describe("Composer", () => {
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
     fireEvent.change(input, { target: { value: "  first  " } });
     fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledExactlyOnceWith(1, "first", [], {
+    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledExactlyOnceWith(1, { text: "first", attachments: [], options: {
       model: "gpt-5.2", thinking: "high", approvalPreset: "workspaceWrite", planMode: true,
-    }));
+    } }));
     await waitFor(() => expect(input).toHaveValue(""));
     expect(screen.getByRole("button", { name: "Plan mode" })).toHaveAttribute("aria-pressed", "false");
     expect(screen.getByRole("button", { name: "Approval, Codex default" })).toBeEnabled();
@@ -271,7 +262,7 @@ describe("Composer", () => {
     expect(screen.getByRole("button", { name: "Thinking level, High" })).toBeEnabled();
     fireEvent.change(screen.getByRole("textbox"), { target: { value: " " } });
     fireEvent.blur(window);
-    await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(1, " ", attachments, options));
+    await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(1, { text: " ", attachments, options }));
     fireEvent.click(screen.getByRole("button", { name: "Remove attachment" }));
     fireEvent.blur(window);
     await waitFor(() => expect(ipc.draftsClear).toHaveBeenCalledWith(1));
@@ -295,9 +286,9 @@ describe("Composer", () => {
     fireEvent.click(screen.getByRole("menuitemradio", { name: "App default" }));
     expect(screen.getByRole("button", { name: "Approval, Workspace write" })).toBeEnabled();
     fireEvent.blur(window);
-    await waitFor(() => expect(ipc.draftsSave).toHaveBeenLastCalledWith(1, "saved", [], {
+    await waitFor(() => expect(ipc.draftsSave).toHaveBeenLastCalledWith(1, { text: "saved", attachments: [], options: {
       model: "other", thinking: null, approvalPreset: null, planMode: false,
-    }));
+    } }));
   });
 
   it("requires turning off an unavailable restored Plan before sending", async () => {
@@ -317,7 +308,7 @@ describe("Composer", () => {
     fireEvent.click(screen.getByRole("button", { name: "Plan mode" }));
     expect(screen.getByRole("button", { name: "Plan mode" })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(1, "saved", [], { ...options, planMode: false }));
+    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(1, { text: "saved", attachments: [], options: { ...options, planMode: false } }));
   });
 
   it("flushes the latest draft when the composer unmounts", async () => {
@@ -327,7 +318,7 @@ describe("Composer", () => {
       target: { value: "unsent draft" },
     });
     view.unmount();
-    await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(1, "unsent draft", [], null));
+    await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(1, { text: "unsent draft", attachments: [] }));
   });
 
   it("does not restore a draft after the first thread start succeeds and unmounts", async () => {
@@ -342,7 +333,7 @@ describe("Composer", () => {
     const input = screen.getByRole("textbox", { name: "Message Codex…" });
     fireEvent.change(input, { target: { value: "first message" } });
     fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(1, "first message", [], null));
+    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(1, { text: "first message", attachments: [] }));
     await new Promise((resolve) => setTimeout(resolve, 400));
     expect(ipc.draftsSave).not.toHaveBeenCalled();
   });
@@ -357,9 +348,9 @@ describe("Composer", () => {
     fireEvent.change(input, { target: { value: "keep me" } });
     fireEvent.click(screen.getByRole("button", { name: "Plan mode" }));
     fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(1, "keep me", [], {
+    await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(1, { text: "keep me", attachments: [], options: {
       model: null, thinking: null, approvalPreset: null, planMode: true,
-    }));
+    } }));
     expect(input).toHaveValue("keep me");
   });
 
@@ -469,11 +460,11 @@ describe("Composer", () => {
     expect(screen.getByRole("button", { name: /Thinking level/ })).toBeDisabled();
   });
 
-  it("matches model aliases, keeps unlisted levels, and clears unsupported levels on a model change", async () => {
+  it("matches model aliases, preserves unlisted levels and replaces incompatible effort on a model change", async () => {
     const user = userEvent.setup();
     const options = { ...makeSnapshot().options, model: "alias", thinking: "custom" };
     const props = baseProps({
-      snapshot: makeSnapshot({ options }),
+      snapshot: makeSnapshot({ options, effectiveReasoningEffort: "custom" }),
       models: [
         { ...sampleModels[0], model: "alias" },
         { ...sampleModels[0], id: "hidden", model: "hidden", displayName: "Hidden", hidden: true },
@@ -490,7 +481,7 @@ describe("Composer", () => {
     expect(ipc.threadSetOptions).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: /Model/ }));
     await user.click(screen.getByRole("menuitemradio", { name: "Other" }));
-    expect(ipc.threadSetOptions).toHaveBeenCalledWith("thread-1", { ...options, model: "other", thinking: null });
+    expect(ipc.threadSetOptions).toHaveBeenCalledWith("thread-1", { ...options, model: "other", thinking: "medium" });
   });
 
   it("locates models by name without changing the selection until confirmed", async () => {
@@ -668,11 +659,10 @@ describe("Composer", () => {
     fireEvent.click(screen.getByRole("menuitemradio", { name: "Full access" }));
     fireEvent.change(input, { target: { value: "first" } });
     fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(1, "first", [],
-      expect.objectContaining({ approvalPreset: "fullAccess" })));
+    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(1, { text: "first", attachments: [], options: expect.objectContaining({ approvalPreset: "fullAccess" }) }));
     fireEvent.change(input, { target: { value: "next draft" } });
     view.unmount();
-    await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(1, "next draft", [], null));
+    await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(1, { text: "next draft", attachments: [] }));
     await act(async () => finish());
     expect(ipc.draftsSave).toHaveBeenCalledTimes(1);
     expect(ipc.draftsClear).not.toHaveBeenCalled();

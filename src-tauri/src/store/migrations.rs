@@ -102,7 +102,7 @@ pub(crate) fn apply(conn: &mut Connection) -> CoreResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::model::{ApprovalPreset, DraftOptions};
+    use crate::core::model::{ApprovalPreset, DraftInput, DraftOptions};
     use crate::store::Store;
 
     #[test]
@@ -123,19 +123,20 @@ mod tests {
         assert_eq!(old.text, "draft");
         assert_eq!(old.attachments[0].path, "/image.png");
         assert!(old.options.is_none());
-        let mut options = DraftOptions {
+        let options = DraftOptions {
             model: Some("gpt-5".into()),
             thinking: Some("high".into()),
             approval_preset: Some(ApprovalPreset::WorkspaceWrite),
             plan_mode: true,
         };
-        let sent = store
-            .save_draft(1, &old.text, &old.attachments, Some(options.clone()), 11)
-            .unwrap();
-        options.plan_mode = false;
-        let newer = store
-            .save_draft(1, &old.text, &old.attachments, Some(options), 11)
-            .unwrap();
+        let mut input = DraftInput {
+            text: old.text,
+            attachments: old.attachments,
+            options,
+        };
+        let sent = store.save_draft(1, input.clone(), 11).unwrap();
+        input.options.plan_mode = false;
+        let newer = store.save_draft(1, input, 11).unwrap();
         drop(store);
         let reopened = Store::open(&path).unwrap();
         reopened.clear_submitted_draft(&sent).unwrap();

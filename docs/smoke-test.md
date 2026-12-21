@@ -15,6 +15,7 @@ Run this checklist on macOS, Windows, and Linux before promoting a release.
 - Add a project, rename it, open it in the system file manager, and remove it. Re-add the same directory and confirm its Relay threads return.
 - Confirm Codex threads created in a TUI/CLI do not appear in Relay.
 - With a project-specific Codex model and extra-high reasoning configured, confirm New thread displays both before sending and the values remain consistent after the first turn. Verify that an explicit Relay approval preset wins and selecting Codex default delegates permissions to Codex.
+- Switch to a model that lacks extra-high reasoning. Confirm the displayed supported level is used on the first turn, in Plan mode and after reopening the thread. Return to the project model in an unsent draft and check that extra-high reasoning returns.
 - In New thread, choose a model, reasoning effort, approval preset, and Plan mode before typing. Switch projects and back. Confirm the empty editor returns to defaults.
 - Repeat with text or an attachment. Switch projects and restart Relay. Confirm the draft and its four settings return only for that project. Removing the last content resets the settings.
 - Send a configured first message. Check that the first turn uses the selected settings, the reopened thread keeps them, and New thread starts with defaults. If sending fails, check that the draft keeps its settings.

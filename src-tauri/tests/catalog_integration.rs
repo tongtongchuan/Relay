@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
@@ -7,13 +9,14 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use tempfile::tempdir;
 
+use common::message;
 use relay_lib::codex::CodexCatalog;
 use relay_lib::core::catalog::CatalogService;
 use relay_lib::core::errors::{CoreError, CoreResult, codes};
 use relay_lib::core::events::{CoreEvent, CoreEventSink};
 use relay_lib::core::model::{
-    AppSettings, ApprovalPreset, Attachment, CollaborationModeInfo, FileSearchResult, Language,
-    ModelInfo, Project, Session, SettingsUpdate, Theme, ThreadMetadata, ThreadOptions,
+    AppSettings, ApprovalPreset, Attachment, CollaborationModeInfo, DraftInput, FileSearchResult,
+    Language, ModelInfo, Project, Session, SettingsUpdate, Theme, ThreadMetadata, ThreadOptions,
 };
 use relay_lib::store::Store;
 
@@ -254,7 +257,13 @@ async fn projects_remove_hides_sessions_and_readd_restores_them() {
     let session = seed_session(&store, project.id, "thread-1");
     codex.add_thread("thread-1", Some("First"), "preview", 2_000);
     service
-        .draft_save(project.id, "draft text", &[attachment("paste.png")], None)
+        .draft_save(
+            project.id,
+            DraftInput {
+                attachments: vec![attachment("paste.png")],
+                ..message("draft text")
+            },
+        )
         .unwrap();
     store
         .enqueue_message(&session.thread_id, "queued", &[attachment("queued.png")], 1)
@@ -499,7 +508,13 @@ async fn drafts_and_settings_roundtrip() {
     let project = add_project(&service, &project_dir, "Project");
     let draft_attachments = vec![attachment("one.png"), attachment("two.png")];
     let saved = service
-        .draft_save(project.id, "hello", &draft_attachments, None)
+        .draft_save(
+            project.id,
+            DraftInput {
+                attachments: draft_attachments.clone(),
+                ..message("hello")
+            },
+        )
         .unwrap();
     assert_eq!(saved.attachments, draft_attachments);
     assert_eq!(service.draft_get(project.id).unwrap().unwrap(), saved);

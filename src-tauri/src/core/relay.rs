@@ -8,7 +8,7 @@ use crate::core::catalog::CatalogService;
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::{CoreEvent, CoreEventSink, ThreadEvent};
 use crate::core::model::{
-    AppSettings, Attachment, CodexDefaults, CodexProbe, CollaborationModeInfo, Draft, DraftOptions,
+    AppSettings, Attachment, CodexDefaults, CodexProbe, CollaborationModeInfo, Draft, DraftInput,
     FileSearchResult, ModelInfo, PendingResponse, Project, QueuedMessage, SendOutcome,
     SessionSummary, SettingsUpdate, ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot,
     TimelineItem,
@@ -162,15 +162,8 @@ impl RelayCore {
         self.catalog.draft_get(project_id)
     }
 
-    pub async fn save_draft(
-        &self,
-        project_id: i64,
-        text: &str,
-        attachments: &[Attachment],
-        options: Option<DraftOptions>,
-    ) -> CoreResult<Draft> {
-        self.catalog
-            .draft_save(project_id, text, attachments, options)
+    pub async fn save_draft(&self, project_id: i64, input: DraftInput) -> CoreResult<Draft> {
+        self.catalog.draft_save(project_id, input)
     }
 
     pub async fn clear_draft(&self, project_id: i64) -> CoreResult<()> {
@@ -283,23 +276,9 @@ impl RelayCore {
     pub async fn start_thread(
         &self,
         project_id: i64,
-        text: &str,
-        attachments: &[Attachment],
+        input: DraftInput,
     ) -> CoreResult<ThreadSnapshot> {
-        self.start_thread_with_options(project_id, text, attachments, DraftOptions::default())
-            .await
-    }
-
-    pub async fn start_thread_with_options(
-        &self,
-        project_id: i64,
-        text: &str,
-        attachments: &[Attachment],
-        options: DraftOptions,
-    ) -> CoreResult<ThreadSnapshot> {
-        self.runtime
-            .start_thread_with_options(project_id, text, attachments, options)
-            .await
+        self.runtime.start_thread(project_id, input).await
     }
 
     pub async fn resync_thread(&self, thread_id: &str) -> CoreResult<ThreadSnapshot> {

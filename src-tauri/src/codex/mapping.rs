@@ -127,7 +127,7 @@ pub(super) fn map_defaults(config: &Value) -> CodexDefaults {
     // A custom permissions profile or granular policy has no exact Relay preset.
     // Keep the native policy even when we can describe it with a familiar label.
     let approval_preset = if get("default_permissions").is_null() {
-        approval_hint(
+        super::presets::approval_hint(
             text("sandbox_mode"),
             text("approval_policy"),
             text("approvals_reviewer"),
@@ -145,7 +145,7 @@ pub(super) fn map_defaults(config: &Value) -> CodexDefaults {
 pub(crate) fn thread_approval_hint(
     permissions: &protocol::ThreadPermissions,
 ) -> Option<ApprovalPreset> {
-    approval_hint(
+    super::presets::approval_hint(
         permissions
             .sandbox
             .get("type")
@@ -154,24 +154,6 @@ pub(crate) fn thread_approval_hint(
         permissions.approval_policy.as_str(),
         permissions.approvals_reviewer.as_str(),
     )
-}
-
-fn approval_hint(
-    sandbox: Option<&str>,
-    policy: Option<&str>,
-    reviewer: Option<&str>,
-) -> Option<ApprovalPreset> {
-    match (sandbox?, policy?, reviewer.unwrap_or("user")) {
-        ("read-only" | "readOnly", "on-request", "user") => Some(ApprovalPreset::ReadOnly),
-        ("workspace-write" | "workspaceWrite", "on-request", "user") => {
-            Some(ApprovalPreset::WorkspaceWrite)
-        }
-        ("workspace-write" | "workspaceWrite", "on-request", "auto_review") => {
-            Some(ApprovalPreset::AutoReview)
-        }
-        ("danger-full-access" | "dangerFullAccess", "never", _) => Some(ApprovalPreset::FullAccess),
-        _ => None,
-    }
 }
 
 pub fn map_model(model: protocol::Model) -> ModelInfo {

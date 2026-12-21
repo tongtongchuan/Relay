@@ -14,11 +14,11 @@ export const commands = {
 	projectsRemove: (projectId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("projects_remove", { projectId }, options),
 	sessionsList: (projectId: number, includeArchived: boolean, options?: InvokeOptions) => __TAURI_INVOKE<SessionSummary_Serialize[]>("sessions_list", { projectId, includeArchived }, options),
 	draftsGet: (projectId: number, options?: InvokeOptions) => __TAURI_INVOKE<Draft_Serialize | null>("drafts_get", { projectId }, options),
-	draftsSave: (projectId: number, text: string, attachments: Attachment_Deserialize[], draftOptions: DraftOptions_Deserialize | null, options?: InvokeOptions) => __TAURI_INVOKE<Draft_Serialize>("drafts_save", { projectId, text, attachments, draftOptions }, options),
+	draftsSave: (projectId: number, input: DraftInput_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<Draft_Serialize>("drafts_save", { projectId, input }, options),
 	draftsClear: (projectId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("drafts_clear", { projectId }, options),
 	threadOpen: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("thread_open", { threadId }, options),
 	threadReadArchived: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<TimelineItem_Serialize[]>("thread_read_archived", { threadId }, options),
-	threadStart: (projectId: number, text: string, attachments: Attachment_Deserialize[], draftOptions: DraftOptions_Deserialize | null, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("thread_start", { projectId, text, attachments, draftOptions }, options),
+	threadStart: (projectId: number, input: DraftInput_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("thread_start", { projectId, input }, options),
 	threadResync: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("thread_resync", { threadId }, options),
 	threadSend: (threadId: string, text: string, attachments: Attachment_Deserialize[], options?: InvokeOptions) => __TAURI_INVOKE<SendOutcome_Serialize>("thread_send", { threadId, text, attachments }, options),
 	threadSteer: (threadId: string, text: string, attachments: Attachment_Deserialize[], expectedTurnId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_steer", { threadId, text, attachments, expectedTurnId }, options),
@@ -271,6 +271,23 @@ export type CoreEvent_Deserialize = { type: "thread"; threadId: string; seq: num
 export type CoreEvent_Serialize = { type: "thread"; threadId: string; seq: number; event: ThreadEvent_Serialize } | { type: "sessionsChanged"; projectId: number } | { type: "catalogChanged"; catalog: CatalogKind } | { type: "codexStatus"; probe: CodexProbe_Serialize } | { type: "notification"; notification: AppNotification_Serialize };
 
 export type Draft = Draft_Serialize | Draft_Deserialize;
+
+/**  Input shared by draft persistence and first delivery. Missing options inherit defaults. */
+export type DraftInput = DraftInput_Serialize | DraftInput_Deserialize;
+
+/**  Input shared by draft persistence and first delivery. Missing options inherit defaults. */
+export type DraftInput_Deserialize = {
+	text: string,
+	attachments: Attachment_Deserialize[],
+	options?: DraftOptions_Deserialize,
+};
+
+/**  Input shared by draft persistence and first delivery. Missing options inherit defaults. */
+export type DraftInput_Serialize = {
+	text: string,
+	attachments: Attachment_Serialize[],
+	options?: DraftOptions_Serialize,
+};
 
 /**  An unset preset follows the app setting until the first message is sent. */
 export type DraftOptions = DraftOptions_Serialize | DraftOptions_Deserialize;

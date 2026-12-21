@@ -13,7 +13,8 @@ import {
 import { useI18n } from "../i18n";
 import { errorMessage, normalizeError } from "../lib/errors";
 import { useIpc } from "../lib/ipc/context";
-import type { ApprovalPreset, Theme, Language, UpdateCheckResult } from "../lib/ipc";
+import type { Theme, Language, UpdateCheckResult } from "../lib/ipc";
+import { approvalPresets } from "../lib/composerOptions";
 import { queryKeys, useUpdateSettings } from "../lib/queries";
 import { useAppStore } from "../stores/appStore";
 import { isActiveTurnStatus, useThreadStore } from "../stores/threadStore";
@@ -35,8 +36,6 @@ const LANGUAGE_OPTIONS: Array<{ value: Language; key: string }> = [
   { value: "zhCn", key: "settings.language.zhCn" },
   { value: "en", key: "settings.language.en" },
 ];
-
-const APPROVAL_PRESETS: ApprovalPreset[] = ["codexDefault", "readOnly", "workspaceWrite", "autoReview", "fullAccess"];
 
 export function SettingsModal() {
   const { t } = useI18n();
@@ -360,7 +359,7 @@ export function SettingsModal() {
                 </p>
               </div>
               <div className="grid gap-2">
-                {APPROVAL_PRESETS.map((preset) => {
+                {approvalPresets.map((preset) => {
                   const selected = settings.defaultApprovalPreset === preset;
                   return (
                     <button

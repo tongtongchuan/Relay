@@ -128,6 +128,10 @@ pub struct DraftOptions {
 }
 
 impl DraftOptions {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
     pub fn resolve(self, default_approval_preset: ApprovalPreset) -> ThreadOptions {
         ThreadOptions {
             model: self.model,
@@ -136,6 +140,16 @@ impl DraftOptions {
             plan_mode: self.plan_mode,
         }
     }
+}
+
+/// Input shared by draft persistence and first delivery. Missing options inherit defaults.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftInput {
+    pub text: String,
+    pub attachments: Vec<Attachment>,
+    #[serde(default, skip_serializing_if = "DraftOptions::is_default")]
+    pub options: DraftOptions,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]

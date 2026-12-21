@@ -31,7 +31,7 @@ use crate::core::events::{
     AppNotification, CoreEvent, CoreEventSink, NotificationKind, ThreadEvent,
 };
 use crate::core::model::{
-    ApprovalPreset, Attachment, DraftOptions, PendingRequest, PendingRequestKind, PendingResponse,
+    ApprovalPreset, Attachment, DraftInput, PendingRequest, PendingRequestKind, PendingResponse,
     Project, QueuedMessage, SendOutcome, Session, ThreadGoal, ThreadLifecycleStatus, ThreadOptions,
     ThreadOptionsUpdate, ThreadSnapshot, TimelineItem, TimelineItemKind,
 };
@@ -324,14 +324,10 @@ impl RuntimeService {
             .spawn_initialized(Some(PathBuf::from(&project.path)))
             .await?;
 
-        let wire = presets::approval_wire(session.options.approval_preset, &project.path);
         let mut resume_params = ThreadResumeParams {
             thread_id: thread_id.to_string(),
-            model: session.options.model.clone(),
+            overrides: presets::thread_overrides(&session.options),
             cwd: Some(project.path.clone()),
-            approval_policy: wire.as_ref().map(|w| w.approval_policy),
-            approvals_reviewer: wire.as_ref().map(|w| w.approvals_reviewer),
-            sandbox: wire.map(|w| w.sandbox_mode),
             // Resume for live state only; thread/read below is the authoritative history.
             exclude_turns: Some(true),
         };
@@ -459,20 +455,10 @@ impl RuntimeService {
     pub async fn start_thread(
         &self,
         project_id: i64,
-        text: &str,
-        attachments: &[Attachment],
+        input: DraftInput,
     ) -> CoreResult<ThreadSnapshot> {
-        self.start_thread_with_options(project_id, text, attachments, DraftOptions::default())
-            .await
-    }
-
-    pub async fn start_thread_with_options(
-        &self,
-        project_id: i64,
-        text: &str,
-        attachments: &[Attachment],
-        draft_options: DraftOptions,
-    ) -> CoreResult<ThreadSnapshot> {
+        let text = input.text.as_str();
+        let attachments = input.attachments.as_slice();
         validate_message(text, attachments)?;
         if self.inner.shutdown_in_progress.load(Ordering::SeqCst) {
             return Err(shutting_down_error());
@@ -488,30 +474,29 @@ impl RuntimeService {
         let project = &lifetime.project;
         let submitted_draft = self.inner.store.get_draft(project_id)?;
         let settings = self.inner.store.get_settings()?;
-        let options = draft_options.resolve(settings.default_approval_preset);
-        let transport = tokio::select! {
+        let options = input.options.resolve(settings.default_approval_preset);
+        let (transport, plan_support) = tokio::select! {
             biased;
             _ = wait_for_generation_change(&mut shutdown_cancel, shutdown_epoch) => {
                 return Err(shutting_down_error());
             }
             result = lifetime.run(async {
-                if options.plan_mode {
-                    ensure_plan_mode_available(&self.inner.engine).await?;
-                }
-                self.inner.engine.spawn_initialized(Some(PathBuf::from(&project.path))).await
+                let plan_support = if options.plan_mode {
+                    Some(ensure_plan_mode_available(&self.inner.engine).await?)
+                } else {
+                    None
+                };
+                let transport = self.inner.engine.spawn_initialized(Some(PathBuf::from(&project.path))).await?;
+                Ok((transport, plan_support))
             }) => result?,
         };
         if self.shutdown_started(shutdown_epoch) {
             let _ = transport.close().await;
             return Err(shutting_down_error());
         }
-        let wire = presets::approval_wire(options.approval_preset, &project.path);
         let params = ThreadStartParams {
-            model: options.model.clone(),
+            overrides: presets::thread_overrides(&options),
             cwd: Some(project.path.clone()),
-            approval_policy: wire.as_ref().map(|w| w.approval_policy),
-            approvals_reviewer: wire.as_ref().map(|w| w.approvals_reviewer),
-            sandbox: wire.map(|w| w.sandbox_mode),
             ephemeral: None,
         };
         let response = match lifetime
@@ -605,7 +590,10 @@ impl RuntimeService {
         });
         runtime.spawn_event_loop();
 
-        match runtime.start_turn_locked(text, attachments).await {
+        match runtime
+            .start_turn_locked(text, attachments, plan_support)
+            .await
+        {
             Ok(_) => {
                 if let Some(draft) = submitted_draft
                     && let Err(error) = self.inner.store.clear_submitted_draft(&draft)
@@ -2451,10 +2439,13 @@ async fn load_readonly_thread(
     }
 }
 
-async fn ensure_plan_mode_available(engine: &ProcessCodexEngine) -> CoreResult<()> {
+// A successful preflight can be consumed by the first turn only.
+struct PlanSupport;
+
+async fn ensure_plan_mode_available(engine: &ProcessCodexEngine) -> CoreResult<PlanSupport> {
     let modes = engine.list_collaboration_modes().await?;
     if presets::plan_mode_available(&modes) {
-        Ok(())
+        Ok(PlanSupport)
     } else {
         Err(CoreError::invalid_request(
             "Plan mode is not offered by this Codex installation",

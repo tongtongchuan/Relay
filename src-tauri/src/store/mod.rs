@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{
-    AppSettings, ApprovalPreset, Attachment, Draft, DraftOptions, Language, Project, Session,
+    AppSettings, ApprovalPreset, Attachment, Draft, DraftInput, Language, Project, Session,
     SettingsUpdate, Theme, ThreadOptions,
 };
 
@@ -51,6 +51,23 @@ fn approval_preset_from_str(value: &str) -> ApprovalPreset {
         "fullAccess" => ApprovalPreset::FullAccess,
         _ => ApprovalPreset::ReadOnly,
     }
+}
+
+#[test]
+fn approval_storage_matches_ipc_and_round_trips() {
+    use ApprovalPreset::*;
+    for preset in [
+        CodexDefault,
+        ReadOnly,
+        WorkspaceWrite,
+        AutoReview,
+        FullAccess,
+    ] {
+        let stored = approval_preset_to_str(preset);
+        assert_eq!(serde_json::to_value(preset).unwrap(), stored);
+        assert_eq!(approval_preset_from_str(stored), preset);
+    }
+    assert_eq!(approval_preset_from_str("unknown"), ReadOnly);
 }
 
 fn theme_to_str(theme: Theme) -> &'static str {
@@ -519,15 +536,14 @@ impl Store {
         .transpose()
     }
 
-    pub fn save_draft(
-        &self,
-        project_id: i64,
-        text: &str,
-        attachments: &[Attachment],
-        options: Option<DraftOptions>,
-        now: i64,
-    ) -> CoreResult<Draft> {
-        let json = encode_attachments(attachments)?;
+    pub fn save_draft(&self, project_id: i64, input: DraftInput, now: i64) -> CoreResult<Draft> {
+        let DraftInput {
+            text,
+            attachments,
+            options,
+        } = input;
+        let json = encode_attachments(&attachments)?;
+        let options = (!options.is_default()).then_some(options);
         let options_json = options.as_ref().map(serde_json::to_string).transpose()?;
         let conn = self.conn.lock();
         conn.execute(
@@ -542,8 +558,8 @@ impl Store {
         )?;
         Ok(Draft {
             project_id,
-            text: text.to_string(),
-            attachments: attachments.to_vec(),
+            text,
+            attachments,
             options,
             updated_at: now,
         })

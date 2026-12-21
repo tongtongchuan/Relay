@@ -6,7 +6,7 @@ import type {
   AppSettings,
   CodexProbe,
   CollaborationModeInfo,
-  DraftOptions,
+  DraftInput,
   ModelInfo,
   Project,
   Session,
@@ -140,11 +140,9 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
     projectsRemove: vi.fn(async () => undefined),
     sessionsList: vi.fn(async () => [makeSessionSummary()]),
     draftsGet: vi.fn(async () => null),
-    draftsSave: vi.fn(async (projectId: number, text: string, attachments: unknown[], options: DraftOptions | null) => ({
+    draftsSave: vi.fn(async (projectId: number, input: DraftInput) => ({
       projectId,
-      text,
-      attachments,
-      options: options ?? undefined,
+      ...input,
       updatedAt: Date.now(),
     })),
     draftsClear: vi.fn(async () => undefined),

@@ -22,9 +22,11 @@ import {
 import { useComposerInteraction } from "../hooks/useComposerInteraction";
 import { useI18n } from "../i18n";
 import { cn } from "../lib/cn";
+import { approvalPresets, resolveComposerModel } from "../lib/composerOptions";
 import { basename, isMacPlatform, truncateMiddle } from "../lib/format";
 import type {
   ApprovalPreset,
+  CodexDefaults,
   CollaborationModeInfo,
   Draft,
   FileSearchResult,
@@ -32,7 +34,7 @@ import type {
   ThreadSnapshot,
 } from "../lib/ipc";
 import { useIpc } from "../lib/ipc/context";
-import { queryKeys, useCodexDefaultsQuery } from "../lib/queries";
+import { queryKeys } from "../lib/queries";
 import { Button } from "./ui/Button";
 import { DropdownMenu, type MenuAction } from "./ui/Menu";
 import { Spinner } from "./ui/Status";
@@ -71,7 +73,7 @@ export interface ComposerProps {
   projectId: number;
   snapshot: ThreadSnapshot | null;
   draft?: Draft | null;
-  draftLoading?: boolean;
+  defaults?: CodexDefaults;
   models?: ModelInfo[];
   collaborationModes?: CollaborationModeInfo[];
   defaultApprovalPreset?: ApprovalPreset;
@@ -90,8 +92,8 @@ function detectMention(value: string, caret: number): MentionState | null {
 export function Composer({
   projectId,
   snapshot,
-  draft = null,
-  draftLoading = false,
+  draft,
+  defaults,
   models = [],
   collaborationModes,
   defaultApprovalPreset = "codexDefault",
@@ -102,9 +104,8 @@ export function Composer({
   const ipc = useIpc();
   const queryClient = useQueryClient();
   const isDraft = snapshot == null;
-  const defaultsQuery = useCodexDefaultsQuery(projectId, isDraft);
-  const defaults = isDraft ? defaultsQuery.data : undefined;
-  const input = useComposerInteraction(projectId, snapshot, draft, archived);
+  const draftLoading = isDraft && draft === undefined;
+  const input = useComposerInteraction(projectId, snapshot, draft ?? null, archived);
   const { text, attachments } = input.value;
   const options = snapshot?.options ?? input.value.options;
   const {
@@ -167,27 +168,8 @@ export function Composer({
     );
   };
   const visibleModels = useMemo(() => models.filter((model) => !model.hidden), [models]);
-  const effectiveModel = snapshot?.effectiveModel ?? defaults?.model;
-  const selectedModel = useMemo(() => {
-    const modelId = options?.model ?? effectiveModel;
-    if (modelId) return models.find((model) => model.id === modelId || model.model === modelId);
-    return visibleModels.find((model) => model.isDefault) ?? visibleModels[0];
-  }, [models, visibleModels, effectiveModel, options?.model]);
-
-  const reasoningOptions = selectedModel?.supportedReasoningEfforts ?? [];
-  const modelOverride = options?.model ?? "";
-  const modelValue = modelOverride && selectedModel?.model === modelOverride && !selectedModel.hidden
-    ? selectedModel.id
-    : modelOverride;
-  const thinking = options?.thinking ?? "";
-  // The catalog describes the model, not the user's configured reasoning effort.
-  // An explicit model switch may no longer support that configured effort.
-  const effectiveEffort = snapshot?.effectiveReasoningEffort ?? defaults?.thinking;
-  const showCatalogDefault = !isDraft || !!defaults || !!modelOverride;
-  const useEffectiveEffort = (isDraft && !modelOverride && !!effectiveEffort)
-    || reasoningOptions.some((option) => option.reasoningEffort === effectiveEffort);
-  const catalogEffort = showCatalogDefault ? selectedModel?.defaultReasoningEffort : undefined;
-  const effort = thinking || (useEffectiveEffort ? effectiveEffort : catalogEffort ?? effectiveEffort);
+  const { modelValue, modelLabel, reasoningOptions, effort, deliveryOptions, changeModel } =
+    resolveComposerModel(models, options, snapshot, defaults);
   const effortLabel = (id: string) => {
     const key = `composer.effort.${id}`;
     const label = t(key);
@@ -200,8 +182,9 @@ export function Composer({
   );
   const approvalPreset = options?.approvalPreset ?? defaultApprovalPreset;
   const codexApproval = snapshot?.codexApprovalPreset ?? defaults?.approvalPreset;
-  const approvalChoices: ApprovalPreset[] = ["readOnly", "workspaceWrite", "autoReview", "fullAccess"];
-  if (isDraft || approvalPreset === "codexDefault") approvalChoices.unshift("codexDefault");
+  const approvalChoices = approvalPresets.filter((id) =>
+    id !== "codexDefault" || isDraft || approvalPreset === id,
+  );
   const approvalLabel = (id: ApprovalPreset) => {
     const label = t(`composer.preset.${id}`);
     return id === "codexDefault" && codexApproval
@@ -226,7 +209,7 @@ export function Composer({
 
   const submit = async (intent?: "send" | "queue" | "steer") => {
     if (planBlocked) return;
-    if (await input.submit(intent)) updateMentionFromCaret("", 0);
+    if (await input.submit(intent, deliveryOptions)) updateMentionFromCaret("", 0);
   };
 
   const onPaste = (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
@@ -643,25 +626,19 @@ export function Composer({
               onOpen={refreshModels}
               value={modelValue}
               defaultLabel={t("composer.modelDefault")}
-              effectiveLabel={showCatalogDefault ? selectedModel?.displayName ?? effectiveModel : undefined}
+              effectiveLabel={modelLabel}
               options={visibleModels.map((model) => ({ id: model.id, label: model.displayName }))}
               disabled={draftLoading || archived}
               busy={busyAction !== null}
               title={t("composer.model")}
-              onChange={(value) => {
-                const model = models.find((item) => item.id === value || item.model === value);
-                const nextThinking = model?.supportedReasoningEfforts.some(
-                  (option) => option.reasoningEffort === thinking,
-                ) ? thinking : null;
-                void changeOptions({ model: value || null, thinking: nextThinking });
-              }}
+              onChange={(value) => void changeOptions(changeModel(value))}
             />
 
             <CompactSelect
               label={t("composer.reasoning")}
               onOpen={refreshModels}
               icon={effortIcon(reasoningOptions.findIndex((option) => option.reasoningEffort === effort))}
-              value={thinking}
+              value={options?.thinking ?? ""}
               defaultLabel={t("composer.reasoningDefault")}
               effectiveLabel={effort && effortLabel(effort)}
               options={reasoningOptions.map(({ reasoningEffort: id, description }, index) => ({

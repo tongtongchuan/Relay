@@ -1,15 +1,18 @@
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use common::message;
 use relay_lib::codex::process::CodexLaunch;
 use relay_lib::codex::{CodexCatalog, ProcessCodexEngine};
 use relay_lib::core::errors::{CoreError, codes};
 use relay_lib::core::events::{CoreEvent, CoreEventSink, NotificationKind, ThreadEvent};
 use relay_lib::core::model::{
-    ApprovalPreset, CodexProbe, DraftOptions, PendingRequestKind, PendingResponse, QuestionAnswer,
-    SendOutcome, SettingsUpdate, ThreadLifecycleStatus, ThreadOptions, ThreadSnapshot,
-    TimelineItemKind,
+    ApprovalPreset, CodexProbe, DraftInput, DraftOptions, PendingRequestKind, PendingResponse,
+    QuestionAnswer, SendOutcome, SettingsUpdate, ThreadLifecycleStatus, ThreadOptions,
+    ThreadSnapshot, TimelineItemKind,
 };
 use relay_lib::core::runtime::RuntimeService;
 use relay_lib::store::Store;
@@ -214,7 +217,7 @@ async fn start_thread_streams_timeline_and_resume_keeps_history() {
         .unwrap();
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, "hello world", &[])
+        .start_thread(harness.project_id, message("hello world"))
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -295,7 +298,7 @@ async fn approval_request_is_emitted_and_response_completes_turn() {
     let harness = harness("approval").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, "run a command", &[])
+        .start_thread(harness.project_id, message("run a command"))
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -366,7 +369,7 @@ async fn user_question_response_is_sent() {
     let harness = harness("question").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, "ask me", &[])
+        .start_thread(harness.project_id, message("ask me"))
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -429,7 +432,7 @@ async fn rename_after_exit_updates_the_retained_snapshot_and_emits_the_new_title
     let h = harness("lost_queue_reply").await;
     let runtime = &h.runtime;
     let id = runtime
-        .start_thread(h.project_id, "first", &[])
+        .start_thread(h.project_id, message("first"))
         .await
         .unwrap()
         .thread_id;
@@ -469,7 +472,7 @@ async fn queue_merges_in_order_after_interrupt() {
     let harness = harness("hold_first").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, "first message", &[])
+        .start_thread(harness.project_id, message("first message"))
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -550,7 +553,7 @@ async fn persisted_queue_does_not_auto_send_after_restart() {
     let harness = harness("hold_first").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, "first", &[])
+        .start_thread(harness.project_id, message("first"))
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -584,7 +587,7 @@ async fn steer_sends_expected_turn_and_completes() {
     let harness = harness("steer_complete").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, "initial", &[])
+        .start_thread(harness.project_id, message("initial"))
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -622,7 +625,7 @@ async fn compact_is_intercepted_and_leaves_one_marker() {
     let harness = harness("complete").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, "hello", &[])
+        .start_thread(harness.project_id, message("hello"))
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -669,7 +672,7 @@ async fn goal_fork_and_plan_mode_round_trip() {
     let harness = harness("complete").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, "original", &[])
+        .start_thread(harness.project_id, message("original"))
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -803,11 +806,17 @@ async fn first_turn_uses_submitted_options_and_reopening_keeps_them() {
     // The editor can send a newer selection before the debounced save fires.
     harness
         .store
-        .save_draft(harness.project_id, "plan", &[], None, now_ms())
+        .save_draft(harness.project_id, message("plan"), now_ms())
         .unwrap();
     let first = harness
         .runtime
-        .start_thread_with_options(harness.project_id, "plan", &[], options.clone())
+        .start_thread(
+            harness.project_id,
+            DraftInput {
+                options: options.clone(),
+                ..message("plan")
+            },
+        )
         .await
         .unwrap();
     let id = &first.thread_id;
@@ -822,6 +831,10 @@ async fn first_turn_uses_submitted_options_and_reopening_keeps_them() {
     let starts = requests(&harness.log_path, "thread/start");
     assert_eq!(starts.len(), 1);
     assert_eq!(starts[0]["params"]["model"], "gpt-5");
+    assert_eq!(
+        starts[0]["params"]["config"]["model_reasoning_effort"],
+        "high"
+    );
     assert_eq!(starts[0]["params"]["sandbox"], "workspace-write");
     assert_eq!(
         requests(&harness.log_path, "collaborationMode/list").len(),
@@ -834,6 +847,11 @@ async fn first_turn_uses_submitted_options_and_reopening_keeps_them() {
     harness.runtime.close_thread(id).await.unwrap();
     let reopened = harness.runtime.open_thread(id).await.unwrap();
     assert_eq!(reopened.options, first.options);
+    let resumes = requests(&harness.log_path, "thread/resume");
+    assert_eq!(
+        resumes[0]["params"]["config"]["model_reasoning_effort"],
+        "high"
+    );
     harness.runtime.send(id, "continue", &[]).await.unwrap();
     let turns = requests(&harness.log_path, "turn/start");
     assert_eq!(turns.len(), 2);
@@ -853,13 +871,35 @@ async fn first_turn_uses_submitted_options_and_reopening_keeps_them() {
 }
 
 #[tokio::test]
+async fn first_message_uses_the_selected_models_fallback_with_native_permissions() {
+    let h = harness("complete").await;
+    let input: DraftInput = serde_json::from_value(serde_json::json!({
+        "text": "first",
+        "attachments": [],
+        "options": { "model": "gpt-5.2", "thinking": "medium" }
+    }))
+    .unwrap();
+    let first = h.runtime.start_thread(h.project_id, input).await.unwrap();
+    assert_eq!(first.effective_reasoning_effort.as_deref(), Some("medium"));
+    let start = &requests(&h.log_path, "thread/start")[0]["params"];
+    let turn = &requests(&h.log_path, "turn/start")[0]["params"];
+    assert_eq!(start["config"]["model_reasoning_effort"], "medium");
+    assert_eq!(turn["effort"], "medium");
+    for params in [start, turn] {
+        assert_eq!(params["model"], "gpt-5.2");
+        assert!(params.get("approvalPolicy").is_none());
+    }
+    h.runtime.close_all().await.unwrap();
+}
+
+#[tokio::test]
 async fn codex_defaults_do_not_inject_overrides_on_start_turn_or_resume() {
     let h = harness("complete").await;
-    let first = h
-        .runtime
-        .start_thread(h.project_id, "use config", &[])
-        .await
-        .unwrap();
+    let input: DraftInput = serde_json::from_value(serde_json::json!({
+        "text": "use config", "attachments": []
+    }))
+    .unwrap();
+    let first = h.runtime.start_thread(h.project_id, input).await.unwrap();
     assert_eq!(first.options.approval_preset, ApprovalPreset::CodexDefault);
     assert_eq!(first.codex_approval_preset, Some(ApprovalPreset::ReadOnly));
     let id = &first.thread_id;
@@ -878,6 +918,7 @@ async fn codex_defaults_do_not_inject_overrides_on_start_turn_or_resume() {
         for call in calls {
             for key in [
                 "model",
+                "config",
                 "effort",
                 "approvalPolicy",
                 "approvalsReviewer",
@@ -912,7 +953,13 @@ async fn only_an_explicit_approval_selection_overrides_the_app_default() {
         };
         let snapshot = harness
             .runtime
-            .start_thread_with_options(harness.project_id, "hello", &[], options)
+            .start_thread(
+                harness.project_id,
+                DraftInput {
+                    options,
+                    ..message("hello")
+                },
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -934,7 +981,13 @@ async fn plan_mode_is_rejected_when_codex_does_not_advertise_it() {
     };
     let error = harness
         .runtime
-        .start_thread_with_options(harness.project_id, "plan", &[], options)
+        .start_thread(
+            harness.project_id,
+            DraftInput {
+                options,
+                ..message("plan")
+            },
+        )
         .await
         .unwrap_err();
     assert_eq!(error.code, codes::INVALID_REQUEST);
@@ -942,7 +995,7 @@ async fn plan_mode_is_rejected_when_codex_does_not_advertise_it() {
     assert!(requests(&harness.log_path, "turn/start").is_empty());
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, "hello", &[])
+        .start_thread(harness.project_id, message("hello"))
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -966,7 +1019,7 @@ async fn process_crash_marks_thread_error_and_notifies() {
     let harness = harness("crash").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, "boom", &[])
+        .start_thread(harness.project_id, message("boom"))
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -1011,7 +1064,7 @@ async fn resync_replaces_timeline_and_advances_seq() {
     let harness = harness("complete").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, "sync me", &[])
+        .start_thread(harness.project_id, message("sync me"))
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -1061,7 +1114,7 @@ async fn recovery_snapshot_clears_the_pending_count_without_a_separate_delta() {
     let harness = harness("approval").await;
     let started = harness
         .runtime
-        .start_thread(harness.project_id, "first", &[])
+        .start_thread(harness.project_id, message("first"))
         .await
         .unwrap();
     let id = &started.thread_id;
@@ -1094,7 +1147,7 @@ async fn resync_recovers_lost_turn_completion_and_drains_queue() {
     let harness = harness("hold_first").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, "first", &[])
+        .start_thread(harness.project_id, message("first"))
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -1144,7 +1197,7 @@ async fn close_all_emits_interrupted_snapshot_for_running_threads() {
     let harness = harness("hold_first").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, "interrupt on close", &[])
+        .start_thread(harness.project_id, message("interrupt on close"))
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -1176,7 +1229,7 @@ async fn close_thread_cancels_inflight_open() {
     let harness = harness("slow_open").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, "slow reopen", &[])
+        .start_thread(harness.project_id, message("slow reopen"))
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -1218,7 +1271,7 @@ async fn close_all_cancels_inflight_open() {
     let harness = harness("slow_open").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, "slow shutdown", &[])
+        .start_thread(harness.project_id, message("slow shutdown"))
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -1253,7 +1306,7 @@ async fn subagent_history_is_read_only_and_nested_children_open() {
     let harness = harness("complete").await;
     let root = harness
         .runtime
-        .start_thread(harness.project_id, "root", &[])
+        .start_thread(harness.project_id, message("root"))
         .await
         .unwrap();
     wait_snapshot(&harness.runtime, &root.thread_id, "root idle", |snapshot| {
@@ -1357,7 +1410,7 @@ async fn stale_codex_archive_is_converged_before_open() {
     let harness = harness("complete").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, "archive me", &[])
+        .start_thread(harness.project_id, message("archive me"))
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -1388,7 +1441,7 @@ async fn catalog_adapter_uses_short_lived_codex_processes() {
     let harness = harness("complete").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, "catalog me", &[])
+        .start_thread(harness.project_id, message("catalog me"))
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -1460,7 +1513,7 @@ async fn file_changes_stream_and_finalize_with_inline_diff() {
     let harness = harness("file_patch").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, "change a file", &[])
+        .start_thread(harness.project_id, message("change a file"))
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -1497,7 +1550,7 @@ async fn closing_pending_thread_emits_empty_pending_requests() {
     let harness = harness("approval").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, "needs approval", &[])
+        .start_thread(harness.project_id, message("needs approval"))
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -1536,16 +1589,23 @@ async fn failed_first_turn_rolls_back_session_and_preserves_draft() {
         .store
         .save_draft(
             harness.project_id,
-            "keep this draft",
-            &[],
-            Some(options.clone()),
+            DraftInput {
+                options: options.clone(),
+                ..message("keep this draft")
+            },
             now_ms(),
         )
         .unwrap();
 
     let error = harness
         .runtime
-        .start_thread_with_options(harness.project_id, "keep this draft", &[], options.clone())
+        .start_thread(
+            harness.project_id,
+            DraftInput {
+                options: options.clone(),
+                ..message("keep this draft")
+            },
+        )
         .await
         .unwrap_err();
     assert_eq!(error.code, codes::CODEX_PROTOCOL_ERROR);
