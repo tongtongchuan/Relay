@@ -10,7 +10,9 @@ use crate::core::model::{CodexProbe, CodexProbeStatus, MIN_CODEX_VERSION};
 use super::process::{CodexLaunch, run_capture};
 use super::transport::{Transport, TransportConfig};
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+/// Limit for each probe command. Codex can take several seconds to start on a slow or busy
+/// machine, and giving up too early reports a working installation as broken.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn parse_version(output: &str) -> Option<String> {
     let chars: Vec<char> = output.chars().collect();
@@ -439,7 +441,7 @@ sys.exit(2)
 
         let probe = probe_executable(&executable).await;
 
-        assert_eq!(probe.status, CodexProbeStatus::Ready);
+        assert_eq!(probe.status, CodexProbeStatus::Ready, "{probe:?}");
         assert!(probe.app_server_ready);
         assert_eq!(probe.login_status.as_deref(), Some("Not logged in"));
     }
