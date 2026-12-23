@@ -14,11 +14,11 @@ export const commands = {
 	projectsRemove: (projectId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("projects_remove", { projectId }, options),
 	sessionsList: (projectId: number, includeArchived: boolean, options?: InvokeOptions) => __TAURI_INVOKE<SessionSummary_Serialize[]>("sessions_list", { projectId, includeArchived }, options),
 	draftsGet: (projectId: number, options?: InvokeOptions) => __TAURI_INVOKE<Draft_Serialize | null>("drafts_get", { projectId }, options),
-	draftsSave: (projectId: number, text: string, attachments: Attachment_Deserialize[], options?: InvokeOptions) => __TAURI_INVOKE<Draft_Serialize>("drafts_save", { projectId, text, attachments }, options),
+	draftsSave: (projectId: number, input: DraftInput_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<Draft_Serialize>("drafts_save", { projectId, input }, options),
 	draftsClear: (projectId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("drafts_clear", { projectId }, options),
 	threadOpen: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("thread_open", { threadId }, options),
 	threadReadArchived: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<TimelineItem_Serialize[]>("thread_read_archived", { threadId }, options),
-	threadStart: (projectId: number, text: string, attachments: Attachment_Deserialize[], options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("thread_start", { projectId, text, attachments }, options),
+	threadStart: (projectId: number, input: DraftInput_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("thread_start", { projectId, input }, options),
 	threadResync: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("thread_resync", { threadId }, options),
 	threadSend: (threadId: string, text: string, attachments: Attachment_Deserialize[], options?: InvokeOptions) => __TAURI_INVOKE<SendOutcome_Serialize>("thread_send", { threadId, text, attachments }, options),
 	threadSteer: (threadId: string, text: string, attachments: Attachment_Deserialize[], expectedTurnId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_steer", { threadId, text, attachments, expectedTurnId }, options),
@@ -37,6 +37,7 @@ export const commands = {
 	threadClearGoal: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_clear_goal", { threadId }, options),
 	subagentOpen: (parentThreadId: string, childThreadId: string, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("subagent_open", { parentThreadId, childThreadId }, options),
 	pendingRespond: (threadId: string, requestId: string, response: PendingResponse_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<null>("pending_respond", { threadId, requestId, response }, options),
+	codexDefaults: (projectId: number, options?: InvokeOptions) => __TAURI_INVOKE<CodexDefaults_Serialize>("codex_defaults", { projectId }, options),
 	modelsList: (options?: InvokeOptions) => __TAURI_INVOKE<ModelInfo[]>("models_list", undefined, options),
 	collaborationModesList: (options?: InvokeOptions) => __TAURI_INVOKE<CollaborationModeInfo_Serialize[]>("collaboration_modes_list", undefined, options),
 	filesSearch: (projectId: number, query: string, options?: InvokeOptions) => __TAURI_INVOKE<FileSearchResult_Serialize[]>("files_search", { projectId, query }, options),
@@ -166,7 +167,7 @@ export type ApprovalChoice_Serialize = {
 	description: string | null,
 };
 
-export type ApprovalPreset = "readOnly" | "workspaceWrite" | "autoReview" | "fullAccess";
+export type ApprovalPreset = "codexDefault" | "readOnly" | "workspaceWrite" | "autoReview" | "fullAccess";
 
 export type Attachment = Attachment_Serialize | Attachment_Deserialize;
 
@@ -185,6 +186,23 @@ export type Attachment_Serialize = {
 };
 
 export type CatalogKind = "projects" | "models" | "collaborationModes" | "settings";
+
+/**  Only presentation hints from Codex. Never send these as explicit overrides. */
+export type CodexDefaults = CodexDefaults_Serialize | CodexDefaults_Deserialize;
+
+/**  Only presentation hints from Codex. Never send these as explicit overrides. */
+export type CodexDefaults_Deserialize = {
+	model?: string | null,
+	thinking?: string | null,
+	approvalPreset?: ApprovalPreset | null,
+};
+
+/**  Only presentation hints from Codex. Never send these as explicit overrides. */
+export type CodexDefaults_Serialize = {
+	model: string | null,
+	thinking: string | null,
+	approvalPreset: ApprovalPreset | null,
+};
 
 export type CodexProbe = CodexProbe_Serialize | CodexProbe_Deserialize;
 
@@ -254,10 +272,47 @@ export type CoreEvent_Serialize = { type: "thread"; threadId: string; seq: numbe
 
 export type Draft = Draft_Serialize | Draft_Deserialize;
 
+/**  Input shared by draft persistence and first delivery. Missing options inherit defaults. */
+export type DraftInput = DraftInput_Serialize | DraftInput_Deserialize;
+
+/**  Input shared by draft persistence and first delivery. Missing options inherit defaults. */
+export type DraftInput_Deserialize = {
+	text: string,
+	attachments: Attachment_Deserialize[],
+	options?: DraftOptions_Deserialize,
+};
+
+/**  Input shared by draft persistence and first delivery. Missing options inherit defaults. */
+export type DraftInput_Serialize = {
+	text: string,
+	attachments: Attachment_Serialize[],
+	options?: DraftOptions_Serialize,
+};
+
+/**  An unset preset follows the app setting until the first message is sent. */
+export type DraftOptions = DraftOptions_Serialize | DraftOptions_Deserialize;
+
+/**  An unset preset follows the app setting until the first message is sent. */
+export type DraftOptions_Deserialize = {
+	model?: string | null,
+	thinking?: string | null,
+	approvalPreset?: ApprovalPreset | null,
+	planMode?: boolean,
+};
+
+/**  An unset preset follows the app setting until the first message is sent. */
+export type DraftOptions_Serialize = {
+	model: string | null,
+	thinking: string | null,
+	approvalPreset: ApprovalPreset | null,
+	planMode: boolean,
+};
+
 export type Draft_Deserialize = {
 	projectId: number,
 	text: string,
 	attachments: Attachment_Deserialize[],
+	options?: DraftOptions_Deserialize | null,
 	updatedAt: number,
 };
 
@@ -265,6 +320,7 @@ export type Draft_Serialize = {
 	projectId: number,
 	text: string,
 	attachments: Attachment_Serialize[],
+	options?: DraftOptions_Serialize,
 	updatedAt: number,
 };
 
@@ -548,6 +604,11 @@ export type ThreadSnapshot_Deserialize = {
 	options: ThreadOptions_Deserialize,
 	effectiveModel?: string | null,
 	effectiveReasoningEffort?: string | null,
+	/**
+	 *  Permissions reported by Codex when starting or resuming the thread.
+	 *  A presentation hint only, never an override for a subsequent turn.
+	 */
+	codexApprovalPreset?: ApprovalPreset | null,
 	goal?: ThreadGoal_Deserialize | null,
 	items: TimelineItem_Deserialize[],
 	pendingRequests: PendingRequest_Deserialize[],
@@ -568,6 +629,11 @@ export type ThreadSnapshot_Serialize = {
 	options: ThreadOptions_Serialize,
 	effectiveModel: string | null,
 	effectiveReasoningEffort: string | null,
+	/**
+	 *  Permissions reported by Codex when starting or resuming the thread.
+	 *  A presentation hint only, never an override for a subsequent turn.
+	 */
+	codexApprovalPreset: ApprovalPreset | null,
 	goal: ThreadGoal_Serialize | null,
 	items: TimelineItem_Serialize[],
 	pendingRequests: PendingRequest_Serialize[],

@@ -9,6 +9,7 @@ import { useIpc } from "../lib/ipc/context";
 import type { Project, SessionSummary } from "../lib/ipc";
 import {
   queryKeys,
+  useCodexDefaultsQuery,
   useCollaborationModesQuery,
   useDraftQuery,
   useModelsQuery,
@@ -87,6 +88,7 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
     activeProjectIndex >= 0 && sessionQueries[activeProjectIndex]?.data !== undefined;
   const activeSessions = activeProject ? sessionsByProject[activeProject.id] ?? [] : [];
   const draftQuery = useDraftQuery(activeProjectId, activeProjectId != null);
+  const defaultsQuery = useCodexDefaultsQuery(activeThreadId == null ? activeProjectId : null);
 
   useLayoutEffect(() => {
     actionsRef.current = actions;
@@ -308,9 +310,10 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
           project={activeProject}
           sessions={activeSessions}
           models={modelsQuery.data ?? []}
-          collaborationModes={modesQuery.data ?? []}
+          collaborationModes={modesQuery.isPending ? undefined : modesQuery.data ?? []}
           draft={draftQuery.data}
-          defaultApprovalPreset={settings?.defaultApprovalPreset ?? "readOnly"}
+          defaults={defaultsQuery.data}
+          defaultApprovalPreset={settings?.defaultApprovalPreset ?? "codexDefault"}
           actions={actions}
           onRequestAddProject={() => void handleAddProject()}
           onRequestDeleteThread={(threadId, title) =>

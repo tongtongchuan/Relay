@@ -10,10 +10,10 @@ use uuid::Uuid;
 
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{
-    AppInfo, AppSettings, Attachment, CodexProbe, CollaborationModeInfo, Draft, FileSearchResult,
-    ModelInfo, PendingResponse, Project, QueuedMessage, SendOutcome, SessionSummary,
-    SettingsUpdate, ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem,
-    UpdateCheckResult,
+    AppInfo, AppSettings, Attachment, CodexDefaults, CodexProbe, CollaborationModeInfo, Draft,
+    DraftInput, FileSearchResult, ModelInfo, PendingResponse, Project, QueuedMessage, SendOutcome,
+    SessionSummary, SettingsUpdate, ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot,
+    TimelineItem, UpdateCheckResult,
 };
 
 use super::{
@@ -79,10 +79,9 @@ pub async fn drafts_get(state: State<'_, AppState>, project_id: i64) -> CoreResu
 pub async fn drafts_save(
     state: State<'_, AppState>,
     project_id: i64,
-    text: String,
-    attachments: Vec<Attachment>,
+    input: DraftInput,
 ) -> CoreResult<Draft> {
-    state.core.save_draft(project_id, &text, &attachments).await
+    state.core.save_draft(project_id, input).await
 }
 
 #[tauri::command]
@@ -110,13 +109,9 @@ pub async fn thread_read_archived(
 pub async fn thread_start(
     state: State<'_, AppState>,
     project_id: i64,
-    text: String,
-    attachments: Vec<Attachment>,
+    input: DraftInput,
 ) -> CoreResult<ThreadSnapshot> {
-    state
-        .core
-        .start_thread(project_id, &text, &attachments)
-        .await
+    state.core.start_thread(project_id, input).await
 }
 
 #[tauri::command]
@@ -273,6 +268,14 @@ pub async fn pending_respond(
         .core
         .respond_pending(&thread_id, &request_id, response)
         .await
+}
+
+#[tauri::command]
+pub async fn codex_defaults(
+    state: State<'_, AppState>,
+    project_id: i64,
+) -> CoreResult<CodexDefaults> {
+    state.core.codex_defaults(project_id).await
 }
 
 #[tauri::command]

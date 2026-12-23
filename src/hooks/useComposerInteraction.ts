@@ -3,7 +3,7 @@ import { useState } from "react";
 import { useI18n } from "../i18n";
 import { errorMessage } from "../lib/errors";
 import { basename } from "../lib/format";
-import type { Attachment, Draft, ThreadOptions, ThreadSnapshot } from "../lib/ipc";
+import type { Attachment, Draft, DraftOptions, ThreadOptions, ThreadSnapshot } from "../lib/ipc";
 import { useAppStore } from "../stores/appStore";
 import { isActiveTurnStatus } from "../stores/threadStore";
 import { useComposerInput } from "./useComposerInput";
@@ -11,6 +11,13 @@ import { useOptionsPending, useThreadActions } from "./useThreadActions";
 
 type Delivery = "send" | "queue" | "steer";
 type Action = Delivery | "compact" | "stop" | "goal" | "options";
+
+const draftDefaults: DraftOptions = {
+  model: null,
+  thinking: null,
+  approvalPreset: null,
+  planMode: false,
+};
 
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
@@ -70,7 +77,7 @@ export function useComposerInteraction(
     }
   }
 
-  async function submit(intent: Delivery = "send") {
+  async function submit(intent: Delivery = "send", options?: DraftOptions) {
     const { text, attachments } = input.value;
     const trimmed = text.trim();
     if (archived || (!trimmed && !attachments.length)) return false;
@@ -92,7 +99,7 @@ export function useComposerInteraction(
       // A queued draft write can outlive this editor before IPC even starts.
       const { navigationRevision } = useAppStore.getState();
       return input.startThread(() =>
-        actions.startThread(projectId, trimmed, attachments, navigationRevision),
+        actions.startThread(projectId, { text: trimmed, attachments, options }, navigationRevision),
       );
     } else if (optionsPending) {
       setInlineError(t("composer.optionsPending"));
@@ -165,8 +172,14 @@ export function useComposerInteraction(
     removingQueueId,
     removeQueueItem,
     stopTurn: () => snapshot && running && run("stop", () => actions.interrupt(snapshot.threadId)),
-    changeOptions: (patch: Partial<ThreadOptions>) =>
-      snapshot && run("options", () => actions.setOptions(snapshot, patch)),
+    changeOptions: (patch: Partial<ThreadOptions> | { approvalPreset: null }) => {
+      if (snapshot) {
+        if (patch.approvalPreset === null) return;
+        return run("options", () => actions.setOptions(snapshot, patch));
+      }
+      if (archived || busyAction) return;
+      input.edit(({ options }) => ({ options: { ...draftDefaults, ...options, ...patch } }));
+    },
     changeGoal: (objective: string) => snapshot && run("goal", () => objective
       ? actions.setGoal(snapshot.threadId, objective)
       : actions.clearGoal(snapshot.threadId)),

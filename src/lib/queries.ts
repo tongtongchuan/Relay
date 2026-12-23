@@ -7,6 +7,7 @@ import type { AppSettings, SettingsUpdate } from "./ipc";
 export const queryKeys = {
   appInfo: ["app-info"] as const,
   codexProbe: ["codex-probe"] as const,
+  codexDefaults: ["codex-defaults"] as const,
   settings: ["settings"] as const,
   projects: ["projects"] as const,
   sessions: (projectId: number | null) => ["sessions", projectId] as const,
@@ -79,6 +80,19 @@ export function useDraftQuery(projectId: number | null, enabled = true) {
     queryKey: queryKeys.draft(projectId),
     queryFn: () => ipc.draftsGet(projectId as number),
     enabled: enabled && projectId != null,
+  });
+}
+
+export function useCodexDefaultsQuery(projectId: number | null) {
+  const ipc = useIpc();
+  const executable = useAppStore((state) => state.settings?.codexPath);
+  return useQuery({
+    queryKey: [...queryKeys.codexDefaults, projectId, executable],
+    queryFn: () => ipc.codexDefaults(projectId as number),
+    enabled: projectId != null,
+    retry: false,
+    staleTime: 0,
+    refetchOnWindowFocus: true,
   });
 }
 

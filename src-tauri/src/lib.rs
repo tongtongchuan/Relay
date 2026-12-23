@@ -50,6 +50,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             shell::commands::thread_clear_goal,
             shell::commands::subagent_open,
             shell::commands::pending_respond,
+            shell::commands::codex_defaults,
             shell::commands::models_list,
             shell::commands::collaboration_modes_list,
             shell::commands::files_search,

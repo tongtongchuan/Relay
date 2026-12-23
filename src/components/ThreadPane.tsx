@@ -12,6 +12,7 @@ import { useI18n } from "../i18n";
 import { errorMessage } from "../lib/errors";
 import type {
   ApprovalPreset,
+  CodexDefaults,
   CollaborationModeInfo,
   Draft,
   ModelInfo,
@@ -52,8 +53,9 @@ export interface ThreadPaneProps {
   project: Project | null;
   sessions: SessionSummary[];
   models: ModelInfo[];
-  collaborationModes: CollaborationModeInfo[];
+  collaborationModes: CollaborationModeInfo[] | undefined;
   draft: Draft | null | undefined;
+  defaults?: CodexDefaults;
   defaultApprovalPreset: ApprovalPreset;
   actions: ReturnType<typeof useThreadActions>;
   onRequestAddProject: () => void;
@@ -67,6 +69,7 @@ export function ThreadPane({
   models,
   collaborationModes,
   draft,
+  defaults,
   defaultApprovalPreset,
   actions,
   onRequestAddProject,
@@ -292,7 +295,8 @@ export function ThreadPane({
             key={`draft:${project.id}`}
             projectId={project.id}
             snapshot={null}
-            draft={draft ?? null}
+            draft={draft}
+            defaults={defaults}
             models={models}
             collaborationModes={collaborationModes}
             defaultApprovalPreset={defaultApprovalPreset}

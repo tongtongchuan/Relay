@@ -765,6 +765,20 @@ def handle_request(request_id, method, params):
         handle_turn_interrupt(request_id, params)
         return
 
+    if method == "config/read":
+        if params.get("cwd") != os.getcwd() or params.get("includeLayers") is not False:
+            respond_error(request_id, -32602, "Expected project cwd without layers")
+            return
+        respond(request_id, {"config": {
+            "model": "gpt-5-mini",
+            "model_reasoning_effort": "xhigh",
+            "sandbox_mode": "workspace-write",
+            "approval_policy": "on-request",
+            "approvals_reviewer": "auto_review",
+            "unrelated": "not part of the response to the UI",
+        }})
+        return
+
     if method == "model/list":
         respond(
             request_id,

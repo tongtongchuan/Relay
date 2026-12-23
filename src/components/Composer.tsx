@@ -22,9 +22,11 @@ import {
 import { useComposerInteraction } from "../hooks/useComposerInteraction";
 import { useI18n } from "../i18n";
 import { cn } from "../lib/cn";
+import { approvalPresets, resolveComposerModel } from "../lib/composerOptions";
 import { basename, isMacPlatform, truncateMiddle } from "../lib/format";
 import type {
   ApprovalPreset,
+  CodexDefaults,
   CollaborationModeInfo,
   Draft,
   FileSearchResult,
@@ -71,6 +73,7 @@ export interface ComposerProps {
   projectId: number;
   snapshot: ThreadSnapshot | null;
   draft?: Draft | null;
+  defaults?: CodexDefaults;
   models?: ModelInfo[];
   collaborationModes?: CollaborationModeInfo[];
   defaultApprovalPreset?: ApprovalPreset;
@@ -89,10 +92,11 @@ function detectMention(value: string, caret: number): MentionState | null {
 export function Composer({
   projectId,
   snapshot,
-  draft = null,
+  draft,
+  defaults,
   models = [],
-  collaborationModes = [],
-  defaultApprovalPreset = "readOnly",
+  collaborationModes,
+  defaultApprovalPreset = "codexDefault",
   archived = false,
 }: ComposerProps) {
   const { t } = useI18n();
@@ -100,8 +104,10 @@ export function Composer({
   const ipc = useIpc();
   const queryClient = useQueryClient();
   const isDraft = snapshot == null;
-  const input = useComposerInteraction(projectId, snapshot, draft, archived);
+  const draftLoading = isDraft && draft === undefined;
+  const input = useComposerInteraction(projectId, snapshot, draft ?? null, archived);
   const { text, attachments } = input.value;
+  const options = snapshot?.options ?? input.value.options;
   const {
     running, busyAction, deliveryBusy, inlineError, dismissError, removingQueueId, removeQueueItem,
     pickImage, pasteImages, changeOptions, changeGoal, stopTurn,
@@ -162,37 +168,33 @@ export function Composer({
     );
   };
   const visibleModels = useMemo(() => models.filter((model) => !model.hidden), [models]);
-  const selectedModel = useMemo(() => {
-    const modelId = snapshot?.options.model ?? snapshot?.effectiveModel ?? null;
-    if (modelId) return models.find((model) => model.id === modelId || model.model === modelId);
-    return visibleModels.find((model) => model.isDefault) ?? visibleModels[0];
-  }, [models, visibleModels, snapshot?.effectiveModel, snapshot?.options.model]);
-
-  const reasoningOptions = selectedModel?.supportedReasoningEfforts ?? [];
-  const modelOverride = snapshot?.options.model ?? "";
-  const modelValue = modelOverride && selectedModel?.model === modelOverride && !selectedModel.hidden
-    ? selectedModel.id
-    : modelOverride;
-  const thinking = snapshot?.options.thinking ?? "";
-  const effectiveEffort = snapshot?.effectiveReasoningEffort;
-  const effort = thinking || (
-    reasoningOptions.some((option) => option.reasoningEffort === effectiveEffort)
-      ? effectiveEffort
-      : selectedModel?.defaultReasoningEffort || effectiveEffort
-  );
+  const { modelValue, modelLabel, reasoningOptions, effort, deliveryOptions, changeModel } =
+    resolveComposerModel(models, options, snapshot, defaults);
   const effortLabel = (id: string) => {
     const key = `composer.effort.${id}`;
     const label = t(key);
     return label === key ? id : label;
   };
   const effortIcon = (level: number) => <EffortIcon level={level} count={reasoningOptions.length} />;
-  const planAvailable = collaborationModes.some(
+  const planAvailable = collaborationModes?.some(
     (mode) =>
       mode.mode?.toLowerCase() === "plan" || mode.name.toLowerCase() === "plan",
   );
-  const approvalPreset = snapshot?.options.approvalPreset ?? defaultApprovalPreset;
+  const approvalPreset = options?.approvalPreset ?? defaultApprovalPreset;
+  const codexApproval = snapshot?.codexApprovalPreset ?? defaults?.approvalPreset;
+  const approvalChoices = approvalPresets.filter((id) =>
+    id !== "codexDefault" || isDraft || approvalPreset === id,
+  );
+  const approvalLabel = (id: ApprovalPreset) => {
+    const label = t(`composer.preset.${id}`);
+    return id === "codexDefault" && codexApproval
+      ? `${t(`composer.preset.${codexApproval}`)} · ${label}`
+      : label;
+  };
+  const planMode = options?.planMode ?? false;
+  const planBlocked = isDraft && planMode && !planAvailable;
   const hasContent = text.trim().length > 0 || attachments.length > 0;
-  const controlsDisabled = isDraft || archived || busyAction !== null;
+  const controlsDisabled = draftLoading || archived || busyAction !== null;
 
   const updateMentionFromCaret = (value: string, caret: number) => {
     const next = detectMention(value, caret);
@@ -206,7 +208,8 @@ export function Composer({
   };
 
   const submit = async (intent?: "send" | "queue" | "steer") => {
-    if (await input.submit(intent)) updateMentionFromCaret("", 0);
+    if (planBlocked) return;
+    if (await input.submit(intent, deliveryOptions)) updateMentionFromCaret("", 0);
   };
 
   const onPaste = (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
@@ -572,57 +575,48 @@ export function Composer({
             >
               <Paperclip className="size-[17px]" aria-hidden="true" />
             </Button>
-            {!isDraft ? (
-              <>
-                <button
-                  type="button"
-                  aria-pressed={snapshot?.options.planMode ?? false}
-                  disabled={controlsDisabled || !planAvailable}
-                  title={planAvailable ? t("composer.planMode") : t("composer.planUnavailable")}
-                  onClick={() => void changeOptions({ planMode: !(snapshot?.options.planMode ?? false) })}
-                  className={cn(
-                    "inline-flex h-8 items-center gap-1.5 rounded-lg px-2 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45",
-                    snapshot?.options.planMode
-                      ? "bg-accent-soft text-accent-ink"
-                      : "text-muted hover:bg-panel-2 hover:text-ink",
-                  )}
-                >
-                  <ListChecks className="size-4" aria-hidden="true" />
-                  {t("composer.planMode")}
-                </button>
-
-                {!snapshot?.goal && !goalEditing ? (
-                  <button
-                    type="button"
-                    disabled={controlsDisabled}
-                    title={t("thread.setGoal")}
-                    aria-label={t("thread.setGoal")}
-                    onClick={() => {
-                      setGoalDraft("");
-                      setGoalEditing(true);
-                    }}
-                    className="inline-flex size-8 items-center justify-center rounded-lg text-muted transition-colors hover:bg-panel-2 hover:text-ink disabled:cursor-not-allowed disabled:opacity-45"
-                  >
-                    <Target className="size-4" aria-hidden="true" />
-                  </button>
-                ) : null}
-              </>
+            <button
+              type="button"
+              aria-pressed={planMode}
+              disabled={controlsDisabled || (!planAvailable && !planBlocked)}
+              title={planAvailable ? t("composer.planMode") : t("composer.planUnavailable")}
+              onClick={() => void changeOptions({ planMode: !planMode })}
+              className={cn(
+                "inline-flex h-8 items-center gap-1.5 rounded-lg px-2 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45",
+                planMode
+                  ? "bg-accent-soft text-accent-ink"
+                  : "text-muted hover:bg-panel-2 hover:text-ink",
+              )}
+            >
+              <ListChecks className="size-4" aria-hidden="true" />
+              {t("composer.planMode")}
+            </button>
+            {!isDraft && !snapshot?.goal && !goalEditing ? (
+              <button
+                type="button"
+                disabled={controlsDisabled}
+                title={t("thread.setGoal")}
+                aria-label={t("thread.setGoal")}
+                onClick={() => {
+                  setGoalDraft("");
+                  setGoalEditing(true);
+                }}
+                className="inline-flex size-8 items-center justify-center rounded-lg text-muted transition-colors hover:bg-panel-2 hover:text-ink disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <Target className="size-4" aria-hidden="true" />
+              </button>
             ) : null}
             <CompactSelect
               label={t("composer.approval")}
               icon={<ShieldCheck className="size-4" aria-hidden="true" />}
-              value={approvalPreset}
-              options={["readOnly", "workspaceWrite", "autoReview", "fullAccess"].map((id) => ({
-                id, label: t(`composer.preset.${id}`),
-              }))}
-              disabled={isDraft || archived}
+              value={options?.approvalPreset ?? ""}
+              defaultLabel={isDraft ? t("composer.approvalDefault") : undefined}
+              effectiveLabel={approvalLabel(approvalPreset)}
+              options={approvalChoices.map((id) => ({ id, label: approvalLabel(id) }))}
+              disabled={draftLoading || archived}
               busy={busyAction !== null}
-              title={
-                isDraft ? t("composer.controlsUnavailable") : t(`composer.presetDesc.${approvalPreset}`)
-              }
-              onChange={(value) =>
-                void changeOptions({ approvalPreset: value as ApprovalPreset })
-              }
+              title={t(`composer.presetDesc.${approvalPreset}`)}
+              onChange={(value) => void changeOptions({ approvalPreset: (value || null) as ApprovalPreset | null })}
             />
           </div>
 
@@ -632,37 +626,27 @@ export function Composer({
               onOpen={refreshModels}
               value={modelValue}
               defaultLabel={t("composer.modelDefault")}
-              effectiveLabel={selectedModel?.displayName ?? snapshot?.effectiveModel}
+              effectiveLabel={modelLabel}
               options={visibleModels.map((model) => ({ id: model.id, label: model.displayName }))}
-              disabled={isDraft || archived}
+              disabled={draftLoading || archived}
               busy={busyAction !== null}
-              title={isDraft ? t("composer.controlsUnavailable") : t("composer.model")}
-              onChange={(value) => {
-                const model = models.find((item) => item.id === value || item.model === value);
-                const nextThinking =
-                  snapshot?.options.thinking &&
-                  !model?.supportedReasoningEfforts.some(
-                    (effort) => effort.reasoningEffort === snapshot.options.thinking,
-                  )
-                    ? null
-                    : snapshot?.options.thinking ?? null;
-                void changeOptions({ model: value || null, thinking: nextThinking });
-              }}
+              title={t("composer.model")}
+              onChange={(value) => void changeOptions(changeModel(value))}
             />
 
             <CompactSelect
               label={t("composer.reasoning")}
               onOpen={refreshModels}
               icon={effortIcon(reasoningOptions.findIndex((option) => option.reasoningEffort === effort))}
-              value={thinking}
+              value={options?.thinking ?? ""}
               defaultLabel={t("composer.reasoningDefault")}
               effectiveLabel={effort && effortLabel(effort)}
               options={reasoningOptions.map(({ reasoningEffort: id, description }, index) => ({
                 id, label: effortLabel(id), icon: effortIcon(index), title: description,
               }))}
-              disabled={isDraft || archived || reasoningOptions.length === 0}
+              disabled={draftLoading || archived || reasoningOptions.length === 0}
               busy={busyAction !== null}
-              title={isDraft ? t("composer.controlsUnavailable") : t("composer.reasoning")}
+              title={t("composer.reasoning")}
               onChange={(value) => void changeOptions({ thinking: value || null })}
             />
 
@@ -690,7 +674,7 @@ export function Composer({
                 aria-label={sendLabel}
                 aria-keyshortcuts="Enter"
                 title={`${sendLabel} (Enter) · ${sendHint}`}
-                disabled={archived || deliveryBusy || !hasContent}
+                disabled={archived || deliveryBusy || planBlocked || !hasContent}
                 onClick={() => void submit()}
               >
                 {busyAction === "send" || busyAction === "queue" || busyAction === "compact" ? (
@@ -722,6 +706,9 @@ export function Composer({
           </div>
         </div>
       </div>
+      {planBlocked && collaborationModes ? (
+        <div role="alert" className="text-xs text-warning">{t("composer.draftPlanUnavailable")}</div>
+      ) : null}
       {inlineError ? (
         <div
           role="alert"

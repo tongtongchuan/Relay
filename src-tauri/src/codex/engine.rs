@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{
-    CodexProbe, CodexProbeStatus, CollaborationModeInfo, FileSearchResult, ModelInfo,
-    ThreadMetadata, TimelineItem,
+    CodexDefaults, CodexProbe, CodexProbeStatus, CollaborationModeInfo, FileSearchResult,
+    ModelInfo, ThreadMetadata, TimelineItem,
 };
 
 use super::CodexCatalog;
@@ -117,6 +117,20 @@ impl ProcessCodexEngine {
             return Err(error);
         }
         Ok(transport)
+    }
+
+    pub(crate) async fn read_defaults(&self, cwd: &str) -> CoreResult<CodexDefaults> {
+        // Use the same project and executable as thread/start. The full config can
+        // contain unrelated private settings and must never reach the WebView.
+        let response = self
+            .request_one_shot(
+                Some(PathBuf::from(cwd)),
+                "config/read",
+                json!({ "cwd": cwd, "includeLayers": false }),
+                Some(CATALOG_TIMEOUT),
+            )
+            .await?;
+        Ok(mapping::map_defaults(&response["config"]))
     }
 
     pub async fn fork_thread(&self, thread_id: &str, cwd: &str) -> CoreResult<ThreadForkResponse> {

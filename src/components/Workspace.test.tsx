@@ -21,6 +21,28 @@ describe("Workspace", () => {
     useAppStore.getState().setSettings(sampleSettings);
   });
 
+  it("does not show another project's defaults or block sending when config cannot be read", async () => {
+    const ipc = createMockIpc({
+      projectsList: async () => [sampleProject, { ...sampleProject, id: 2, displayName: "Other" }],
+      sessionsList: async () => [],
+      codexDefaults: vi.fn(async (projectId: number) => {
+        if (projectId === 2) throw new Error("config/read unavailable");
+        return { model: "custom", thinking: "xhigh", approvalPreset: null };
+      }),
+    });
+    act(() => useAppStore.getState().selectProject(1));
+    renderWithProviders(<Workspace />, { ipc });
+    expect(await screen.findByRole("button", { name: "Model, custom" })).toBeEnabled();
+    expect(ipc.codexDefaults).toHaveBeenCalledWith(1);
+    act(() => useAppStore.getState().selectProject(2));
+    await waitFor(() => expect(ipc.codexDefaults).toHaveBeenCalledWith(2));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Model, Codex default" })).toBeEnabled());
+    expect(screen.getByRole("button", { name: "Thinking level, Codex default" })).toBeEnabled();
+    fireEvent.change(screen.getByRole("textbox", { name: "Message Codex…" }), { target: { value: "first" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(2, { text: "first", attachments: [] }));
+  });
+
   it("keeps a newer project draft when an earlier editor's first send fails", async () => {
     let reject!: (error: Error) => void;
     const start = new Promise<ReturnType<typeof makeSnapshot>>((_, fail) => { reject = fail; });
@@ -36,15 +58,15 @@ describe("Workspace", () => {
     const input = await editor();
     fireEvent.change(input, { target: { value: "first" } });
     fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(1, "first", []));
+    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(1, { text: "first", attachments: [] }));
 
     select(2);
     select(1);
     fireEvent.change(await editor(), { target: { value: "newer" } });
     select(2);
-    await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(1, "newer", []));
+    await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(1, { text: "newer", attachments: [] }));
     await act(async () => reject(new Error("first rejected")));
-    expect(ipc.draftsSave).toHaveBeenLastCalledWith(1, "newer", []);
+    expect(ipc.draftsSave).toHaveBeenLastCalledWith(1, { text: "newer", attachments: [] });
   });
 
   it("opens the selected thread once and renders its timeline", async () => {

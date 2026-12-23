@@ -1,12 +1,16 @@
+mod common;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use common::message;
 use relay_lib::codex::{CodexLaunch, ProcessCodexEngine};
 use relay_lib::core::errors::codes;
 use relay_lib::core::events::{CoreEvent, ThreadEvent};
 use relay_lib::core::model::{
-    ApprovalPreset, CodexProbe, SendOutcome, ThreadLifecycleStatus, ThreadOptions, TimelineItemKind,
+    ApprovalPreset, CodexProbe, DraftInput, DraftOptions, SendOutcome, ThreadLifecycleStatus,
+    ThreadOptions, TimelineItemKind,
 };
 use relay_lib::core::{RelayCore, RelayCoreConfig};
 use relay_lib::shell::events::{BridgeUpdate, EventBridge};
@@ -147,6 +151,24 @@ async fn wait_for_status(
 }
 
 #[tokio::test]
+async fn project_defaults_are_read_without_creating_a_thread_or_returning_the_full_config() {
+    let (h, path) = harness("complete").await;
+    let project = h.core.add_project(path.to_str().unwrap()).await.unwrap();
+    let defaults = h.core.codex_defaults(project.id).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(defaults).unwrap(),
+        serde_json::json!({
+            "model": "gpt-5-mini", "thinking": "xhigh", "approvalPreset": "autoReview"
+        })
+    );
+    let log = std::fs::read_to_string(h._dir.path().join("fake-codex.jsonl")).unwrap();
+    assert!(!log.contains("thread/start"));
+    assert!(!log.contains("turn/start"));
+    assert!(h.core.codex_defaults(project.id + 1).await.is_err());
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn facade_covers_draft_start_stream_compact_fork_goal_archive_and_delete() {
     let (harness, project_dir) = harness("complete").await;
     let core = &harness.core;
@@ -156,14 +178,14 @@ async fn facade_covers_draft_start_stream_compact_fork_goal_archive_and_delete()
         .add_project(project_dir.to_str().unwrap())
         .await
         .unwrap();
-    core.save_draft(project.id, "draft", &[]).await.unwrap();
+    core.save_draft(project.id, message("draft")).await.unwrap();
     assert_eq!(
         core.get_draft(project.id).await.unwrap().unwrap().text,
         "draft"
     );
 
     let started = core
-        .start_thread(project.id, "hello from Relay", &[])
+        .start_thread(project.id, message("hello from Relay"))
         .await
         .unwrap();
     let thread_id = started.thread_id.clone();
@@ -288,7 +310,7 @@ async fn delete_thread_cleans_session_when_codex_reports_missing() {
         .await
         .unwrap();
     let started = core
-        .start_thread(project.id, "delete after external removal", &[])
+        .start_thread(project.id, message("delete after external removal"))
         .await
         .unwrap();
     wait_for_status(&mut events, &started.thread_id, ThreadLifecycleStatus::Idle).await;
@@ -321,7 +343,7 @@ async fn new_session_is_not_marked_missing_before_codex_indexes_it() {
         .await
         .unwrap();
     let started = core
-        .start_thread(project.id, "fresh session message", &[])
+        .start_thread(project.id, message("fresh session message"))
         .await
         .unwrap();
 
@@ -351,7 +373,7 @@ async fn archived_history_reads_all_turns_without_resuming_or_enabling_writes() 
         .await
         .unwrap();
     let id = core
-        .start_thread(project.id, "first", &[])
+        .start_thread(project.id, message("first"))
         .await
         .unwrap()
         .thread_id;
@@ -427,7 +449,7 @@ async fn archive_stops_runtime_without_draining_queue() {
         .await
         .unwrap();
     let started = core
-        .start_thread(project.id, "first turn", &[])
+        .start_thread(project.id, message("first turn"))
         .await
         .unwrap();
     wait_for_status(
@@ -477,7 +499,7 @@ async fn cleanup_failure_does_not_resubmit_an_accepted_message() {
         .await
         .unwrap();
     let id = core
-        .start_thread(project.id, "first", &[])
+        .start_thread(project.id, message("first"))
         .await
         .unwrap()
         .thread_id;
@@ -523,7 +545,7 @@ async fn compact_leaves_restored_messages_queued() {
         .await
         .unwrap();
     let id = core
-        .start_thread(project.id, "first", &[])
+        .start_thread(project.id, message("first"))
         .await
         .unwrap()
         .thread_id;
@@ -559,7 +581,10 @@ async fn unindexed_fork_remains_openable_after_runtime_closes() {
         .add_project(project_dir.to_str().unwrap())
         .await
         .unwrap();
-    let parent = core.start_thread(project.id, "first", &[]).await.unwrap();
+    let parent = core
+        .start_thread(project.id, message("first"))
+        .await
+        .unwrap();
     let fork = core.fork_thread(&parent.thread_id).await.unwrap();
     core.shutdown().await.unwrap();
 
@@ -588,7 +613,7 @@ async fn late_open_does_not_overwrite_newer_draft_selection() {
         .await
         .unwrap();
     let id = core
-        .start_thread(project.id, "first", &[])
+        .start_thread(project.id, message("first"))
         .await
         .unwrap()
         .thread_id;
@@ -626,7 +651,7 @@ async fn live_session_edits_and_queue_removal_use_the_same_interface_as_the_shel
         .await
         .unwrap();
     let id = core
-        .start_thread(project.id, "first", &[])
+        .start_thread(project.id, message("first"))
         .await
         .unwrap()
         .thread_id;
@@ -695,7 +720,7 @@ async fn removing_a_project_cancels_an_inflight_resume_and_keeps_history() {
     let mut events = core.subscribe_events();
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
     let id = core
-        .start_thread(project.id, "first", &[])
+        .start_thread(project.id, message("first"))
         .await
         .unwrap()
         .thread_id;
@@ -727,7 +752,7 @@ async fn project_removal_cancels_creation_before_the_first_turn() {
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
     let starting = tokio::spawn({
         let core = core.clone();
-        async move { core.start_thread(project.id, "first", &[]).await }
+        async move { core.start_thread(project.id, message("first")).await }
     });
     wait_for_rpc(&harness, "thread/start").await;
 
@@ -756,7 +781,9 @@ async fn project_removal_cancels_creation_before_the_first_turn() {
             .unwrap()
             .contains("\"turn/start\"")
     );
-    core.start_thread(restored.id, "fresh", &[]).await.unwrap();
+    core.start_thread(restored.id, message("fresh"))
+        .await
+        .unwrap();
     assert!(core.has_running_threads().await);
     core.remove_project(restored.id).await.unwrap();
     assert!(!core.has_running_threads().await);
@@ -771,7 +798,7 @@ async fn selecting_second_amendment_sends_that_exact_choice() {
     let mut events = core.subscribe_events();
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
     let id = core
-        .start_thread(project.id, "first", &[])
+        .start_thread(project.id, message("first"))
         .await
         .unwrap()
         .thread_id;
@@ -813,17 +840,37 @@ async fn lost_first_reply_keeps_completed_history_and_draft_without_resending() 
     let (harness, path) = harness("lost_first_reply").await;
     let core = &harness.core;
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
-    core.save_draft(project.id, "first", &[]).await.unwrap();
+    let options = DraftOptions {
+        approval_preset: Some(ApprovalPreset::WorkspaceWrite),
+        ..Default::default()
+    };
+    let draft = core
+        .save_draft(
+            project.id,
+            DraftInput {
+                options: options.clone(),
+                ..message("first")
+            },
+        )
+        .await
+        .unwrap();
     let error = core
-        .start_thread(project.id, "first", &[])
+        .start_thread(
+            project.id,
+            DraftInput {
+                options,
+                ..message("first")
+            },
+        )
         .await
         .unwrap_err();
     let sessions = core.list_sessions(project.id, true).await.unwrap();
     assert_eq!(sessions.len(), 1, "the first turn may already have run");
     assert_eq!(error.code, codes::DELIVERY_UNCERTAIN);
+    assert_eq!(core.get_draft(project.id).await.unwrap(), Some(draft));
     assert_eq!(
-        core.get_draft(project.id).await.unwrap().unwrap().text,
-        "first"
+        sessions[0].session.options.approval_preset,
+        ApprovalPreset::WorkspaceWrite
     );
     let id = &sessions[0].session.thread_id;
     let refreshed = core.resync_thread(id).await.unwrap();
@@ -847,7 +894,10 @@ async fn lost_queue_reply_survives_reopen_without_automatic_redelivery() {
     let core = &harness.core;
     let mut events = core.subscribe_events();
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
-    let first = core.start_thread(project.id, "first", &[]).await.unwrap();
+    let first = core
+        .start_thread(project.id, message("first"))
+        .await
+        .unwrap();
     let id = &first.thread_id;
     let queued = core
         .queue_message(
@@ -886,7 +936,10 @@ async fn late_completion_and_stale_actions_cannot_affect_the_next_turn() {
     let core = &harness.core;
     let mut events = core.subscribe_events();
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
-    let first = core.start_thread(project.id, "first", &[]).await.unwrap();
+    let first = core
+        .start_thread(project.id, message("first"))
+        .await
+        .unwrap();
     let id = &first.thread_id;
     let turn = first.active_turn_id.as_deref().unwrap();
     core.queue_message(id, "second", &[], turn).await.unwrap();
@@ -926,7 +979,10 @@ async fn closed_thread(scenario: &str) -> (Harness, i64, String) {
     let core = &h.core;
     let mut events = core.subscribe_events();
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
-    let started = core.start_thread(project.id, "first", &[]).await.unwrap();
+    let started = core
+        .start_thread(project.id, message("first"))
+        .await
+        .unwrap();
     let id = started.thread_id;
     wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
     core.shutdown().await.unwrap();
@@ -1026,7 +1082,10 @@ async fn check_approval_burst(fail_recovery: bool) {
     }
     let core = &h.core;
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
-    let first = core.start_thread(project.id, "first", &[]).await.unwrap();
+    let first = core
+        .start_thread(project.id, message("first"))
+        .await
+        .unwrap();
     let id = &first.thread_id;
     let mut events = core.subscribe_events();
     core.resync_thread(id).await.unwrap();
@@ -1081,7 +1140,10 @@ async fn changing_options_after_a_crash_updates_the_thread_replica() {
     let core = &h.core;
     let mut events = core.subscribe_events();
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
-    let first = core.start_thread(project.id, "first", &[]).await.unwrap();
+    let first = core
+        .start_thread(project.id, message("first"))
+        .await
+        .unwrap();
     let id = &first.thread_id;
     wait_for_status(&mut events, id, ThreadLifecycleStatus::Error).await;
     let mut events = core.subscribe_events();
@@ -1211,7 +1273,10 @@ async fn approval_reaches_a_slow_subscriber_after_another_threads_output_burst()
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
     let mut slow = EventBridge::new(core.clone());
     let mut fast = core.subscribe_events();
-    let a = core.start_thread(project.id, "first", &[]).await.unwrap();
+    let a = core
+        .start_thread(project.id, message("first"))
+        .await
+        .unwrap();
     wait_for_status(
         &mut fast,
         &a.thread_id,
@@ -1219,7 +1284,7 @@ async fn approval_reaches_a_slow_subscriber_after_another_threads_output_burst()
     )
     .await;
     let b = core
-        .start_thread(project.id, "stream-burst", &[])
+        .start_thread(project.id, message("stream-burst"))
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1274,7 +1339,10 @@ async fn exit_delivers_a_buffered_final_turn() {
     let (h, path) = harness("burst_then_exit").await;
     let core = &h.core;
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
-    let a = core.start_thread(project.id, "first", &[]).await.unwrap();
+    let a = core
+        .start_thread(project.id, message("first"))
+        .await
+        .unwrap();
     let mut events = core.subscribe_events();
     std::fs::write(h._dir.path().join("state/exit-now"), "").unwrap();
 
@@ -1339,7 +1407,7 @@ async fn wait_for_stream_burst(
     fast: &mut broadcast::Receiver<CoreEvent>,
 ) {
     let b = core
-        .start_thread(project, "stream-burst", &[])
+        .start_thread(project, message("stream-burst"))
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1384,7 +1452,7 @@ async fn recovery_clears_a_pending_approval_after_process_exit() {
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
     let mut fast = core.subscribe_events();
     let a = core
-        .start_thread(project.id, "exit-during-approval", &[])
+        .start_thread(project.id, message("exit-during-approval"))
         .await
         .unwrap();
     let id = &a.thread_id;
@@ -1409,7 +1477,10 @@ async fn approval_notification_survives_bridge_lag() {
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
     let mut fast = core.subscribe_events();
     let slow = EventBridge::new(core.clone());
-    let a = core.start_thread(project.id, "first", &[]).await.unwrap();
+    let a = core
+        .start_thread(project.id, message("first"))
+        .await
+        .unwrap();
     let id = &a.thread_id;
     wait_for_status(&mut fast, id, ThreadLifecycleStatus::WaitingApproval).await;
     let events = collect_after_burst(&h, project.id, slow).await;
@@ -1427,7 +1498,10 @@ async fn bridge_recovery_does_not_repeat_a_delivered_approval() {
     let core = &h.core;
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
     let mut slow = EventBridge::new(core.clone());
-    let a = core.start_thread(project.id, "first", &[]).await.unwrap();
+    let a = core
+        .start_thread(project.id, message("first"))
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             if let Some(BridgeUpdate::Event(CoreEvent::Notification { notification })) =
@@ -1486,7 +1560,10 @@ async fn remove_during_plan_validation(complete_first: bool) {
     let (h, path) = harness("slow_plan").await;
     let core = &h.core;
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
-    let first = core.start_thread(project.id, "first", &[]).await.unwrap();
+    let first = core
+        .start_thread(project.id, message("first"))
+        .await
+        .unwrap();
     let id = &first.thread_id;
     let queued = core
         .queue_message(id, "cancel this message", &[], "turn-1")
@@ -1560,7 +1637,10 @@ async fn paused_delivery_plan_check() -> (Harness, String) {
     let (h, path) = harness("slow_plan").await;
     let core = &h.core;
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
-    let first = core.start_thread(project.id, "first", &[]).await.unwrap();
+    let first = core
+        .start_thread(project.id, message("first"))
+        .await
+        .unwrap();
     let id = &first.thread_id;
     core.queue_message(id, "keep me", &[], "turn-1")
         .await
@@ -1604,7 +1684,7 @@ async fn recovery_includes_queue_removal_after_exit() {
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
     let mut fast = core.subscribe_events();
     let first = core
-        .start_thread(project.id, "exit-during-approval", &[])
+        .start_thread(project.id, message("exit-during-approval"))
         .await
         .unwrap();
     let id = &first.thread_id;
@@ -1675,7 +1755,7 @@ async fn lag_does_not_suppress_a_buffered_exit_error() {
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
     let mut fast = core.subscribe_events();
     let first = core
-        .start_thread(project.id, "exit-during-approval", &[])
+        .start_thread(project.id, message("exit-during-approval"))
         .await
         .unwrap();
     let id = &first.thread_id;

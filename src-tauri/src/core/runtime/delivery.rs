@@ -4,14 +4,14 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::{
-    COMMAND_TIMEOUT, RuntimeState, ThreadRuntime, is_compact, resolve_collaboration_model,
-    shutting_down_error,
+    COMMAND_TIMEOUT, PlanSupport, RuntimeState, ThreadRuntime, ensure_plan_mode_available,
+    is_compact, resolve_collaboration_model, shutting_down_error,
 };
 use crate::codex::protocol::{
     self, TurnStartParams, TurnStartResponse, TurnSteerParams, TurnSteerResponse,
 };
 use crate::codex::transport::RequestFailure;
-use crate::codex::{CodexCatalog, mapping, presets};
+use crate::codex::{mapping, presets};
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::ThreadEvent;
 use crate::core::model::{Attachment, QueuedMessage, SendOutcome, ThreadLifecycleStatus};
@@ -87,7 +87,7 @@ impl ThreadRuntime {
             return Ok(SendOutcome::Queued { item });
         }
         let turn_id = self
-            .start_turn_locked(text, attachments)
+            .start_turn_locked(text, attachments, None)
             .await
             .map_err(delivery_error)?;
         Ok(SendOutcome::TurnStarted {
@@ -200,7 +200,10 @@ impl ThreadRuntime {
         Ok(item)
     }
 
-    async fn prepare_turn_locked(&self) -> CoreResult<(TurnStartParams, bool)> {
+    async fn prepare_turn_locked(
+        &self,
+        plan_support: Option<PlanSupport>,
+    ) -> CoreResult<(TurnStartParams, bool)> {
         if self.read_only {
             return Err(CoreError::new(
                 codes::THREAD_READ_ONLY,
@@ -223,14 +226,10 @@ impl ThreadRuntime {
             )
         };
         let (options, thread_model, thread_reasoning_effort, plan_mode_active) = state_snapshot;
-        let wire = presets::approval_wire(options.approval_preset, &self.project_path);
         let mut collaboration_mode = None;
         if options.plan_mode || plan_mode_active {
-            let modes = self.engine.list_collaboration_modes().await?;
-            if options.plan_mode && !presets::plan_mode_available(&modes) {
-                return Err(CoreError::invalid_request(
-                    "Plan mode is not offered by this Codex installation",
-                ));
+            if options.plan_mode && plan_support.is_none() {
+                ensure_plan_mode_available(&self.engine).await?;
             }
             let model =
                 resolve_collaboration_model(&self.engine, options.model.clone().or(thread_model))
@@ -247,9 +246,7 @@ impl ThreadRuntime {
             input: Vec::new(),
             model: options.model.clone(),
             effort: options.thinking.clone(),
-            approval_policy: Some(wire.approval_policy),
-            approvals_reviewer: Some(wire.approvals_reviewer),
-            sandbox_policy: Some(wire.sandbox_policy),
+            approval: presets::turn_approval(options.approval_preset, &self.project_path),
             collaboration_mode,
             cwd: Some(self.project_path.clone()),
         };
@@ -260,10 +257,11 @@ impl ThreadRuntime {
         &self,
         text: &str,
         attachments: &[Attachment],
+        plan_support: Option<PlanSupport>,
     ) -> Result<String, RequestFailure> {
         let _options = self.gate.options.lock().await;
         let prepared = self
-            .prepare_turn_locked()
+            .prepare_turn_locked(plan_support)
             .await
             .map_err(RequestFailure::Rejected)?;
         self.submit_turn_locked(prepared, text, attachments).await
@@ -333,7 +331,7 @@ impl ThreadRuntime {
         // Plan lookup can outlive this runtime. Do not leave a claim for a
         // reopened thread to mistake for uncertain delivery during that wait.
         let _options = self.gate.options.lock().await;
-        let prepared = match self.prepare_turn_locked().await {
+        let prepared = match self.prepare_turn_locked(None).await {
             Ok(prepared) => prepared,
             Err(error) => return self.mark_error(&error).await,
         };
