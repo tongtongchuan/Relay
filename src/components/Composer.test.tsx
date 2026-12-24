@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useThreadStore } from "../stores/threadStore";
 import { useAppStore } from "../stores/appStore";
 import { createMockIpc, makeSnapshot, sampleModes, sampleModels, sampleSettings } from "../test/mockIpc";
+import { pasteImages } from "../test/pasteImages";
 import { renderWithProviders } from "../test/render";
 import { Composer, type ComposerProps } from "./Composer";
 
@@ -531,6 +532,42 @@ describe("Composer", () => {
       />,
     );
     expect(screen.getByRole("button", { name: "Plan mode" })).toBeEnabled();
+  });
+
+  it("offers no images for a model that cannot read them", async () => {
+    const models = [{ ...sampleModels[0], supportsImages: false }];
+    const { ipc } = renderWithProviders(<Composer {...baseProps({ models })} />);
+    const button = screen.getByRole("button", { name: "Add image" });
+    expect(button).toBeDisabled();
+    expect(button).toHaveAttribute("title", expect.stringContaining("cannot read images"));
+
+    const input = screen.getByRole("textbox", { name: "Message Codex…" });
+    const image = { kind: "file", type: "image/png", getAsFile: () => new File(["data"], "a.png", { type: "image/png" }) };
+    // Office programs copy text together with a picture of it.
+    fireEvent.paste(input, { clipboardData: { items: [{ kind: "string", type: "text/plain" }, image] } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    pasteImages(input, "screenshot.png");
+    expect(await screen.findByRole("alert")).toHaveTextContent("cannot read images");
+    expect(ipc.attachmentSave).not.toHaveBeenCalled();
+  });
+
+  it("does not send images to a model that cannot read them", async () => {
+    const attachments = [{ id: "1", name: "one.png", path: "/tmp/one.png", mimeType: "image/png" }];
+    const textOnly = { ...sampleModels[0], id: "text", model: "text", isDefault: false, supportsImages: false };
+    const options = { model: "text", thinking: null, approvalPreset: null, planMode: false };
+    const { ipc } = renderWithProviders(
+      <Composer {...baseProps({
+        snapshot: null, models: [...sampleModels, textOnly],
+        draft: { projectId: 1, text: "look", attachments, options, updatedAt: 1 },
+      })} />,
+    );
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Message Codex…" }), { key: "Enter" });
+    expect(await screen.findByRole("alert")).toHaveTextContent("cannot read images");
+    expect(ipc.threadStart).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove attachment" }));
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Message Codex…" }), { key: "Enter" });
+    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledTimes(1));
   });
 
   it("adds picked images to attachments and sends them", async () => {

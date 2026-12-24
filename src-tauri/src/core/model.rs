@@ -288,6 +288,7 @@ pub struct ModelInfo {
     pub supported_reasoning_efforts: Vec<ReasoningEffortOption>,
     pub is_default: bool,
     pub hidden: bool,
+    pub supports_images: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]

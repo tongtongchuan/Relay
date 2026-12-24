@@ -160,6 +160,9 @@ export const en = {
   "thread.interruptSent": "Interrupt requested",
   "thread.errorTitle": "Thread error",
   "thread.noticeDismiss": "Dismiss notice",
+  "thread.waitingForNetwork": "No connection. Trying again…",
+  "thread.reconnecting": "Connection lost. Trying again ({attempt})…",
+  "thread.disconnected": "The connection was lost before the answer was complete: {reason}",
   "thread.errorDismiss": "Dismiss error",
   "thread.sidebarHidden": "Show sidebar",
 
@@ -268,6 +271,7 @@ export const en = {
   "composer.removeAttachment": "Remove attachment",
   "composer.addImage": "Add image",
   "composer.attachImage": "Attach image",
+  "composer.noImages": "This model cannot read images. Choose another model or go on without images.",
   "composer.stopTurn": "Stop turn",
   "composer.interrupt": "Interrupt",
   "composer.model": "Model",

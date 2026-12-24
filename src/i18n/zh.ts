@@ -154,6 +154,9 @@ export const zh: Record<TranslationKey, string> = {
   "thread.interruptSent": "已请求中断",
   "thread.errorTitle": "会话错误",
   "thread.noticeDismiss": "忽略提示",
+  "thread.waitingForNetwork": "网络不通，正在重试…",
+  "thread.reconnecting": "连接中断，正在重试（{attempt}）…",
+  "thread.disconnected": "回答还没完成，连接就断开了：{reason}",
   "thread.errorDismiss": "忽略错误",
   "thread.sidebarHidden": "显示侧栏",
 
@@ -261,6 +264,7 @@ export const zh: Record<TranslationKey, string> = {
   "composer.removeAttachment": "移除附件",
   "composer.addImage": "添加图片",
   "composer.attachImage": "添加图片",
+  "composer.noImages": "这个模型看不了图片。请换一个模型，或者不带图片发送。",
   "composer.stopTurn": "停止轮次",
   "composer.interrupt": "中断",
   "composer.model": "模型",

@@ -75,6 +75,7 @@ impl FakeCodex {
             supported_reasoning_efforts: Vec::new(),
             is_default: true,
             hidden: false,
+            supports_images: true,
         }];
     }
 

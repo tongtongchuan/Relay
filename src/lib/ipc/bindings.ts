@@ -361,6 +361,7 @@ export type ModelInfo = {
 	supportedReasoningEfforts: ReasoningEffortOption[],
 	isDefault: boolean,
 	hidden: boolean,
+	supportsImages: boolean,
 };
 
 export type NotificationKind = "approval" | "userInput" | "turnCompleted" | "turnFailed";

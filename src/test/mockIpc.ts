@@ -60,6 +60,7 @@ export const sampleModels: ModelInfo[] = [
     ],
     isDefault: true,
     hidden: false,
+    supportsImages: true,
   },
 ];
 

@@ -152,6 +152,10 @@ export function reduceThreadEvent(
   } else if (event.type === "notice") {
     notice = event.message;
   }
+  // Something arrived or the turn ended, so Codex is no longer trying again.
+  const arrived = event.type === "timelineItemUpsert" || event.type === "timelineItemDelta";
+  const ended = event.type === "statusChanged" && event.status !== "running";
+  if ((arrived || ended) && notice?.endsWith(" (retrying)")) notice = null;
 
   return {
     replica: {

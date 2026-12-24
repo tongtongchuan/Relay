@@ -168,7 +168,7 @@ export function Composer({
     );
   };
   const visibleModels = useMemo(() => models.filter((model) => !model.hidden), [models]);
-  const { modelValue, modelLabel, reasoningOptions, effort, deliveryOptions, changeModel } =
+  const { modelValue, modelLabel, reasoningOptions, supportsImages, effort, deliveryOptions, changeModel } =
     resolveComposerModel(models, options, snapshot, defaults);
   const effortLabel = (id: string) => {
     const key = `composer.effort.${id}`;
@@ -209,15 +209,26 @@ export function Composer({
 
   const submit = async (intent?: "send" | "queue" | "steer") => {
     if (planBlocked) return;
+    if (!supportsImages && attachments.length > 0) {
+      // Codex would drop them without a word.
+      input.showError(t("composer.noImages"));
+      return;
+    }
     if (await input.submit(intent, deliveryOptions)) updateMentionFromCaret("", 0);
   };
 
   const onPaste = (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const files = Array.from(event.clipboardData?.items ?? [])
+    const items = Array.from(event.clipboardData?.items ?? []);
+    const files = items
       .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
       .map((item) => item.getAsFile())
       .filter((file): file is File => file != null);
     if (files.length === 0) return;
+    if (!supportsImages) {
+      // Office programs copy text together with a picture of it. The text is pasted as usual.
+      if (!items.some((item) => item.type === "text/plain")) input.showError(t("composer.noImages"));
+      return;
+    }
     event.preventDefault();
     pasteImages(files);
   };
@@ -568,8 +579,8 @@ export function Composer({
             <Button
               variant="ghost"
               size="icon"
-              disabled={archived || busyAction !== null}
-              title={t("composer.addImage")}
+              disabled={archived || busyAction !== null || !supportsImages}
+              title={t(supportsImages ? "composer.addImage" : "composer.noImages")}
               aria-label={t("composer.addImage")}
               onClick={() => void pickImage()}
             >

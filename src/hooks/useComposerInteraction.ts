@@ -162,6 +162,7 @@ export function useComposerInteraction(
     busyAction,
     deliveryBusy,
     inlineError: inlineError ?? input.inputError,
+    showError: setInlineError,
     dismissError: () => {
       setInlineError(null);
       input.dismissInputError();

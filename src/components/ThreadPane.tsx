@@ -9,6 +9,7 @@ import {
 
 import type { useThreadActions } from "../hooks/useThreadActions";
 import { useI18n } from "../i18n";
+import { codexNotice } from "../lib/codexNotice";
 import { errorMessage } from "../lib/errors";
 import type {
   ApprovalPreset,
@@ -229,7 +230,7 @@ export function ThreadPane({
               onDismiss={() => useThreadStore.getState().clearError(snapshot.threadId)}
               dismissLabel={t("thread.errorDismiss")}
             >
-              {targetReplica.lastError}
+              {codexNotice(targetReplica.lastError, t)}
             </Banner>
           ) : null}
           {targetReplica.notice ? (
@@ -238,7 +239,7 @@ export function ThreadPane({
               onDismiss={() => useThreadStore.getState().clearNotice(snapshot.threadId)}
               dismissLabel={t("thread.noticeDismiss")}
             >
-              {targetReplica.notice}
+              {codexNotice(targetReplica.notice, t)}
             </Banner>
           ) : null}
         </div>

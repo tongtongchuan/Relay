@@ -37,6 +37,25 @@ describe("thread event reducer", () => {
     expect(result.replica.snapshot.items).toHaveLength(0);
   });
 
+  it("drops a notice about a retry once the connection is back or the turn has ended", () => {
+    const after = (message: string, event: ThreadEvent) => {
+      const replica = createThreadReplica(makeSnapshot({ seq: 1, status: "running", items: [assistantItem] }));
+      const noticed = reduceThreadEvent(replica, 2, { type: "notice", message }).replica;
+      expect(noticed.notice).toBe(message);
+      return reduceThreadEvent(noticed, 3, event).replica.notice;
+    };
+    const status = (value: "idle" | "interrupted" | "error"): ThreadEvent =>
+      ({ type: "statusChanged", status: value, activeTurnId: null, error: null });
+    const retry = "Reconnecting... 1/5 (retrying)";
+    expect(after(retry, { type: "timelineItemDelta", itemId: "item-1", delta: "lo" })).toBeNull();
+    expect(after(retry, { type: "timelineItemUpsert", item: assistantItem })).toBeNull();
+    for (const ended of ["idle", "interrupted", "error"] as const) {
+      expect(after(retry, status(ended))).toBeNull();
+      expect(after("Something else", status(ended))).toBe("Something else");
+    }
+    expect(after(retry, { type: "titleChanged", title: "New" })).toBe(retry);
+  });
+
   it("reduces timeline upserts, deltas, status, approvals, options, title, queue and goal", () => {
     let replica = createThreadReplica(makeSnapshot({ seq: 0 }));
     const events: ThreadEvent[] = [

@@ -1,0 +1,10 @@
+type Translate = (key: string, vars?: Record<string, string | number>) => string;
+
+/** Codex reports trouble with the connection in English only. Other messages stay as they are. */
+export function codexNotice(message: string, t: Translate): string {
+  const retry = /^Reconnecting\.\.\. (.+?)(?: \(retrying\))?$/.exec(message)?.[1];
+  if (retry === "waiting for network") return t("thread.waitingForNetwork");
+  if (retry) return t("thread.reconnecting", { attempt: retry });
+  const reason = /^stream disconnected before completion: (.+)$/s.exec(message)?.[1];
+  return reason ? t("thread.disconnected", { reason }) : message;
+}

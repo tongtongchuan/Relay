@@ -761,6 +761,13 @@ pub struct Model {
     pub is_default: bool,
     #[serde(default)]
     pub hidden: bool,
+    #[serde(default = "text_and_image")]
+    pub input_modalities: Vec<String>,
+}
+
+/// Codex's own assumption for a model that does not say what it reads.
+fn text_and_image() -> Vec<String> {
+    vec!["text".into(), "image".into()]
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
