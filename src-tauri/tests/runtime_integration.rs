@@ -835,7 +835,8 @@ async fn first_turn_uses_submitted_options_and_reopening_keeps_them() {
         starts[0]["params"]["config"]["model_reasoning_effort"],
         "high"
     );
-    assert_eq!(starts[0]["params"]["sandbox"], "workspace-write");
+    // The chosen sandbox goes with every turn, see `presets::thread_overrides`.
+    assert_eq!(starts[0]["params"]["sandbox"], "read-only");
     assert_eq!(
         requests(&harness.log_path, "collaborationMode/list").len(),
         1
@@ -943,8 +944,8 @@ async fn only_an_explicit_approval_selection_overrides_the_app_default() {
         })
         .unwrap();
     for (preset, expected) in [
-        (Some(ApprovalPreset::ReadOnly), "read-only"),
-        (None, "workspace-write"),
+        (Some(ApprovalPreset::ReadOnly), "readOnly"),
+        (None, "workspaceWrite"),
     ] {
         let options = DraftOptions {
             thinking: Some("high".into()),
@@ -966,8 +967,13 @@ async fn only_an_explicit_approval_selection_overrides_the_app_default() {
             snapshot.options.approval_preset,
             preset.unwrap_or(ApprovalPreset::WorkspaceWrite)
         );
-        let starts = requests(&harness.log_path, "thread/start");
-        assert_eq!(starts.last().unwrap()["params"]["sandbox"], expected);
+        wait_snapshot(&harness.runtime, &snapshot.thread_id, "first turn", |s| {
+            s.status == ThreadLifecycleStatus::Idle
+        })
+        .await;
+        let turns = requests(&harness.log_path, "turn/start");
+        let policy = &turns.last().unwrap()["params"]["sandboxPolicy"];
+        assert_eq!(policy["type"], expected);
     }
     harness.runtime.close_all().await.unwrap();
 }
