@@ -1,11 +1,14 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { CodexDefaults, SessionSummary, TimelineItem } from "../lib/ipc";
+import { projectTarget, sessionScope } from "../lib/conversations";
+import type { CodexDefaults, ConversationTarget, RelayIpc, SessionSummary, TimelineItem } from "../lib/ipc";
 import { useAppStore } from "../stores/appStore";
 import { useThreadStore } from "../stores/threadStore";
 import {
   createMockIpc,
+  makeProject,
+  makeSession,
   makeSessionSummary,
   makeSnapshot,
   sampleModels,
@@ -13,6 +16,7 @@ import {
   sampleSettings,
 } from "../test/mockIpc";
 import { renderWithProviders } from "../test/render";
+import { gate } from "../test/workspace";
 import { Workspace } from "./Workspace";
 
 describe("Workspace", () => {
@@ -22,33 +26,73 @@ describe("Workspace", () => {
     useAppStore.getState().setSettings(sampleSettings);
   });
 
+  it("lets the user cancel or restore a specific project with a shared primary folder", async () => {
+    const path = "/shared";
+    const restored = makeProject(2, "Notes", path);
+    const candidates = [
+      { id: 3, displayName: "Notes", removedAt: 2_000 },
+      { id: 2, displayName: "Notes", removedAt: 1_000 },
+    ];
+    const ipc = createMockIpc({
+      dialogPickDirectory: vi.fn(async () => path),
+      projectsList: vi.fn<RelayIpc["projectsList"]>()
+        .mockResolvedValueOnce([sampleProject])
+        .mockResolvedValue([sampleProject, restored]),
+      projectsAdd: vi.fn<RelayIpc["projectsAdd"]>()
+        .mockResolvedValueOnce({ kind: "chooseRestore", candidates })
+        .mockResolvedValueOnce({ kind: "chooseRestore", candidates })
+        .mockResolvedValueOnce({ kind: "added", project: restored }),
+    });
+    renderWithProviders(<Workspace />, { ipc });
+    await screen.findByRole("textbox", { name: "Message Codex…" });
+    const add = screen.getByRole("button", { name: "Add project" });
+    fireEvent.click(add);
+    const dialog = await screen.findByRole("dialog", { name: "Restore a project" });
+    expect(ipc.projectsAdd).toHaveBeenCalledWith(path, null);
+    expect(within(dialog).getByText(path)).toBeVisible();
+    expect(within(dialog).getByRole("button", { name: /Notes · #3/ })).toBeEnabled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(ipc.projectsAdd).toHaveBeenCalledTimes(1);
+    expect(ipc.projectsList).toHaveBeenCalledTimes(1);
+    expect(ipc.settingsUpdate).not.toHaveBeenCalled();
+    expect(useAppStore.getState().activeProjectId).toBe(sampleProject.id);
+
+    fireEvent.click(add);
+    fireEvent.click(await screen.findByRole("button", { name: /Notes · #2/ }));
+    await waitFor(() => expect(useAppStore.getState().activeProjectId).toBe(restored.id));
+    expect(ipc.projectsAdd).toHaveBeenLastCalledWith(path, restored.id);
+    expect(ipc.dialogPickDirectory).toHaveBeenCalledTimes(2);
+    expect(ipc.projectsList).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
   it("does not show another project's defaults or block sending when config cannot be read", async () => {
     const ipc = createMockIpc({
-      projectsList: async () => [sampleProject, { ...sampleProject, id: 2, displayName: "Other" }],
+      projectsList: async () => [sampleProject, makeProject(2, "Other")],
       sessionsList: async () => [],
-      codexDefaults: vi.fn(async (projectId: number) => {
-        if (projectId === 2) throw new Error("config/read unavailable");
+      codexDefaults: vi.fn(async (target: ConversationTarget) => {
+        if (target.kind === "newProject" && target.projectId === 2) throw new Error("config/read unavailable");
         return { model: "custom", thinking: "xhigh", approvalPreset: null };
       }),
     });
     act(() => useAppStore.getState().selectProject(1));
     renderWithProviders(<Workspace />, { ipc });
     expect(await screen.findByRole("button", { name: "Model, custom" })).toBeEnabled();
-    expect(ipc.codexDefaults).toHaveBeenCalledWith(1);
+    expect(ipc.codexDefaults).toHaveBeenCalledWith(projectTarget(1));
     act(() => useAppStore.getState().selectProject(2));
-    await waitFor(() => expect(ipc.codexDefaults).toHaveBeenCalledWith(2));
+    await waitFor(() => expect(ipc.codexDefaults).toHaveBeenCalledWith(projectTarget(2)));
     await waitFor(() => expect(screen.getByRole("button", { name: "Model, Codex default" })).toBeEnabled());
     expect(screen.getByRole("button", { name: "Thinking level, Codex default" })).toBeEnabled();
     fireEvent.change(screen.getByRole("textbox", { name: "Message Codex…" }), { target: { value: "first" } });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(2, { text: "first", attachments: [] }));
+    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(projectTarget(2), { text: "first", attachments: [] }));
   });
 
   it("keeps a newer project draft when an earlier editor's first send fails", async () => {
     let reject!: (error: Error) => void;
     const start = new Promise<ReturnType<typeof makeSnapshot>>((_, fail) => { reject = fail; });
     const ipc = createMockIpc({
-      projectsList: async () => [sampleProject, { ...sampleProject, id: 2, displayName: "Second" }],
+      projectsList: async () => [sampleProject, makeProject(2, "Second")],
       sessionsList: async () => [],
       threadStart: vi.fn(() => start),
     });
@@ -59,15 +103,15 @@ describe("Workspace", () => {
     const input = await editor();
     fireEvent.change(input, { target: { value: "first" } });
     fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(1, { text: "first", attachments: [] }));
+    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(projectTarget(1), { text: "first", attachments: [] }));
 
     select(2);
     select(1);
     fireEvent.change(await editor(), { target: { value: "newer" } });
     select(2);
-    await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(1, { text: "newer", attachments: [] }));
+    await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(projectTarget(1), { text: "newer", attachments: [] }));
     await act(async () => reject(new Error("first rejected")));
-    expect(ipc.draftsSave).toHaveBeenLastCalledWith(1, { text: "newer", attachments: [] });
+    expect(ipc.draftsSave).toHaveBeenLastCalledWith(projectTarget(1), { text: "newer", attachments: [] });
   });
 
   it("holds a restored draft with images while the models are loading", async () => {
@@ -76,7 +120,7 @@ describe("Workspace", () => {
     const attachments = [{ id: "1", name: "one.png", path: "/tmp/one.png", mimeType: "image/png" }];
     const ipc = createMockIpc({
       sessionsList: async () => [],
-      draftsGet: async () => ({ projectId: 1, text: "look", attachments, updatedAt: 1 }),
+      draftsGet: async () => ({ target: projectTarget(1), revision: 1, input: { text: "look", attachments }, updatedAt: 1 }),
       modelsList: () => loading,
     });
     act(() => useAppStore.getState().selectProject(1));
@@ -100,7 +144,7 @@ describe("Workspace", () => {
     const attachments = [{ id: "1", name: "one.png", path: "/tmp/one.png", mimeType: "image/png" }];
     const ipc = createMockIpc({
       sessionsList: async () => [],
-      draftsGet: async () => ({ projectId: 1, text: "look", attachments, updatedAt: 1 }),
+      draftsGet: async () => ({ target: projectTarget(1), revision: 1, input: { text: "look", attachments }, updatedAt: 1 }),
       modelsList: async () => [...sampleModels, textOnly],
       codexDefaults: () => loading,
     });
@@ -283,6 +327,148 @@ describe("Workspace", () => {
 
     await waitFor(() => expect(useAppStore.getState().activeThreadId).toBe("thread-1"));
     expect(ipc.subscribeOpenThread).toHaveBeenCalledTimes(1);
+  });
+
+  it("previews an archived notification before the list loads and keeps it read-only on list failure", async () => {
+    const list = gate();
+    let notify!: (threadId: string) => void;
+    const session = makeSession({ archivedAt: 123 });
+    const ipc = createMockIpc({
+      subscribeOpenThread: async (handler) => { notify = handler; return () => undefined; },
+      sessionsGet: async () => session,
+      sessionsList: vi.fn(async () => { await list.wait; throw new Error("List failed"); }),
+    });
+    renderWithProviders(<Workspace />, { ipc });
+    await waitFor(() => expect(ipc.sessionsList).toHaveBeenCalled());
+    act(() => notify(session.threadId));
+    expect(await screen.findByText("Archived · Read only")).toBeVisible();
+    expect(ipc.threadReadArchived).toHaveBeenCalledWith(session.threadId);
+    expect(ipc.threadOpen).not.toHaveBeenCalled();
+    await act(async () => list.release());
+    expect(await screen.findByText("This archive has no messages.")).toBeVisible();
+    expect(ipc.threadOpen).not.toHaveBeenCalled();
+  });
+
+  it("does not reopen an archive when an older live list finishes after the notification", async () => {
+    const older = gate();
+    let notify!: (threadId: string) => void;
+    const session = makeSession({ archivedAt: 123 });
+    const ipc = createMockIpc({
+      subscribeOpenThread: async (handler) => { notify = handler; return () => undefined; },
+      sessionsGet: async () => session,
+      sessionsList: vi.fn<RelayIpc["sessionsList"]>()
+        .mockImplementationOnce(async () => { await older.wait; return [makeSessionSummary()]; })
+        .mockResolvedValue([makeSessionSummary({ session, title: "Now archived" })]),
+    });
+    renderWithProviders(<Workspace />, { ipc });
+    await waitFor(() => expect(ipc.sessionsList).toHaveBeenCalled());
+    act(() => notify(session.threadId));
+    expect(await screen.findByText("Archived · Read only")).toBeVisible();
+    await act(async () => older.release());
+    expect(await screen.findByRole("heading", { name: "Now archived" })).toBeVisible();
+    expect(ipc.threadOpen).not.toHaveBeenCalled();
+  });
+
+  it("uses the notification's archive state even when a cached summary still looks live", async () => {
+    let notify!: (threadId: string) => void;
+    const summary = makeSessionSummary({ title: "Previously live" });
+    const ipc = createMockIpc({
+      subscribeOpenThread: async (handler) => { notify = handler; return () => undefined; },
+      sessionsList: async () => [summary],
+      sessionsGet: async () => ({ ...summary.session, archivedAt: 123 }),
+    });
+    renderWithProviders(<Workspace />, { ipc });
+    await screen.findByText("Previously live");
+    act(() => notify(summary.session.threadId));
+    expect(await screen.findByText("Archived · Read only")).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Previously live" })).toBeVisible();
+    expect(ipc.threadOpen).not.toHaveBeenCalled();
+  });
+
+  it("routes a missing independent notification to cleanup while its title loads", async () => {
+    const list = gate();
+    let notify!: (threadId: string) => void;
+    const session = makeSession({ threadId: "gone", projectId: null, directoryId: 3, missing: true });
+    const ipc = createMockIpc({
+      projectsList: async () => [],
+      subscribeOpenThread: async (handler) => { notify = handler; return () => undefined; },
+      sessionsGet: async () => session,
+      sessionsList: async () => {
+        await list.wait;
+        return [makeSessionSummary({ session, title: "Removed in Codex" })];
+      },
+    });
+    renderWithProviders(<Workspace />, { ipc });
+    await waitFor(() => expect(notify).toBeDefined());
+    act(() => notify(session.threadId));
+    expect(await screen.findByRole("button", { name: "Clean up record" })).toBeVisible();
+    expect(ipc.threadOpen).not.toHaveBeenCalled();
+    await act(async () => list.release());
+    expect(await screen.findByRole("heading", { name: "Removed in Codex" })).toBeVisible();
+    expect(ipc.threadReadArchived).not.toHaveBeenCalled();
+    expect(ipc.threadOpen).not.toHaveBeenCalled();
+  });
+
+  it("resolves independent notifications by thread id and clears the previous project", async () => {
+    let notify!: (threadId: string) => void;
+    const session = makeSession({ threadId: "solo", projectId: null, directoryId: 3 });
+    const ipc = createMockIpc({
+      subscribeOpenThread: async (handler) => { notify = handler; return () => undefined; },
+      sessionsGet: vi.fn(async () => session),
+      sessionsList: vi.fn(async (scope) => scope.kind === "independent" ? [makeSessionSummary({ session })] : []),
+      threadOpen: vi.fn(async () => makeSnapshot({ threadId: "solo", projectId: null, directoryId: 3 })),
+    });
+    useAppStore.getState().selectProject(1);
+    renderWithProviders(<Workspace />, { ipc });
+    await screen.findByRole("textbox", { name: "Message Codex…" });
+    act(() => notify("solo"));
+    await waitFor(() => expect(ipc.threadOpen).toHaveBeenCalledWith("solo"));
+    expect(ipc.sessionsGet).toHaveBeenCalledWith("solo");
+    expect(ipc.sessionsList).toHaveBeenCalledWith(sessionScope(null), true);
+    expect(useAppStore.getState()).toMatchObject({ activeProjectId: null, activeThreadId: "solo" });
+    expect(ipc.settingsUpdate).toHaveBeenCalledWith({ clearLastProject: true, lastThreadId: "solo" });
+  });
+
+  it("does not let startup win a notification lookup or a late lookup undo user navigation", async () => {
+    const projects = gate();
+    const lookup = gate();
+    const late = gate();
+    let notify!: (threadId: string) => void;
+    const ipc = createMockIpc({
+      projectsList: async () => { await projects.wait; return [sampleProject]; },
+      subscribeOpenThread: async (handler) => { notify = handler; return () => undefined; },
+      sessionsGet: async (threadId) => {
+        await (threadId === "solo" ? lookup : late).wait;
+        return makeSession({ threadId, projectId: null, directoryId: 3 });
+      },
+      threadOpen: async (threadId) => makeSnapshot({ threadId, projectId: null, directoryId: 3 }),
+    });
+    renderWithProviders(<Workspace />, { ipc });
+    await waitFor(() => expect(notify).toBeDefined());
+    act(() => notify("solo"));
+    await act(async () => projects.release());
+    await screen.findByText(sampleProject.displayName);
+    await act(async () => lookup.release());
+    await waitFor(() => expect(useAppStore.getState().activeThreadId).toBe("solo"));
+    act(() => notify("other"));
+    act(() => useAppStore.getState().selectProject(1));
+    await act(async () => late.release());
+    expect(useAppStore.getState()).toMatchObject({ activeProjectId: 1, activeThreadId: null });
+  });
+
+  it("restores an existing independent session with no projects", async () => {
+    const session = makeSession({ threadId: "solo", projectId: null, directoryId: 4 });
+    const ipc = createMockIpc({
+      projectsList: async () => [],
+      sessionsList: vi.fn(async () => [makeSessionSummary({ session })]),
+      threadOpen: vi.fn(async () => makeSnapshot({ threadId: "solo", projectId: null, directoryId: 4 })),
+    });
+    useAppStore.getState().setSettings({ ...sampleSettings, lastThreadId: "solo" });
+    renderWithProviders(<Workspace />, { ipc });
+    await screen.findByRole("textbox", { name: "Message Codex…" });
+    expect(ipc.sessionsList).toHaveBeenCalledWith(sessionScope(null), true);
+    expect(ipc.threadOpen).toHaveBeenCalledWith("solo");
+    expect(ipc.draftsGet).not.toHaveBeenCalled();
   });
 
   it("keeps a new draft selected when startup history arrives late", async () => {

@@ -1,0 +1,330 @@
+use rusqlite::{Connection, TransactionBehavior};
+
+use crate::core::errors::{CoreError, CoreResult};
+
+const VERSION: i64 = 1;
+const APPLICATION_ID: i64 = 0x524C4159; // RLAY
+const INITIAL_SCHEMA: &str = include_str!("schema.sql");
+
+pub(super) fn initialize(conn: &mut Connection, in_memory: bool) -> CoreResult<()> {
+    conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
+    initialize_schema(conn, INITIAL_SCHEMA)?;
+    if !in_memory {
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+    }
+    Ok(())
+}
+
+fn initialize_schema(conn: &mut Connection, schema: &str) -> CoreResult<()> {
+    // Serialize the empty check with creation, including across app instances.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = tx.pragma_query_one(None, "user_version")?;
+    let app_id: i64 = tx.pragma_query_one(None, "application_id")?;
+    match (app_id, version) {
+        (0, 0) if !tx.prepare("SELECT 1 FROM sqlite_schema")?.exists([])? => {
+            tx.execute_batch(schema)?;
+            tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+            tx.pragma_update(None, "user_version", VERSION)?;
+        }
+        (APPLICATION_ID, VERSION) => {
+            // SQLite's integrity checks do not detect a missing column, index
+            // or constraint. Let SQLite parse the DDL, without touching user data.
+            let reference = Connection::open_in_memory()?;
+            reference.execute_batch(INITIAL_SCHEMA)?;
+            if definitions(&tx)? != definitions(&reference)? {
+                return Err(CoreError::internal("Unexpected Relay database structure"));
+            }
+            if tx.pragma_query_one::<String>(None, "quick_check")? != "ok"
+                || tx.prepare("PRAGMA foreign_key_check")?.exists([])?
+            {
+                return Err(CoreError::internal("Relay database integrity check failed"));
+            }
+        }
+        _ => {
+            return Err(CoreError::internal(
+                "Unrecognized Relay database or schema version",
+            ));
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn definitions(conn: &Connection) -> CoreResult<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'
+         ORDER BY type, name",
+    )?;
+    let rows = stmt.query_map([], |row| Ok(row.get::<_, String>(0)?.replace("\r\n", "\n")))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::model::{
+        ConversationTarget, DirectorySource, DraftInput, DraftOptions, ProjectAddResult, Session,
+        ThreadOptions,
+    };
+    use crate::store::{DATABASE_FILENAME, Store};
+    use rusqlite::params;
+    use std::fs;
+
+    #[test]
+    fn interruption_rolls_back_schema_and_retry_leaves_other_files_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(DATABASE_FILENAME);
+        let legacy = root.path().join("relay.db");
+        let history = root.path().join("history.jsonl");
+        let file = root.path().join("work.txt");
+        fs::write(&history, "original").unwrap();
+        fs::write(&file, "user file").unwrap();
+        let old = Connection::open(&legacy).unwrap();
+        old.execute_batch("CREATE TABLE projects(path TEXT); INSERT INTO projects VALUES ('legacy'); PRAGMA user_version = 3;").unwrap();
+        drop(old);
+        let original_db = fs::read(&legacy).unwrap();
+
+        let mut conn = Connection::open(&path).unwrap();
+        let interrupted = format!("{INITIAL_SCHEMA} INSERT INTO missing_table VALUES (1);");
+        assert!(initialize_schema(&mut conn, &interrupted).is_err());
+        assert_eq!(
+            conn.pragma_query_one::<i64>(None, "user_version").unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.pragma_query_one::<i64>(None, "application_id")
+                .unwrap(),
+            0
+        );
+        assert!(
+            !conn
+                .prepare("SELECT 1 FROM sqlite_schema")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+        drop(conn);
+
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), VERSION);
+        assert!(store.list_projects().unwrap().is_empty());
+        let ProjectAddResult::Added { project } = store
+            .add_project(root.path().to_str().unwrap(), Some("Demo"), None, 1)
+            .unwrap()
+        else {
+            panic!("expected a unique project")
+        };
+        let target = ConversationTarget::project(project.id);
+        let location = store.resolve_target(&target).unwrap().unwrap();
+        let session = Session::new("fresh".into(), &location, ThreadOptions::default(), 2);
+        store.insert_session(&session).unwrap();
+        let schema_id: i64 = store
+            .conn
+            .lock()
+            .pragma_query_one(None, "schema_version")
+            .unwrap();
+        drop(store);
+
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(
+            reopened
+                .conn
+                .lock()
+                .pragma_query_one::<i64>(None, "schema_version")
+                .unwrap(),
+            schema_id
+        );
+        assert_eq!(reopened.list_projects().unwrap(), vec![project]);
+        assert_eq!(reopened.visible_session("fresh").unwrap(), session);
+        assert_eq!(fs::read(&legacy).unwrap(), original_db);
+        assert_eq!(fs::read_to_string(history).unwrap(), "original");
+        assert_eq!(fs::read_to_string(file).unwrap(), "user file");
+    }
+
+    #[test]
+    fn unknown_schema_version_or_corrupt_file_is_never_reset() {
+        let root = tempfile::tempdir().unwrap();
+        for (name, sql) in [
+            ("foreign", "CREATE TABLE other (value TEXT)"),
+            (
+                "future",
+                "PRAGMA application_id = 123; PRAGMA user_version = 999",
+            ),
+            ("corrupt", ""),
+        ] {
+            let path = root.path().join(name);
+            if sql.is_empty() {
+                fs::write(&path, "not a database").unwrap();
+            } else {
+                Connection::open(&path).unwrap().execute_batch(sql).unwrap();
+            }
+            let before = fs::read(&path).unwrap();
+            assert!(Store::open(&path).is_err());
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn same_version_with_missing_or_replaced_objects_is_rejected_without_repair() {
+        let root = tempfile::tempdir().unwrap();
+        for (name, sql) in [
+            ("index", "DROP INDEX idx_independent_draft"),
+            ("column", "ALTER TABLE drafts DROP COLUMN input_json"),
+            (
+                "view",
+                "DROP VIEW visible_sessions; CREATE VIEW visible_sessions AS SELECT * FROM sessions",
+            ),
+        ] {
+            let path = root.path().join(name);
+            let store = Store::open(&path).unwrap();
+            store.conn.lock().execute_batch(sql).unwrap();
+            drop(store);
+            let before = fs::read(&path).unwrap();
+            assert!(Store::open(&path).is_err());
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn sqlite_enforces_ownership_even_for_writes_outside_the_domain_layer() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().to_str().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let ProjectAddResult::Added { project: a } =
+            store.add_project(path, Some("A"), None, 1).unwrap()
+        else {
+            panic!("expected a unique project")
+        };
+        let ProjectAddResult::Added { project: b } =
+            store.add_project(path, Some("B"), None, 2).unwrap()
+        else {
+            panic!("expected a unique project")
+        };
+        let d = store
+            .register_directory(path, DirectorySource::User)
+            .unwrap();
+        let location = store.directory_location(d.id).unwrap();
+        let mut invalid = Session::new("invalid".into(), &location, ThreadOptions::default(), 1);
+        invalid.project_id = Some(a.id);
+        assert!(invalid.validate().is_err());
+        invalid.project_id = None;
+        invalid.directory_id = None;
+        assert!(invalid.validate().is_err());
+
+        let conn = store.conn.lock();
+        for owners in [
+            (None, None),
+            (Some(a.id), Some(d.id)),
+            (None, Some(d.id + 1)),
+        ] {
+            assert!(
+                conn.execute(
+                    "INSERT INTO sessions(thread_id, created_at, project_id, directory_id)
+                                 VALUES ('bad', 0, ?1, ?2)",
+                    owners
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            conn.execute(
+                "UPDATE projects SET primary_folder_id = ?1 WHERE id = ?2",
+                params![b.primary_folder_id, a.id]
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "DELETE FROM project_folders WHERE id = ?1",
+                [&a.primary_folder_id]
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO project_folders(id, project_id, path) VALUES ('duplicate', ?1, ?2)",
+                params![a.id, a.primary_folder().unwrap().path]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_late_acknowledgement_cannot_clear_a_new_edit_or_recreated_draft() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(DATABASE_FILENAME);
+        let store = Store::open(&path).unwrap();
+        let target = ConversationTarget::NewIndependent;
+        let mut input = DraftInput {
+            text: "draft".into(),
+            attachments: vec![crate::core::model::Attachment {
+                path: "/image.png".into(),
+                ..Default::default()
+            }],
+            options: DraftOptions {
+                model: Some("gpt-5".into()),
+                thinking: Some("high".into()),
+                approval_preset: Some(crate::core::model::ApprovalPreset::WorkspaceWrite),
+                plan_mode: true,
+            },
+            ..Default::default()
+        };
+        let sent = store.save_draft(&target, input.clone(), 11).unwrap();
+        input.options.plan_mode = false;
+        let newer = store.save_draft(&target, input.clone(), 11).unwrap();
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        reopened.clear_submitted_draft(&sent).unwrap();
+        assert_eq!(reopened.get_draft(&target).unwrap(), Some(newer.clone()));
+        reopened.clear_submitted_draft(&newer).unwrap();
+        assert!(reopened.get_draft(&target).unwrap().is_none());
+        let recreated = reopened.save_draft(&target, input, 11).unwrap();
+        assert!(recreated.revision > newer.revision);
+        reopened.clear_submitted_draft(&newer).unwrap();
+        assert_eq!(reopened.get_draft(&target).unwrap(), Some(recreated));
+    }
+
+    #[test]
+    fn ordered_queue_claims_and_attachments_survive_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(DATABASE_FILENAME);
+        let store = Store::open(&path).unwrap();
+        let dir = store
+            .register_directory(root.path().to_str().unwrap(), DirectorySource::Relay)
+            .unwrap();
+        let session = Session::new(
+            "thread".into(),
+            &store.directory_location(dir.id).unwrap(),
+            ThreadOptions::default(),
+            0,
+        );
+        store.insert_session(&session).unwrap();
+        let image = crate::core::model::Attachment {
+            path: "/image.png".into(),
+            ..Default::default()
+        };
+        store
+            .enqueue_message("thread", "first", std::slice::from_ref(&image), &[], 1)
+            .unwrap();
+        store
+            .enqueue_message("thread", "second", &[], &[], 1)
+            .unwrap();
+        let queue = store.list_queue("thread").unwrap();
+        assert_eq!(queue.len(), 2);
+        assert!(queue.iter().all(|item| !item.delivery_uncertain));
+        let batch = store.claim_queue("thread", &[]).unwrap().unwrap();
+        assert_eq!(batch.text, "first\n\nsecond");
+        assert_eq!(batch.attachments, vec![image]);
+        store.release_queue(batch).unwrap();
+        let claimed = store.claim_queue("thread", &[]).unwrap().unwrap();
+        drop(store);
+
+        let reopened = Store::open(&path).unwrap();
+        assert!(reopened.claim_queue("thread", &[]).unwrap().is_none());
+        let queue = reopened.list_queue("thread").unwrap();
+        assert_eq!(queue.len(), 2);
+        assert!(queue.iter().all(|item| item.delivery_uncertain));
+        reopened.acknowledge_queue(claimed).unwrap();
+        assert!(reopened.list_queue("thread").unwrap().is_empty());
+    }
+}

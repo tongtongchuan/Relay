@@ -7,6 +7,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 
+import { primaryPath, projectTarget, sessionTarget } from "../lib/conversations";
 import type { useThreadActions } from "../hooks/useThreadActions";
 import { useI18n } from "../i18n";
 import { codexNotice } from "../lib/codexNotice";
@@ -181,7 +182,7 @@ export function ThreadPane({
           project={project}
           sidebarVisible={sidebarVisible}
           onShowSidebar={showSidebar}
-          onOpenFolder={() => project && void actions.ipc.shellOpenPath(project.path).catch(toastError)}
+          onOpenFolder={() => void actions.ipc.shellOpenPath(sessionTarget(activeThreadId)).catch(toastError)}
           onUnarchive={() => void actions.unarchiveThread(activeThreadId).catch(toastError)}
           onDelete={() => onRequestDeleteThread(activeThreadId, currentSession.title)}
         />
@@ -203,7 +204,6 @@ export function ThreadPane({
 
     const snapshot = targetReplica.snapshot;
     const session = currentSession;
-    const projectId = session?.session.projectId ?? snapshot.projectId ?? project?.id ?? 0;
 
     return (
       <div className="flex h-full min-h-0 flex-col bg-canvas">
@@ -211,7 +211,7 @@ export function ThreadPane({
           snapshot={snapshot}
           session={session}
           project={project}
-          onOpenFolder={() => project && void actions.ipc.shellOpenPath(project.path).catch(toastError)}
+          onOpenFolder={() => void actions.ipc.shellOpenPath(sessionTarget(activeThreadId)).catch(toastError)}
           sidebarVisible={sidebarVisible}
           onShowSidebar={showSidebar}
         />
@@ -261,7 +261,7 @@ export function ThreadPane({
         {!snapshot.readOnly ? (
           <Composer
             key={`thread:${snapshot.threadId}`}
-            projectId={projectId}
+            target={sessionTarget(snapshot.threadId)}
             snapshot={snapshot}
             models={models}
             collaborationModes={collaborationModes}
@@ -282,7 +282,7 @@ export function ThreadPane({
         project={project}
         sidebarVisible={sidebarVisible}
         onShowSidebar={showSidebar}
-        onOpenFolder={() => void actions.ipc.shellOpenPath(project.path).catch(toastError)}
+        onOpenFolder={() => void actions.ipc.shellOpenPath(projectTarget(project.id)).catch(toastError)}
       />
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto py-8">
         <div className="my-auto pb-[6vh]">
@@ -291,12 +291,12 @@ export function ThreadPane({
             <h2 className="mt-4 text-2xl font-semibold tracking-tight">{t("timeline.emptyTitle")}</h2>
             <p className="mx-auto mt-2 flex max-w-[80%] items-center justify-center gap-2 text-[13px] text-muted">
               <Folder className="size-4 shrink-0" aria-hidden="true" />
-              <span className="truncate" title={project.path}>{project.path}</span>
+              <span className="truncate" title={primaryPath(project)}>{primaryPath(project)}</span>
             </p>
           </div>
           <Composer
             key={`draft:${project.id}`}
-            projectId={project.id}
+            target={projectTarget(project.id)}
             snapshot={null}
             draft={draft}
             defaults={defaults}

@@ -10,8 +10,9 @@ use uuid::Uuid;
 
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{
-    AppInfo, AppSettings, Attachment, CodexDefaults, CodexProbe, CollaborationModeInfo, Draft,
-    DraftInput, FileSearchResult, ModelInfo, PendingResponse, Project, QueuedMessage, SendOutcome,
+    AppInfo, AppSettings, Attachment, CodexDefaults, CodexProbe, CollaborationModeInfo,
+    ConversationTarget, Draft, DraftInput, FileSearchResult, ModelInfo, PendingResponse, Project,
+    ProjectAddResult, QueuedMessage, SendOutcome, Session, SessionLocation, SessionScope,
     SessionSummary, SettingsUpdate, ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot,
     TimelineItem, UpdateCheckResult,
 };
@@ -43,8 +44,12 @@ pub async fn projects_list(state: State<'_, AppState>) -> CoreResult<Vec<Project
 }
 
 #[tauri::command]
-pub async fn projects_add(state: State<'_, AppState>, path: String) -> CoreResult<Project> {
-    state.core.add_project(&path).await
+pub async fn projects_add(
+    state: State<'_, AppState>,
+    path: String,
+    restore_project_id: Option<i64>,
+) -> CoreResult<ProjectAddResult> {
+    state.core.add_project(&path, restore_project_id).await
 }
 
 #[tauri::command]
@@ -62,31 +67,50 @@ pub async fn projects_remove(state: State<'_, AppState>, project_id: i64) -> Cor
 }
 
 #[tauri::command]
-pub async fn sessions_list(
-    state: State<'_, AppState>,
-    project_id: i64,
-    include_archived: bool,
-) -> CoreResult<Vec<SessionSummary>> {
-    state.core.list_sessions(project_id, include_archived).await
+pub fn sessions_get(state: State<'_, AppState>, thread_id: String) -> CoreResult<Session> {
+    state.core.visible_session(&thread_id)
 }
 
 #[tauri::command]
-pub async fn drafts_get(state: State<'_, AppState>, project_id: i64) -> CoreResult<Option<Draft>> {
-    state.core.get_draft(project_id).await
+pub fn resolve_target(
+    state: State<'_, AppState>,
+    target: ConversationTarget,
+) -> CoreResult<Option<SessionLocation>> {
+    state.core.resolve_target(&target)
+}
+
+#[tauri::command]
+pub async fn sessions_list(
+    state: State<'_, AppState>,
+    scope: SessionScope,
+    include_archived: bool,
+) -> CoreResult<Vec<SessionSummary>> {
+    state.core.list_sessions(scope, include_archived).await
+}
+
+#[tauri::command]
+pub async fn drafts_get(
+    state: State<'_, AppState>,
+    target: ConversationTarget,
+) -> CoreResult<Option<Draft>> {
+    state.core.get_draft(&target).await
 }
 
 #[tauri::command]
 pub async fn drafts_save(
     state: State<'_, AppState>,
-    project_id: i64,
+    target: ConversationTarget,
     input: DraftInput,
 ) -> CoreResult<Draft> {
-    state.core.save_draft(project_id, input).await
+    state.core.save_draft(&target, input).await
 }
 
 #[tauri::command]
-pub async fn drafts_clear(state: State<'_, AppState>, project_id: i64) -> CoreResult<()> {
-    state.core.clear_draft(project_id).await
+pub async fn drafts_clear(
+    state: State<'_, AppState>,
+    target: ConversationTarget,
+) -> CoreResult<()> {
+    state.core.clear_draft(&target).await
 }
 
 #[tauri::command]
@@ -108,10 +132,10 @@ pub async fn thread_read_archived(
 #[tauri::command]
 pub async fn thread_start(
     state: State<'_, AppState>,
-    project_id: i64,
+    target: ConversationTarget,
     input: DraftInput,
 ) -> CoreResult<ThreadSnapshot> {
-    state.core.start_thread(project_id, input).await
+    state.core.start_thread(&target, input).await
 }
 
 #[tauri::command]
@@ -273,9 +297,9 @@ pub async fn pending_respond(
 #[tauri::command]
 pub async fn codex_defaults(
     state: State<'_, AppState>,
-    project_id: i64,
+    target: ConversationTarget,
 ) -> CoreResult<CodexDefaults> {
-    state.core.codex_defaults(project_id).await
+    state.core.codex_defaults(&target).await
 }
 
 #[tauri::command]
@@ -293,10 +317,10 @@ pub async fn collaboration_modes_list(
 #[tauri::command]
 pub async fn files_search(
     state: State<'_, AppState>,
-    project_id: i64,
+    target: ConversationTarget,
     query: String,
 ) -> CoreResult<Vec<FileSearchResult>> {
-    state.core.search_files(project_id, &query).await
+    state.core.search_files(&target, &query).await
 }
 
 #[tauri::command]
@@ -460,55 +484,16 @@ fn path_to_string(path: PathBuf) -> String {
 pub async fn shell_open_path(
     app: AppHandle,
     state: State<'_, AppState>,
-    path: String,
+    target: ConversationTarget,
 ) -> CoreResult<()> {
-    let projects = state.core.list_projects().await?;
-    let requested = resolve_registered_project_directory(&path, &projects).await?;
+    let location = state
+        .core
+        .resolve_target(&target)?
+        .ok_or_else(|| CoreError::new(codes::PROJECT_PATH_INVALID, "No working directory"))?;
+    let requested = location.checked_cwd()?;
     app.opener()
-        .open_path(requested.to_string_lossy().into_owned(), None::<&str>)
+        .open_path(requested, None::<&str>)
         .map_err(|error| CoreError::internal("Could not open path").with_detail(error.to_string()))
-}
-
-async fn resolve_registered_project_directory(
-    path: &str,
-    projects: &[Project],
-) -> CoreResult<PathBuf> {
-    let requested = tokio::fs::canonicalize(path).await.map_err(|error| {
-        CoreError::new(
-            codes::PROJECT_PATH_INVALID,
-            "The requested path does not exist",
-        )
-        .with_detail(error.to_string())
-    })?;
-    let metadata = tokio::fs::metadata(&requested).await.map_err(|error| {
-        CoreError::new(
-            codes::PROJECT_PATH_INVALID,
-            "The requested path is not accessible",
-        )
-        .with_detail(error.to_string())
-    })?;
-    if !metadata.is_dir() {
-        return Err(CoreError::new(
-            codes::PROJECT_PATH_INVALID,
-            "The requested path is not a directory",
-        ));
-    }
-    let mut registered = false;
-    for project in projects {
-        if let Ok(candidate) = tokio::fs::canonicalize(&project.path).await
-            && candidate == requested
-        {
-            registered = true;
-            break;
-        }
-    }
-    if !registered {
-        return Err(CoreError::new(
-            codes::PROJECT_PATH_INVALID,
-            "The requested directory is not an added Relay project",
-        ));
-    }
-    Ok(requested)
 }
 
 #[tauri::command]
@@ -651,39 +636,33 @@ pub fn app_set_active_thread(state: State<'_, AppState>, thread_id: Option<Strin
 mod tests {
     use super::*;
 
-    fn project(path: &Path) -> Project {
-        Project {
-            id: 1,
-            path: path.to_string_lossy().into_owned(),
-            display_name: "Demo".to_string(),
-            added_at: 0,
-        }
-    }
-
-    #[tokio::test]
-    async fn shell_open_path_only_accepts_registered_directories() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let project_dir = root.path().join("project");
-        let outside_dir = root.path().join("outside");
-        let file = root.path().join("file.txt");
-        std::fs::create_dir_all(&project_dir).unwrap();
-        std::fs::create_dir_all(&outside_dir).unwrap();
-        std::fs::write(&file, "not a project").unwrap();
-        let projects = vec![project(&project_dir)];
-
+    #[test]
+    fn shell_open_path_only_accepts_registered_directories() {
+        use crate::store::Store;
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let ProjectAddResult::Added { project } = store
+            .add_project(root.path().to_str().unwrap(), Some("Demo"), None, 0)
+            .unwrap()
+        else {
+            panic!("expected a unique project")
+        };
+        let target = ConversationTarget::project(project.id);
+        let mut location = store.resolve_target(&target).unwrap().unwrap();
+        assert_eq!(location.checked_cwd().unwrap(), location.cwd);
         assert!(
-            resolve_registered_project_directory(project_dir.to_str().unwrap(), &projects)
-                .await
-                .is_ok()
+            store
+                .resolve_target(&ConversationTarget::project(project.id + 1))
+                .is_err()
         );
-        let outside =
-            resolve_registered_project_directory(outside_dir.to_str().unwrap(), &projects)
-                .await
-                .unwrap_err();
-        assert_eq!(outside.code, codes::PROJECT_PATH_INVALID);
-        let not_directory = resolve_registered_project_directory(file.to_str().unwrap(), &projects)
-            .await
-            .unwrap_err();
-        assert_eq!(not_directory.code, codes::PROJECT_PATH_INVALID);
+        store.remove_project(project.id).unwrap();
+        assert!(store.resolve_target(&target).is_err());
+        let file = root.path().join("file.txt");
+        std::fs::write(&file, "not a directory").unwrap();
+        location.cwd = file.to_str().unwrap().to_owned();
+        assert_eq!(
+            location.checked_cwd().unwrap_err().code,
+            codes::PROJECT_PATH_INVALID
+        );
     }
 }

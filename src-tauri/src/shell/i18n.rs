@@ -67,6 +67,25 @@ fn language_from_locale(value: &str) -> Option<ShellLanguage> {
     }
 }
 
+pub fn catalog_open_error(
+    language: ShellLanguage,
+    path: &std::path::Path,
+    error: &crate::core::errors::CoreError,
+) -> String {
+    let message = match language {
+        ShellLanguage::ZhCn => "Relay 无法打开本地对话数据库。请检查以下文件和访问权限，然后重试。",
+        ShellLanguage::En => {
+            "Relay could not open the local conversation database. Check the file and its permissions, then try again."
+        }
+    };
+    let mut diagnostic = format!("{message}\n\n{}\n\n{error}", path.display());
+    if let Some(detail) = &error.detail {
+        diagnostic.push('\n');
+        diagnostic.push_str(detail);
+    }
+    diagnostic
+}
+
 pub fn show_relay_label(language: ShellLanguage) -> &'static str {
     match language {
         ShellLanguage::ZhCn => "显示主窗口",
@@ -148,6 +167,19 @@ pub fn notification_copy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_error_includes_the_database_path_and_cause_in_both_languages() {
+        let path = std::path::Path::new("data").join(crate::store::DATABASE_FILENAME);
+        let error = crate::core::errors::CoreError::internal("Cannot open database")
+            .with_detail("Permission denied");
+        for language in [ShellLanguage::En, ShellLanguage::ZhCn] {
+            let message = catalog_open_error(language, &path, &error);
+            assert!(message.contains(&path.display().to_string()));
+            assert!(message.contains(&error.message));
+            assert!(message.contains("Permission denied"));
+        }
+    }
 
     #[test]
     fn resolves_chinese_and_neutral_locales() {

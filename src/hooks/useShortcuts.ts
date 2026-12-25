@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
+import { sessionScope } from "../lib/conversations";
 import type { useThreadActions } from "./useThreadActions";
 import type { Project, SessionSummary } from "../lib/ipc";
 import { queryKeys } from "../lib/queries";
@@ -56,7 +57,7 @@ export function useShortcuts(actions: ReturnType<typeof useThreadActions>, enabl
         const recent = projects
           .flatMap((project) =>
             (
-              queryClient.getQueryData<SessionSummary[]>(queryKeys.sessions(project.id)) ?? []
+              queryClient.getQueryData<SessionSummary[]>(queryKeys.sessions(sessionScope(project.id))) ?? []
             ).map((summary) => ({ projectId: project.id, summary })),
           )
           .filter(

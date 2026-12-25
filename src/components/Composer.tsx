@@ -19,6 +19,7 @@ import {
   X,
 } from "lucide-react";
 
+import { targetKey } from "../lib/conversations";
 import { useComposerInteraction } from "../hooks/useComposerInteraction";
 import { useI18n } from "../i18n";
 import { cn } from "../lib/cn";
@@ -28,6 +29,7 @@ import type {
   ApprovalPreset,
   CodexDefaults,
   CollaborationModeInfo,
+  ConversationTarget,
   Draft,
   FileSearchResult,
   ModelInfo,
@@ -71,7 +73,7 @@ function EffortIcon({ level, count }: { level: number; count: number }) {
 }
 
 export interface ComposerProps {
-  projectId: number;
+  target: ConversationTarget;
   snapshot: ThreadSnapshot | null;
   draft?: Draft | null;
   defaults?: CodexDefaults;
@@ -94,7 +96,7 @@ function detectMention(value: string, caret: number): MentionState | null {
 }
 
 export function Composer({
-  projectId,
+  target,
   snapshot,
   draft,
   defaults,
@@ -111,7 +113,7 @@ export function Composer({
   const isDraft = snapshot == null;
   const draftLoading = isDraft && draft === undefined;
   const models = knownModels ?? noModels;
-  const input = useComposerInteraction(projectId, snapshot, draft ?? null, archived);
+  const input = useComposerInteraction(target, snapshot, draft ?? null, archived);
   const { text, attachments } = input.value;
   const options = snapshot?.options ?? input.value.options;
   const {
@@ -141,6 +143,7 @@ export function Composer({
     selectedMentionRef.current?.scrollIntoView?.({ block: "nearest" });
   }, [mentionIndex, mentionResults]);
 
+  const conversationKey = targetKey(target);
   const mentionKey = mention ? `${mention.start}:${mention.end}:${mention.query}` : "";
   useEffect(() => {
     if (!mention) return;
@@ -148,7 +151,7 @@ export function Composer({
     const timer = setTimeout(() => {
       if (seq !== mentionSeq.current) return;
       setMentionLoading(true);
-      void ipc.filesSearch(projectId, mention.query)
+      void ipc.filesSearch(target, mention.query)
         .then((results) => {
           if (seq !== mentionSeq.current) return;
           setMentionResults(results.slice(0, 12));
@@ -162,10 +165,10 @@ export function Composer({
           if (seq === mentionSeq.current) setMentionLoading(false);
         });
     }, 160);
-    return () => clearTimeout(timer);
+    return () => { clearTimeout(timer); mentionSeq.current++; };
     // mentionKey is a stable serialization of the mention state.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ipc, mentionKey, projectId]);
+  }, [ipc, mentionKey, conversationKey]);
 
   const refreshModels = () => {
     void queryClient.refetchQueries(

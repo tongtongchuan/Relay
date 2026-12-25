@@ -172,6 +172,7 @@ impl ThreadRuntime {
         let models = self.state.lock().await.turn_models.clone();
         self.require_images(&models, attachments, codes::TURN_IMAGES_UNSUPPORTED)
             .await?;
+        self.location.checked_cwd()?;
         let params = TurnSteerParams {
             thread_id: self.thread_id.clone(),
             input: presets::build_user_input(text, attachments),
@@ -251,9 +252,13 @@ impl ThreadRuntime {
         self.require_conversation(text, attachments, expected_turn_id)
             .await?;
         let _queue = self.queue.lock().await;
-        let item =
-            self.store
-                .enqueue_message(&self.thread_id, text, attachments, mapping::now_ms())?;
+        let item = self.store.enqueue_message(
+            &self.thread_id,
+            text,
+            attachments,
+            &[],
+            mapping::now_ms(),
+        )?;
         self.refresh_queue_locked().await?;
         Ok(item)
     }
@@ -306,9 +311,9 @@ impl ThreadRuntime {
             input: Vec::new(),
             model: options.model.clone(),
             effort: options.thinking.clone(),
-            approval: presets::turn_approval(options.approval_preset, &self.project_path),
+            approval: presets::turn_approval(options.approval_preset, &self.location.cwd),
             collaboration_mode,
-            cwd: Some(self.project_path.clone()),
+            cwd: Some(self.location.cwd.clone()),
         };
         let mut models = vec![model.clone()];
         if goes_on {
@@ -351,6 +356,9 @@ impl ThreadRuntime {
             model,
             models,
         } = prepared;
+        self.location
+            .checked_cwd()
+            .map_err(RequestFailure::Rejected)?;
         params.input = presets::build_user_input(text, attachments);
         let params =
             serde_json::to_value(params).map_err(|error| RequestFailure::Rejected(error.into()))?;

@@ -1,5 +1,7 @@
-mod migrations;
+mod directories;
+mod drafts;
 mod queue;
+mod schema;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -10,9 +12,11 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{
-    AppSettings, ApprovalPreset, Attachment, Draft, DraftInput, Language, Project, Session,
-    SettingsUpdate, Theme, ThreadOptions,
+    AppSettings, ApprovalPreset, Attachment, Language, Session, SessionScope, SettingsUpdate,
+    Theme, ThreadOptions,
 };
+
+pub const DATABASE_FILENAME: &str = "relay-conversations.sqlite3";
 
 /// Concrete SQLite store owned by Relay.
 ///
@@ -24,7 +28,43 @@ pub struct Store {
 
 const SESSION_COLUMNS: &str = "s.thread_id, s.project_id, s.forked_from, s.created_at, \
     s.archived_at, s.codex_archive_pending, s.missing, s.model_override, s.thinking_override, \
-    s.approval_preset, s.plan_mode, s.last_opened_at";
+    s.approval_preset, s.plan_mode, s.last_opened_at, s.directory_id, s.fork_position_json, s.last_sent_at, s.pin_order, s.reading_state_json";
+
+fn session_list_sql(scoped: bool) -> String {
+    // An OR guard for unscoped reads prevents SQLite from seeking by project.
+    // IS also matches NULL for the independent scope.
+    let owner = if scoped {
+        " AND s.project_id IS ?2"
+    } else {
+        ""
+    };
+    format!(
+        "SELECT {SESSION_COLUMNS} FROM visible_sessions s
+         WHERE (?1 OR s.archived_at IS NULL){owner}
+         ORDER BY COALESCE(s.last_opened_at, s.created_at) DESC, s.thread_id ASC"
+    )
+}
+
+#[test]
+fn scoped_session_lists_seek_by_project_even_for_independent_threads() {
+    let store = Store::open_in_memory().unwrap();
+    let conn = store.conn.lock();
+    let mut stmt = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", session_list_sql(true)))
+        .unwrap();
+    for id in [Some(1_i64), None] {
+        let plan = stmt
+            .query_map(params![true, id], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("SEARCH s USING INDEX idx_sessions_project")),
+            "{plan:?}"
+        );
+    }
+}
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -118,6 +158,28 @@ fn decode_attachments(json: &str) -> CoreResult<Vec<Attachment>> {
     })
 }
 
+fn json_column<T: serde::de::DeserializeOwned>(row: &Row<'_>, index: usize) -> rusqlite::Result<T> {
+    let value: String = row.get(index)?;
+    serde_json::from_str(&value).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })
+}
+
+fn optional_json<T: serde::de::DeserializeOwned>(
+    row: &Row<'_>,
+    index: usize,
+) -> rusqlite::Result<Option<T>> {
+    if row.get_ref(index)? == rusqlite::types::ValueRef::Null {
+        Ok(None)
+    } else {
+        json_column(row, index).map(Some)
+    }
+}
+
 fn session_from_row(row: &Row<'_>) -> rusqlite::Result<Session> {
     let approval_preset: String = row.get(9)?;
     Ok(Session {
@@ -135,15 +197,11 @@ fn session_from_row(row: &Row<'_>) -> rusqlite::Result<Session> {
             plan_mode: row.get::<_, i64>(10)? != 0,
         },
         last_opened_at: row.get(11)?,
-    })
-}
-
-fn project_from_row(row: &Row<'_>) -> rusqlite::Result<Project> {
-    Ok(Project {
-        id: row.get(0)?,
-        path: row.get(1)?,
-        display_name: row.get(2)?,
-        added_at: row.get(3)?,
+        directory_id: row.get(12)?,
+        fork_position: optional_json(row, 13)?,
+        last_sent_at: row.get(14)?,
+        pin_order: row.get(15)?,
+        reading_state: optional_json(row, 16)?,
     })
 }
 
@@ -169,8 +227,7 @@ impl Store {
             std::fs::create_dir_all(parent)?;
         }
         let mut conn = Connection::open(path)?;
-        migrations::configure(&conn, false)?;
-        migrations::apply(&mut conn)?;
+        schema::initialize(&mut conn, false)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -178,8 +235,7 @@ impl Store {
 
     pub fn open_in_memory() -> CoreResult<Self> {
         let mut conn = Connection::open_in_memory()?;
-        migrations::configure(&conn, true)?;
-        migrations::apply(&mut conn)?;
+        schema::initialize(&mut conn, true)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -190,123 +246,15 @@ impl Store {
         Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
     }
 
-    pub fn list_projects(&self) -> CoreResult<Vec<Project>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT id, path, display_name, added_at FROM projects \
-             WHERE removed_at IS NULL ORDER BY added_at ASC, id ASC",
-        )?;
-        let rows = stmt.query_map([], project_from_row)?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
-    }
-
-    pub fn get_project(&self, id: i64) -> CoreResult<Project> {
-        let conn = self.conn.lock();
-        conn.query_row(
-            "SELECT id, path, display_name, added_at FROM projects \
-             WHERE id = ?1 AND removed_at IS NULL",
-            params![id],
-            project_from_row,
-        )
-        .optional()?
-        .ok_or_else(|| CoreError::new(codes::PROJECT_NOT_FOUND, "Project was not found"))
-    }
-
-    pub fn find_project_by_path(&self, normalized_path: &str) -> CoreResult<Option<Project>> {
-        let conn = self.conn.lock();
-        Ok(conn
-            .query_row(
-                "SELECT id, path, display_name, added_at FROM projects \
-                 WHERE path = ?1 AND removed_at IS NULL",
-                params![normalized_path],
-                project_from_row,
-            )
-            .optional()?)
-    }
-
-    pub fn add_project(
-        &self,
-        normalized_path: &str,
-        display_name: &str,
-        now: i64,
-    ) -> CoreResult<Project> {
-        let conn = self.conn.lock();
-        let existing: Option<(i64, i64)> = conn
-            .query_row(
-                "SELECT id, added_at FROM projects WHERE path = ?1",
-                params![normalized_path],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-
-        if let Some((id, added_at)) = existing {
-            conn.execute(
-                "UPDATE projects SET display_name = ?1, removed_at = NULL WHERE id = ?2",
-                params![display_name, id],
-            )?;
-            return Ok(Project {
-                id,
-                path: normalized_path.to_string(),
-                display_name: display_name.to_string(),
-                added_at,
-            });
-        }
-
-        conn.execute(
-            "INSERT INTO projects (path, display_name, added_at) VALUES (?1, ?2, ?3)",
-            params![normalized_path, display_name, now],
-        )?;
-        Ok(Project {
-            id: conn.last_insert_rowid(),
-            path: normalized_path.to_string(),
-            display_name: display_name.to_string(),
-            added_at: now,
-        })
-    }
-
-    pub fn rename_project(&self, id: i64, display_name: &str) -> CoreResult<Project> {
-        let conn = self.conn.lock();
-        let changed = conn.execute(
-            "UPDATE projects SET display_name = ?1 WHERE id = ?2 AND removed_at IS NULL",
-            params![display_name, id],
-        )?;
-        if changed == 0 {
-            return Err(CoreError::new(
-                codes::PROJECT_NOT_FOUND,
-                "Project was not found",
-            ));
-        }
-        conn.query_row(
-            "SELECT id, path, display_name, added_at FROM projects WHERE id = ?1",
-            params![id],
-            project_from_row,
-        )
-        .map_err(CoreError::from)
-    }
-
-    pub fn remove_project(&self, id: i64) -> CoreResult<()> {
-        let conn = self.conn.lock();
-        let changed = conn.execute(
-            "UPDATE projects SET removed_at = ?1 WHERE id = ?2 AND removed_at IS NULL",
-            params![now_ms(), id],
-        )?;
-        if changed == 0 {
-            return Err(CoreError::new(
-                codes::PROJECT_NOT_FOUND,
-                "Project was not found",
-            ));
-        }
-        Ok(())
-    }
-
     pub fn insert_session(&self, session: &Session) -> CoreResult<()> {
+        session.validate()?;
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO sessions (\
                 thread_id, project_id, forked_from, created_at, archived_at, \
                 codex_archive_pending, missing, model_override, thinking_override, \
-                approval_preset, plan_mode, last_opened_at\
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                approval_preset, plan_mode, last_opened_at, directory_id, fork_position_json, last_sent_at, pin_order, reading_state_json\
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 session.thread_id,
                 session.project_id,
@@ -320,11 +268,17 @@ impl Store {
                 approval_preset_to_str(session.options.approval_preset),
                 i64::from(session.options.plan_mode),
                 session.last_opened_at,
+                session.directory_id,
+                session.fork_position.as_ref().map(serde_json::to_string).transpose()?,
+                session.last_sent_at,
+                session.pin_order,
+                session.reading_state.as_ref().map(serde_json::to_string).transpose()?,
             ],
         )?;
         Ok(())
     }
 
+    /// Includes removed registrations. Only use for identity checks, never authorization.
     pub fn get_session(&self, thread_id: &str) -> CoreResult<Option<Session>> {
         let conn = self.conn.lock();
         let sql = format!("SELECT {SESSION_COLUMNS} FROM sessions s WHERE s.thread_id = ?1");
@@ -333,75 +287,31 @@ impl Store {
             .optional()?)
     }
 
-    pub fn get_session_with_project(
-        &self,
-        thread_id: &str,
-    ) -> CoreResult<Option<(Session, Project)>> {
-        let conn = self.conn.lock();
-        let sql = format!(
-            "SELECT {SESSION_COLUMNS}, p.id, p.path, p.display_name, p.added_at \
-             FROM sessions s JOIN projects p ON p.id = s.project_id \
-             WHERE s.thread_id = ?1 AND p.removed_at IS NULL"
-        );
-        Ok(conn
-            .query_row(&sql, params![thread_id], |row| {
-                let session = session_from_row(row)?;
-                let project = Project {
-                    id: row.get(12)?,
-                    path: row.get(13)?,
-                    display_name: row.get(14)?,
-                    added_at: row.get(15)?,
-                };
-                Ok((session, project))
-            })
-            .optional()?)
+    /// Relay-managed roots, including archives, without a disk or Codex lookup.
+    pub fn visible_session(&self, thread_id: &str) -> CoreResult<Session> {
+        let sql =
+            format!("SELECT {SESSION_COLUMNS} FROM visible_sessions s WHERE s.thread_id = ?1");
+        self.conn
+            .lock()
+            .query_row(&sql, [thread_id], session_from_row)
+            .optional()?
+            .ok_or_else(|| CoreError::not_found("Thread", thread_id))
     }
 
     pub fn list_sessions(
         &self,
-        project_id: Option<i64>,
+        scope: Option<SessionScope>,
         include_archived: bool,
     ) -> CoreResult<Vec<Session>> {
         let conn = self.conn.lock();
-        let archived_clause = if include_archived {
-            ""
-        } else {
-            " AND s.archived_at IS NULL"
+        let mut stmt = conn.prepare_cached(&session_list_sql(scope.is_some()))?;
+        let rows = match scope {
+            Some(scope) => stmt.query_map(
+                params![include_archived, scope.project_id()],
+                session_from_row,
+            )?,
+            None => stmt.query_map([include_archived], session_from_row)?,
         };
-
-        if let Some(project_id) = project_id {
-            let sql = format!(
-                "SELECT {SESSION_COLUMNS} FROM sessions s \
-                 JOIN projects p ON p.id = s.project_id \
-                 WHERE s.project_id = ?1 AND p.removed_at IS NULL{archived_clause} \
-                 ORDER BY COALESCE(s.last_opened_at, s.created_at) DESC, s.thread_id ASC"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(params![project_id], session_from_row)?;
-            return Ok(rows.collect::<Result<Vec<_>, _>>()?);
-        }
-
-        let sql = format!(
-            "SELECT {SESSION_COLUMNS} FROM sessions s \
-             JOIN projects p ON p.id = s.project_id \
-             WHERE p.removed_at IS NULL{archived_clause} \
-             ORDER BY COALESCE(s.last_opened_at, s.created_at) DESC, s.thread_id ASC"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([], session_from_row)?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
-    }
-
-    pub fn get_project_sessions(&self, project_id: i64) -> CoreResult<Vec<Session>> {
-        let conn = self.conn.lock();
-        let sql = format!(
-            "SELECT {SESSION_COLUMNS} FROM sessions s \
-             JOIN projects p ON p.id = s.project_id \
-             WHERE s.project_id = ?1 AND p.removed_at IS NULL \
-             ORDER BY COALESCE(s.last_opened_at, s.created_at) DESC, s.thread_id ASC"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![project_id], session_from_row)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
@@ -412,7 +322,7 @@ impl Store {
     ) -> CoreResult<()> {
         let conn = self.conn.lock();
         let changed = conn.execute(
-            "UPDATE sessions SET archived_at = ?1 WHERE thread_id = ?2",
+            "UPDATE sessions SET archived_at = ?1, pin_order = NULL WHERE thread_id = ?2",
             params![archived_at, thread_id],
         )?;
         if changed == 0 {
@@ -462,7 +372,7 @@ impl Store {
         let conn = self.conn.lock();
         let changed = conn.execute(
             "UPDATE sessions SET model_override = ?1, thinking_override = ?2, \
-             approval_preset = ?3, plan_mode = ?4 WHERE thread_id = ?5",
+             approval_preset = ?3, plan_mode = ?4 WHERE thread_id = ?5 AND EXISTS (SELECT 1 FROM visible_sessions WHERE thread_id = ?5)",
             params![
                 options.model,
                 options.thinking,
@@ -478,8 +388,7 @@ impl Store {
             ));
         }
         drop(conn);
-        self.get_session(thread_id)?
-            .ok_or_else(|| CoreError::new(codes::SESSION_NOT_FOUND, "Thread was not found"))
+        self.visible_session(thread_id)
     }
 
     pub fn touch_session_opened(&self, thread_id: &str, at: i64) -> CoreResult<()> {
@@ -509,88 +418,6 @@ impl Store {
             params![thread_id],
         )?;
         tx.commit()?;
-        Ok(())
-    }
-
-    pub fn get_draft(&self, project_id: i64) -> CoreResult<Option<Draft>> {
-        let conn = self.conn.lock();
-        let row: Option<(String, String, Option<String>, i64)> = conn
-            .query_row(
-                "SELECT text, attachments_json, options_json, updated_at FROM drafts WHERE project_id = ?1",
-                params![project_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .optional()?;
-        row.map(|(text, attachments_json, options_json, updated_at)| {
-            Ok(Draft {
-                project_id,
-                text,
-                attachments: decode_attachments(&attachments_json)?,
-                options: options_json
-                    .as_deref()
-                    .map(serde_json::from_str)
-                    .transpose()?,
-                updated_at,
-            })
-        })
-        .transpose()
-    }
-
-    pub fn save_draft(&self, project_id: i64, input: DraftInput, now: i64) -> CoreResult<Draft> {
-        let DraftInput {
-            text,
-            attachments,
-            options,
-        } = input;
-        let json = encode_attachments(&attachments)?;
-        let options = (!options.is_default()).then_some(options);
-        let options_json = options.as_ref().map(serde_json::to_string).transpose()?;
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO drafts (project_id, text, attachments_json, options_json, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5) \
-             ON CONFLICT(project_id) DO UPDATE SET \
-                text = excluded.text, \
-                attachments_json = excluded.attachments_json, \
-                options_json = excluded.options_json, \
-                updated_at = excluded.updated_at",
-            params![project_id, text, json, options_json, now],
-        )?;
-        Ok(Draft {
-            project_id,
-            text,
-            attachments,
-            options,
-            updated_at: now,
-        })
-    }
-
-    pub(crate) fn clear_submitted_draft(&self, draft: &Draft) -> CoreResult<()> {
-        // A new editor can save a different draft while Codex starts the first turn.
-        self.conn.lock().execute(
-            "DELETE FROM drafts WHERE project_id = ?1 AND updated_at = ?2
-             AND text = ?3 AND attachments_json = ?4 AND options_json IS ?5",
-            params![
-                draft.project_id,
-                draft.updated_at,
-                draft.text,
-                encode_attachments(&draft.attachments)?,
-                draft
-                    .options
-                    .as_ref()
-                    .map(serde_json::to_string)
-                    .transpose()?
-            ],
-        )?;
-        Ok(())
-    }
-
-    pub fn clear_draft(&self, project_id: i64) -> CoreResult<()> {
-        let conn = self.conn.lock();
-        conn.execute(
-            "DELETE FROM drafts WHERE project_id = ?1",
-            params![project_id],
-        )?;
         Ok(())
     }
 

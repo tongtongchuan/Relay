@@ -2,13 +2,13 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::{
-    OpenGate, ProjectLifetime, RuntimeService, RuntimeState, ThreadRuntime, open_cancelled_error,
+    LocationLifetime, OpenGate, RuntimeService, RuntimeState, ThreadRuntime, open_cancelled_error,
     wait_for_generation_change,
 };
 use crate::codex::transport::Transport;
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::{CoreEvent, ThreadEvent};
-use crate::core::model::{Session, ThreadSnapshot};
+use crate::core::model::{ConversationTarget, Session, ThreadSnapshot};
 
 // Capture the registration before waiting. Removing and re-adding a directory
 // reuses its project id but must cancel every open from the old registration.
@@ -17,7 +17,7 @@ pub(super) struct OpenOperation<'a> {
     pub(super) thread_id: &'a str,
     pub(super) ancestors: Vec<String>,
     pub(super) gate: Arc<OpenGate>,
-    pub(super) lifetime: ProjectLifetime,
+    pub(super) lifetime: LocationLifetime,
     generation: u64,
     shutdown_epoch: u64,
 }
@@ -35,12 +35,7 @@ impl<'a> OpenOperation<'a> {
         let gate = service.open_gate_for(thread_id);
         let generation = gate.generation.load(Ordering::SeqCst);
         let root = ancestors.first().map(String::as_str).unwrap_or(thread_id);
-        let session = service
-            .inner
-            .store
-            .get_session(root)?
-            .ok_or_else(|| CoreError::not_found("Thread", root))?;
-        let lifetime = service.project_lifetime(session.project_id)?;
+        let lifetime = service.target_lifetime(&ConversationTarget::session(root))?;
         Ok(Self {
             service,
             thread_id,
@@ -59,13 +54,10 @@ impl<'a> OpenOperation<'a> {
             .first()
             .map(String::as_str)
             .unwrap_or(self.thread_id);
-        let session = self
-            .service
-            .inner
-            .store
-            .get_session(root)?
-            .filter(|session| session.project_id == self.lifetime.project.id)
-            .ok_or_else(|| CoreError::not_found("Thread", root))?;
+        let session = self.service.inner.store.visible_session(root)?;
+        if !self.lifetime.location.owns(&session) {
+            return Err(CoreError::not_found("Thread", root));
+        }
         if session.is_archived() {
             return Err(CoreError::new(
                 codes::THREAD_NOT_READY,
@@ -135,7 +127,7 @@ impl<'a> OpenOperation<'a> {
         let runtime = Arc::new(ThreadRuntime::new(
             inner,
             self.thread_id.to_owned(),
-            &self.lifetime.project,
+            &self.lifetime.location,
             self.ancestors.clone(),
             transport,
             state,

@@ -10,9 +10,16 @@ Run this checklist on macOS, Windows, and Linux before promoting a release.
 - Set a custom Codex path in onboarding/settings and confirm detection succeeds with either CLI sign-in or API key/custom-provider configuration.
 - Confirm only one Relay instance can run; launching again focuses the existing window.
 
+## Local database initialization
+
+- Use a disposable app data directory and a test Codex profile. Place a sample development `relay.db` in that directory and record its checksum. Confirm the first launch creates `relay-conversations.sqlite3` without importing the sample projects or settings.
+- Create a project, send a message, and save a new draft with an attachment. Restart twice. Check that the same conversation and draft remain, the old database checksum is unchanged, and unrelated work files are intact.
+- In a separate disposable profile, put a database with an unknown schema at the new filename. Confirm the native error dialog and log include the database path and reason. Dismiss the dialog and check that Relay exits with the database intact. The automated schema tests also inject a failure inside the creation transaction and retry on the same file.
+
 ## Projects and threads
 
 - Add a project, rename it, open it in the system file manager, and remove it. Re-add the same directory and confirm its Relay threads return.
+- Add two projects with the same primary folder. Save a different draft in each, remove both and re-add the folder. Cancel once, then choose the first project by ID. Only its threads and draft should return. Re-add the folder again to restore the remaining project automatically.
 - Confirm Codex threads created in a TUI/CLI do not appear in Relay.
 - With a project-specific Codex model and extra-high reasoning configured, confirm New thread displays both before sending and the values remain consistent after the first turn. Verify that an explicit Relay approval preset wins and selecting Codex default delegates permissions to Codex.
 - Switch to a model that lacks extra-high reasoning. Confirm the displayed supported level is used on the first turn, in Plan mode and after reopening the thread. Return to the project model in an unsent draft and check that extra-high reasoning returns.

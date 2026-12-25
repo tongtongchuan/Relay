@@ -119,6 +119,9 @@ export const en = {
   "sidebar.cleanupTitle": "Clean up missing thread?",
   "sidebar.cleanupBody":
     "Codex no longer has this thread. Cleaning up removes the stale Relay record.",
+  "sidebar.restoreProjectTitle": "Restore a project",
+  "sidebar.restoreProjectBody": "Several removed projects share this primary folder. Choose one to restore its conversations and drafts.",
+  "sidebar.projectRemovedAt": "Removed {date}",
   "sidebar.projectAdded": "Project added",
   "sidebar.projectRemoved": "Project removed from Relay",
   "sidebar.threadArchived": "Thread archived",

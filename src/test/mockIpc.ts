@@ -6,6 +6,7 @@ import type {
   AppSettings,
   CodexProbe,
   CollaborationModeInfo,
+  ConversationTarget,
   DraftInput,
   ModelInfo,
   Project,
@@ -14,12 +15,19 @@ import type {
   ThreadSnapshot,
 } from "../lib/ipc";
 
-export const sampleProject: Project = {
-  id: 1,
-  path: "/home/dev/demo",
-  displayName: "Demo Project",
-  addedAt: 1_700_000_000_000,
-};
+export function makeProject(id: number, displayName: string, path = "/home/dev/demo"): Project {
+  const primaryFolderId = `folder-${id}`;
+  return {
+    id, displayName, primaryFolderId,
+    folders: [{ id: primaryFolderId, projectId: id, path }],
+    removedAt: null,
+    sortOrder: id,
+    folderRevision: 1,
+    addedAt: 1_700_000_000_000,
+  };
+}
+
+export const sampleProject = makeProject(1, "Demo Project");
 
 export const sampleSettings: AppSettings = {
   theme: "light",
@@ -73,7 +81,12 @@ export function makeSession(overrides: Partial<Session> = {}): Session {
   return {
     threadId: "thread-1",
     projectId: 1,
+    directoryId: null,
     forkedFrom: null,
+    forkPosition: null,
+    lastSentAt: null,
+    pinOrder: null,
+    readingState: null,
     createdAt: 1_700_000_000_000,
     archivedAt: null,
     codexArchivePending: false,
@@ -104,6 +117,7 @@ export function makeSnapshot(overrides: Partial<ThreadSnapshot> = {}): ThreadSna
   return {
     threadId: "thread-1",
     projectId: 1,
+    directoryId: null,
     parentThreadId: null,
     readOnly: false,
     title: "Fix the failing test",
@@ -131,27 +145,39 @@ export function makeSnapshot(overrides: Partial<ThreadSnapshot> = {}): ThreadSna
 
 export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
   let optionsSeq = 1;
+  let revision = 0;
   const base = {
     appInfo: vi.fn(async () => sampleAppInfo),
     codexProbe: vi.fn(async () => sampleProbe),
     codexDefaults: vi.fn(async () => ({ model: null, thinking: null, approvalPreset: null })),
     projectsList: vi.fn(async () => [sampleProject]),
-    projectsAdd: vi.fn(async () => sampleProject),
+    projectsAdd: vi.fn<RelayIpc["projectsAdd"]>(async () => ({ kind: "added", project: sampleProject })),
     projectsRename: vi.fn(async () => sampleProject),
     projectsRemove: vi.fn(async () => undefined),
-    sessionsList: vi.fn(async () => [makeSessionSummary()]),
+    sessionsGet: vi.fn(async (threadId: string) => makeSession({ threadId })),
+    resolveTarget: vi.fn<RelayIpc["resolveTarget"]>(async (target) => target.kind === "newIndependent" ? null : ({
+      scope: { kind: "project", projectId: target.kind === "newProject" ? target.projectId : 1 },
+      cwd: "/home/dev/demo", roots: ["/home/dev/demo"], directory: null, folderRevision: 1,
+    })),
+    sessionsList: vi.fn<RelayIpc["sessionsList"]>(async (scope) => scope.kind === "independent" ? [] : [
+      makeSessionSummary({ session: makeSession({ projectId: scope.projectId }) }),
+    ]),
     draftsGet: vi.fn(async () => null),
-    draftsSave: vi.fn(async (projectId: number, input: DraftInput) => ({
-      projectId,
-      ...input,
+    draftsSave: vi.fn(async (target: ConversationTarget, input: DraftInput) => ({
+      target,
+      input,
+      revision: ++revision,
       updatedAt: Date.now(),
     })),
     draftsClear: vi.fn(async () => undefined),
     threadOpen: vi.fn(async () => makeSnapshot()),
     threadReadArchived: vi.fn(async () => []),
-    threadStart: vi.fn(async () => makeSnapshot()),
+    threadStart: vi.fn<RelayIpc["threadStart"]>(async (target) => {
+      if (target.kind !== "newProject") throw new Error("Expected a new project conversation");
+      return makeSnapshot({ projectId: target.projectId });
+    }),
     threadResync: vi.fn(async () => makeSnapshot()),
-    threadSend: vi.fn(async () => ({ type: "turnStarted", turnId: "turn-1" })),
+    threadSend: vi.fn<RelayIpc["threadSend"]>(async () => ({ type: "turnStarted", turnId: "turn-1" })),
     threadSteer: vi.fn(async () => undefined),
     threadQueueAdd: vi.fn(async (threadId: string, text: string) => ({
       id: 1,
@@ -208,7 +234,7 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
     subscribe: vi.fn(async () => () => undefined),
     subscribeQuitRequested: vi.fn(async () => () => undefined),
     subscribeOpenThread: vi.fn(async () => () => undefined),
-  } as unknown as RelayIpc;
+  } satisfies RelayIpc;
 
   return { ...base, ...overrides };
 }
