@@ -3,6 +3,7 @@ use std::sync::{Arc, atomic::Ordering};
 #[cfg(debug_assertions)]
 use specta_typescript::Typescript;
 use tauri::Manager;
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tauri_specta::{Builder, collect_commands, collect_events};
 
 pub mod codex;
@@ -95,17 +96,38 @@ pub fn run() {
             builder.mount_events(app)?;
 
             let app_data_dir = app.path().app_data_dir()?;
-            std::fs::create_dir_all(&app_data_dir)?;
             let log_dir = app_data_dir.join("logs");
-            std::fs::create_dir_all(&log_dir)?;
             logging::init(log_dir.join("relay.log"));
 
+            let database_path = app_data_dir.join(store::DATABASE_FILENAME);
             let config = RelayCoreConfig {
-                database_path: app_data_dir.join(store::DATABASE_FILENAME),
+                database_path: database_path.clone(),
                 codex_custom_path: None,
                 stderr_log_path: Some(log_dir.join("codex-app-server.log")),
             };
-            let core = Arc::new(RelayCore::open(config)?);
+            let core = match RelayCore::open(config) {
+                Ok(core) => Arc::new(core),
+                Err(error) => {
+                    let diagnostic = shell::i18n::catalog_open_error(
+                        shell::i18n::system_language(),
+                        &database_path,
+                        &error,
+                    );
+                    log::error!("{diagnostic}");
+                    if let Some(window) = app.get_webview_window(shell::lifecycle::MAIN_WINDOW) {
+                        let _ = window.hide();
+                    }
+                    // Setup runs on the event loop. Leave it running until the
+                    // native dialog closes, without installing any core services.
+                    let handle = app.handle().clone();
+                    app.dialog()
+                        .message(diagnostic)
+                        .title("Relay")
+                        .kind(MessageDialogKind::Error)
+                        .show(move |_| handle.exit(1));
+                    return Ok(());
+                }
+            };
             let state = AppState::new(core.clone(), app_data_dir);
             app.manage(state);
 
@@ -130,7 +152,9 @@ pub fn run() {
             if code.is_some() {
                 return;
             }
-            let state = app_handle.state::<AppState>().inner().clone();
+            let Some(state) = app_handle.try_state::<AppState>() else {
+                return;
+            };
             if !state.quitting.load(Ordering::SeqCst) {
                 api.prevent_exit();
                 shell::lifecycle::request_app_quit(app_handle);

@@ -14,7 +14,7 @@ Run this checklist on macOS, Windows, and Linux before promoting a release.
 
 - Use a disposable app data directory and a test Codex profile. Place a sample development `relay.db` in that directory and record its checksum. Confirm the first launch creates `relay-conversations.sqlite3` without importing the sample projects or settings.
 - Create a project, send a message, and save a new draft with an attachment. Restart twice. Check that the same conversation and draft remain, the old database checksum is unchanged, and unrelated work files are intact.
-- In a separate disposable profile, put a database with an unknown schema at the new filename. Confirm startup reports the error and leaves the file intact. The automated schema tests also inject a failure inside the creation transaction and retry on the same file.
+- In a separate disposable profile, put a database with an unknown schema at the new filename. Confirm the native error dialog and log include the database path and reason. Dismiss the dialog and check that Relay exits with the database intact. The automated schema tests also inject a failure inside the creation transaction and retry on the same file.
 
 ## Projects and threads
 
