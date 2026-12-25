@@ -419,6 +419,8 @@ export type QueuedMessage_Deserialize = {
 	createdAt: number,
 	orderIndex: number,
 	deliveryUncertain?: boolean,
+	/**  The model that would get this message cannot read its images. */
+	heldForImages?: boolean,
 };
 
 export type QueuedMessage_Serialize = {
@@ -429,6 +431,8 @@ export type QueuedMessage_Serialize = {
 	createdAt: number,
 	orderIndex: number,
 	deliveryUncertain: boolean,
+	/**  The model that would get this message cannot read its images. */
+	heldForImages: boolean,
 };
 
 export type ReasoningEffortOption = {

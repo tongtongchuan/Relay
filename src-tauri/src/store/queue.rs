@@ -22,6 +22,7 @@ fn queue_from_row(row: &Row<'_>) -> rusqlite::Result<(QueuedMessage, String)> {
             created_at: row.get(4)?,
             order_index: row.get(5)?,
             delivery_uncertain: row.get(6)?,
+            held_for_images: false,
         },
         attachments_json,
     ))
@@ -39,7 +40,12 @@ impl Store {
         }
     }
 
-    pub(crate) fn claim_queue(&self, thread_id: &str) -> CoreResult<Option<QueueBatch>> {
+    /// Claims everything that waits, except the messages in `held`.
+    pub(crate) fn claim_queue(
+        &self,
+        thread_id: &str,
+        held: &[i64],
+    ) -> CoreResult<Option<QueueBatch>> {
         self.cleanup_queue(thread_id);
         let claim_id = Uuid::new_v4().to_string();
         let mut conn = self.conn.lock();
@@ -48,16 +54,20 @@ impl Store {
             let mut stmt = tx.prepare(
                 "UPDATE queue_items SET claim_id = ?2
                  WHERE thread_id = ?1 AND claim_id IS NULL AND accepted = 0
+                 AND id NOT IN (SELECT value FROM json_each(?3))
                  RETURNING order_index, id, text, attachments_json",
             )?;
-            stmt.query_map(params![thread_id, claim_id], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })?
+            stmt.query_map(
+                params![thread_id, claim_id, serde_json::to_string(held)?],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )?
             .collect::<Result<Vec<_>, _>>()?
         };
         if items.is_empty() {
@@ -144,6 +154,7 @@ impl Store {
             created_at: now,
             order_index: next_order,
             delivery_uncertain: false,
+            held_for_images: false,
         })
     }
 

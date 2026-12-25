@@ -309,10 +309,11 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
         <ThreadPane
           project={activeProject}
           sessions={activeSessions}
-          models={modelsQuery.data ?? []}
+          models={modelsQuery.isPending ? undefined : modelsQuery.data ?? []}
           collaborationModes={modesQuery.isPending ? undefined : modesQuery.data ?? []}
           draft={draftQuery.data}
           defaults={defaultsQuery.data}
+          defaultsPending={defaultsQuery.isPending}
           defaultApprovalPreset={settings?.defaultApprovalPreset ?? "codexDefault"}
           actions={actions}
           onRequestAddProject={() => void handleAddProject()}

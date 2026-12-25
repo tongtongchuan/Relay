@@ -11,7 +11,7 @@ use crate::codex::protocol::{
     self, TurnStartParams, TurnStartResponse, TurnSteerParams, TurnSteerResponse,
 };
 use crate::codex::transport::RequestFailure;
-use crate::codex::{mapping, presets};
+use crate::codex::{engine, mapping, presets};
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::ThreadEvent;
 use crate::core::model::{Attachment, QueuedMessage, SendOutcome, ThreadLifecycleStatus};
@@ -27,6 +27,19 @@ pub(super) fn delivery_error(failure: RequestFailure) -> CoreError {
     }
 }
 
+fn has_images(attachments: &[Attachment]) -> bool {
+    attachments.iter().any(presets::is_image_attachment)
+}
+
+struct PreparedTurn {
+    params: TurnStartParams,
+    plan_mode: bool,
+    /// The model that Codex keeps from this turn on, if it is known.
+    model: Option<String>,
+    /// Every model that may get the message, see `goes_on_by_itself`.
+    models: Vec<Option<String>>,
+}
+
 impl RuntimeState {
     pub(super) fn busy(&self) -> bool {
         self.active_turn_id.is_some()
@@ -37,6 +50,17 @@ impl RuntimeState {
                     | ThreadLifecycleStatus::WaitingApproval
                     | ThreadLifecycleStatus::WaitingInput
             )
+    }
+
+    /// With an active goal, Codex starts another turn as soon as one has ended, on the model
+    /// that it keeps. It adds a message that arrives meanwhile to that turn, whichever model
+    /// the message names. After a stop and in Plan mode it waits for the user.
+    fn goes_on_by_itself(&self) -> bool {
+        let goal_active = self
+            .goal
+            .as_ref()
+            .is_some_and(|goal| goal.status == "active");
+        goal_active && !self.last_interrupted && !self.plan_mode_active
     }
 
     // Only turn/start acknowledgements arm delivery. Compaction and restored
@@ -64,6 +88,36 @@ impl ThreadRuntime {
             .request_with_outcome(method, params, Some(COMMAND_TIMEOUT))
             .await?;
         serde_json::from_value(value).map_err(|error| RequestFailure::Uncertain(error.into()))
+    }
+
+    /// Codex drops images for a model that reads text only, without telling anybody. Its
+    /// own list decides at the moment of delivery: the page may not have the list yet, and
+    /// the model can change while a message waits.
+    async fn models_read_images(&self, models: &[Option<String>]) -> CoreResult<bool> {
+        let list = engine::request_models(&self.transport, true).await?;
+        Ok(models.iter().all(|model| {
+            let entry = list.iter().find(|entry| match model {
+                Some(model) => entry.id == *model || entry.model == *model,
+                None => entry.is_default,
+            });
+            // Codex assumes the same for a model that it does not list.
+            entry.is_none_or(|entry| entry.supports_images)
+        }))
+    }
+
+    async fn require_images(
+        &self,
+        models: &[Option<String>],
+        attachments: &[Attachment],
+        refusal: &str,
+    ) -> CoreResult<()> {
+        if !has_images(attachments) || self.models_read_images(models).await? {
+            return Ok(());
+        }
+        Err(CoreError::new(
+            refusal,
+            "The model for this message cannot read images",
+        ))
     }
 
     pub(super) async fn send(
@@ -113,6 +167,10 @@ impl ThreadRuntime {
         }
         let _guard = self.op.lock().await;
         self.require_conversation(text, attachments, Some(expected_turn_id))
+            .await?;
+        // A model chosen meanwhile applies to the next turn only.
+        let models = self.state.lock().await.turn_models.clone();
+        self.require_images(&models, attachments, codes::TURN_IMAGES_UNSUPPORTED)
             .await?;
         let params = TurnSteerParams {
             thread_id: self.thread_id.clone(),
@@ -203,7 +261,7 @@ impl ThreadRuntime {
     async fn prepare_turn_locked(
         &self,
         plan_support: Option<PlanSupport>,
-    ) -> CoreResult<(TurnStartParams, bool)> {
+    ) -> CoreResult<PreparedTurn> {
         if self.read_only {
             return Err(CoreError::new(
                 codes::THREAD_READ_ONLY,
@@ -223,22 +281,24 @@ impl ThreadRuntime {
                 state.thread_model.clone(),
                 state.thread_reasoning_effort.clone(),
                 state.plan_mode_active,
+                state.goes_on_by_itself(),
             )
         };
-        let (options, thread_model, thread_reasoning_effort, plan_mode_active) = state_snapshot;
+        let (options, thread_model, thread_reasoning_effort, plan_mode_active, goes_on) =
+            state_snapshot;
+        let mut model = options.model.clone().or(thread_model.clone());
         let mut collaboration_mode = None;
         if options.plan_mode || plan_mode_active {
             if options.plan_mode && plan_support.is_none() {
                 ensure_plan_mode_available(&self.engine).await?;
             }
-            let model =
-                resolve_collaboration_model(&self.engine, options.model.clone().or(thread_model))
-                    .await?;
+            let resolved = resolve_collaboration_model(&self.engine, model).await?;
             collaboration_mode = Some(presets::build_collaboration_mode(
                 options.plan_mode,
-                model,
+                resolved.clone(),
                 options.thinking.clone().or(thread_reasoning_effort),
             ));
+            model = Some(resolved);
         }
 
         let params = TurnStartParams {
@@ -250,7 +310,16 @@ impl ThreadRuntime {
             collaboration_mode,
             cwd: Some(self.project_path.clone()),
         };
-        Ok((params, options.plan_mode))
+        let mut models = vec![model.clone()];
+        if goes_on {
+            models.push(thread_model);
+        }
+        Ok(PreparedTurn {
+            params,
+            plan_mode: options.plan_mode,
+            model,
+            models,
+        })
     }
 
     pub(super) async fn start_turn_locked(
@@ -264,15 +333,24 @@ impl ThreadRuntime {
             .prepare_turn_locked(plan_support)
             .await
             .map_err(RequestFailure::Rejected)?;
+        self.require_images(&prepared.models, attachments, codes::IMAGES_UNSUPPORTED)
+            .await
+            .map_err(RequestFailure::Rejected)?;
         self.submit_turn_locked(prepared, text, attachments).await
     }
 
     async fn submit_turn_locked(
         &self,
-        (mut params, plan_mode): (TurnStartParams, bool),
+        prepared: PreparedTurn,
         text: &str,
         attachments: &[Attachment],
     ) -> Result<String, RequestFailure> {
+        let PreparedTurn {
+            mut params,
+            plan_mode,
+            model,
+            models,
+        } = prepared;
         params.input = presets::build_user_input(text, attachments);
         let params =
             serde_json::to_value(params).map_err(|error| RequestFailure::Rejected(error.into()))?;
@@ -282,6 +360,12 @@ impl ThreadRuntime {
         let response: TurnStartResponse = self.submit("turn/start", params).await?;
         // Acknowledged work is delivered even if the runtime is closing.
         if !self.closing.load(Ordering::SeqCst) {
+            {
+                let mut state = self.state.lock().await;
+                // Codex keeps this model until a turn names another one.
+                state.thread_model = model;
+                state.turn_models = models;
+            }
             self.record_turn_start_locked(&response.turn, Some(plan_mode))
                 .await;
         }
@@ -323,11 +407,11 @@ impl ThreadRuntime {
             return;
         }
         // Listing also retries cleanup of previously accepted messages.
-        match self.store.list_queue(&self.thread_id) {
+        let waiting = match self.store.list_queue(&self.thread_id) {
             Ok(items) if items.iter().all(|item| item.delivery_uncertain) => return,
+            Ok(items) => items,
             Err(error) => return self.mark_error(&error).await,
-            _ => {}
-        }
+        };
         // Plan lookup can outlive this runtime. Do not leave a claim for a
         // reopened thread to mistake for uncertain delivery during that wait.
         let _options = self.gate.options.lock().await;
@@ -335,13 +419,45 @@ impl ThreadRuntime {
             Ok(prepared) => prepared,
             Err(error) => return self.mark_error(&error).await,
         };
+        // Images wait for a model that reads them. Everything else goes ahead.
+        let mut held: Vec<i64> = waiting
+            .iter()
+            .filter(|item| !item.delivery_uncertain && has_images(&item.attachments))
+            .map(|item| item.id)
+            .collect();
+        let mut failure = None;
+        if !held.is_empty() {
+            match self.models_read_images(&prepared.models).await {
+                Ok(true) => held.clear(),
+                Ok(false) => {}
+                Err(error) => failure = Some(error),
+            }
+        }
         let _queue = self.queue.lock().await;
         if self.closing.load(Ordering::SeqCst) {
             return;
         }
-        let batch = match self.store.claim_queue(&self.thread_id) {
+        self.state.lock().await.held_images.clone_from(&held);
+        let batch = match self.store.claim_queue(&self.thread_id, &held) {
             Ok(Some(batch)) => batch,
-            Ok(None) => return,
+            Ok(None) => {
+                if let Err(error) = self.refresh_queue_locked().await {
+                    self.mark_error(&error).await;
+                }
+                // With text going out, the end of its turn asks again.
+                if let Some(error) = failure {
+                    let message = format!("Queued images wait. Could not read the models: {error}");
+                    let mut state = self.state.lock().await;
+                    self.emit_state_event(
+                        &mut state,
+                        ThreadEvent::Notice {
+                            message,
+                            will_retry: false,
+                        },
+                    );
+                }
+                return;
+            }
             Err(error) => return self.mark_error(&error).await,
         };
         // Commit the claim before crossing the process seam. A timeout, lost reply
@@ -367,11 +483,31 @@ impl ThreadRuntime {
         }
     }
 
+    pub(super) async fn release_held_images(&self) {
+        let _guard = self.op.lock().await;
+        self.release_held_images_locked().await;
+    }
+
+    /// Tries again after something changed that held images may have waited for. A queue
+    /// that was only restored from the store stays untouched.
+    pub(super) async fn release_held_images_locked(&self) {
+        // After an exit there is nothing to try, and the reason of the exit must stay.
+        if !self.transport.is_closed() && !self.state.lock().await.held_images.is_empty() {
+            self.drain_queue_locked().await;
+        }
+    }
+
     async fn refresh_queue_locked(&self) -> CoreResult<()> {
-        let queue = self.store.list_queue(&self.thread_id)?;
+        let mut queue = self.store.list_queue(&self.thread_id)?;
         let mut state = self.state.lock().await;
         if self.closing.load(Ordering::SeqCst) {
             return Ok(());
+        }
+        state
+            .held_images
+            .retain(|id| queue.iter().any(|item| item.id == *id));
+        for item in &mut queue {
+            item.held_for_images = state.held_images.contains(&item.id);
         }
         state.queue = queue.clone();
         self.emit_state_event(&mut state, ThreadEvent::QueueChanged { items: queue });

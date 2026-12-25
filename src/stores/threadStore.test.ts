@@ -94,7 +94,7 @@ describe("thread event reducer", () => {
       {
         type: "queueChanged",
         items: [
-          { id: 1, threadId: "thread-1", text: "later", attachments: [], createdAt: 20, orderIndex: 1, deliveryUncertain: false },
+          { id: 1, threadId: "thread-1", text: "later", attachments: [], createdAt: 20, orderIndex: 1, deliveryUncertain: false, heldForImages: false },
         ],
       },
       {

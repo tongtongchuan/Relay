@@ -182,6 +182,34 @@ impl ProcessCodexEngine {
     }
 }
 
+/// Lists the models on a running app-server.
+pub(crate) async fn request_models(
+    transport: &Transport,
+    include_hidden: bool,
+) -> CoreResult<Vec<ModelInfo>> {
+    let mut models = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..50 {
+        let response: ModelListResponse = transport
+            .request(
+                "model/list",
+                serde_json::to_value(ModelListParams {
+                    include_hidden: Some(include_hidden),
+                    cursor: cursor.clone(),
+                    limit: Some(100),
+                })?,
+                Some(CATALOG_TIMEOUT),
+            )
+            .await?;
+        models.extend(response.data.into_iter().map(mapping::map_model));
+        match response.next_cursor {
+            Some(next) if !next.is_empty() => cursor = Some(next),
+            _ => break,
+        }
+    }
+    Ok(models)
+}
+
 #[async_trait]
 impl CodexCatalog for ProcessCodexEngine {
     async fn read_thread_metadata(&self, thread_id: &str) -> CoreResult<ThreadMetadata> {
@@ -258,30 +286,7 @@ impl CodexCatalog for ProcessCodexEngine {
 
     async fn list_models(&self) -> CoreResult<Vec<ModelInfo>> {
         let transport = self.spawn_initialized(None).await?;
-        let result = async {
-            let mut models = Vec::new();
-            let mut cursor: Option<String> = None;
-            for _ in 0..50 {
-                let response: ModelListResponse = transport
-                    .request(
-                        "model/list",
-                        serde_json::to_value(ModelListParams {
-                            include_hidden: Some(false),
-                            cursor: cursor.clone(),
-                            limit: Some(100),
-                        })?,
-                        Some(CATALOG_TIMEOUT),
-                    )
-                    .await?;
-                models.extend(response.data.into_iter().map(mapping::map_model));
-                match response.next_cursor {
-                    Some(next) if !next.is_empty() => cursor = Some(next),
-                    _ => break,
-                }
-            }
-            Ok::<_, CoreError>(models)
-        }
-        .await;
+        let result = request_models(&transport, false).await;
         let _ = transport.close().await;
         result
     }

@@ -53,10 +53,11 @@ function Timeline(props: TimelineProps) {
 export interface ThreadPaneProps {
   project: Project | null;
   sessions: SessionSummary[];
-  models: ModelInfo[];
+  models?: ModelInfo[];
   collaborationModes: CollaborationModeInfo[] | undefined;
   draft: Draft | null | undefined;
   defaults?: CodexDefaults;
+  defaultsPending?: boolean;
   defaultApprovalPreset: ApprovalPreset;
   actions: ReturnType<typeof useThreadActions>;
   onRequestAddProject: () => void;
@@ -71,6 +72,7 @@ export function ThreadPane({
   collaborationModes,
   draft,
   defaults,
+  defaultsPending,
   defaultApprovalPreset,
   actions,
   onRequestAddProject,
@@ -298,6 +300,7 @@ export function ThreadPane({
             snapshot={null}
             draft={draft}
             defaults={defaults}
+            defaultsPending={defaultsPending}
             models={models}
             collaborationModes={collaborationModes}
             defaultApprovalPreset={defaultApprovalPreset}

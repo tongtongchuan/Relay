@@ -1,13 +1,14 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { SessionSummary, TimelineItem } from "../lib/ipc";
+import type { CodexDefaults, SessionSummary, TimelineItem } from "../lib/ipc";
 import { useAppStore } from "../stores/appStore";
 import { useThreadStore } from "../stores/threadStore";
 import {
   createMockIpc,
   makeSessionSummary,
   makeSnapshot,
+  sampleModels,
   sampleProject,
   sampleSettings,
 } from "../test/mockIpc";
@@ -67,6 +68,51 @@ describe("Workspace", () => {
     await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(1, { text: "newer", attachments: [] }));
     await act(async () => reject(new Error("first rejected")));
     expect(ipc.draftsSave).toHaveBeenLastCalledWith(1, { text: "newer", attachments: [] });
+  });
+
+  it("holds a restored draft with images while the models are loading", async () => {
+    let known!: (models: typeof sampleModels) => void;
+    const loading = new Promise<typeof sampleModels>((resolve) => { known = resolve; });
+    const attachments = [{ id: "1", name: "one.png", path: "/tmp/one.png", mimeType: "image/png" }];
+    const ipc = createMockIpc({
+      sessionsList: async () => [],
+      draftsGet: async () => ({ projectId: 1, text: "look", attachments, updatedAt: 1 }),
+      modelsList: () => loading,
+    });
+    act(() => useAppStore.getState().selectProject(1));
+    renderWithProviders(<Workspace />, { ipc });
+    expect(await screen.findByText("one.png")).toBeInTheDocument();
+    const editor = screen.getByRole("textbox", { name: "Message Codex…" });
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(await screen.findByRole("status")).toHaveTextContent("Checking whether the model reads images");
+    expect(ipc.threadStart).not.toHaveBeenCalled();
+
+    await act(async () => known(sampleModels));
+    await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+    fireEvent.keyDown(editor, { key: "Enter" });
+    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledTimes(1));
+  });
+
+  it("holds a restored draft with images while the project's configuration is loading", async () => {
+    const textOnly = { ...sampleModels[0], id: "text", model: "text", isDefault: false, supportsImages: false };
+    let known!: (defaults: CodexDefaults) => void;
+    const loading = new Promise<CodexDefaults>((resolve) => { known = resolve; });
+    const attachments = [{ id: "1", name: "one.png", path: "/tmp/one.png", mimeType: "image/png" }];
+    const ipc = createMockIpc({
+      sessionsList: async () => [],
+      draftsGet: async () => ({ projectId: 1, text: "look", attachments, updatedAt: 1 }),
+      modelsList: async () => [...sampleModels, textOnly],
+      codexDefaults: () => loading,
+    });
+    act(() => useAppStore.getState().selectProject(1));
+    renderWithProviders(<Workspace />, { ipc });
+    expect(await screen.findByText("one.png")).toBeInTheDocument();
+    expect(await screen.findByRole("status")).toHaveTextContent("Checking whether the model reads images");
+    await act(async () => { fireEvent.keyDown(screen.getByRole("textbox", { name: "Message Codex…" }), { key: "Enter" }); });
+    expect(ipc.threadStart).not.toHaveBeenCalled();
+
+    await act(async () => known({ model: "text", thinking: null, approvalPreset: null }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("This model cannot read images");
   });
 
   it("opens the selected thread once and renders its timeline", async () => {

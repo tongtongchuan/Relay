@@ -174,6 +174,9 @@ pub struct QueuedMessage {
     pub order_index: i64,
     #[serde(default)]
     pub delivery_uncertain: bool,
+    /// The model that would get this message cannot read its images.
+    #[serde(default)]
+    pub held_for_images: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]

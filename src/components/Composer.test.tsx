@@ -2,6 +2,7 @@ import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { ThreadSnapshot } from "../lib/ipc";
 import { useThreadStore } from "../stores/threadStore";
 import { useAppStore } from "../stores/appStore";
 import { createMockIpc, makeSnapshot, sampleModes, sampleModels, sampleSettings } from "../test/mockIpc";
@@ -359,7 +360,7 @@ describe("Composer", () => {
     const props = baseProps({
       snapshot: makeSnapshot({
         queue: [
-          { id: 7, threadId: "thread-1", text: "queued item", attachments: [], createdAt: 1, orderIndex: 1, deliveryUncertain: false },
+          { id: 7, threadId: "thread-1", text: "queued item", attachments: [], createdAt: 1, orderIndex: 1, deliveryUncertain: false, heldForImages: false },
         ],
       }),
     });
@@ -534,40 +535,189 @@ describe("Composer", () => {
     expect(screen.getByRole("button", { name: "Plan mode" })).toBeEnabled();
   });
 
-  it("offers no images for a model that cannot read them", async () => {
-    const models = [{ ...sampleModels[0], supportsImages: false }];
-    const { ipc } = renderWithProviders(<Composer {...baseProps({ models })} />);
-    const button = screen.getByRole("button", { name: "Add image" });
-    expect(button).toBeDisabled();
-    expect(button).toHaveAttribute("title", expect.stringContaining("cannot read images"));
-
-    const input = screen.getByRole("textbox", { name: "Message Codex…" });
-    const image = { kind: "file", type: "image/png", getAsFile: () => new File(["data"], "a.png", { type: "image/png" }) };
-    // Office programs copy text together with a picture of it.
-    fireEvent.paste(input, { clipboardData: { items: [{ kind: "string", type: "text/plain" }, image] } });
-    expect(screen.queryByRole("alert")).toBeNull();
-    pasteImages(input, "screenshot.png");
-    expect(await screen.findByRole("alert")).toHaveTextContent("cannot read images");
-    expect(ipc.attachmentSave).not.toHaveBeenCalled();
-  });
-
-  it("does not send images to a model that cannot read them", async () => {
+  describe("images and what the model reads", () => {
     const attachments = [{ id: "1", name: "one.png", path: "/tmp/one.png", mimeType: "image/png" }];
-    const textOnly = { ...sampleModels[0], id: "text", model: "text", isDefault: false, supportsImages: false };
+    const textOnly = {
+      ...sampleModels[0], id: "text", model: "text", displayName: "Text", isDefault: false, supportsImages: false,
+    };
+    const models = [...sampleModels, textOnly];
     const options = { model: "text", thinking: null, approvalPreset: null, planMode: false };
-    const { ipc } = renderWithProviders(
-      <Composer {...baseProps({
-        snapshot: null, models: [...sampleModels, textOnly],
-        draft: { projectId: 1, text: "look", attachments, options, updatedAt: 1 },
-      })} />,
-    );
-    fireEvent.keyDown(screen.getByRole("textbox", { name: "Message Codex…" }), { key: "Enter" });
-    expect(await screen.findByRole("alert")).toHaveTextContent("cannot read images");
-    expect(ipc.threadStart).not.toHaveBeenCalled();
+    const draft = { projectId: 1, text: "look", attachments, options, updatedAt: 1 };
+    const refusal = "This model cannot read images";
+    // Office programs copy text together with a picture of it.
+    const officeCopy = { items: [
+      { kind: "string", type: "text/plain" },
+      { kind: "file", type: "image/png", getAsFile: () => new File(["data"], "a.png", { type: "image/png" }) },
+    ] };
+    const queued = {
+      id: 7, threadId: "thread-1", text: "look", attachments, createdAt: 1, orderIndex: 0,
+      deliveryUncertain: false, heldForImages: false,
+    };
+    const onModel = (snapshot: ThreadSnapshot, model: string) =>
+      ({ ...snapshot, options: { ...snapshot.options, model }, effectiveModel: model });
+    const editor = () => screen.getByRole("textbox", { name: "Message Codex…" });
+    // A message leaves some ticks after the key.
+    const pressEnter = () => act(async () => { fireEvent.keyDown(editor(), { key: "Enter" }); });
+    const choose = (name: string) => {
+      fireEvent.click(screen.getByRole("button", { name: /^Model,/ }));
+      fireEvent.click(screen.getByRole("menuitemradio", { name }));
+    };
 
-    fireEvent.click(screen.getByRole("button", { name: "Remove attachment" }));
-    fireEvent.keyDown(screen.getByRole("textbox", { name: "Message Codex…" }), { key: "Enter" });
-    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledTimes(1));
+    it.each(["a new", "an open"])("offers none in %s thread on a text-only model and explains a pasted one", async (kind) => {
+      const open = makeSnapshot();
+      const props = baseProps({
+        snapshot: kind === "a new" ? null : onModel(open, "text"), models, draft: { ...draft, text: "", attachments: [] },
+      });
+      const { ipc, rerender } = renderWithProviders(<Composer {...props} />);
+      const button = screen.getByRole("button", { name: "Add image" });
+      expect(button).toBeDisabled();
+      expect(button).toHaveAttribute("title", expect.stringContaining("cannot read images"));
+
+      expect(fireEvent.paste(editor(), { clipboardData: officeCopy })).toBe(true);
+      expect(screen.queryByRole("alert")).toBeNull();
+      pasteImages(editor(), "screenshot.png");
+      expect(await screen.findByRole("alert")).toHaveTextContent(refusal);
+      expect(ipc.attachmentSave).not.toHaveBeenCalled();
+
+      choose("GPT-5.2");
+      await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+      if (kind === "an open") rerender(<Composer {...props} snapshot={open} />);
+      expect(button).toBeEnabled();
+    });
+
+    it("does not send them to a text-only model and says so once, until the model changes", async () => {
+      const { ipc } = renderWithProviders(<Composer {...baseProps({ snapshot: null, models, draft })} />);
+      expect(screen.getByRole("alert")).toHaveTextContent(refusal);
+      expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+      await pressEnter();
+      expect(ipc.threadStart).not.toHaveBeenCalled();
+      pasteImages(editor(), "another.png");
+      expect(screen.getAllByRole("alert")).toHaveLength(1);
+
+      choose("GPT-5.2");
+      await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+      await pressEnter();
+      expect(ipc.threadStart).toHaveBeenCalledTimes(1);
+    });
+
+    it("goes on without them", async () => {
+      const { ipc } = renderWithProviders(<Composer {...baseProps({ snapshot: null, models, draft })} />);
+      fireEvent.click(screen.getByRole("button", { name: "Remove attachment" }));
+      await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+      await pressEnter();
+      expect(ipc.threadStart).toHaveBeenCalledWith(1, { text: "look", attachments: [], options });
+    });
+
+    // The page cannot judge a model that is not in its list. The backend can.
+    it.each(["another model", "no images"])("forgets a refused message after choosing %s", async (change) => {
+      const refused = { code: "attachment.images_unsupported", message: "The model for this message cannot read images" };
+      const ipc = createMockIpc({ threadStart: vi.fn(async () => { throw refused; }) });
+      const unlisted = { ...draft, options: { ...options, model: "unlisted" } };
+      renderWithProviders(<Composer {...baseProps({ snapshot: null, models, draft: unlisted })} />, { ipc });
+      expect(screen.queryByRole("alert")).toBeNull();
+      await pressEnter();
+      expect(ipc.threadStart).toHaveBeenCalledTimes(1);
+      expect(await screen.findByRole("alert")).toHaveTextContent(refusal);
+
+      if (change === "no images") fireEvent.click(screen.getByRole("button", { name: "Remove attachment" }));
+      else choose("GPT-5.2");
+      await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    });
+
+    it("holds them until the models are known", async () => {
+      const props = baseProps({ snapshot: null, models: undefined, draft });
+      const { ipc, rerender } = renderWithProviders(<Composer {...props} />);
+      expect(screen.getByRole("status")).toHaveTextContent("Checking whether the model reads images");
+      await pressEnter();
+      expect(ipc.threadStart).not.toHaveBeenCalled();
+      rerender(<Composer {...props} models={models} />);
+      expect(screen.getByRole("alert")).toHaveTextContent(refusal);
+    });
+
+    it("holds them until the configuration says which model a draft uses", async () => {
+      const props = baseProps({
+        snapshot: null, models, draft: { ...draft, options: undefined }, defaults: undefined, defaultsPending: true,
+      });
+      const { ipc, rerender } = renderWithProviders(<Composer {...props} />);
+      expect(screen.getByRole("status")).toHaveTextContent("Checking whether the model reads images");
+      await pressEnter();
+      expect(ipc.threadStart).not.toHaveBeenCalled();
+      const defaults = { model: "text", thinking: null, approvalPreset: null };
+      rerender(<Composer {...props} defaults={defaults} defaultsPending={false} />);
+      expect(screen.getByRole("alert")).toHaveTextContent(refusal);
+    });
+
+    it("leaves it to the running turn whether it can be steered with them", async () => {
+      const refused = { code: "attachment.images_unsupported_by_turn", message: "The model for this message cannot read images" };
+      const ipc = createMockIpc({
+        dialogPickImage: vi.fn(async () => "/tmp/one.png"),
+        threadSteer: vi.fn().mockRejectedValueOnce(refused).mockResolvedValueOnce(null),
+      });
+      const running = makeSnapshot({ status: "running", activeTurnId: "turn-1" });
+      const { rerender } = renderWithProviders(<Composer {...baseProps({ snapshot: running, models })} />, { ipc });
+      fireEvent.click(screen.getByRole("button", { name: "Add image" }));
+      expect(await screen.findByText("one.png")).toBeInTheDocument();
+
+      // The model of the next turn reads images, the one at work does not.
+      fireEvent.keyDown(editor(), { key: "Enter", ctrlKey: true });
+      expect(await screen.findByRole("alert"))
+        .toHaveTextContent("Choose one that can and queue the message for the next turn");
+      expect(screen.getByText("one.png")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Remove attachment" }));
+      await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+
+      // The other way round. Images can still be added for the turn at work.
+      rerender(<Composer {...baseProps({ snapshot: onModel(running, "text"), models })} />);
+      expect(fireEvent.paste(editor(), { clipboardData: officeCopy })).toBe(true);
+      expect(ipc.attachmentSave).not.toHaveBeenCalled();
+      pasteImages(editor(), "two.png");
+      expect(await screen.findByText("two.png")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Add image" })).toBeEnabled();
+      await pressEnter();
+      expect(ipc.threadSend).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "Choose how to deliver the message" }));
+      const [queue, steer] = screen.getAllByRole("menuitem");
+      expect(queue).toBeDisabled();
+      expect(steer).toBeEnabled();
+      fireEvent.keyDown(steer, { key: "Escape" });
+      fireEvent.keyDown(editor(), { key: "Enter", ctrlKey: true });
+      await waitFor(() => expect(ipc.threadSteer).toHaveBeenCalledTimes(2));
+    });
+
+    it("explains a queued image that waits for another model", () => {
+      const plain = { ...queued, id: 8, text: "plain", attachments: [] };
+      const waiting = makeSnapshot({ queue: [queued, plain] });
+      const { rerender } = renderWithProviders(<Composer {...baseProps({ snapshot: onModel(waiting, "text"), models })} />);
+      const note = screen.getByText("Needs a model that reads images");
+      expect(note.parentElement).toHaveAttribute("title", expect.stringContaining("until a model that reads images"));
+      rerender(<Composer {...baseProps({ snapshot: waiting, models })} />);
+      expect(screen.queryByText("Needs a model that reads images")).toBeNull();
+
+      // The backend knows more than the page, for example about models that are not listed.
+      const held = makeSnapshot({ queue: [{ ...queued, heldForImages: true }, plain] });
+      rerender(<Composer {...baseProps({ snapshot: held, models })} />);
+      expect(screen.getAllByText("Needs a model that reads images")).toHaveLength(1);
+    });
+
+    it("says what a held image waits for once a model that reads images is chosen", () => {
+      const running = makeSnapshot({
+        status: "running", activeTurnId: "turn-1", queue: [{ ...queued, heldForImages: true }],
+      });
+      const { rerender } = renderWithProviders(<Composer {...baseProps({ snapshot: onModel(running, "unlisted"), models })} />);
+      expect(screen.getByText("Needs a model that reads images")).toBeInTheDocument();
+
+      // Only for the end of the turn, like every other message.
+      rerender(<Composer {...baseProps({ snapshot: running, models })} />);
+      expect(screen.queryByText("Needs a model that reads images")).toBeNull();
+
+      const goal = {
+        threadId: "thread-1", objective: "Ship", status: "active", tokenBudget: null, tokensUsed: 0,
+        timeUsedSeconds: 0, createdAt: 1, updatedAt: 1,
+      };
+      rerender(<Composer {...baseProps({ snapshot: { ...running, goal }, models })} />);
+      const note = screen.getByText("Waits for the end of the goal");
+      expect(note.parentElement).toHaveAttribute("title", expect.stringContaining("goes on with the goal"));
+    });
   });
 
   it("adds picked images to attachments and sends them", async () => {
@@ -723,7 +873,7 @@ describe("Composer", () => {
       snapshot: makeSnapshot({
         queue: [{
           id: 1, threadId: "thread-1", text: "check history first",
-          attachments: [], createdAt: 1, orderIndex: 0, deliveryUncertain: true,
+          attachments: [], createdAt: 1, orderIndex: 0, deliveryUncertain: true, heldForImages: false,
         }],
       }),
     });

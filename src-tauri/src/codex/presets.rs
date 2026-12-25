@@ -145,7 +145,7 @@ pub fn build_user_input(text: &str, attachments: &[Attachment]) -> Vec<UserInput
     input
 }
 
-fn is_image_attachment(attachment: &Attachment) -> bool {
+pub(crate) fn is_image_attachment(attachment: &Attachment) -> bool {
     attachment
         .mime_type
         .as_deref()

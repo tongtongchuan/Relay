@@ -273,6 +273,12 @@ export const en = {
   "composer.addImage": "Add image",
   "composer.attachImage": "Attach image",
   "composer.noImages": "This model cannot read images. Choose another model or go on without images.",
+  "composer.checkingImages": "Checking whether the model reads images…",
+  "composer.queueNeedsImages": "Needs a model that reads images",
+  "composer.queueNeedsImagesHint": "Stays in the queue until a model that reads images can take it.",
+  "composer.queueWaitsForGoal": "Waits for the end of the goal",
+  "composer.queueWaitsForGoalHint":
+    "Codex goes on with the goal on the previous model, which cannot read images. The message goes out once the goal is done, cleared or stopped.",
   "composer.stopTurn": "Stop turn",
   "composer.interrupt": "Interrupt",
   "composer.model": "Model",
@@ -425,6 +431,8 @@ export const en = {
   "error.invalidResponse": "The response is incomplete or invalid.",
   "error.attachmentTooLarge": "That attachment is too large.",
   "error.attachmentInvalid": "That attachment could not be read.",
+  "error.turnImagesUnsupported":
+    "The model at work on this turn cannot read images. Choose one that can and queue the message for the next turn, or leave the images out.",
   "error.updaterUnavailable": "Relay could not install the update.",
   "error.updaterConfirmationRequired":
     "Confirm whether running threads can be interrupted before installing the update.",
