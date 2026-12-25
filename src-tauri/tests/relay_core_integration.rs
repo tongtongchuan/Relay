@@ -2049,3 +2049,70 @@ async fn unallocated_drafts_never_start_codex_or_borrow_a_project_directory() {
     assert_eq!(std::fs::read_dir(project_dir).unwrap().count(), 0);
     h.core.shutdown().await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn redirected_directory_blocks_execution_and_search_but_not_draft_or_session_lookup() {
+    let (h, path) = harness("complete").await;
+    let project = h.core.add_project(path.to_str().unwrap()).await.unwrap();
+    let target = ConversationTarget::project(project.id);
+    let mut events = h.core.subscribe_events();
+    let snapshot = h
+        .core
+        .start_thread(&target, message("first"))
+        .await
+        .unwrap();
+    let id = &snapshot.thread_id;
+    wait_for_status(&mut events, id, ThreadLifecycleStatus::Idle).await;
+    let existing = ConversationTarget::session(id);
+    let original = h._dir.path().join("original");
+    let outside = h._dir.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::rename(&path, &original).unwrap();
+    std::os::unix::fs::symlink(&outside, &path).unwrap();
+
+    assert_eq!(
+        h.core.visible_session(id).unwrap().project_id,
+        Some(project.id)
+    );
+    let draft = h
+        .core
+        .save_draft(&target, message("preserved"))
+        .await
+        .unwrap();
+    assert_eq!(
+        h.core
+            .search_files(&existing, "file")
+            .await
+            .unwrap_err()
+            .code,
+        codes::PROJECT_PATH_INVALID
+    );
+    assert_eq!(
+        h.core.codex_defaults(&target).await.unwrap_err().code,
+        codes::PROJECT_PATH_INVALID
+    );
+    assert_eq!(
+        h.core
+            .start_thread(&target, draft.input.clone())
+            .await
+            .unwrap_err()
+            .code,
+        codes::PROJECT_PATH_INVALID
+    );
+    assert_eq!(
+        h.core.fork_thread(id).await.unwrap_err().code,
+        codes::PROJECT_PATH_INVALID
+    );
+    assert_eq!(
+        h.core
+            .send_message(id, "blocked", &[])
+            .await
+            .unwrap_err()
+            .code,
+        codes::PROJECT_PATH_INVALID
+    );
+    assert_eq!(h.core.get_draft(&target).await.unwrap(), Some(draft));
+    assert_eq!(std::fs::read_dir(outside).unwrap().count(), 0);
+    h.core.shutdown().await.unwrap();
+}

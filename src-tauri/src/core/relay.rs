@@ -187,7 +187,7 @@ impl RelayCore {
 
     pub async fn codex_defaults(&self, target: &ConversationTarget) -> CoreResult<CodexDefaults> {
         match self.resolve_target(target)? {
-            Some(location) => self.engine.read_defaults(&location.cwd).await,
+            Some(location) => self.engine.read_defaults(location.checked_cwd()?).await,
             None => Ok(CodexDefaults::default()),
         }
     }

@@ -1,6 +1,22 @@
 use std::path::Path;
 
 use super::errors::{CoreError, CoreResult, codes};
+use super::model::SessionLocation;
+
+impl SessionLocation {
+    /// Revalidate at the point of use. Drafts and history must remain
+    /// accessible even when the working directory is offline.
+    pub fn checked_cwd(&self) -> CoreResult<&str> {
+        let canonical = normalize_directory(&self.cwd)?;
+        if canonical != self.cwd {
+            return Err(CoreError::new(
+                codes::PROJECT_PATH_INVALID,
+                "Working directory has changed",
+            ));
+        }
+        Ok(&self.cwd)
+    }
+}
 
 /// Canonicalizes a directory for storage and deduplication across platforms.
 pub fn normalize_directory(path: &str) -> CoreResult<String> {

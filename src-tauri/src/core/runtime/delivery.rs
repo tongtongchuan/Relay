@@ -114,6 +114,7 @@ impl ThreadRuntime {
         let _guard = self.op.lock().await;
         self.require_conversation(text, attachments, Some(expected_turn_id))
             .await?;
+        self.location.checked_cwd()?;
         let params = TurnSteerParams {
             thread_id: self.thread_id.clone(),
             input: presets::build_user_input(text, attachments),
@@ -277,6 +278,9 @@ impl ThreadRuntime {
         text: &str,
         attachments: &[Attachment],
     ) -> Result<String, RequestFailure> {
+        self.location
+            .checked_cwd()
+            .map_err(RequestFailure::Rejected)?;
         params.input = presets::build_user_input(text, attachments);
         let params =
             serde_json::to_value(params).map_err(|error| RequestFailure::Rejected(error.into()))?;

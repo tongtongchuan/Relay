@@ -110,14 +110,6 @@ impl CatalogService {
         self.events.emit(CoreEvent::CatalogChanged { catalog });
     }
 
-    fn require_project(&self, project_id: i64) -> CoreResult<Project> {
-        self.store.get_project(project_id)
-    }
-
-    fn require_session(&self, thread_id: &str) -> CoreResult<Session> {
-        self.store.visible_session(thread_id)
-    }
-
     pub fn projects_list(&self) -> CoreResult<Vec<Project>> {
         self.store.list_projects()
     }
@@ -144,7 +136,7 @@ impl CatalogService {
     }
 
     pub fn projects_remove(&self, project_id: i64) -> CoreResult<()> {
-        self.require_project(project_id)?;
+        self.store.get_project(project_id)?;
         self.store.remove_project(project_id)?;
         self.emit_catalog(CatalogKind::Projects);
         self.events
@@ -168,7 +160,7 @@ impl CatalogService {
         live: &HashMap<String, LiveSummary>,
     ) -> CoreResult<Vec<SessionSummary>> {
         if let SessionScope::Project { project_id } = scope {
-            self.require_project(project_id)?;
+            self.store.get_project(project_id)?;
         }
         let sessions = self.store.list_sessions(Some(scope), include_archived)?;
         if sessions.is_empty() {
@@ -242,7 +234,7 @@ impl CatalogService {
     }
 
     pub async fn thread_archive(&self, thread_id: &str) -> CoreResult<Session> {
-        let session = self.require_session(thread_id)?;
+        let session = self.store.visible_session(thread_id)?;
         if session.archived_at.is_none() {
             self.store.set_session_archived(thread_id, Some(now_ms()))?;
         }
@@ -256,11 +248,11 @@ impl CatalogService {
         };
         self.store.set_archive_pending(thread_id, pending)?;
         self.events.sessions_changed(session.scope());
-        self.require_session(thread_id)
+        self.store.visible_session(thread_id)
     }
 
     pub async fn thread_unarchive(&self, thread_id: &str) -> CoreResult<Session> {
-        let session = self.require_session(thread_id)?;
+        let session = self.store.visible_session(thread_id)?;
         self.store.set_session_archived(thread_id, None)?;
 
         let pending = match self.codex.unarchive_thread(thread_id).await {
@@ -274,11 +266,11 @@ impl CatalogService {
         };
         self.store.set_archive_pending(thread_id, pending)?;
         self.events.sessions_changed(session.scope());
-        self.require_session(thread_id)
+        self.store.visible_session(thread_id)
     }
 
     pub async fn cleanup_missing(&self, thread_id: &str) -> CoreResult<()> {
-        let session = self.require_session(thread_id)?;
+        let session = self.store.visible_session(thread_id)?;
         if !session.missing || self.verify_thread(thread_id).await?.is_some() {
             self.store.set_session_missing(thread_id, false)?;
             self.events.sessions_changed(session.scope());
@@ -290,7 +282,7 @@ impl CatalogService {
     }
 
     pub async fn thread_delete(&self, thread_id: &str) -> CoreResult<()> {
-        let session = self.require_session(thread_id)?;
+        let session = self.store.visible_session(thread_id)?;
         if session.missing {
             return self.cleanup_missing(thread_id).await;
         }
@@ -305,7 +297,7 @@ impl CatalogService {
     }
 
     pub async fn reconcile_archive(&self, thread_id: &str) -> CoreResult<Session> {
-        let session = self.require_session(thread_id)?;
+        let session = self.store.visible_session(thread_id)?;
         let indexed = self
             .codex
             .list_thread_metadata(&[thread_id.to_string()])
@@ -313,7 +305,7 @@ impl CatalogService {
             .into_iter()
             .find(|item| item.id == thread_id);
         self.reconcile_session(&session, indexed.as_ref()).await?;
-        let session = self.require_session(thread_id)?;
+        let session = self.store.visible_session(thread_id)?;
         if session.missing {
             return Err(CoreError::new(
                 codes::SESSION_MISSING,
@@ -417,7 +409,9 @@ impl CatalogService {
         if query.is_empty() {
             return Ok(Vec::new());
         }
-        self.codex.fuzzy_file_search(&location.cwd, query).await
+        self.codex
+            .fuzzy_file_search(location.checked_cwd()?, query)
+            .await
     }
 
     pub fn draft_get(&self, target: &ConversationTarget) -> CoreResult<Option<Draft>> {

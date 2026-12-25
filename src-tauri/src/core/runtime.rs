@@ -34,7 +34,7 @@ use crate::core::model::{
     ApprovalPreset, Attachment, ConversationTarget, DraftInput, PendingRequest, PendingRequestKind,
     PendingResponse, QueuedMessage, SendOutcome, Session, SessionLocation, SessionScope,
     ThreadGoal, ThreadLifecycleStatus, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot,
-    TimelineItem, TimelineItemKind,
+    TimelineItem, TimelineItemKind, validate_reference_delivery,
 };
 use crate::store::Store;
 
@@ -327,7 +327,7 @@ impl RuntimeService {
         let transport = self
             .inner
             .engine
-            .spawn_initialized(Some(PathBuf::from(&location.cwd)))
+            .spawn_initialized(Some(PathBuf::from(location.checked_cwd()?)))
             .await?;
 
         let mut resume_params = ThreadResumeParams {
@@ -477,11 +477,7 @@ impl RuntimeService {
                 "Cannot start an existing conversation",
             ));
         }
-        if !input.references.is_empty() {
-            return Err(CoreError::invalid_request(
-                "Reference delivery is not available",
-            ));
-        }
+        validate_reference_delivery(&input.references)?;
         let lifetime = self.target_lifetime(target)?;
         let location = &lifetime.location;
         let submitted_draft = self.inner.store.get_draft(target)?;
@@ -498,7 +494,7 @@ impl RuntimeService {
                 } else {
                     None
                 };
-                let transport = self.inner.engine.spawn_initialized(Some(PathBuf::from(&location.cwd))).await?;
+                let transport = self.inner.engine.spawn_initialized(Some(PathBuf::from(location.checked_cwd()?))).await?;
                 Ok((transport, plan_support))
             }) => result?,
         };
@@ -784,7 +780,11 @@ impl RuntimeService {
         let session = self.inner.store.visible_session(thread_id)?;
         let location = &lifetime.location;
         let response = lifetime
-            .run(self.inner.engine.fork_thread(thread_id, &location.cwd))
+            .run(
+                self.inner
+                    .engine
+                    .fork_thread(thread_id, location.checked_cwd()?),
+            )
             .await?;
         let new_thread_id = response.thread.id.clone();
         if new_thread_id.trim().is_empty() {
@@ -913,7 +913,7 @@ impl RuntimeService {
         options: ThreadOptions,
     ) -> CoreResult<ThreadSnapshot> {
         let child_thread_id = open.thread_id;
-        let cwd = &open.lifetime.location.cwd;
+        let cwd = open.lifetime.location.checked_cwd()?;
         let transport = self
             .inner
             .engine
@@ -1237,7 +1237,7 @@ impl ThreadRuntime {
         ThreadSnapshot {
             thread_id: self.thread_id.clone(),
             project_id: self.location.scope.project_id(),
-            directory_id: self.location.directory.as_ref().map(|d| d.id),
+            directory_id: self.location.directory_id(),
             parent_thread_id: self.ancestors.last().cloned(),
             read_only: self.read_only,
             title: state.title.clone(),

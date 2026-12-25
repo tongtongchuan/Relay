@@ -27,13 +27,13 @@ fn initialize_schema(conn: &mut Connection, schema: &str) -> CoreResult<()> {
             tx.pragma_update(None, "user_version", VERSION)?;
         }
         (APPLICATION_ID, VERSION) => {
-            // Fail closed if the header survived but schema objects did not.
-            tx.prepare(
-                "SELECT s.directory_id, s.reading_state_json, p.folder_revision,
-                f.path, d.source, a.revision, q.references_json, k.value
-                FROM visible_sessions s, projects p, project_folders f, directories d,
-                     drafts a, queue_items q, settings k LIMIT 0",
-            )?;
+            // SQLite's integrity checks do not detect a missing column, index
+            // or constraint. Let SQLite parse the DDL, without touching user data.
+            let reference = Connection::open_in_memory()?;
+            reference.execute_batch(INITIAL_SCHEMA)?;
+            if definitions(&tx)? != definitions(&reference)? {
+                return Err(CoreError::internal("Unexpected Relay database structure"));
+            }
             if tx.pragma_query_one::<String>(None, "quick_check")? != "ok"
                 || tx.prepare("PRAGMA foreign_key_check")?.exists([])?
             {
@@ -48,6 +48,15 @@ fn initialize_schema(conn: &mut Connection, schema: &str) -> CoreResult<()> {
     }
     tx.commit()?;
     Ok(())
+}
+
+fn definitions(conn: &Connection) -> CoreResult<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'
+         ORDER BY type, name",
+    )?;
+    let rows = stmt.query_map([], |row| Ok(row.get::<_, String>(0)?.replace("\r\n", "\n")))?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 #[cfg(test)]
@@ -145,6 +154,27 @@ mod tests {
             } else {
                 Connection::open(&path).unwrap().execute_batch(sql).unwrap();
             }
+            let before = fs::read(&path).unwrap();
+            assert!(Store::open(&path).is_err());
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn same_version_with_missing_or_replaced_objects_is_rejected_without_repair() {
+        let root = tempfile::tempdir().unwrap();
+        for (name, sql) in [
+            ("index", "DROP INDEX idx_independent_draft"),
+            ("column", "ALTER TABLE drafts DROP COLUMN input_json"),
+            (
+                "view",
+                "DROP VIEW visible_sessions; CREATE VIEW visible_sessions AS SELECT * FROM sessions",
+            ),
+        ] {
+            let path = root.path().join(name);
+            let store = Store::open(&path).unwrap();
+            store.conn.lock().execute_batch(sql).unwrap();
+            drop(store);
             let before = fs::read(&path).unwrap();
             assert!(Store::open(&path).is_err());
             assert_eq!(fs::read(&path).unwrap(), before);

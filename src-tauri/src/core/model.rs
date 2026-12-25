@@ -102,6 +102,16 @@ pub struct SessionLocation {
     pub directory: Option<Directory>,
 }
 
+impl SessionLocation {
+    pub fn directory_id(&self) -> Option<i64> {
+        self.directory.as_ref().map(|directory| directory.id)
+    }
+
+    pub fn owns(&self, session: &Session) -> bool {
+        self.scope == session.scope() && self.directory_id() == session.directory_id
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ItemPosition {
@@ -207,7 +217,7 @@ impl Session {
             options,
             created_at,
             project_id: location.scope.project_id(),
-            directory_id: location.directory.as_ref().map(|d| d.id),
+            directory_id: location.directory_id(),
             fork_position: None,
             forked_from: None,
             archived_at: None,
@@ -311,6 +321,19 @@ pub struct ReferenceSnapshot {
     pub selection: Option<TextSelection>,
     pub author: String,
     pub text: String,
+}
+
+/// Never acknowledge a message after silently dropping a reference.
+pub(crate) fn validate_reference_delivery(
+    references: &[ReferenceSnapshot],
+) -> super::errors::CoreResult<()> {
+    if references.is_empty() {
+        Ok(())
+    } else {
+        Err(super::errors::CoreError::invalid_request(
+            "Reference delivery is not available",
+        ))
+    }
 }
 
 /// Input shared by draft persistence and first delivery. Missing options inherit defaults.

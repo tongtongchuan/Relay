@@ -119,13 +119,8 @@ export function useThreadActions() {
     [ipc],
   );
 
-  const startThread = useCallback(
-    async (
-      target: ConversationTarget,
-      input: DraftInput,
-      navigationRevision = useAppStore.getState().navigationRevision,
-    ) => {
-      const snapshot = await ipc.threadStart(target, input);
+  const publishNewThread = useCallback(
+    (snapshot: ThreadSnapshot, navigationRevision: number) => {
       useThreadStore.getState().upsertSnapshot(snapshot);
       if (useAppStore.getState().navigationRevision === navigationRevision) {
         selectThread(snapshot.projectId, snapshot.threadId);
@@ -133,7 +128,16 @@ export function useThreadActions() {
       invalidateSessions(sessionScope(snapshot.projectId));
       return snapshot;
     },
-    [invalidateSessions, ipc, selectThread],
+    [invalidateSessions, selectThread],
+  );
+
+  const startThread = useCallback(
+    async (
+      target: ConversationTarget,
+      input: DraftInput,
+      navigationRevision = useAppStore.getState().navigationRevision,
+    ) => publishNewThread(await ipc.threadStart(target, input), navigationRevision),
+    [ipc, publishNewThread],
   );
 
   const interrupt = useCallback(
@@ -175,17 +179,11 @@ export function useThreadActions() {
   const forkThread = useCallback(
     async (threadId: string) => {
       const { navigationRevision } = useAppStore.getState();
-      const snapshot = await ipc.threadFork(threadId);
-      useThreadStore.getState().upsertSnapshot(snapshot);
-      const app = useAppStore.getState();
-      if (app.navigationRevision === navigationRevision) {
-        selectThread(snapshot.projectId, snapshot.threadId);
-      }
-      invalidateSessions(sessionScope(snapshot.projectId));
-      app.showToast(t("sidebar.threadForked"), "success");
+      const snapshot = publishNewThread(await ipc.threadFork(threadId), navigationRevision);
+      useAppStore.getState().showToast(t("sidebar.threadForked"), "success");
       return snapshot;
     },
-    [invalidateSessions, ipc, selectThread, t],
+    [ipc, publishNewThread, t],
   );
 
   const archiveThread = useCallback(

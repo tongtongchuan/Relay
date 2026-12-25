@@ -2,8 +2,10 @@ use rusqlite::{Row, params};
 use uuid::Uuid;
 
 use super::{Store, decode_attachments, encode_attachments, json_column};
-use crate::core::errors::{CoreError, CoreResult};
-use crate::core::model::{Attachment, QueuedMessage, ReferenceSnapshot};
+use crate::core::errors::CoreResult;
+use crate::core::model::{
+    Attachment, QueuedMessage, ReferenceSnapshot, validate_reference_delivery,
+};
 
 pub(crate) struct QueueBatch {
     claim_id: String,
@@ -70,12 +72,7 @@ impl Store {
         let mut texts = Vec::new();
         let mut attachments = Vec::new();
         for (_, _, text, json, references) in items {
-            // Until reference delivery is implemented, never silently omit a snapshot.
-            if !references.is_empty() {
-                return Err(CoreError::invalid_request(
-                    "Reference delivery is not available",
-                ));
-            }
+            validate_reference_delivery(&references)?;
             if !text.trim().is_empty() {
                 texts.push(text);
             }

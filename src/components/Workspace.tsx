@@ -35,6 +35,12 @@ type ConfirmState =
   | { kind: "cleanupThread"; threadId: string; title: string }
   | null;
 
+function restorableSession(sessions: SessionSummary[] | undefined, threadId: string | null) {
+  return sessions?.find(({ session }) =>
+    session.threadId === threadId && !session.missing && session.archivedAt == null,
+  )?.session;
+}
+
 export function Workspace({ dark = false }: { dark?: boolean }) {
   const { t } = useI18n();
   const ipc = useIpc();
@@ -54,6 +60,7 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
   const [addingProject, setAddingProject] = useState(false);
   const [prompt, setPrompt] = useState<PromptState>(null);
   const [confirm, setConfirm] = useState<ConfirmState>(null);
+  const [openingNotification, setOpeningNotification] = useState(false);
   const restoredRef = useRef(false);
   const restoredThreadRef = useRef(false);
   const restoreRevisionRef = useRef(0);
@@ -99,18 +106,18 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
   };
 
   useEffect(() => {
-    if (restoredRef.current || projectsQuery.isLoading || !settings) return;
+    if (openingNotification || restoredRef.current || projectsQuery.isLoading || !settings) return;
     if (activeThreadId || (activeProjectId != null && projects.some((project) => project.id === activeProjectId))) {
       restoredRef.current = true;
       return;
     }
     if (restoringIndependent) {
       if (!independent.data && !independent.isError) return;
-      const last = independent.data?.find(({ session }) => session.threadId === settings.lastThreadId);
-      if (last && !last.session.missing && last.session.archivedAt == null) {
+      const last = restorableSession(independent.data, settings.lastThreadId);
+      if (last) {
         restoredRef.current = true;
         restoredThreadRef.current = true;
-        actionsRef.current.selectThread(null, last.session.threadId);
+        actionsRef.current.selectThread(null, last.threadId);
         return;
       }
     }
@@ -123,7 +130,7 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
     useAppStore.getState().setActiveProjectId(selected.id);
     restoreRevisionRef.current = useAppStore.getState().navigationRevision;
     restoredRef.current = true;
-  }, [activeProjectId, activeThreadId, independent.data, independent.isError, projects, projectsQuery.isLoading, restoringIndependent, settings]);
+  }, [activeProjectId, activeThreadId, independent.data, independent.isError, openingNotification, projects, projectsQuery.isLoading, restoringIndependent, settings]);
 
   useEffect(() => {
     let active = true;
@@ -131,6 +138,8 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
     let request = 0;
     void ipc
       .subscribeOpenThread((threadId) => {
+        // Automatic startup selection must not invalidate an explicit click.
+        setOpeningNotification(true);
         const current = ++request;
         const { navigationRevision } = useAppStore.getState();
         void ipc.sessionsGet(threadId).then((session) => {
@@ -138,6 +147,8 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
           actionsRef.current.selectThread(session.projectId, session.threadId);
         }).catch(() => {
           // The session may have been removed since the notification was sent.
+        }).finally(() => {
+          if (active && current === request) setOpeningNotification(false);
         });
       })
       .then((cleanup) => {
@@ -151,24 +162,15 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
   }, [ipc]);
 
   useEffect(() => {
-    if (restoredThreadRef.current || !settings || activeProjectId == null) return;
+    if (openingNotification || restoredThreadRef.current || !settings || activeProjectId == null) return;
     if (!activeSessions) return;
     restoredThreadRef.current = true;
     // The user may have chosen a new draft while the initial session list loaded.
     if (activeThreadId != null || useAppStore.getState().navigationRevision !== restoreRevisionRef.current) return;
     if (settings.lastProjectId !== activeProjectId || !settings.lastThreadId) return;
-    const target = activeSessions.find(
-      (summary) =>
-        summary.session.threadId === settings.lastThreadId &&
-        !summary.session.missing &&
-        summary.session.archivedAt == null,
-    );
-    if (target) {
-      actions.selectThread(activeProjectId, target.session.threadId);
-    }
-    // Only restore the last thread once, when its project's session list becomes available.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeProjectId, activeThreadId, activeSessions, settings]);
+    const target = restorableSession(activeSessions, settings.lastThreadId);
+    if (target) actionsRef.current.selectThread(activeProjectId, target.threadId);
+  }, [activeProjectId, activeThreadId, activeSessions, openingNotification, settings]);
 
   const handleAddProject = async () => {
     if (addingProject) return;

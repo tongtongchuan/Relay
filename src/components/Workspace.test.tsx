@@ -15,6 +15,7 @@ import {
   sampleSettings,
 } from "../test/mockIpc";
 import { renderWithProviders } from "../test/render";
+import { gate } from "../test/workspace";
 import { Workspace } from "./Workspace";
 
 describe("Workspace", () => {
@@ -260,6 +261,33 @@ describe("Workspace", () => {
     expect(ipc.sessionsList).toHaveBeenCalledWith(sessionScope(null), true);
     expect(useAppStore.getState()).toMatchObject({ activeProjectId: null, activeThreadId: "solo" });
     expect(ipc.settingsUpdate).toHaveBeenCalledWith({ clearLastProject: true, lastThreadId: "solo" });
+  });
+
+  it("does not let startup win a notification lookup or a late lookup undo user navigation", async () => {
+    const projects = gate();
+    const lookup = gate();
+    const late = gate();
+    let notify!: (threadId: string) => void;
+    const ipc = createMockIpc({
+      projectsList: async () => { await projects.wait; return [sampleProject]; },
+      subscribeOpenThread: async (handler) => { notify = handler; return () => undefined; },
+      sessionsGet: async (threadId) => {
+        await (threadId === "solo" ? lookup : late).wait;
+        return makeSession({ threadId, projectId: null, directoryId: 3 });
+      },
+      threadOpen: async (threadId) => makeSnapshot({ threadId, projectId: null, directoryId: 3 }),
+    });
+    renderWithProviders(<Workspace />, { ipc });
+    await waitFor(() => expect(notify).toBeDefined());
+    act(() => notify("solo"));
+    await act(async () => projects.release());
+    await screen.findByText(sampleProject.displayName);
+    await act(async () => lookup.release());
+    await waitFor(() => expect(useAppStore.getState().activeThreadId).toBe("solo"));
+    act(() => notify("other"));
+    act(() => useAppStore.getState().selectProject(1));
+    await act(async () => late.release());
+    expect(useAppStore.getState()).toMatchObject({ activeProjectId: 1, activeThreadId: null });
   });
 
   it("restores an existing independent session with no projects", async () => {

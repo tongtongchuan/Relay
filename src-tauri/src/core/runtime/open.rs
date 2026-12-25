@@ -55,9 +55,7 @@ impl<'a> OpenOperation<'a> {
             .map(String::as_str)
             .unwrap_or(self.thread_id);
         let session = self.service.inner.store.visible_session(root)?;
-        if session.scope() != self.lifetime.location.scope
-            || session.directory_id != self.lifetime.location.directory.as_ref().map(|d| d.id)
-        {
+        if !self.lifetime.location.owns(&session) {
             return Err(CoreError::not_found("Thread", root));
         }
         if session.is_archived() {

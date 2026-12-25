@@ -486,21 +486,10 @@ pub async fn shell_open_path(
         .core
         .resolve_target(&target)?
         .ok_or_else(|| CoreError::new(codes::PROJECT_PATH_INVALID, "No working directory"))?;
-    let requested = registered_directory(&location.cwd)?;
+    let requested = location.checked_cwd()?;
     app.opener()
         .open_path(requested, None::<&str>)
         .map_err(|error| CoreError::internal("Could not open path").with_detail(error.to_string()))
-}
-
-fn registered_directory(path: &str) -> CoreResult<String> {
-    let canonical = crate::core::directories::normalize_directory(path)?;
-    if canonical != path {
-        return Err(CoreError::new(
-            codes::PROJECT_PATH_INVALID,
-            "Working directory has changed",
-        ));
-    }
-    Ok(canonical)
 }
 
 #[tauri::command]
@@ -652,8 +641,8 @@ mod tests {
             .add_project(root.path().to_str().unwrap(), Some("Demo"), 0)
             .unwrap();
         let target = ConversationTarget::project(project.id);
-        let cwd = store.resolve_target(&target).unwrap().unwrap().cwd;
-        assert_eq!(registered_directory(&cwd).unwrap(), cwd);
+        let mut location = store.resolve_target(&target).unwrap().unwrap();
+        assert_eq!(location.checked_cwd().unwrap(), location.cwd);
         assert!(
             store
                 .resolve_target(&ConversationTarget::project(project.id + 1))
@@ -663,10 +652,9 @@ mod tests {
         assert!(store.resolve_target(&target).is_err());
         let file = root.path().join("file.txt");
         std::fs::write(&file, "not a directory").unwrap();
+        location.cwd = file.to_str().unwrap().to_owned();
         assert_eq!(
-            registered_directory(file.to_str().unwrap())
-                .unwrap_err()
-                .code,
+            location.checked_cwd().unwrap_err().code,
             codes::PROJECT_PATH_INVALID
         );
     }
