@@ -30,6 +30,42 @@ const SESSION_COLUMNS: &str = "s.thread_id, s.project_id, s.forked_from, s.creat
     s.archived_at, s.codex_archive_pending, s.missing, s.model_override, s.thinking_override, \
     s.approval_preset, s.plan_mode, s.last_opened_at, s.directory_id, s.fork_position_json, s.last_sent_at, s.pin_order, s.reading_state_json";
 
+fn session_list_sql(scoped: bool) -> String {
+    // An OR guard for unscoped reads prevents SQLite from seeking by project.
+    // IS also matches NULL for the independent scope.
+    let owner = if scoped {
+        " AND s.project_id IS ?2"
+    } else {
+        ""
+    };
+    format!(
+        "SELECT {SESSION_COLUMNS} FROM visible_sessions s
+         WHERE (?1 OR s.archived_at IS NULL){owner}
+         ORDER BY COALESCE(s.last_opened_at, s.created_at) DESC, s.thread_id ASC"
+    )
+}
+
+#[test]
+fn scoped_session_lists_seek_by_project_even_for_independent_threads() {
+    let store = Store::open_in_memory().unwrap();
+    let conn = store.conn.lock();
+    let mut stmt = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", session_list_sql(true)))
+        .unwrap();
+    for id in [Some(1_i64), None] {
+        let plan = stmt
+            .query_map(params![true, id], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("SEARCH s USING INDEX idx_sessions_project")),
+            "{plan:?}"
+        );
+    }
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -268,20 +304,14 @@ impl Store {
         include_archived: bool,
     ) -> CoreResult<Vec<Session>> {
         let conn = self.conn.lock();
-        let sql = format!(
-            "SELECT {SESSION_COLUMNS} FROM visible_sessions s
-             WHERE (?1 OR s.project_id IS ?2) AND (?3 OR s.archived_at IS NULL)
-             ORDER BY COALESCE(s.last_opened_at, s.created_at) DESC, s.thread_id ASC"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(
-            params![
-                scope.is_none(),
-                scope.and_then(SessionScope::project_id),
-                include_archived
-            ],
-            session_from_row,
-        )?;
+        let mut stmt = conn.prepare_cached(&session_list_sql(scope.is_some()))?;
+        let rows = match scope {
+            Some(scope) => stmt.query_map(
+                params![include_archived, scope.project_id()],
+                session_from_row,
+            )?,
+            None => stmt.query_map([include_archived], session_from_row)?,
+        };
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
