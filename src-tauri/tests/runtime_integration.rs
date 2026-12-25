@@ -794,6 +794,44 @@ async fn goal_fork_and_plan_mode_round_trip() {
     harness.runtime.close_all().await.unwrap();
 }
 
+// A fork is a new thread, see `presets::thread_overrides`.
+#[tokio::test]
+async fn forks_start_read_only_unless_codex_decides() {
+    let harness = harness("complete").await;
+    for (preset, sandbox) in [
+        (ApprovalPreset::CodexDefault, None),
+        (ApprovalPreset::WorkspaceWrite, Some("read-only")),
+        (ApprovalPreset::FullAccess, Some("read-only")),
+    ] {
+        let options = DraftOptions {
+            approval_preset: Some(preset),
+            ..Default::default()
+        };
+        let draft = DraftInput {
+            options,
+            ..message("original")
+        };
+        let original = harness
+            .runtime
+            .start_thread(harness.project_id, draft)
+            .await
+            .unwrap();
+        wait_snapshot(
+            &harness.runtime,
+            &original.thread_id,
+            "original idle",
+            |s| s.status == ThreadLifecycleStatus::Idle,
+        )
+        .await;
+        let forked = harness.runtime.fork(&original.thread_id).await.unwrap();
+        assert_eq!(forked.options.approval_preset, preset);
+        let forks = requests(&harness.log_path, "thread/fork");
+        let params = &forks.last().unwrap()["params"];
+        assert_eq!(params.get("sandbox").and_then(Value::as_str), sandbox);
+    }
+    harness.runtime.close_all().await.unwrap();
+}
+
 #[tokio::test]
 async fn first_turn_uses_submitted_options_and_reopening_keeps_them() {
     let harness = harness("complete").await;

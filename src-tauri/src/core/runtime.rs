@@ -784,8 +784,15 @@ impl RuntimeService {
             .get_session_with_project(thread_id)?
             .ok_or_else(|| CoreError::not_found("Thread", thread_id))?;
         let lifetime = self.project_lifetime(session.project_id)?;
+        let sandbox = presets::thread_overrides(&session.options)
+            .approval
+            .map(|approval| approval.sandbox);
         let response = lifetime
-            .run(self.inner.engine.fork_thread(thread_id, &project.path))
+            .run(
+                self.inner
+                    .engine
+                    .fork_thread(thread_id, &project.path, sandbox),
+            )
             .await?;
         let new_thread_id = response.thread.id.clone();
         if new_thread_id.trim().is_empty() {
