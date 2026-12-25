@@ -265,6 +265,7 @@ mod tests {
                 model: Some("gpt-5".into()),
                 thinking: Some("high".into()),
                 approval_preset: Some(crate::core::model::ApprovalPreset::WorkspaceWrite),
+                use_app_default: false,
                 plan_mode: true,
             },
             ..Default::default()

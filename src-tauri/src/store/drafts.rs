@@ -19,7 +19,6 @@ impl Store {
             keys(target),
             |row| Ok(Draft {
                 recovery: None,
-                recovery_thread_id: None,
                 target: target.clone(),
                 revision: row.get(0)?,
                 input: json_column(row, 1)?,
@@ -31,8 +30,7 @@ impl Store {
             && let Some(id) = &value.input.submission_id
             && let Some(start) = self.first_start(id)?
         {
-            value.recovery = Some(start.phase);
-            value.recovery_thread_id = start.thread_id;
+            value.recovery = Some(start.recovery());
         }
         Ok(draft)
     }
@@ -79,8 +77,7 @@ impl Store {
             |row| row.get(0),
         )?;
         Ok(Draft {
-            recovery: start.as_ref().map(|start| start.phase),
-            recovery_thread_id: start.and_then(|start| start.thread_id),
+            recovery: start.map(|start| start.recovery()),
             target: target.clone(),
             revision,
             input,

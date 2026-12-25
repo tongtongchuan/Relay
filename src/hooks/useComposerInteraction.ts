@@ -178,7 +178,13 @@ export function useComposerInteraction(
         return run("options", () => actions.setOptions(snapshot, patch));
       }
       if (archived || busyAction) return;
-      input.edit(({ options }) => ({ options: { ...draftDefaults, ...options, ...patch } }));
+      input.edit(({ options, submissionId }) => {
+        const next = { ...draftDefaults, ...options, ...patch };
+        if (target.kind === "newIndependent" && submissionId && "approvalPreset" in patch) {
+          next.useAppDefault = patch.approvalPreset === null;
+        }
+        return { options: next };
+      });
     },
     changeGoal: (objective: string) => snapshot && run("goal", () => objective
       ? actions.setGoal(snapshot.threadId, objective)

@@ -187,6 +187,21 @@ impl Store {
         Ok(())
     }
 
+    pub(super) fn check_working_path(conn: &Connection, path: &std::path::Path) -> CoreResult<()> {
+        let root = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key='independent_root'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .map(Into::into);
+        let database_dir = conn
+            .path()
+            .and_then(|p| std::path::Path::new(p).parent().map(ToOwned::to_owned));
+        crate::core::directories::check_working_path(path, root, database_dir)
+    }
+
     pub fn register_directory(&self, path: &str, source: DirectorySource) -> CoreResult<Directory> {
         let conn = self.conn.lock();
         let path = normalize_directory(path)?;

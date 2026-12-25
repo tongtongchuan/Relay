@@ -481,7 +481,9 @@ impl TransportInner {
                 let result = match (value.get("result"), value.get("error")) {
                     (Some(result), None) => Ok(result.clone()),
                     (None, Some(error))
-                        if let Ok(error) = serde_json::from_value::<RpcError>(error.clone()) =>
+                        if error.is_object()
+                            && let Ok(error) =
+                                serde_json::from_value::<RpcError>(error.clone()) =>
                     {
                         Err(rpc_failure(&pending.method, error))
                     }

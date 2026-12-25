@@ -2,15 +2,17 @@
 //! probe is advisory. The final check runs under a SQLite write transaction.
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 
 use super::Store;
-use crate::core::directories::{default_root, directory_identity, normalize_directory};
+use crate::core::directories::{
+    DirectoryIdentity, contains, directory_identity, normalize_directory,
+};
 use crate::core::errors::{CoreError, CoreResult};
 
 trait Trash {
     fn available(&self, path: &Path) -> bool;
-    fn put(&self, path: &Path, identity: &str) -> CoreResult<()>;
+    fn put(&self, path: &Path, identity: &DirectoryIdentity) -> CoreResult<()>;
 }
 
 struct SystemTrash;
@@ -22,7 +24,7 @@ impl Trash for SystemTrash {
     fn available(&self, _: &Path) -> bool {
         false
     }
-    fn put(&self, _: &Path, _: &str) -> CoreResult<()> {
+    fn put(&self, _: &Path, _: &DirectoryIdentity) -> CoreResult<()> {
         Err(unsafe_path())
     }
 }
@@ -31,27 +33,13 @@ fn unsafe_path() -> CoreError {
     CoreError::invalid_request("Cannot safely move this directory to the trash")
 }
 
-// Compare components and actual ancestor identities (including bind aliases).
-fn contains(parent: &Path, child: &Path) -> CoreResult<bool> {
-    if child.starts_with(parent) {
-        return Ok(true);
-    }
-    let key = directory_identity(parent)?;
-    for ancestor in child.ancestors() {
-        if directory_identity(ancestor)? == key {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 fn checked_directory(
     conn: &Connection,
     id: i64,
     owner: &str,
     trash: &impl Trash,
-) -> CoreResult<(PathBuf, String)> {
-    let (path, identity): (String, String) = conn.query_row(
+) -> CoreResult<(PathBuf, DirectoryIdentity)> {
+    let (path, registered): (String, String) = conn.query_row(
         "SELECT path,identity FROM directories WHERE id=?1 AND trashed=0 AND source='relay' AND identity IS NOT NULL
          AND EXISTS (SELECT 1 FROM independent_starts WHERE directory_id=?1 AND phase='accepted')
          AND NOT EXISTS(SELECT 1 FROM sessions WHERE directory_id=?1 AND thread_id<>?2)",
@@ -59,58 +47,43 @@ fn checked_directory(
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let target = PathBuf::from(&path);
+    let identity = directory_identity(&target)?;
     if target.parent().and_then(Path::parent).is_none()
-        || identity.ends_with(":0")
+        || !identity.verifies(&registered)
         || normalize_directory(&path)? != path
-        || directory_identity(&target)? != identity
         || !trash.available(&target)
     {
         return Err(unsafe_path());
     }
+    Store::check_working_path(conn, &target)?;
+    // An accepted receipt with no remaining session only records history.
+    // Keep checking existing folders and any possible overlap. Only a missing,
+    // unrelated historical path may be ignored. Unknown ownership fails closed.
     let mut paths = conn.prepare(
-        "SELECT path FROM project_folders UNION SELECT path FROM directories WHERE id<>?1 AND trashed=0
-         UNION SELECT candidate FROM independent_starts WHERE candidate IS NOT NULL")?;
-    for other in paths.query_map([id], |row| row.get::<_, String>(0))? {
-        let other = other?;
-        let canonical = normalize_directory(&other)?;
-        let other = Path::new(&other);
-        if other != Path::new(&canonical) || contains(other, &target)? || contains(&target, other)?
+        "SELECT path, 0 FROM project_folders
+         UNION ALL SELECT candidate, 0 FROM independent_starts WHERE candidate IS NOT NULL
+         UNION ALL SELECT d.path,
+             EXISTS(SELECT 1 FROM independent_starts i WHERE i.directory_id=d.id AND i.phase='accepted')
+             AND NOT EXISTS(SELECT 1 FROM sessions s WHERE s.directory_id=d.id)
+           FROM directories d WHERE d.id<>?1 AND d.trashed=0"
+    )?;
+    for row in paths.query_map([id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+    })? {
+        let (other, historical) = row?;
+        let path = Path::new(&other);
+        if historical
+            && !target.starts_with(path)
+            && !path.starts_with(&target)
+            && path
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
         {
-            return Err(unsafe_path());
+            continue;
         }
-    }
-    let mut protected = vec![
-        dirs::home_dir(),
-        dirs::desktop_dir(),
-        dirs::document_dir(),
-        dirs::download_dir(),
-        dirs::public_dir(),
-        dirs::picture_dir(),
-        dirs::video_dir(),
-        dirs::audio_dir(),
-        dirs::config_dir(),
-        dirs::data_dir(),
-        dirs::cache_dir(),
-        default_root(),
-        std::env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
-            .or_else(|| dirs::home_dir().map(|p| p.join(".codex"))),
-        conn.path()
-            .and_then(|p| Path::new(p).parent().map(Path::to_owned)),
-    ];
-    if let Some(root) = conn
-        .query_row(
-            "SELECT value FROM settings WHERE key='independent_root'",
-            [],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
-    {
-        protected.push(Some(root.into()));
-    }
-    for dir in protected.into_iter().flatten() {
-        if dir.starts_with(&target)
-            || (dir.try_exists()? && contains(&target, &dir.canonicalize()?)?)
+        if normalize_directory(&other)? != other
+            || contains(path, &target)?
+            || contains(&target, path)?
         {
             return Err(unsafe_path());
         }
@@ -209,12 +182,16 @@ mod linux {
                 })
         }
 
-        fn put(&self, path: &Path, identity: &str) -> CoreResult<()> {
+        fn put(&self, path: &Path, identity: &DirectoryIdentity) -> CoreResult<()> {
             put_in(path, identity, open_trash(path)?)
         }
     }
 
-    fn put_in(path: &Path, identity: &str, (files, info): (File, File)) -> CoreResult<()> {
+    fn put_in(
+        path: &Path,
+        identity: &DirectoryIdentity,
+        (files, info): (File, File),
+    ) -> CoreResult<()> {
         let stage = Staging::create(path.parent().ok_or_else(unsafe_path)?)?;
         let name = path
             .file_name()
@@ -246,7 +223,7 @@ mod linux {
         )?;
         metadata.sync_all()?;
         let result = claim(&stage, path, name, identity, |claimed| {
-            if directory_identity(claimed)? != identity {
+            if directory_identity(claimed)? != *identity {
                 return Err(unsafe_path());
             }
             renameat_with(&stage.dir, "work", &files, &unique, RenameFlags::NOREPLACE)
@@ -266,11 +243,11 @@ mod linux {
         stage: &Staging,
         path: &Path,
         name: &str,
-        identity: &str,
+        identity: &DirectoryIdentity,
         recycle: impl FnOnce(&Path) -> CoreResult<()>,
     ) -> CoreResult<()> {
         let source = fd_path(&stage.parent, name);
-        if source.canonicalize()? != path || directory_identity(&source)? != identity {
+        if source.canonicalize()? != path || directory_identity(&source)? != *identity {
             return Err(unsafe_path());
         }
         renameat_with(
@@ -359,7 +336,7 @@ mod linux {
         }
         let handles = || (File::open(&files).unwrap(), File::open(&info).unwrap());
         let identity = directory_identity(&folder).unwrap();
-        assert!(put_in(&folder, "old identity", handles()).is_err());
+        assert!(put_in(&folder, &directory_identity(&files).unwrap(), handles()).is_err());
         assert!(folder.is_dir());
         assert_eq!(info.read_dir().unwrap().count(), 0);
         put_in(&folder, &identity, handles()).unwrap();
@@ -395,7 +372,7 @@ impl Trash for SystemTrash {
                 .is_ok()
     }
 
-    fn put(&self, path: &Path, identity: &str) -> CoreResult<()> {
+    fn put(&self, path: &Path, identity: &DirectoryIdentity) -> CoreResult<()> {
         use objc2_foundation::{NSFileManager, NSString, NSURL};
         // A file-reference URL follows the object, not a subsequent occupant
         // of the same pathname. Refuse a moved object before calling Finder.
@@ -410,7 +387,7 @@ impl Trash for SystemTrash {
         };
         if resolve().as_deref() != Some(name)
             || normalize_directory(name)? != name
-            || directory_identity(path)? != identity
+            || directory_identity(path)? != *identity
             || resolve().as_deref() != Some(name)
         {
             return Err(unsafe_path());
@@ -438,9 +415,9 @@ mod tests {
         fn available(&self, _: &Path) -> bool {
             self.available
         }
-        fn put(&self, path: &Path, identity: &str) -> CoreResult<()> {
+        fn put(&self, path: &Path, identity: &DirectoryIdentity) -> CoreResult<()> {
             assert!(self.available);
-            assert_eq!(directory_identity(path)?, identity);
+            assert_eq!(directory_identity(path)?, *identity);
             if self.fail {
                 return Err(CoreError::internal("simulated trash failure"));
             }
@@ -457,24 +434,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let location = store.allocate_directory("submission", "CON").unwrap();
-        let session = Session::new("first".into(), &location, ThreadOptions::default(), 1);
-        store
-            .transition_start(
-                "submission",
-                FirstDelivery::Allocated,
-                FirstDelivery::Starting,
-            )
-            .unwrap();
-        store.register_first_thread("submission", &session).unwrap();
-        store
-            .transition_start(
-                "submission",
-                FirstDelivery::Created,
-                FirstDelivery::Uncertain,
-            )
-            .unwrap();
-        store.accept_first_turn("submission", 100).unwrap();
+        let location = accepted(&store, "submission", "first");
         fs::write(Path::new(&location.cwd).join("important.txt"), "keep").unwrap();
         (
             store,
@@ -485,6 +445,77 @@ mod tests {
                 fail: false,
             },
         )
+    }
+
+    fn accepted(store: &Store, id: &str, thread: &str) -> SessionLocation {
+        let location = store.allocate_directory(id, "CON").unwrap();
+        let session = Session::new(thread.into(), &location, ThreadOptions::default(), 1);
+        store
+            .transition_start(id, FirstDelivery::Allocated, FirstDelivery::Starting)
+            .unwrap();
+        store.register_first_thread(id, &session).unwrap();
+        store
+            .transition_start(id, FirstDelivery::Created, FirstDelivery::Uncertain)
+            .unwrap();
+        store.accept_first_turn(id, 100).unwrap();
+        location
+    }
+
+    #[test]
+    fn moved_retained_folder_does_not_block_an_unrelated_conversation() {
+        let root = tempfile::tempdir().unwrap();
+        let (store, a, bin) = setup(root.path());
+        let b = accepted(&store, "submission-b", "second");
+        let id = b.directory_id().unwrap();
+        let eligible = || checked_directory(&store.conn.lock(), id, "second", &bin);
+        assert_eq!(eligible().unwrap().0, Path::new(&b.cwd));
+        let moved = root.path().join("moved");
+        fs::rename(&a.cwd, &moved).unwrap();
+        assert!(
+            eligible().is_err(),
+            "a missing live reference must still block trash"
+        );
+        fs::rename(&moved, &a.cwd).unwrap();
+        store.delete_session("first").unwrap();
+        fs::rename(&a.cwd, &moved).unwrap();
+        assert_eq!(eligible().unwrap().0, Path::new(&b.cwd));
+        assert_eq!(
+            store.first_start("submission").unwrap().unwrap().phase,
+            FirstDelivery::Accepted
+        );
+        store.delete_session("second").unwrap();
+        store.move_to_trash(id, &b.cwd, &bin).unwrap();
+        assert!(bin.destination.is_dir());
+        assert_eq!(
+            fs::read_to_string(moved.join("important.txt")).unwrap(),
+            "keep"
+        );
+    }
+
+    #[test]
+    fn missing_pending_or_unclassified_directories_still_prevent_recycling() {
+        for pending in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let (store, a, bin) = setup(root.path());
+            let path = if pending {
+                store
+                    .allocate_directory("unfinished", "unfinished")
+                    .unwrap()
+                    .cwd
+            } else {
+                let path = root.path().join("unclassified");
+                fs::create_dir(&path).unwrap();
+                store
+                    .register_directory(path.to_str().unwrap(), DirectorySource::User)
+                    .unwrap()
+                    .path
+            };
+            fs::rename(path, root.path().join("moved")).unwrap();
+            assert!(
+                checked_directory(&store.conn.lock(), a.directory_id().unwrap(), "first", &bin)
+                    .is_err()
+            );
+        }
     }
 
     #[test]

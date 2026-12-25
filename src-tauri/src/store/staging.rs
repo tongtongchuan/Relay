@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, mkdirat, openat, renameat_with, unlinkat};
 
-use crate::core::directories::unix_identity;
+use crate::core::directories::{DirectoryIdentity, unix_identity};
 
 pub(super) struct Staging {
     pub parent: File,
@@ -39,7 +39,7 @@ impl Staging {
         Ok(Self { parent, dir, path })
     }
 
-    pub fn publish(&self, name: &str) -> io::Result<String> {
+    pub fn publish(&self, name: &str) -> io::Result<DirectoryIdentity> {
         mkdirat(&self.dir, "work", Mode::RWXU)?;
         let work = open_dir(&self.dir, "work")?;
         let identity = unix_identity(&work.metadata()?);

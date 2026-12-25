@@ -8,7 +8,8 @@ use crate::core::directories::{
 };
 use crate::core::errors::{CoreError, CoreResult};
 use crate::core::model::{
-    ConversationTarget, DirectorySource, FirstDelivery, Session, SessionLocation,
+    ApprovalPreset, ConversationTarget, DirectorySource, FirstDelivery, FirstRecovery, Session,
+    SessionLocation,
 };
 
 pub(crate) struct FirstStart {
@@ -16,6 +17,18 @@ pub(crate) struct FirstStart {
     pub directory_id: Option<i64>,
     pub thread_id: Option<String>,
     pub candidate: Option<String>,
+    session_approval_preset: Option<ApprovalPreset>,
+}
+
+impl FirstStart {
+    pub(super) fn recovery(self) -> FirstRecovery {
+        FirstRecovery {
+            phase: self.phase,
+            thread_id: self.thread_id,
+            session_approval_preset: self.session_approval_preset,
+            can_retry: self.phase.can_retry(),
+        }
+    }
 }
 
 fn phase_name(phase: FirstDelivery) -> &'static str {
@@ -32,13 +45,16 @@ fn phase_name(phase: FirstDelivery) -> &'static str {
 impl Store {
     pub(crate) fn first_start(&self, id: &str) -> CoreResult<Option<FirstStart>> {
         Ok(self.conn.lock().query_row(
-            "SELECT json_quote(phase), directory_id, thread_id, candidate FROM independent_starts WHERE submission_id=?1",
+            "SELECT json_quote(i.phase), i.directory_id, i.thread_id, i.candidate, s.approval_preset
+             FROM independent_starts i LEFT JOIN sessions s ON s.thread_id=i.thread_id
+             WHERE i.submission_id=?1",
             [id],
             |row| Ok(FirstStart {
                 phase: super::json_column(row, 0)?,
                 directory_id: row.get(1)?,
                 thread_id: row.get(2)?,
                 candidate: row.get(3)?,
+                session_approval_preset: row.get::<_, Option<String>>(4)?.as_deref().map(super::approval_preset_from_str),
             }),
         ).optional()?)
     }
@@ -119,7 +135,8 @@ impl Store {
                     .map(Some)
             };
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            let allocation = std::fs::create_dir(&path).map(|_| None::<String>);
+            let allocation = std::fs::create_dir(&path)
+                .map(|_| None::<crate::core::directories::DirectoryIdentity>);
             let identity = match allocation {
                 Ok(identity) => identity,
                 Err(error) => {
@@ -143,7 +160,7 @@ impl Store {
                 return Err(directory_error(&path));
             }
             let directory_id =
-                self.register_allocation(id, name, DirectorySource::Relay, actual)?;
+                self.register_allocation(id, name, DirectorySource::Relay, actual.record())?;
             return self.directory_location(directory_id);
         }
         Err(directory_error(&root))
@@ -231,19 +248,7 @@ impl Store {
     ) -> CoreResult<()> {
         let path = normalize_directory(path)?;
         let requested = Path::new(&path);
-        let root = self
-            .get_settings()?
-            .independent_root
-            .map(PathBuf::from)
-            .or_else(default_root);
-        if requested.parent().is_none()
-            || [dirs::home_dir(), dirs::document_dir(), default_root(), root]
-                .into_iter()
-                .flatten()
-                .any(|dir| dir.starts_with(requested))
-        {
-            return Err(directory_error(requested));
-        }
+        Self::check_working_path(&self.conn.lock(), requested)?;
         let draft_id = if *target == ConversationTarget::NewIndependent {
             Some(submission_id.ok_or_else(|| CoreError::invalid_request("Missing submission id"))?)
         } else {
@@ -259,7 +264,7 @@ impl Store {
                     id,
                     &path,
                     DirectorySource::User,
-                    directory_identity(requested)?,
+                    directory_identity(requested)?.record(),
                 )?;
                 return Ok(());
             }
@@ -268,7 +273,7 @@ impl Store {
         let dir = location
             .directory
             .ok_or_else(|| CoreError::invalid_request("Not independent"))?;
-        let identity = directory_identity(Path::new(&path))?;
+        let identity = directory_identity(requested)?.record();
         // Relocation is a user selection. Never transfer trash eligibility.
         if self.conn.lock().execute(
             "UPDATE directories SET path=?1, identity=?2, source='user'

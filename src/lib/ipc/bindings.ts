@@ -323,6 +323,11 @@ export type DraftOptions_Deserialize = {
 	model?: string | null,
 	thinking?: string | null,
 	approvalPreset?: ApprovalPreset | null,
+	/**
+	 *  Explicitly reset a recovered session to the app default. An untouched
+	 *  inherited preset stays with the session that was already created.
+	 */
+	useAppDefault?: boolean,
 	planMode?: boolean,
 };
 
@@ -331,12 +336,16 @@ export type DraftOptions_Serialize = {
 	model: string | null,
 	thinking: string | null,
 	approvalPreset: ApprovalPreset | null,
+	/**
+	 *  Explicitly reset a recovered session to the app default. An untouched
+	 *  inherited preset stays with the session that was already created.
+	 */
+	useAppDefault?: boolean,
 	planMode: boolean,
 };
 
 export type Draft_Deserialize = {
-	recovery?: FirstDelivery | null,
-	recoveryThreadId?: string | null,
+	recovery?: FirstRecovery_Deserialize | null,
 	target: ConversationTarget,
 	revision: number,
 	input: DraftInput_Deserialize,
@@ -344,8 +353,7 @@ export type Draft_Deserialize = {
 };
 
 export type Draft_Serialize = {
-	recovery?: FirstDelivery,
-	recoveryThreadId?: string,
+	recovery?: FirstRecovery_Serialize,
 	target: ConversationTarget,
 	revision: number,
 	input: DraftInput_Serialize,
@@ -379,6 +387,22 @@ export type FileSearchResult_Serialize = {
 };
 
 export type FirstDelivery = "reserved" | "allocated" | "starting" | "created" | "uncertain" | "accepted";
+
+export type FirstRecovery = FirstRecovery_Serialize | FirstRecovery_Deserialize;
+
+export type FirstRecovery_Deserialize = {
+	phase: FirstDelivery,
+	threadId?: string | null,
+	sessionApprovalPreset?: ApprovalPreset | null,
+	canRetry: boolean,
+};
+
+export type FirstRecovery_Serialize = {
+	phase: FirstDelivery,
+	threadId: string | null,
+	sessionApprovalPreset: ApprovalPreset | null,
+	canRetry: boolean,
+};
 
 export type ItemPosition = {
 	turnId: string,

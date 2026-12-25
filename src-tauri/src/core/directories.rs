@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::errors::{CoreError, CoreResult, codes};
 use super::model::SessionLocation;
@@ -21,7 +21,8 @@ impl SessionLocation {
                 .as_ref()
                 .and_then(|d| d.identity.as_ref())
                 .is_some_and(|expected| {
-                    directory_identity(Path::new(&canonical)).as_ref().ok() != Some(expected)
+                    !directory_identity(Path::new(&canonical))
+                        .is_ok_and(|id| id.record() == *expected)
                 })
         {
             return Err(invalid(CoreError::new(
@@ -97,19 +98,40 @@ pub(crate) fn directory_error(path: &Path) -> CoreError {
     .with_detail(path.display().to_string())
 }
 
-pub(crate) fn default_root() -> Option<std::path::PathBuf> {
-    dirs::document_dir()
-        .or_else(|| {
-            // Minimal Linux installations may not have XDG user-dirs configured.
-            dirs::home_dir().map(|home| home.join("Documents"))
-        })
-        .map(|docs| docs.join("Relay"))
+fn documents_dir() -> Option<PathBuf> {
+    // Minimal Linux installations may not have XDG user-dirs configured.
+    dirs::document_dir().or_else(|| dirs::home_dir().map(|home| home.join("Documents")))
+}
+
+pub(crate) fn default_root() -> Option<PathBuf> {
+    documents_dir().map(|docs| docs.join("Relay"))
+}
+
+/// Keep the on-disk representation and minimum evidence for recycling here.
+/// A file ID alone can be reused after a directory is replaced.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct DirectoryIdentity {
+    file_id: String,
+    birth: u128,
+}
+
+impl DirectoryIdentity {
+    pub(crate) fn record(&self) -> String {
+        format!("{}:{}", self.file_id, self.birth)
+    }
+
+    pub(crate) fn verifies(&self, registered: &str) -> bool {
+        self.birth != 0 && self.record() == registered
+    }
 }
 
 #[cfg(unix)]
-pub(crate) fn unix_identity(meta: &std::fs::Metadata) -> String {
+pub(crate) fn unix_identity(meta: &std::fs::Metadata) -> DirectoryIdentity {
     use std::os::unix::fs::MetadataExt;
-    format!("{}:{}:{}", meta.dev(), meta.ino(), birth_time(meta))
+    DirectoryIdentity {
+        file_id: format!("{}:{}", meta.dev(), meta.ino()),
+        birth: birth_time(meta),
+    }
 }
 
 fn birth_time(meta: &std::fs::Metadata) -> u128 {
@@ -120,7 +142,7 @@ fn birth_time(meta: &std::fs::Metadata) -> u128 {
         .unwrap_or(0)
 }
 
-pub(crate) fn directory_identity(path: &Path) -> CoreResult<String> {
+pub(crate) fn directory_identity(path: &Path) -> CoreResult<DirectoryIdentity> {
     let meta = path.symlink_metadata().map_err(|_| directory_error(path))?;
     if !meta.is_dir() {
         return Err(directory_error(path));
@@ -148,11 +170,68 @@ pub(crate) fn directory_identity(path: &Path) -> CoreResult<String> {
             }
             info.assume_init()
         };
-        Ok(format!(
-            "{}:{}:{}:{birth}",
-            info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
-        ))
+        Ok(DirectoryIdentity {
+            file_id: format!(
+                "{}:{}:{}",
+                info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
+            ),
+            birth,
+        })
     }
+}
+
+// Both paths must be canonical. Compare ancestor identities as well as
+// components so filesystem aliases cannot evade the containment check.
+pub(crate) fn contains(parent: &Path, child: &Path) -> CoreResult<bool> {
+    if child.starts_with(parent) {
+        return Ok(true);
+    }
+    let key = directory_identity(parent)?;
+    for ancestor in child.ancestors() {
+        if directory_identity(ancestor)? == key {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The candidate may be a conversation *inside* a protected folder, never
+/// that folder itself or an ancestor. Resolve aliases on both sides.
+pub(crate) fn check_working_path(
+    candidate: &Path,
+    configured_root: Option<PathBuf>,
+    database_dir: Option<PathBuf>,
+) -> CoreResult<()> {
+    let protected = [
+        dirs::home_dir(),
+        dirs::desktop_dir(),
+        documents_dir(),
+        dirs::download_dir(),
+        dirs::public_dir(),
+        dirs::picture_dir(),
+        dirs::video_dir(),
+        dirs::audio_dir(),
+        dirs::config_dir(),
+        dirs::data_dir(),
+        dirs::cache_dir(),
+        default_root(),
+        configured_root,
+        database_dir,
+        std::env::var_os("CODEX_HOME")
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|p| p.join(".codex"))),
+    ];
+    if candidate.parent().is_none() {
+        return Err(directory_error(candidate));
+    }
+    for dir in protected.into_iter().flatten() {
+        if dir.starts_with(candidate)
+            || (dir.try_exists()? && contains(candidate, &dir.canonicalize()?)?)
+        {
+            return Err(directory_error(candidate));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn directory_title(text: &str) -> String {
@@ -182,6 +261,18 @@ pub(crate) fn directory_title(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::strip_windows_verbatim_prefix;
+
+    #[test]
+    fn recycling_requires_birth_time_and_the_registered_identity() {
+        let mut id = super::DirectoryIdentity {
+            file_id: "1:2".into(),
+            birth: 0,
+        };
+        assert!(!id.verifies(&id.record()));
+        id.birth = 3;
+        assert!(id.verifies(&id.record()));
+        assert!(!id.verifies("1:2:4"));
+    }
 
     #[test]
     fn strips_windows_verbatim_drive_and_unc_prefixes() {

@@ -394,14 +394,11 @@ impl ThreadRuntime {
         &self,
         id: &str,
         input: &crate::core::model::DraftInput,
+        requested: super::ThreadOptions,
         plan: Option<PlanSupport>,
     ) -> CoreResult<()> {
         let _options = self.gate.options.lock().await;
-        // A retry uses the session's permissions unless the user explicitly
-        // edited the draft. A new global default only applies at creation.
-        let current = self.state.lock().await.options.clone();
-        let requested = input.options.clone().resolve(current.approval_preset);
-        if current != requested {
+        if self.state.lock().await.options != requested {
             self.set_options(requested).await?;
         }
         let prepared = self.prepare_turn_locked(plan).await?;

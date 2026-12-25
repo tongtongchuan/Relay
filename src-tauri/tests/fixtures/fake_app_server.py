@@ -13,6 +13,18 @@ import sys
 import time
 import uuid
 
+# Windows pipes inherit the local code page. JSON-RPC is UTF-8 in both directions.
+sys.stdin.reconfigure(encoding="utf-8")
+sys.stdout.reconfigure(encoding="utf-8")
+
+MALFORMED_ERRORS = {
+    "empty_error": {},
+    "missing_code": {"message": "missing code"},
+    "missing_message": {"code": -32602},
+    "array_error": [-32602, "invalid shape"],
+    "bad_code": {"code": "-32602", "message": "bad code"},
+    "bad_message": {"code": -32602, "message": None},
+}
 SCENARIO = os.environ.get("RELAY_FAKE_SCENARIO", "complete")
 STATE_DIR = pathlib.Path(os.environ.get("RELAY_FAKE_STATE_DIR", "."))
 LOG_PATH = os.environ.get("RELAY_FAKE_LOG")
@@ -250,19 +262,29 @@ def handle_turn_start(request_id, params):
         thread["model"] = params["model"]
     if params.get("effort"):
         thread["reasoningEffort"] = params["effort"]
+    malformed = MALFORMED_ERRORS.get(SCENARIO.removeprefix("turn_"))
     if (SCENARIO == "lost_queue_reply" and turn_number == 2) or (
-        SCENARIO in ("lost_first_reply", "conflicting_turn") and turn_number == 1
+        (SCENARIO in ("lost_first_reply", "conflicting_turn") or malformed is not None)
+        and turn_number == 1
     ):
         # The process accepted and completed the work but its reply never arrived.
         turn["status"] = "completed"
         thread["status"] = {"type": "idle"}
         save_thread(thread)
+        if malformed is not None:
+            send({"id": request_id, "error": malformed})
+            return
         if SCENARIO == "conflicting_turn":
             send({"id": request_id, "error": {"code": -32602, "message": "conflict"}, "result": {"turn": turn}})
             return
         sys.exit(7)
     save_thread(thread)
     set_active(thread["id"], turn_id)
+    if SCENARIO == "pending_first_ack":
+        (STATE_DIR / "active-before-ack").touch()
+        deadline = time.monotonic() + 10
+        while not (STATE_DIR / "release-ack").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
 
     respond(request_id, {"turn": turn})
     notify("turn/started", {"threadId": thread["id"], "turn": turn})
@@ -540,6 +562,10 @@ def handle_request(request_id, method, params):
             respond_error(request_id, -32602, "rejected start")
             return
         thread = new_thread(params.get("cwd"), params.get("model"))
+        malformed = MALFORMED_ERRORS.get(SCENARIO.removeprefix("start_"))
+        if malformed is not None:
+            send({"id": request_id, "error": malformed})
+            return
         if SCENARIO == "malformed_start":
             send({"id": request_id, "error": None})
             return

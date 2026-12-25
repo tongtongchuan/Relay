@@ -1,6 +1,50 @@
 use super::*;
 use crate::core::model::{Draft, FirstDelivery};
 
+impl FirstDelivery {
+    pub(crate) fn can_retry(self) -> bool {
+        matches!(self, Self::Reserved | Self::Allocated | Self::Created)
+    }
+}
+
+impl Draft {
+    fn first_options(&self, app_default: ApprovalPreset) -> ThreadOptions {
+        let session = self
+            .recovery
+            .as_ref()
+            .and_then(|r| r.session_approval_preset);
+        let options = self.input.options.clone();
+        let inherited = if options.use_app_default {
+            app_default
+        } else {
+            session.unwrap_or(app_default)
+        };
+        options.resolve(inherited)
+    }
+}
+
+// The first turn can be executing before the first status event or reply.
+// This guard also clears on cancellation, unlike a synthetic lifecycle event.
+#[derive(Default)]
+pub(super) struct PendingDelivery(AtomicBool);
+
+impl PendingDelivery {
+    pub(super) fn is_pending(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn begin(&self) -> impl Drop + '_ {
+        struct Guard<'a>(&'a AtomicBool);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        self.0.store(true, Ordering::SeqCst);
+        Guard(&self.0)
+    }
+}
+
 fn unknown_start() -> CoreError {
     CoreError::new(
         codes::START_UNCERTAIN,
@@ -86,17 +130,17 @@ impl RuntimeService {
         }
         let store = &self.inner.store;
         let start = store.first_start(id)?;
-        if let Some(start) = &start {
-            match start.phase {
+        if let Some(start) = &start
+            && !start.phase.can_retry()
+        {
+            return match start.phase {
                 FirstDelivery::Accepted => {
-                    return self
-                        .open_thread(start.thread_id.as_deref().ok_or_else(unknown_start)?)
-                        .await;
+                    self.open_thread(start.thread_id.as_deref().ok_or_else(unknown_start)?)
+                        .await
                 }
-                FirstDelivery::Starting => return Err(unknown_start()),
-                FirstDelivery::Uncertain => return Err(unknown_turn()),
-                FirstDelivery::Created | FirstDelivery::Allocated | FirstDelivery::Reserved => {}
-            }
+                FirstDelivery::Uncertain => Err(unknown_turn()),
+                _ => Err(unknown_start()),
+            };
         }
 
         let draft = store
@@ -106,10 +150,7 @@ impl RuntimeService {
                 CoreError::invalid_request("Save the current independent draft before sending")
             })?;
         validate_input(&input)?;
-        let options = input
-            .options
-            .clone()
-            .resolve(store.get_settings()?.default_approval_preset);
+        let options = draft.first_options(store.get_settings()?.default_approval_preset);
         let mut cancel = self.inner.shutdown_cancel.subscribe();
         let plan = tokio::select! {
             biased;
@@ -151,6 +192,9 @@ impl RuntimeService {
                         FirstDelivery::Starting,
                         FirstDelivery::Allocated,
                     )?;
+                    // Release the child process's cwd before offering relocation
+                    // or retry. Windows prevents renaming a process's cwd.
+                    transport.close().await;
                     return Err(error);
                 }
                 Err(RequestFailure::Uncertain(_)) => return Err(unknown_start()),
@@ -170,7 +214,7 @@ impl RuntimeService {
             }
             let mut state = state_from_thread(
                 &thread,
-                options,
+                options.clone(),
                 response.model.or(thread.model.clone()),
                 response
                     .reasoning_effort
@@ -187,7 +231,9 @@ impl RuntimeService {
                 .await
                 .ok_or_else(shutting_down_error)?
         };
-        let result = self.deliver_first(&runtime, id, &draft, plan, epoch).await;
+        let result = self
+            .deliver_first(&runtime, id, &draft, options, plan, epoch)
+            .await;
         self.inner
             .event_sink
             .sessions_changed(SessionScope::Independent);
@@ -199,6 +245,7 @@ impl RuntimeService {
         runtime: &ThreadRuntime,
         id: &str,
         draft: &Draft,
+        options: ThreadOptions,
         plan: Option<PlanSupport>,
         epoch: u64,
     ) -> CoreResult<ThreadSnapshot> {
@@ -213,7 +260,10 @@ impl RuntimeService {
             }
         }
         let store = &self.inner.store;
-        let result = runtime.start_first_turn(id, &draft.input, plan).await;
+        let _pending = runtime.first_delivery.begin();
+        let result = runtime
+            .start_first_turn(id, &draft.input, options, plan)
+            .await;
         match result {
             Ok(_) => {
                 store

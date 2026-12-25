@@ -2250,6 +2250,15 @@ async fn independent_restart_reuses_only_confirmed_steps() {
         ("lost_first_reply", FirstDelivery::Uncertain, 1, 1),
         ("lost_start", FirstDelivery::Starting, 1, 0),
         ("malformed_start", FirstDelivery::Starting, 1, 0),
+        ("start_empty_error", FirstDelivery::Starting, 1, 0),
+        ("start_array_error", FirstDelivery::Starting, 1, 0),
+        ("start_bad_code", FirstDelivery::Starting, 1, 0),
+        ("turn_bad_message", FirstDelivery::Uncertain, 1, 1),
+        ("start_missing_code", FirstDelivery::Starting, 1, 0),
+        ("start_missing_message", FirstDelivery::Starting, 1, 0),
+        ("turn_empty_error", FirstDelivery::Uncertain, 1, 1),
+        ("turn_missing_code", FirstDelivery::Uncertain, 1, 1),
+        ("turn_missing_message", FirstDelivery::Uncertain, 1, 1),
         ("conflicting_turn", FirstDelivery::Uncertain, 1, 1),
     ] {
         let (mut h, root) = harness(scenario).await;
@@ -2268,7 +2277,12 @@ async fn independent_restart_reuses_only_confirmed_steps() {
         let original = h.core.resolve_target(&target).unwrap().unwrap();
         h.restart("complete").await;
         let draft = h.core.get_draft(&target).await.unwrap().unwrap();
-        assert_eq!(draft.recovery.as_ref(), Some(&stage));
+        let recovery = draft.recovery.as_ref().unwrap();
+        assert_eq!(recovery.phase, stage);
+        assert_eq!(
+            recovery.can_retry,
+            matches!(stage, FirstDelivery::Allocated | FirstDelivery::Created)
+        );
         assert_eq!(draft.input, input);
         let sessions = h
             .core
@@ -2424,4 +2438,191 @@ async fn rejected_turn_keeps_the_original_preset_and_allows_deleting_the_empty_t
         assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
         h.core.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn recovered_permission_matches_the_retry_policy_after_restart_or_explicit_reset() {
+    for reset in [false, true] {
+        let (mut h, root) = harness("turn_start_error").await;
+        h.set_root(&root).await;
+        let target = ConversationTarget::NewIndependent;
+        let mut input = independent_input();
+        input.options.approval_preset = reset.then_some(ApprovalPreset::FullAccess);
+        h.core
+            .update_settings(relay_lib::core::model::SettingsUpdate {
+                default_approval_preset: Some(if reset {
+                    ApprovalPreset::ReadOnly
+                } else {
+                    ApprovalPreset::FullAccess
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        h.core.save_draft(&target, input.clone()).await.unwrap();
+        h.core
+            .start_thread(&target, input.clone())
+            .await
+            .unwrap_err();
+        assert!(!h.core.has_running_threads().await);
+        assert_eq!(
+            h.last_turn_start()["message"]["params"]["sandboxPolicy"]["type"],
+            "dangerFullAccess"
+        );
+        h.core
+            .update_settings(relay_lib::core::model::SettingsUpdate {
+                default_approval_preset: Some(ApprovalPreset::ReadOnly),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        if reset {
+            input.options.approval_preset = None;
+            input.options.use_app_default = true;
+            let saved = h.core.save_draft(&target, input.clone()).await.unwrap();
+            assert_eq!(
+                saved.recovery.unwrap().session_approval_preset,
+                Some(ApprovalPreset::FullAccess)
+            );
+        }
+        h.restart("complete").await;
+        let recovered = h.core.get_draft(&target).await.unwrap().unwrap();
+        assert_eq!(recovered.input, input);
+        let recovery = recovered.recovery.unwrap();
+        assert!(recovery.can_retry);
+        assert_eq!(
+            recovery.session_approval_preset,
+            Some(ApprovalPreset::FullAccess)
+        );
+        let sent = h.core.start_thread(&target, recovered.input).await.unwrap();
+        assert_eq!(Some(sent.thread_id), recovery.thread_id);
+        let (preset, sandbox) = if reset {
+            (ApprovalPreset::ReadOnly, "readOnly")
+        } else {
+            (ApprovalPreset::FullAccess, "dangerFullAccess")
+        };
+        assert_eq!(sent.options.approval_preset, preset);
+        assert_eq!(
+            h.last_turn_start()["message"]["params"]["sandboxPolicy"]["type"],
+            sandbox
+        );
+        assert_eq!(h.count_rpc("thread/start"), 1);
+        h.core.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn quit_and_update_require_confirmation_before_the_first_turn_acknowledgement() {
+    for retry in [false, true] {
+        let (mut h, root) = harness(if retry {
+            "turn_start_error"
+        } else {
+            "pending_first_ack"
+        })
+        .await;
+        h.set_root(&root).await;
+        let target = ConversationTarget::NewIndependent;
+        let input = independent_input();
+        h.core.save_draft(&target, input.clone()).await.unwrap();
+        if retry {
+            h.core
+                .start_thread(&target, input.clone())
+                .await
+                .unwrap_err();
+            h.restart("pending_first_ack").await;
+        }
+        assert!(!h.core.has_running_threads().await);
+        let mut events = h.core.subscribe_events();
+        let core = Arc::clone(&h.core);
+        let pending = tokio::spawn(async move { core.start_thread(&target, input).await });
+        let state = h._dir.path().join("state");
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while !state.join("active-before-ack").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("fixture must be active with no reply or notification");
+        assert!(!pending.is_finished());
+        assert!(h.core.has_running_threads().await);
+        std::fs::write(state.join("release-ack"), "").unwrap();
+        let snapshot = pending.await.unwrap().unwrap();
+        wait_for_status(
+            &mut events,
+            &snapshot.thread_id,
+            ThreadLifecycleStatus::Idle,
+        )
+        .await;
+        assert!(!h.core.has_running_threads().await);
+        h.core.shutdown().await.unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn relocation_rejects_aliased_documents_and_default_root_but_accepts_a_subfolder() {
+    use std::fs;
+    // Isolate the OS directory lookup without changing process-global env
+    // variables in a multithreaded test runner.
+    if std::env::var_os("RELAY_TEST_DOCUMENTS_ALIAS").is_none() {
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir_all(home.path().join("actual/Relay/notes")).unwrap();
+        std::os::unix::fs::symlink(home.path().join("actual"), home.path().join("Documents"))
+            .unwrap();
+        fs::write(
+            home.path().join("user-dirs.dirs"),
+            "XDG_DOCUMENTS_DIR=\"$HOME/Documents\"\n",
+        )
+        .unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "relocation_rejects_aliased_documents_and_default_root_but_accepts_a_subfolder",
+            ])
+            .env("RELAY_TEST_DOCUMENTS_ALIAS", "1")
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let home = dirs::home_dir().unwrap();
+    let alias = home.join("Documents");
+    assert_eq!(dirs::document_dir().unwrap(), alias);
+    let (h, root) = harness("reject_start").await;
+    h.set_root(&root).await;
+    let target = ConversationTarget::NewIndependent;
+    let input = independent_input();
+    h.core.save_draft(&target, input.clone()).await.unwrap();
+    h.core
+        .start_thread(&target, input.clone())
+        .await
+        .unwrap_err();
+    let original = h.core.resolve_target(&target).unwrap();
+    let submission = input.submission_id.as_deref();
+    for base in [&alias, &home.join("actual")] {
+        for protected in [base.clone(), base.join("Relay")] {
+            let error = h
+                .core
+                .relocate_directory(&target, protected.to_str().unwrap(), submission)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, codes::DIRECTORY_INVALID);
+            assert_eq!(h.core.resolve_target(&target).unwrap(), original);
+        }
+    }
+    let notes = alias.join("Relay/notes");
+    h.core
+        .relocate_directory(&target, notes.to_str().unwrap(), submission)
+        .await
+        .unwrap();
+    let relocated = h.core.resolve_target(&target).unwrap().unwrap();
+    assert_eq!(
+        relocated.roots,
+        vec![home.join("actual/Relay/notes").to_str().unwrap()]
+    );
+    assert_eq!(relocated.directory_id(), original.unwrap().directory_id());
+    h.core.shutdown().await.unwrap();
 }

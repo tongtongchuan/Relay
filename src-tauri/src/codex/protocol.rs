@@ -33,9 +33,9 @@ impl std::fmt::Display for RpcId {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RpcError {
-    #[serde(default)]
+    // Both fields are required proof of a JSON-RPC rejection. Never infer a
+    // rejection from a partial response to a non-idempotent operation.
     pub code: i64,
-    #[serde(default)]
     pub message: String,
     #[serde(default)]
     pub data: Option<Value>,

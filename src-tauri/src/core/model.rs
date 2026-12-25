@@ -309,6 +309,10 @@ pub struct DraftOptions {
     pub model: Option<String>,
     pub thinking: Option<String>,
     pub approval_preset: Option<ApprovalPreset>,
+    /// Explicitly reset a recovered session to the app default. An untouched
+    /// inherited preset stays with the session that was already created.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub use_app_default: bool,
     pub plan_mode: bool,
 }
 
@@ -387,11 +391,18 @@ pub enum FirstDelivery {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
+pub struct FirstRecovery {
+    pub phase: FirstDelivery,
+    pub thread_id: Option<String>,
+    pub session_approval_preset: Option<ApprovalPreset>,
+    pub can_retry: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
 pub struct Draft {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recovery: Option<FirstDelivery>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recovery_thread_id: Option<String>,
+    pub recovery: Option<FirstRecovery>,
     pub target: ConversationTarget,
     pub revision: i64,
     pub input: DraftInput,

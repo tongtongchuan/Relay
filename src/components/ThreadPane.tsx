@@ -284,7 +284,9 @@ export function ThreadPane({
   }
 
   const target = project ? projectTarget(project.id) : independentTarget;
-  const path = project ? primaryPath(project) : draft?.recovery ? folder : null;
+  const recovery = draft?.recovery;
+  const reviewThread = recovery?.phase === "uncertain" ? recovery.threadId : null;
+  const path = project ? primaryPath(project) : recovery ? folder : null;
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-canvas">
@@ -293,7 +295,7 @@ export function ThreadPane({
         sidebarVisible={sidebarVisible}
         onShowSidebar={showSidebar}
         onOpenFolder={project ? () => void ipc.shellOpenPath(target).catch(toastError) : undefined}
-        {...(draft?.recovery ? independentFolder : {})}
+        {...(recovery ? independentFolder : {})}
       />
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto py-8">
         <div className="my-auto pb-[6vh]">
@@ -305,17 +307,17 @@ export function ThreadPane({
               <span className="truncate" title={path ?? undefined}>{path ?? t("directory.onSend")}</span>
             </p>
           </div>
-          {!project && draft?.recovery && (
+          {!project && recovery && (
             <div className="thread-column mb-3">
               <Banner tone="info">
-                {draft.recovery === "uncertain" ? t("error.deliveryUncertain")
-                  : draft.recovery === "starting" ? t("error.startUncertain") : t("directory.retry")}
-                {draft.recoveryThreadId && draft.recovery === "uncertain" && (
-                  <Button size="sm" variant="ghost" onClick={() => actions.selectThread(null, draft.recoveryThreadId!)}>
+                {recovery.phase === "uncertain" ? t("error.deliveryUncertain")
+                  : recovery.phase === "starting" ? t("error.startUncertain") : t("directory.retry")}
+                {reviewThread && (
+                  <Button size="sm" variant="ghost" onClick={() => actions.selectThread(null, reviewThread)}>
                     {t("directory.review")}
                   </Button>
                 )}
-                {draft.recovery === "reserved" && (
+                {recovery.phase === "reserved" && (
                   <Button size="sm" variant="ghost" onClick={() => void relocate()}>{t("directory.locate")}</Button>
                 )}
               </Banner>

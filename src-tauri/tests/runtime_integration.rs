@@ -838,6 +838,7 @@ async fn first_turn_uses_submitted_options_and_reopening_keeps_them() {
         model: Some("gpt-5".into()),
         thinking: Some("high".into()),
         approval_preset: Some(ApprovalPreset::WorkspaceWrite),
+        use_app_default: false,
         plan_mode: true,
     };
     // The editor can send a newer selection before the debounced save fires.

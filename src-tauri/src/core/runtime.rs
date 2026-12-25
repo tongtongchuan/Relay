@@ -220,6 +220,7 @@ struct ThreadRuntime {
     // claim. Delivery acquires op, options, then queue in that order.
     queue: AsyncMutex<()>,
     pending_raw: SyncMutex<HashMap<String, PendingEntry>>,
+    first_delivery: independent::PendingDelivery,
     closing: AtomicBool,
     gate: Arc<OpenGate>,
 }
@@ -1145,7 +1146,7 @@ impl RuntimeService {
         let mut running = Vec::new();
         for runtime in candidates {
             let state = runtime.state.lock().await;
-            if state.busy() {
+            if state.busy() || runtime.first_delivery.is_pending() {
                 running.push(runtime.thread_id.clone());
             }
         }
@@ -1237,6 +1238,7 @@ impl ThreadRuntime {
             op: AsyncMutex::new(()),
             queue: AsyncMutex::new(()),
             pending_raw: SyncMutex::new(HashMap::new()),
+            first_delivery: independent::PendingDelivery::default(),
             closing: AtomicBool::new(false),
             gate,
         }
