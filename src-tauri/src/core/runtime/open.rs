@@ -89,10 +89,10 @@ impl<'a> OpenOperation<'a> {
         Ok(())
     }
 
-    pub(super) async fn run(
+    pub(super) async fn run<T>(
         &self,
-        work: impl AsyncFnOnce(Session) -> CoreResult<ThreadSnapshot>,
-    ) -> CoreResult<ThreadSnapshot> {
+        work: impl AsyncFnOnce(Session) -> CoreResult<T>,
+    ) -> CoreResult<T> {
         let mut gate_cancel = self.gate.cancel.subscribe();
         let mut shutdown_cancel = self.service.inner.shutdown_cancel.subscribe();
         let ancestors: Vec<_> = self

@@ -9,8 +9,8 @@ use relay_lib::codex::{CodexLaunch, ProcessCodexEngine};
 use relay_lib::core::errors::codes;
 use relay_lib::core::events::{CoreEvent, ThreadEvent};
 use relay_lib::core::model::{
-    ApprovalPreset, CodexProbe, ConversationTarget, DraftInput, DraftOptions, Project,
-    ProjectAddResult, SendOutcome, SessionScope, ThreadLifecycleStatus, ThreadOptions,
+    ApprovalPreset, CodexProbe, ConversationTarget, DraftApproval, DraftInput, DraftOptions,
+    Project, ProjectAddResult, SendOutcome, SessionScope, ThreadLifecycleStatus, ThreadOptions,
     TimelineItemKind,
 };
 use relay_lib::core::{RelayCore, RelayCoreConfig};
@@ -929,7 +929,7 @@ async fn lost_first_reply_keeps_completed_history_and_draft_without_resending() 
     let core = &harness.core;
     let project = add_project(core, &path).await;
     let options = DraftOptions {
-        approval_preset: Some(ApprovalPreset::WorkspaceWrite),
+        approval_preset: Some(DraftApproval::Preset(ApprovalPreset::WorkspaceWrite)),
         ..Default::default()
     };
     let draft = core
@@ -2104,7 +2104,7 @@ fn independent_input() -> DraftInput {
     DraftInput {
         submission_id: Some(uuid::Uuid::new_v4().to_string()),
         options: DraftOptions {
-            approval_preset: Some(ApprovalPreset::WorkspaceWrite),
+            approval_preset: Some(DraftApproval::Preset(ApprovalPreset::WorkspaceWrite)),
             model: Some("gpt-5".into()),
             thinking: Some("medium".into()),
             ..Default::default()
@@ -2250,6 +2250,14 @@ async fn independent_restart_reuses_only_confirmed_steps() {
         ("lost_first_reply", FirstDelivery::Uncertain, 1, 1),
         ("lost_start", FirstDelivery::Starting, 1, 0),
         ("malformed_start", FirstDelivery::Starting, 1, 0),
+        ("thread_array_success", FirstDelivery::Starting, 1, 0),
+        ("thread_positional_success", FirstDelivery::Starting, 1, 0),
+        ("thread_blank_success", FirstDelivery::Starting, 1, 0),
+        ("thread_numeric_success", FirstDelivery::Starting, 1, 0),
+        ("turn_array_success", FirstDelivery::Uncertain, 1, 1),
+        ("turn_positional_success", FirstDelivery::Uncertain, 1, 1),
+        ("turn_blank_success", FirstDelivery::Uncertain, 1, 1),
+        ("turn_numeric_success", FirstDelivery::Uncertain, 1, 1),
         ("start_empty_error", FirstDelivery::Starting, 1, 0),
         ("start_array_error", FirstDelivery::Starting, 1, 0),
         ("start_bad_code", FirstDelivery::Starting, 1, 0),
@@ -2303,7 +2311,12 @@ async fn independent_restart_reuses_only_confirmed_steps() {
                     .open_thread(&sessions[0].session.thread_id)
                     .await
                     .unwrap();
-                assert!(!restored.items.is_empty());
+                if scenario.ends_with("_success") {
+                    assert!(restored.items.is_empty());
+                    assert_eq!(restored.status, ThreadLifecycleStatus::Idle);
+                } else {
+                    assert!(!restored.items.is_empty());
+                }
                 assert_eq!(
                     h.core.get_draft(&target).await.unwrap().unwrap().input,
                     input
@@ -2447,7 +2460,8 @@ async fn recovered_permission_matches_the_retry_policy_after_restart_or_explicit
         h.set_root(&root).await;
         let target = ConversationTarget::NewIndependent;
         let mut input = independent_input();
-        input.options.approval_preset = reset.then_some(ApprovalPreset::FullAccess);
+        input.options.approval_preset =
+            reset.then_some(DraftApproval::Preset(ApprovalPreset::FullAccess));
         h.core
             .update_settings(relay_lib::core::model::SettingsUpdate {
                 default_approval_preset: Some(if reset {
@@ -2477,8 +2491,7 @@ async fn recovered_permission_matches_the_retry_policy_after_restart_or_explicit
             .await
             .unwrap();
         if reset {
-            input.options.approval_preset = None;
-            input.options.use_app_default = true;
+            input.options.approval_preset = Some(DraftApproval::AppDefault);
             let saved = h.core.save_draft(&target, input.clone()).await.unwrap();
             assert_eq!(
                 saved.recovery.unwrap().session_approval_preset,
@@ -2566,7 +2579,7 @@ async fn relocation_rejects_aliased_documents_and_default_root_but_accepts_a_sub
     // variables in a multithreaded test runner.
     if std::env::var_os("RELAY_TEST_DOCUMENTS_ALIAS").is_none() {
         let home = tempfile::tempdir().unwrap();
-        fs::create_dir_all(home.path().join("actual/Relay/notes")).unwrap();
+        fs::create_dir(home.path().join("actual")).unwrap();
         std::os::unix::fs::symlink(home.path().join("actual"), home.path().join("Documents"))
             .unwrap();
         fs::write(
@@ -2591,6 +2604,40 @@ async fn relocation_rejects_aliased_documents_and_default_root_but_accepts_a_sub
     let home = dirs::home_dir().unwrap();
     let alias = home.join("Documents");
     assert_eq!(dirs::document_dir().unwrap(), alias);
+    let (launch, _) = harness("complete").await;
+    let target = ConversationTarget::NewIndependent;
+    let input = independent_input();
+    assert!(
+        launch
+            .core
+            .get_settings()
+            .await
+            .unwrap()
+            .independent_root
+            .is_none()
+    );
+    launch
+        .core
+        .save_draft(&target, input.clone())
+        .await
+        .unwrap();
+    assert!(!alias.join("Relay").exists());
+    let snapshot = launch.core.start_thread(&target, input).await.unwrap();
+    let assigned = launch
+        .core
+        .resolve_target(&ConversationTarget::session(&snapshot.thread_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        Path::new(&assigned.cwd).parent().unwrap(),
+        home.join("actual/Relay")
+    );
+    assert_eq!(
+        launch.last_turn_start()["message"]["params"]["cwd"],
+        assigned.cwd
+    );
+    launch.core.shutdown().await.unwrap();
+
     let (h, root) = harness("reject_start").await;
     h.set_root(&root).await;
     let target = ConversationTarget::NewIndependent;
@@ -2614,6 +2661,7 @@ async fn relocation_rejects_aliased_documents_and_default_root_but_accepts_a_sub
         }
     }
     let notes = alias.join("Relay/notes");
+    fs::create_dir(&notes).unwrap();
     h.core
         .relocate_directory(&target, notes.to_str().unwrap(), submission)
         .await
@@ -2625,4 +2673,294 @@ async fn relocation_rejects_aliased_documents_and_default_root_but_accepts_a_sub
     );
     assert_eq!(relocated.directory_id(), original.unwrap().directory_id());
     h.core.shutdown().await.unwrap();
+
+    // Only the system Documents path is an allowed alias. Redirecting the
+    // managed Relay root must still fail before a conversation is created.
+    let relay = alias.join("Relay");
+    let redirected = home.join("redirected");
+    fs::rename(&relay, &redirected).unwrap();
+    std::os::unix::fs::symlink(&redirected, &relay).unwrap();
+    let (blocked, _) = harness("complete").await;
+    let input = independent_input();
+    blocked
+        .core
+        .save_draft(&target, input.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        blocked
+            .core
+            .start_thread(&target, input)
+            .await
+            .unwrap_err()
+            .code,
+        codes::DIRECTORY_INVALID
+    );
+    assert_eq!(blocked.count_rpc("thread/start"), 0);
+    blocked.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn independent_length_limit_includes_file_references_before_allocation() {
+    let (h, root) = harness("complete").await;
+    h.set_root(&root).await;
+    let target = ConversationTarget::NewIndependent;
+    let mut input = independent_input();
+    input.text = "a".repeat(1_100_000);
+    let file = h._dir.path().join("report.txt");
+    std::fs::write(&file, "notes").unwrap();
+    for with_file in [false, true] {
+        if with_file {
+            input.text = "🗂".repeat(1_048_576);
+            input.attachments.push(relay_lib::core::model::Attachment {
+                id: "file".into(),
+                path: file.to_str().unwrap().into(),
+                ..Default::default()
+            });
+        }
+        let saved = h.core.save_draft(&target, input.clone()).await.unwrap();
+        let error = h
+            .core
+            .start_thread(&target, input.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, codes::INPUT_TOO_LARGE);
+        assert_eq!(h.core.get_draft(&target).await.unwrap(), Some(saved));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        assert_eq!(h.count_rpc("model/list"), 0);
+        assert_eq!(h.count_rpc("thread/start"), 0);
+    }
+    input.attachments.clear();
+    h.core.save_draft(&target, input.clone()).await.unwrap();
+    h.core.start_thread(&target, input).await.unwrap();
+    assert_eq!(h.count_rpc("turn/start"), 1);
+    h.core.shutdown().await.unwrap();
+}
+
+impl Harness {
+    async fn set_default(&self, preset: ApprovalPreset) {
+        self.core
+            .update_settings(relay_lib::core::model::SettingsUpdate {
+                default_approval_preset: Some(preset),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn reject_first(&self, input: &DraftInput) -> String {
+        let target = ConversationTarget::NewIndependent;
+        self.core.save_draft(&target, input.clone()).await.unwrap();
+        let failure = self
+            .core
+            .start_thread(&target, input.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(failure.code, codes::CODEX_PROTOCOL_ERROR);
+        let draft = self.core.get_draft(&target).await.unwrap().unwrap();
+        let receipt = draft.recovery.unwrap();
+        assert_eq!(
+            receipt.phase,
+            relay_lib::core::model::FirstDelivery::Created
+        );
+        receipt.thread_id.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn independent_retry_keeps_the_folder_and_policy_when_codex_has_no_rollout() {
+    let (mut h, root) = harness("reject_without_rollout").await;
+    h.set_root(&root).await;
+    let target = ConversationTarget::NewIndependent;
+    let mut input = independent_input();
+    input.options.approval_preset = None;
+    h.set_default(ApprovalPreset::ReadOnly).await;
+    let old = h.reject_first(&input).await;
+    let original = h.core.resolve_target(&target).unwrap().unwrap();
+    let file = Path::new(&original.cwd).join("work.txt");
+    std::fs::write(&file, "retain").unwrap();
+    h.set_default(ApprovalPreset::FullAccess).await;
+    h.restart("unconfirmed_resume").await;
+    // Catalog reads cannot prove that a thread was never persisted.
+    assert!(
+        h.core
+            .open_thread(&old)
+            .await
+            .unwrap_err()
+            .message
+            .contains("thread not loaded")
+    );
+    input.text = "shorter".into();
+    let pending = h.core.save_draft(&target, input.clone()).await.unwrap();
+    let error = h
+        .core
+        .start_thread(&target, input.clone())
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("thread not loaded"));
+    assert_eq!(h.core.get_draft(&target).await.unwrap(), Some(pending));
+    assert_eq!(h.count_rpc("thread/start"), 1);
+    assert_eq!(h.count_rpc("thread/resume"), 1);
+    h.restart("reject_start").await;
+    let error = h
+        .core
+        .start_thread(&target, input.clone())
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("rejected start"));
+    assert_eq!(h.count_rpc("thread/resume"), 2);
+    assert!(h.core.visible_session(&old).is_err());
+    h.restart("complete").await;
+    let saved = h.core.get_draft(&target).await.unwrap().unwrap();
+    assert_eq!(saved.input.text, input.text);
+    assert_eq!(saved.input.submission_id, input.submission_id);
+    assert_eq!(
+        saved.recovery.unwrap().phase,
+        relay_lib::core::model::FirstDelivery::Allocated
+    );
+    let snapshot = h.core.start_thread(&target, saved.input).await.unwrap();
+    assert_ne!(snapshot.thread_id, old);
+    assert_eq!(snapshot.directory_id, original.directory_id());
+    assert_eq!(snapshot.options.approval_preset, ApprovalPreset::ReadOnly);
+    assert_eq!(
+        h.last_turn_start()["message"]["params"]["sandboxPolicy"]["type"],
+        "readOnly"
+    );
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "retain");
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
+    assert_eq!(h.count_rpc("thread/start"), 3);
+    assert_eq!(h.count_rpc("turn/start"), 2);
+    assert_eq!(h.count_rpc("thread/delete"), 0);
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn independent_retry_cannot_inherit_an_override_as_codex_default() {
+    for previous in [ApprovalPreset::WorkspaceWrite, ApprovalPreset::FullAccess] {
+        let (h, root) = harness("turn_start_error").await;
+        h.set_root(&root).await;
+        let target = ConversationTarget::NewIndependent;
+        let mut input = independent_input();
+        input.options.approval_preset = Some(DraftApproval::Preset(previous));
+        let id = h.reject_first(&input).await;
+        input.options.approval_preset = Some(DraftApproval::Preset(ApprovalPreset::CodexDefault));
+        h.core.save_draft(&target, input.clone()).await.unwrap();
+        let error = h
+            .core
+            .start_thread(&target, input.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, codes::PERMISSIONS_RESET);
+        assert_eq!(h.count_rpc("turn/start"), 1);
+        assert_eq!(
+            h.core.visible_session(&id).unwrap().options.approval_preset,
+            previous
+        );
+        assert_eq!(
+            h.core.get_draft(&target).await.unwrap().unwrap().input,
+            input
+        );
+        input.options.approval_preset = Some(DraftApproval::Preset(ApprovalPreset::ReadOnly));
+        assert_eq!(h.reject_first(&input).await, id);
+        assert_eq!(
+            h.last_turn_start()["message"]["params"]["sandboxPolicy"]["type"],
+            "readOnly"
+        );
+        assert_eq!(h.count_rpc("thread/start"), 1);
+        h.core.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn independent_app_default_reset_is_consumed_even_when_the_turn_is_rejected() {
+    for initial in [ApprovalPreset::FullAccess, ApprovalPreset::ReadOnly] {
+        let (mut h, root) = harness("turn_start_error").await;
+        h.set_root(&root).await;
+        let target = ConversationTarget::NewIndependent;
+        let mut input = independent_input();
+        input.options.approval_preset = Some(DraftApproval::Preset(initial));
+        let id = h.reject_first(&input).await;
+        h.set_default(ApprovalPreset::ReadOnly).await;
+        input.options.approval_preset = Some(DraftApproval::AppDefault);
+        assert_eq!(h.reject_first(&input).await, id);
+        assert_eq!(
+            h.last_turn_start()["message"]["params"]["sandboxPolicy"]["type"],
+            "readOnly"
+        );
+        h.set_default(ApprovalPreset::FullAccess).await;
+        h.restart("complete").await;
+        let saved = h.core.get_draft(&target).await.unwrap().unwrap();
+        assert_eq!(saved.input.options.approval_preset, None);
+        assert_eq!(
+            saved.recovery.unwrap().session_approval_preset,
+            Some(ApprovalPreset::ReadOnly)
+        );
+        let sent = h.core.start_thread(&target, saved.input).await.unwrap();
+        assert_eq!(sent.thread_id, id);
+        assert_eq!(sent.options.approval_preset, ApprovalPreset::ReadOnly);
+        assert_eq!(
+            h.last_turn_start()["message"]["params"]["sandboxPolicy"]["type"],
+            "readOnly"
+        );
+        assert_eq!(h.count_rpc("thread/start"), 1);
+        h.core.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn independent_retry_honors_an_edit_completed_during_preflight_and_preserves_newer_drafts() {
+    for reset in [false, true] {
+        let (h, root) = harness("turn_start_error").await;
+        h.set_root(&root).await;
+        let target = ConversationTarget::NewIndependent;
+        let mut input = independent_input();
+        input.options.approval_preset = None;
+        h.set_default(ApprovalPreset::FullAccess).await;
+        let id = h.reject_first(&input).await;
+        if reset {
+            h.set_default(ApprovalPreset::ReadOnly).await;
+            input.options.approval_preset = Some(DraftApproval::AppDefault);
+            h.core.save_draft(&target, input.clone()).await.unwrap();
+        }
+        let state = h._dir.path().join("state");
+        std::fs::write(state.join("pause-models"), "").unwrap();
+        let core = Arc::clone(&h.core);
+        let retry = tokio::spawn(async move {
+            core.start_thread(&ConversationTarget::NewIndependent, input)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while !state.join("paused").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!retry.is_finished());
+        if !reset {
+            let mut options = h.core.visible_session(&id).unwrap().options;
+            options.approval_preset = ApprovalPreset::ReadOnly;
+            h.core.set_thread_options(&id, options).await.unwrap();
+        }
+        let mut newer = independent_input();
+        newer.text = "newer draft".into();
+        newer.options.approval_preset = Some(DraftApproval::AppDefault);
+        let saved = h.core.save_draft(&target, newer).await.unwrap();
+        std::fs::write(state.join("release"), "").unwrap();
+        assert_eq!(
+            retry.await.unwrap().unwrap_err().code,
+            codes::CODEX_PROTOCOL_ERROR
+        );
+        assert_eq!(
+            h.core.visible_session(&id).unwrap().options.approval_preset,
+            ApprovalPreset::ReadOnly
+        );
+        assert_eq!(
+            h.last_turn_start()["message"]["params"]["sandboxPolicy"]["type"],
+            "readOnly"
+        );
+        assert_eq!(h.core.get_draft(&target).await.unwrap(), Some(saved));
+        assert_eq!(h.count_rpc("turn/start"), 2);
+        h.core.shutdown().await.unwrap();
+    }
 }

@@ -179,9 +179,9 @@ export function useComposerInteraction(
       }
       if (archived || busyAction) return;
       input.edit(({ options, submissionId }) => {
-        const next = { ...draftDefaults, ...options, ...patch };
-        if (target.kind === "newIndependent" && submissionId && "approvalPreset" in patch) {
-          next.useAppDefault = patch.approvalPreset === null;
+        const next: DraftOptions = { ...draftDefaults, ...options, ...patch };
+        if (target.kind === "newIndependent" && submissionId && patch.approvalPreset === null) {
+          next.approvalPreset = "appDefault";
         }
         return { options: next };
       });

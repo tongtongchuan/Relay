@@ -97,6 +97,26 @@ it("keeps independent and project inputs separate, and late success cannot clear
   expect(ipc.draftsClear).not.toHaveBeenCalled();
 });
 
+it("keeps the shared-folder reminder next to the open action on a reopened fork", async () => {
+  const fork = makeSessionSummary({ session: makeSession({ ...solo, forkedFrom: "source" }), title: "Fork" });
+  const ipc = createMockIpc({
+    sessionsList: async (scope) => scope.kind === "independent" ? [fork] : [],
+    threadOpen: async () => makeSnapshot(solo),
+    resolveTarget: async () => ({
+      cwd: "/tmp/notes", scope: { kind: "independent" }, roots: ["/tmp/notes"],
+      directory: { id: 3, path: "/tmp/notes", source: "relay" }, folderRevision: null,
+    }),
+  });
+  renderWithProviders(<Workspace />, { ipc });
+  fireEvent.click(await screen.findByText("Fork"));
+  const folder = await screen.findByRole("button", { name: "Open in file manager" });
+  expect(folder).toHaveTextContent("Shared folder");
+  expect(folder).toHaveAccessibleDescription(/File changes are visible in both/);
+  expect(folder.title).toContain("/tmp/notes");
+  fireEvent.click(folder);
+  expect(ipc.shellOpenPath).toHaveBeenCalledWith(sessionTarget("solo"));
+});
+
 it.each([false, true])("places independent sessions after projects and asks separately about trash (%s)", async (checked) => {
   const ipc = createMockIpc({
     sessionsList: async (scope) => scope.kind === "independent" ? [summary] : [],

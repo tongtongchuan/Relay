@@ -210,7 +210,13 @@ class ComposerInput {
     return true;
   }
 
-  async submit(input: Input, start: (value: Input) => Promise<unknown>, write: Write, independent?: Input) {
+  async submit(
+    input: Input,
+    start: (value: Input) => Promise<unknown>,
+    write: Write,
+    independent?: Input,
+    recover?: (value: Input) => Promise<Input | undefined>,
+  ) {
     if (this.state.busy || (this.state.value && input !== this.state.value)) return false;
     clearTimeout(this.timer);
     this.pending = undefined;
@@ -237,7 +243,14 @@ class ComposerInput {
       return this.clearIfCurrent(input);
     } catch (error) {
       if (independent && this.state.value === input) {
-        this.dirty = false;
+        // A rejected turn can still commit a one-time permission edit. Reuse
+        // the exact stored input without replaying that edit on the next send.
+        const restored = await recover?.(input);
+        if (this.state.value === input) {
+          this.lastAttempt = restored ?? input;
+          this.publish(this.lastAttempt, false, error);
+          return false;
+        }
       } else if (this.state.value === input) {
         this.edit(input, write);
         this.flush();
@@ -365,7 +378,17 @@ export function useComposerInput(
   async function startThread(payload: Input, start: (input: Input) => Promise<unknown>) {
     loadInitialDraft();
     const independent = target.kind === "newIndependent";
-    const cleared = await editor.submit(value, (input) => start(independent ? input : payload), write, independent ? payload : undefined);
+    const cleared = await editor.submit(
+      value, (input) => start(independent ? input : payload), write, independent ? payload : undefined,
+      async (submitted) => {
+        const revision = queryClient.getQueryData<Draft>(queryKeys.draft(target))?.revision;
+        const saved = await ipc.draftsGet(target).catch(() => null);
+        if (!saved || saved.revision !== revision || saved.input.submissionId !== submitted.submissionId
+          || editor.snapshot().value !== submitted) return;
+        cache(saved);
+        return saved.input;
+      },
+    );
     if (independent) {
       void queryClient.invalidateQueries({ queryKey: queryKeys.location(target) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.codexDefaults });

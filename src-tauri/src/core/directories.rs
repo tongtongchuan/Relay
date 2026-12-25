@@ -103,8 +103,16 @@ fn documents_dir() -> Option<PathBuf> {
     dirs::document_dir().or_else(|| dirs::home_dir().map(|home| home.join("Documents")))
 }
 
-pub(crate) fn default_root() -> Option<PathBuf> {
-    documents_dir().map(|docs| docs.join("Relay"))
+pub(crate) fn create_default_root() -> CoreResult<PathBuf> {
+    let docs = documents_dir().ok_or_else(|| directory_error(Path::new("Documents")))?;
+    std::fs::create_dir_all(&docs).map_err(|_| directory_error(&docs))?;
+    // Only the OS-provided parent may be an alias. The Relay leaf must
+    // still pass the same no-redirection check as a stored reservation.
+    let canonical = normalize_directory(docs.to_str().ok_or_else(|| directory_error(&docs))?)
+        .map_err(|_| directory_error(&docs))?;
+    let root = PathBuf::from(canonical).join("Relay");
+    std::fs::create_dir_all(&root).map_err(|_| directory_error(&root))?;
+    Ok(root)
 }
 
 /// Keep the on-disk representation and minimum evidence for recycling here.
@@ -214,7 +222,7 @@ pub(crate) fn check_working_path(
         dirs::config_dir(),
         dirs::data_dir(),
         dirs::cache_dir(),
-        default_root(),
+        documents_dir().map(|docs| docs.join("Relay")),
         configured_root,
         database_dir,
         std::env::var_os("CODEX_HOME")

@@ -184,7 +184,10 @@ export function useThreadActions() {
     async (threadId: string) => {
       const { navigationRevision } = useAppStore.getState();
       const snapshot = publishNewThread(await ipc.threadFork(threadId), navigationRevision);
-      useAppStore.getState().showToast(t("sidebar.threadForked"), "success");
+      const shared = snapshot.directoryId != null;
+      useAppStore.getState().showToast(
+        t(shared ? "directory.forkShared" : "sidebar.threadForked"), "success", shared ? 6500 : undefined,
+      );
       return snapshot;
     },
     [ipc, publishNewThread, t],

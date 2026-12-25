@@ -264,8 +264,9 @@ mod tests {
             options: DraftOptions {
                 model: Some("gpt-5".into()),
                 thinking: Some("high".into()),
-                approval_preset: Some(crate::core::model::ApprovalPreset::WorkspaceWrite),
-                use_app_default: false,
+                approval_preset: Some(crate::core::model::DraftApproval::Preset(
+                    crate::core::model::ApprovalPreset::WorkspaceWrite,
+                )),
                 plan_mode: true,
             },
             ..Default::default()

@@ -733,8 +733,39 @@ describe("independent first-turn recovery", () => {
     }
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledExactlyOnceWith(independentTarget, {
-      ...input, options: { ...input.options, ...(reset ? { approvalPreset: null, useAppDefault: true } : {}) },
+      ...input, options: { ...input.options, ...(reset ? { approvalPreset: "appDefault" } : {}) },
     }));
+  });
+
+  it("does not replay an applied App default reset after a rejection", async () => {
+    const input = {
+      text: "retry", attachments: [], submissionId: crypto.randomUUID(),
+      options: { model: null, thinking: null, approvalPreset: null, planMode: false },
+    };
+    const draft = {
+      target: independentTarget, revision: 1, updatedAt: 1, input,
+      recovery: { phase: "created" as const, threadId: "solo", sessionApprovalPreset: "readOnly" as const, canRetry: true },
+    };
+    const props = baseProps({
+      target: independentTarget, snapshot: null, defaultApprovalPreset: "readOnly",
+      draft: { ...draft, recovery: { ...draft.recovery, sessionApprovalPreset: "fullAccess" } },
+    });
+    const ipc = createMockIpc({ draftsGet: async () => draft });
+    vi.mocked(ipc.threadStart).mockRejectedValueOnce(new Error("Rejected by Codex"));
+    const { rerender } = renderWithProviders(<Composer {...props} />, { ipc });
+    fireEvent.click(screen.getByRole("button", { name: "Approval, Full access" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "App default" }));
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(await screen.findByText("Rejected by Codex")).toBeInTheDocument();
+    expect(ipc.threadStart).toHaveBeenLastCalledWith(independentTarget, {
+      ...input, options: { ...input.options, approvalPreset: "appDefault" },
+    });
+    rerender(<Composer {...props} draft={draft} defaultApprovalPreset="fullAccess" />);
+    expect(screen.getByRole("button", { name: "Approval, Read only" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledTimes(2));
+    expect(ipc.threadStart).toHaveBeenLastCalledWith(independentTarget, input);
+    expect(ipc.draftsSave).toHaveBeenCalledTimes(1);
   });
 
   it("blocks both Enter and the send button when the server cannot confirm delivery", () => {

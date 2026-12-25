@@ -114,7 +114,11 @@ def new_thread(cwd, model=None):
         "turnCounter": 0,
         "indexed": SCENARIO != "lag_index",
     }
-    save_thread(thread)
+    if SCENARIO == "reject_without_rollout":
+        # Codex 0.179.0 only persists the rollout once a turn is accepted.
+        (STATE_DIR / ("empty-" + thread_id)).touch()
+    else:
+        save_thread(thread)
     return thread
 
 
@@ -232,6 +236,9 @@ def finish_active(status="completed", assistant_text=None, error=None):
 
 
 def handle_turn_start(request_id, params):
+    if SCENARIO == "reject_without_rollout":
+        respond_error(request_id, -32602, "first turn rejected")
+        return
     thread = load_thread(params["threadId"])
     if thread is None:
         respond_error(request_id, -32004, "thread not found")
@@ -525,6 +532,31 @@ def handle_thread_list(request_id, params):
 
 
 def handle_request(request_id, method, params):
+    if method in ("thread/start", "turn/start"):
+        key = method.split("/")[0]
+        malformed = {
+            key + "_array_success": {key: ["unconfirmed-id"]},
+            key + "_positional_success": [{"id": "unconfirmed-id"}],
+            key + "_blank_success": {key: {"id": "  "}},
+            key + "_numeric_success": {key: {"id": 1234}},
+        }
+        if SCENARIO in malformed:
+            respond(request_id, malformed[SCENARIO])
+            return
+    if method in ("thread/read", "thread/resume"):
+        thread_id = params["threadId"]
+        if (STATE_DIR / ("empty-" + thread_id)).exists():
+            if method == "thread/resume" and SCENARIO == "unconfirmed_resume":
+                respond_error(request_id, -32600, "thread not loaded: " + thread_id)
+                return
+            reason = "thread not loaded: " if method == "thread/read" else "no rollout found for thread id "
+            respond_error(request_id, -32600, reason + thread_id)
+            return
+    if method == "model/list" and (STATE_DIR / "pause-models").exists():
+        (STATE_DIR / "paused").touch()
+        deadline = time.monotonic() + 8
+        while not (STATE_DIR / "release").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
     if SCENARIO == "paused_cwd" and pathlib.Path.cwd() == (STATE_DIR.parent / "project").resolve():
         # Ignore short-lived catalog processes. Only pause the live runtime.
         pause = STATE_DIR / "pause"

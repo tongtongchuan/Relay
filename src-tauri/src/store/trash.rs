@@ -453,11 +453,18 @@ mod tests {
         store
             .transition_start(id, FirstDelivery::Allocated, FirstDelivery::Starting)
             .unwrap();
-        store.register_first_thread(id, &session).unwrap();
+        let draft = store
+            .save_draft(
+                &crate::core::model::ConversationTarget::NewIndependent,
+                Default::default(),
+                1,
+            )
+            .unwrap();
+        store.register_first_thread(id, &session, &draft).unwrap();
         store
             .transition_start(id, FirstDelivery::Created, FirstDelivery::Uncertain)
             .unwrap();
-        store.accept_first_turn(id, 100).unwrap();
+        store.accept_first_turn(id, draft.revision).unwrap();
         location
     }
 

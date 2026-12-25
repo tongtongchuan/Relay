@@ -10,9 +10,10 @@ use relay_lib::codex::{CodexCatalog, ProcessCodexEngine};
 use relay_lib::core::errors::{CoreError, codes};
 use relay_lib::core::events::{CoreEvent, CoreEventSink, NotificationKind, ThreadEvent};
 use relay_lib::core::model::{
-    ApprovalPreset, CodexProbe, ConversationTarget, DraftInput, DraftOptions, PendingRequestKind,
-    PendingResponse, ProjectAddResult, QuestionAnswer, SendOutcome, SessionScope, SettingsUpdate,
-    ThreadLifecycleStatus, ThreadOptions, ThreadSnapshot, TimelineItemKind,
+    ApprovalPreset, CodexProbe, ConversationTarget, DraftApproval, DraftInput, DraftOptions,
+    PendingRequestKind, PendingResponse, ProjectAddResult, QuestionAnswer, SendOutcome,
+    SessionScope, SettingsUpdate, ThreadLifecycleStatus, ThreadOptions, ThreadSnapshot,
+    TimelineItemKind,
 };
 use relay_lib::core::runtime::RuntimeService;
 use relay_lib::store::Store;
@@ -837,8 +838,7 @@ async fn first_turn_uses_submitted_options_and_reopening_keeps_them() {
     let options = DraftOptions {
         model: Some("gpt-5".into()),
         thinking: Some("high".into()),
-        approval_preset: Some(ApprovalPreset::WorkspaceWrite),
-        use_app_default: false,
+        approval_preset: Some(DraftApproval::Preset(ApprovalPreset::WorkspaceWrite)),
         plan_mode: true,
     };
     // The editor can send a newer selection before the debounced save fires.
@@ -862,7 +862,10 @@ async fn first_turn_uses_submitted_options_and_reopening_keeps_them() {
         .await
         .unwrap();
     let id = &first.thread_id;
-    assert_eq!(first.options, options.resolve(ApprovalPreset::ReadOnly));
+    assert_eq!(
+        first.options,
+        options.resolve(ApprovalPreset::ReadOnly, None)
+    );
     assert!(
         harness
             .store
@@ -998,7 +1001,7 @@ async fn only_an_explicit_approval_selection_overrides_the_app_default() {
     ] {
         let options = DraftOptions {
             thinking: Some("high".into()),
-            approval_preset: preset,
+            approval_preset: preset.map(DraftApproval::Preset),
             ..Default::default()
         };
         let snapshot = harness

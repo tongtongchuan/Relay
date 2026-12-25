@@ -15,7 +15,8 @@ use crate::codex::{mapping, presets};
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::ThreadEvent;
 use crate::core::model::{
-    Attachment, FirstDelivery, QueuedMessage, SendOutcome, ThreadLifecycleStatus,
+    ApprovalPreset, Attachment, Draft, DraftApproval, FirstDelivery, QueuedMessage, SendOutcome,
+    ThreadLifecycleStatus,
 };
 
 pub(super) fn delivery_error(failure: RequestFailure) -> CoreError {
@@ -30,6 +31,18 @@ pub(super) fn delivery_error(failure: RequestFailure) -> CoreError {
 }
 
 impl RuntimeState {
+    pub(super) fn check_permissions(&self, preset: ApprovalPreset) -> CoreResult<()> {
+        // Omitting sandboxPolicy inherits an earlier override. A config/read
+        // hint cannot certify that the live process reverted to its defaults.
+        if preset == ApprovalPreset::CodexDefault && self.permissions_overridden {
+            return Err(CoreError::new(
+                codes::PERMISSIONS_RESET,
+                "Cannot reset live Codex permissions. Choose an explicit preset before retrying.",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn busy(&self) -> bool {
         self.active_turn_id.is_some()
             || matches!(
@@ -225,6 +238,7 @@ impl ThreadRuntime {
         }
         let state_snapshot = {
             let state = self.state.lock().await;
+            state.check_permissions(state.options.approval_preset)?;
             (
                 state.options.clone(),
                 state.thread_model.clone(),
@@ -284,6 +298,9 @@ impl ThreadRuntime {
             .checked_cwd()
             .map_err(RequestFailure::Rejected)?;
         params.input = presets::build_user_input(text, attachments);
+        if params.approval.is_some() {
+            self.state.lock().await.permissions_overridden = true;
+        }
         let params =
             serde_json::to_value(params).map_err(|error| RequestFailure::Rejected(error.into()))?;
         if self.closing.load(Ordering::SeqCst) {
@@ -393,13 +410,21 @@ impl ThreadRuntime {
     pub(super) async fn start_first_turn(
         &self,
         id: &str,
-        input: &crate::core::model::DraftInput,
-        requested: super::ThreadOptions,
+        draft: &Draft,
+        app_default: ApprovalPreset,
         plan: Option<PlanSupport>,
     ) -> CoreResult<()> {
         let _options = self.gate.options.lock().await;
-        if self.state.lock().await.options != requested {
-            self.set_options(requested).await?;
+        let input = &draft.input;
+        let current = self.state.lock().await.options.clone();
+        // An existing-session edit may have completed during model/Plan preflight.
+        // Resolve inheritance only after acquiring the same lock as that edit.
+        let requested = input
+            .options
+            .resolve(app_default, Some(current.approval_preset));
+        if current != requested || input.options.approval_preset == Some(DraftApproval::AppDefault)
+        {
+            self.set_options(requested, Some(draft)).await?;
         }
         let prepared = self.prepare_turn_locked(plan).await?;
         self.store
@@ -408,9 +433,6 @@ impl ThreadRuntime {
             .submit_turn_locked(prepared, input.text.trim(), &input.attachments)
             .await
         {
-            Ok(turn_id) if turn_id.trim().is_empty() => {
-                Err(CoreError::new(codes::DELIVERY_UNCERTAIN, "Missing turn id"))
-            }
             Ok(_) => Ok(()),
             Err(RequestFailure::Rejected(error)) => {
                 self.store.transition_start(

@@ -302,17 +302,22 @@ pub struct CodexDefaults {
     pub approval_preset: Option<ApprovalPreset>,
 }
 
-/// An unset preset follows the app setting until the first message is sent.
+/// None inherits the session preset (or the app setting before creation).
+/// AppDefault requests a one-time reset on an already created session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum DraftApproval {
+    AppDefault,
+    #[serde(untagged)]
+    Preset(ApprovalPreset),
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DraftOptions {
     pub model: Option<String>,
     pub thinking: Option<String>,
-    pub approval_preset: Option<ApprovalPreset>,
-    /// Explicitly reset a recovered session to the app default. An untouched
-    /// inherited preset stays with the session that was already created.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub use_app_default: bool,
+    pub approval_preset: Option<DraftApproval>,
     pub plan_mode: bool,
 }
 
@@ -321,11 +326,19 @@ impl DraftOptions {
         self == &Self::default()
     }
 
-    pub fn resolve(self, default_approval_preset: ApprovalPreset) -> ThreadOptions {
+    pub fn resolve(
+        &self,
+        app_default: ApprovalPreset,
+        session: Option<ApprovalPreset>,
+    ) -> ThreadOptions {
         ThreadOptions {
-            model: self.model,
-            thinking: self.thinking,
-            approval_preset: self.approval_preset.unwrap_or(default_approval_preset),
+            model: self.model.clone(),
+            thinking: self.thinking.clone(),
+            approval_preset: match self.approval_preset {
+                Some(DraftApproval::Preset(preset)) => preset,
+                Some(DraftApproval::AppDefault) => app_default,
+                None => session.unwrap_or(app_default),
+            },
             plan_mode: self.plan_mode,
         }
     }

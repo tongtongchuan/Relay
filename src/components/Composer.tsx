@@ -187,8 +187,8 @@ export function Composer({
     (mode) =>
       mode.mode?.toLowerCase() === "plan" || mode.name.toLowerCase() === "plan",
   );
-  const selectedPreset = options?.approvalPreset
-    ?? (input.value.options?.useAppDefault ? null : recovery?.sessionApprovalPreset);
+  const selectedPreset = options?.approvalPreset === "appDefault"
+    ? null : options?.approvalPreset ?? recovery?.sessionApprovalPreset;
   const approvalPreset = selectedPreset ?? defaultApprovalPreset;
   const codexApproval = snapshot?.codexApprovalPreset ?? defaults?.approvalPreset;
   const approvalChoices = approvalPresets.filter((id) =>

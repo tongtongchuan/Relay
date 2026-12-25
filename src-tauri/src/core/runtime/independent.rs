@@ -1,25 +1,9 @@
 use super::*;
-use crate::core::model::{Draft, FirstDelivery};
+use crate::core::model::{Draft, DraftOptions, FirstDelivery};
 
 impl FirstDelivery {
     pub(crate) fn can_retry(self) -> bool {
         matches!(self, Self::Reserved | Self::Allocated | Self::Created)
-    }
-}
-
-impl Draft {
-    fn first_options(&self, app_default: ApprovalPreset) -> ThreadOptions {
-        let session = self
-            .recovery
-            .as_ref()
-            .and_then(|r| r.session_approval_preset);
-        let options = self.input.options.clone();
-        let inherited = if options.use_app_default {
-            app_default
-        } else {
-            session.unwrap_or(app_default)
-        };
-        options.resolve(inherited)
     }
 }
 
@@ -60,6 +44,19 @@ fn unknown_turn() -> CoreError {
 }
 
 fn validate_input(input: &DraftInput) -> CoreResult<()> {
+    // Codex counts Unicode characters, including file references appended
+    // to the outgoing text. Local images are separate input items.
+    const MAX_CHARS: usize = 1_048_576;
+    for item in presets::build_user_input(input.text.trim(), &input.attachments) {
+        if let protocol::UserInput::Text { text, .. } = item
+            && text.chars().nth(MAX_CHARS).is_some()
+        {
+            return Err(CoreError::new(
+                codes::INPUT_TOO_LARGE,
+                "Message exceeds the Codex input limit",
+            ));
+        }
+    }
     for file in &input.attachments {
         let path = std::path::Path::new(&file.path);
         if !path.is_absolute() || !path.is_file() || file.id.trim().is_empty() {
@@ -81,10 +78,7 @@ fn validate_input(input: &DraftInput) -> CoreResult<()> {
 }
 
 impl RuntimeService {
-    async fn check_first_options(
-        &self,
-        options: &ThreadOptions,
-    ) -> CoreResult<Option<PlanSupport>> {
+    async fn check_first_options(&self, options: &DraftOptions) -> CoreResult<Option<PlanSupport>> {
         if options.model.is_some() || options.thinking.is_some() {
             let models = self.inner.engine.list_models().await?;
             let selected = models.iter().find(|model| {
@@ -112,6 +106,43 @@ impl RuntimeService {
         } else {
             Ok(None)
         }
+    }
+
+    async fn recover_first_runtime(
+        &self,
+        id: &str,
+        thread_id: &str,
+        draft: &mut Draft,
+    ) -> CoreResult<Option<Arc<ThreadRuntime>>> {
+        let open = OpenOperation::new(self, thread_id, Vec::new())?;
+        open.run(async |session| {
+            if let Some(runtime) = self.live_runtime(thread_id).await {
+                return Ok(Some(runtime));
+            }
+            // A catalog read can say "thread not loaded" for an empty thread.
+            // Ask resume directly. A read failure after resume is still fatal.
+            if self.open_thread_inner(&session, &open).await?.is_some() {
+                return self
+                    .live_runtime(thread_id)
+                    .await
+                    .map(Some)
+                    .ok_or_else(shutting_down_error);
+            }
+            let _options = open.gate.options.lock().await;
+            let _publication = open.gate.publication.lock().await;
+            let latest = self.inner.store.visible_session(thread_id)?;
+            self.inner
+                .store
+                .release_unpersisted_thread(id, &latest, draft)?;
+            if let Some(stale) = self.inner.runtimes.lock().await.remove(thread_id) {
+                stale.closing.store(true, Ordering::SeqCst);
+            }
+            self.inner
+                .event_sink
+                .sessions_changed(SessionScope::Independent);
+            Ok(None)
+        })
+        .await
     }
 
     pub(super) async fn start_independent(
@@ -143,38 +174,42 @@ impl RuntimeService {
             };
         }
 
-        let draft = store
+        let mut draft = store
             .get_draft(&ConversationTarget::NewIndependent)?
             .filter(|d| d.input == input)
             .ok_or_else(|| {
                 CoreError::invalid_request("Save the current independent draft before sending")
             })?;
         validate_input(&input)?;
-        let options = draft.first_options(store.get_settings()?.default_approval_preset);
+        let app_default = store.get_settings()?.default_approval_preset;
         let mut cancel = self.inner.shutdown_cancel.subscribe();
         let plan = tokio::select! {
             biased;
             _ = wait_for_generation_change(&mut cancel,epoch) => return Err(shutting_down_error()),
-            result = self.check_first_options(&options) => result?,
+            result = self.check_first_options(&draft.input.options) => result?,
         };
         if self.shutdown_started(epoch) {
             return Err(shutting_down_error());
         }
         let location = store.allocate_directory(id, &input.text)?;
         location.checked_cwd()?;
-        let runtime = if let Some(thread_id) = start.and_then(|s| s.thread_id) {
-            self.ensure_runtime(&thread_id).await?
+        let recovered = match start.and_then(|s| s.thread_id) {
+            Some(thread_id) => {
+                self.recover_first_runtime(id, &thread_id, &mut draft)
+                    .await?
+            }
+            None => None,
+        };
+        let runtime = if let Some(runtime) = recovered {
+            runtime
         } else {
             let transport = tokio::select! {
                 biased;
                 _ = wait_for_generation_change(&mut cancel,epoch) => return Err(shutting_down_error()),
-                result = self.inner.engine.spawn_initialized(Some(PathBuf::from(&location.cwd))) => result?,
+                result = self.inner.engine.spawn_initialized(Some(PathBuf::from(location.checked_cwd()?))) => result?,
             };
-            let params = serde_json::to_value(ThreadStartParams {
-                overrides: presets::thread_overrides(&options),
-                cwd: Some(location.checked_cwd()?.to_owned()),
-                ephemeral: None,
-            })?;
+            let options = draft.input.options.resolve(app_default, None);
+            let params = thread_start_params(&location, &options)?;
             if self.shutdown_started(epoch) {
                 return Err(shutting_down_error());
             }
@@ -199,40 +234,28 @@ impl RuntimeService {
                 }
                 Err(RequestFailure::Uncertain(_)) => return Err(unknown_start()),
             };
-            let thread = response.thread;
-            if thread.id.trim().is_empty() {
-                return Err(unknown_start());
-            }
-            let now = mapping::now_ms();
-            let session = Session {
-                last_opened_at: Some(now),
-                ..Session::new(thread.id.clone(), &location, options.clone(), now)
-            };
-            store.register_first_thread(id, &session)?;
+            let (session, mut state) = new_session_state(response, &location, options);
+            store.register_first_thread(id, &session, &draft)?;
+            // Registration has applied the selection. From here, honor any
+            // session edits that complete before the first turn acquires its lock.
+            draft.input.options.approval_preset = None;
             if self.shutdown_started(epoch) {
                 return Err(shutting_down_error());
             }
-            let mut state = state_from_thread(
-                &thread,
-                options.clone(),
-                response.model.or(thread.model.clone()),
-                response
-                    .reasoning_effort
-                    .or(thread.reasoning_effort.clone()),
-                None,
-                Vec::new(),
-                false,
-            );
-            state.codex_approval_preset = mapping::thread_approval_hint(&response.permissions);
-            let open = OpenOperation::new(self, &thread.id, Vec::new())?;
-            open.run(async |_| open.register(transport, state).await)
-                .await?;
-            self.live_runtime(&thread.id)
+            let thread_id = &session.thread_id;
+            let open = OpenOperation::new(self, thread_id, Vec::new())?;
+            open.run(async |_| {
+                let _publication = open.gate.publication.lock().await;
+                state.options = store.visible_session(thread_id)?.options;
+                open.register(transport, state).await
+            })
+            .await?;
+            self.live_runtime(thread_id)
                 .await
                 .ok_or_else(shutting_down_error)?
         };
         let result = self
-            .deliver_first(&runtime, id, &draft, options, plan, epoch)
+            .deliver_first(&runtime, id, &draft, app_default, plan, epoch)
             .await;
         self.inner
             .event_sink
@@ -245,7 +268,7 @@ impl RuntimeService {
         runtime: &ThreadRuntime,
         id: &str,
         draft: &Draft,
-        options: ThreadOptions,
+        app_default: ApprovalPreset,
         plan: Option<PlanSupport>,
         epoch: u64,
     ) -> CoreResult<ThreadSnapshot> {
@@ -261,9 +284,7 @@ impl RuntimeService {
         }
         let store = &self.inner.store;
         let _pending = runtime.first_delivery.begin();
-        let result = runtime
-            .start_first_turn(id, &draft.input, options, plan)
-            .await;
+        let result = runtime.start_first_turn(id, draft, app_default, plan).await;
         match result {
             Ok(_) => {
                 store

@@ -4,12 +4,12 @@ use rusqlite::{OptionalExtension, params};
 
 use super::Store;
 use crate::core::directories::{
-    default_root, directory_error, directory_identity, directory_title, normalize_directory,
+    create_default_root, directory_error, directory_identity, directory_title, normalize_directory,
 };
 use crate::core::errors::{CoreError, CoreResult};
 use crate::core::model::{
-    ApprovalPreset, ConversationTarget, DirectorySource, FirstDelivery, FirstRecovery, Session,
-    SessionLocation,
+    ApprovalPreset, ConversationTarget, DirectorySource, Draft, DraftApproval, FirstDelivery,
+    FirstRecovery, Session, SessionLocation,
 };
 
 pub(crate) struct FirstStart {
@@ -28,17 +28,6 @@ impl FirstStart {
             session_approval_preset: self.session_approval_preset,
             can_retry: self.phase.can_retry(),
         }
-    }
-}
-
-fn phase_name(phase: FirstDelivery) -> &'static str {
-    match phase {
-        FirstDelivery::Reserved => "reserved",
-        FirstDelivery::Allocated => "allocated",
-        FirstDelivery::Starting => "starting",
-        FirstDelivery::Created => "created",
-        FirstDelivery::Uncertain => "uncertain",
-        FirstDelivery::Accepted => "accepted",
     }
 }
 
@@ -88,9 +77,7 @@ impl Store {
         } else if let Some(root) = settings.independent_root {
             PathBuf::from(root)
         } else {
-            let root = default_root().ok_or_else(|| directory_error(Path::new("Documents")))?;
-            std::fs::create_dir_all(&root).map_err(|_| directory_error(&root))?;
-            root
+            create_default_root()?
         };
         let canonical = normalize_directory(root.to_str().ok_or_else(|| directory_error(&root))?)
             .map_err(|_| directory_error(&root))?;
@@ -198,8 +185,13 @@ impl Store {
         to: FirstDelivery,
     ) -> CoreResult<()> {
         let count = self.conn.lock().execute(
-            "UPDATE independent_starts SET phase=?3 WHERE submission_id=?1 AND phase=?2",
-            params![id, phase_name(from), phase_name(to)],
+            "UPDATE independent_starts SET phase=json_extract(?3,'$')
+             WHERE submission_id=?1 AND phase=json_extract(?2,'$')",
+            params![
+                id,
+                serde_json::to_string(&from)?,
+                serde_json::to_string(&to)?
+            ],
         )?;
         if count != 1 {
             return Err(CoreError::invalid_request("Submission changed"));
@@ -207,10 +199,74 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn register_first_thread(&self, id: &str, session: &Session) -> CoreResult<()> {
+    // Commit the one-shot selection with the session edit. The editor revision
+    // still identifies the original submission for a later acknowledgement.
+    pub(super) fn consume_reset(tx: &rusqlite::Transaction<'_>, draft: &Draft) -> CoreResult<()> {
+        if draft.input.options.approval_preset == Some(DraftApproval::AppDefault) {
+            let mut input = draft.input.clone();
+            input.options.approval_preset = None;
+            tx.execute(
+                "UPDATE drafts SET input_json=?1 WHERE revision=?2 AND project_id IS NULL AND thread_id IS NULL",
+                params![serde_json::to_string(&input)?, draft.revision],
+            )?;
+        }
+        Ok(())
+    }
+
+    // An empty Codex thread may have no persisted rollout after restart.
+    // Release only that local placeholder, never its folder or Codex history.
+    pub(crate) fn release_unpersisted_thread(
+        &self,
+        id: &str,
+        session: &Session,
+        draft: &mut Draft,
+    ) -> CoreResult<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        // Pin the inherited policy before detaching, including across a crash
+        // or failed thread/start between this transaction and registration.
+        draft
+            .input
+            .options
+            .approval_preset
+            .get_or_insert(DraftApproval::Preset(session.options.approval_preset));
+        let released = tx.execute(
+            "UPDATE independent_starts SET phase='allocated', thread_id=NULL
+             WHERE submission_id=?1 AND phase='created' AND thread_id=?2 AND directory_id=?3",
+            params![id, session.thread_id, session.directory_id],
+        )?;
+        let saved = tx.execute(
+            "UPDATE drafts SET input_json=?1 WHERE revision=?2 AND project_id IS NULL AND thread_id IS NULL
+             AND json_extract(input_json,'$.submissionId')=?3",
+            params![serde_json::to_string(&draft.input)?, draft.revision, id],
+        )?;
+        let removed = tx.execute(
+            "DELETE FROM sessions WHERE thread_id=?1 AND directory_id=?2 AND archived_at IS NULL
+             AND last_sent_at IS NULL AND forked_from IS NULL
+             AND NOT EXISTS(SELECT 1 FROM drafts WHERE thread_id=?1)
+             AND NOT EXISTS(SELECT 1 FROM queue_items WHERE thread_id=?1)
+             AND NOT EXISTS(SELECT 1 FROM sessions WHERE forked_from=?1)",
+            params![session.thread_id, session.directory_id],
+        )?;
+        if (released, saved, removed) != (1, 1, 1) {
+            return Err(CoreError::invalid_request(
+                "Cannot replace a changed first submission",
+            ));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn register_first_thread(
+        &self,
+        id: &str,
+        session: &Session,
+        draft: &Draft,
+    ) -> CoreResult<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         Self::insert_session_in(&tx, session)?;
+        Self::consume_reset(&tx, draft)?;
         if tx.execute(
             "UPDATE independent_starts SET phase='created',thread_id=?2
             WHERE submission_id=?1 AND phase='starting' AND directory_id=?3",
@@ -293,6 +349,38 @@ impl Store {
 mod tests {
     use super::*;
     use crate::core::model::SettingsUpdate;
+
+    #[test]
+    fn every_delivery_phase_round_trips_through_the_schema() {
+        use FirstDelivery::*;
+        let store = Store::open_in_memory().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let directory = store
+            .register_directory(root.path().to_str().unwrap(), DirectorySource::User)
+            .unwrap();
+        for phase in [Reserved, Allocated, Starting, Created, Uncertain, Accepted] {
+            let id = format!("{phase:?}");
+            let value = serde_json::to_string(&phase).unwrap();
+            store.conn.lock().execute(
+                "INSERT INTO independent_starts (submission_id,phase,candidate,directory_id,thread_id)
+                 VALUES (?1,json_extract(?2,'$'),?3,?4,?5)",
+                params![id, value, (phase == Reserved).then_some("candidate"),
+                    (phase != Reserved).then_some(directory.id),
+                    matches!(phase, Created | Uncertain | Accepted).then_some("thread")],
+            ).unwrap();
+            store.transition_start(&id, phase, phase).unwrap();
+            assert_eq!(store.first_start(&id).unwrap().unwrap().phase, phase);
+            store
+                .conn
+                .lock()
+                .execute(
+                    "DELETE FROM independent_starts WHERE submission_id=?1",
+                    [&id],
+                )
+                .unwrap();
+        }
+    }
+
     #[test]
     fn locating_a_reserved_draft_checks_the_submission_and_binds_the_selected_identity() {
         let root = tempfile::tempdir().unwrap();

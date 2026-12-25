@@ -38,6 +38,7 @@ export function ThreadHeader({
   const { t } = useI18n();
   const path = project ? primaryPath(project) : directoryPath;
   const archived = session?.session.archivedAt != null;
+  const sharedFolder = directoryPath && session?.session.forkedFrom && session.session.directoryId != null;
   const threadId = snapshot?.threadId ?? session?.session.threadId;
   const title = snapshot || session
     ? snapshot?.title || session?.title || t(snapshot?.readOnly ? "thread.subagent" : "thread.untitled")
@@ -103,8 +104,16 @@ export function ThreadHeader({
         </span>
       ) : null}
       {directoryPath && onOpenFolder && (
-        <Button variant="ghost" size="icon" title={directoryPath} aria-label={t("sidebar.menu.openFolder")} onClick={onOpenFolder}>
+        <Button
+          variant="ghost"
+          size={sharedFolder ? "sm" : "icon"}
+          title={sharedFolder ? `${directoryPath}\n${t("directory.forkShared")}` : directoryPath}
+          aria-label={t("sidebar.menu.openFolder")}
+          aria-description={sharedFolder ? t("directory.forkShared") : undefined}
+          onClick={onOpenFolder}
+        >
           <FolderOpen className="size-4" aria-hidden="true" />
+          {sharedFolder ? <span className="max-lg:hidden">{t("directory.shared")}</span> : null}
         </Button>
       )}
       {path && onOpenFolder ? (

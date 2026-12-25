@@ -16,8 +16,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{
-    AppSettings, ApprovalPreset, Attachment, Language, Session, SessionScope, SettingsUpdate,
-    Theme, ThreadOptions,
+    AppSettings, ApprovalPreset, Attachment, Draft, Language, Session, SessionScope,
+    SettingsUpdate, Theme, ThreadOptions,
 };
 
 pub const DATABASE_FILENAME: &str = "relay-independent.sqlite3";
@@ -376,8 +376,18 @@ impl Store {
         thread_id: &str,
         options: &ThreadOptions,
     ) -> CoreResult<Session> {
-        let conn = self.conn.lock();
-        let changed = conn.execute(
+        self.apply_session_options(thread_id, options, None)
+    }
+
+    pub(crate) fn apply_session_options(
+        &self,
+        thread_id: &str,
+        options: &ThreadOptions,
+        draft: Option<&Draft>,
+    ) -> CoreResult<Session> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
             "UPDATE sessions SET model_override = ?1, thinking_override = ?2, \
              approval_preset = ?3, plan_mode = ?4 WHERE thread_id = ?5 AND EXISTS (SELECT 1 FROM visible_sessions WHERE thread_id = ?5)",
             params![
@@ -394,6 +404,10 @@ impl Store {
                 "Thread was not found",
             ));
         }
+        if let Some(draft) = draft {
+            Self::consume_reset(&tx, draft)?;
+        }
+        tx.commit()?;
         drop(conn);
         self.visible_session(thread_id)
     }

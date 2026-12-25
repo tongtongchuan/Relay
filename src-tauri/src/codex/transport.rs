@@ -479,7 +479,9 @@ impl TransportInner {
                 // A malformed or conflicting envelope is not proof that a
                 // non-idempotent operation was rejected.
                 let result = match (value.get("result"), value.get("error")) {
-                    (Some(result), None) => Ok(result.clone()),
+                    (Some(result), None) if valid_start_result(&pending.method, result) => {
+                        Ok(result.clone())
+                    }
                     (None, Some(error))
                         if error.is_object()
                             && let Ok(error) =
@@ -556,6 +558,23 @@ fn tracing_log(message: String) {
     // stdout is reserved for JSONL, so transport diagnostics go through the
     // bounded file logger configured by the shell.
     log::warn!("{message}");
+}
+
+// Serde also accepts positional arrays for structs. Only named objects with
+// an actual ID can acknowledge either of these non-idempotent operations.
+fn valid_start_result(method: &str, result: &Value) -> bool {
+    let field = match method {
+        "thread/start" => "thread",
+        "turn/start" => "turn",
+        _ => return true,
+    };
+    result
+        .get(field)
+        .and_then(|object| object.get("id"))
+        .and_then(Value::as_str)
+        .is_some_and(|id| {
+            !id.is_empty() && !id.contains(char::is_whitespace) && !id.contains(char::is_control)
+        })
 }
 
 fn rpc_failure(method: &str, error: RpcError) -> RequestFailure {

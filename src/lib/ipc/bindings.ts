@@ -290,6 +290,12 @@ export type DirectorySource = "relay" | "user";
 
 export type Draft = Draft_Serialize | Draft_Deserialize;
 
+/**
+ *  None inherits the session preset (or the app setting before creation).
+ *  AppDefault requests a one-time reset on an already created session.
+ */
+export type DraftApproval = "appDefault" | ApprovalPreset;
+
 /**  Input shared by draft persistence and first delivery. Missing options inherit defaults. */
 export type DraftInput = DraftInput_Serialize | DraftInput_Deserialize;
 
@@ -315,32 +321,19 @@ export type DraftInput_Serialize = {
 	references?: ReferenceSnapshot_Serialize[],
 };
 
-/**  An unset preset follows the app setting until the first message is sent. */
 export type DraftOptions = DraftOptions_Serialize | DraftOptions_Deserialize;
 
-/**  An unset preset follows the app setting until the first message is sent. */
 export type DraftOptions_Deserialize = {
 	model?: string | null,
 	thinking?: string | null,
-	approvalPreset?: ApprovalPreset | null,
-	/**
-	 *  Explicitly reset a recovered session to the app default. An untouched
-	 *  inherited preset stays with the session that was already created.
-	 */
-	useAppDefault?: boolean,
+	approvalPreset?: DraftApproval | null,
 	planMode?: boolean,
 };
 
-/**  An unset preset follows the app setting until the first message is sent. */
 export type DraftOptions_Serialize = {
 	model: string | null,
 	thinking: string | null,
-	approvalPreset: ApprovalPreset | null,
-	/**
-	 *  Explicitly reset a recovered session to the app default. An untouched
-	 *  inherited preset stays with the session that was already created.
-	 */
-	useAppDefault?: boolean,
+	approvalPreset: DraftApproval | null,
 	planMode: boolean,
 };
 

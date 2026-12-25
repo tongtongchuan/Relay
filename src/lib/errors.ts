@@ -50,6 +50,8 @@ const CODE_TO_KEY: Record<string, string> = {
   "project.already_exists": "error.projectAlreadyExists",
   "directory.invalid": "directory.invalid",
   "thread.busy": "directory.busy",
+  "thread.input_too_large": "error.inputTooLarge",
+  "thread.permissions_reset": "error.permissionsReset",
   "thread.options_invalid": "error.invalidOptions",
   "draft.unsaved": "error.saveDraft",
   "thread.already_sent": "error.alreadySent",
