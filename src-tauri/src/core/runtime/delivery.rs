@@ -193,9 +193,13 @@ impl ThreadRuntime {
         self.require_conversation(text, attachments, expected_turn_id)
             .await?;
         let _queue = self.queue.lock().await;
-        let item =
-            self.store
-                .enqueue_message(&self.thread_id, text, attachments, mapping::now_ms())?;
+        let item = self.store.enqueue_message(
+            &self.thread_id,
+            text,
+            attachments,
+            &[],
+            mapping::now_ms(),
+        )?;
         self.refresh_queue_locked().await?;
         Ok(item)
     }
@@ -246,9 +250,9 @@ impl ThreadRuntime {
             input: Vec::new(),
             model: options.model.clone(),
             effort: options.thinking.clone(),
-            approval: presets::turn_approval(options.approval_preset, &self.project_path),
+            approval: presets::turn_approval(options.approval_preset, &self.location.cwd),
             collaboration_mode,
-            cwd: Some(self.project_path.clone()),
+            cwd: Some(self.location.cwd.clone()),
         };
         Ok((params, options.plan_mode))
     }

@@ -1,5 +1,6 @@
 import { ArchiveRestore, ArrowLeft, Copy, FolderOpen, MoreHorizontal, PanelLeftOpen, Trash2 } from "lucide-react";
 
+import { primaryPath } from "../lib/conversations";
 import { useI18n } from "../i18n";
 import type { Project, SessionSummary, ThreadSnapshot } from "../lib/ipc";
 import { useAppStore } from "../stores/appStore";
@@ -69,7 +70,7 @@ export function ThreadHeader({
       ) : null}
       {project ? (
         <>
-          <span className="max-w-[30%] truncate text-sm text-muted" title={project.path}>
+          <span className="max-w-[30%] truncate text-sm text-muted" title={primaryPath(project)}>
             {project.displayName}
           </span>
           <span className="text-muted-2" aria-hidden="true">/</span>
@@ -106,7 +107,7 @@ export function ThreadHeader({
           }
           items={[
             { id: "open", label: t("sidebar.menu.openFolder"), icon: FolderOpen, onSelect: onOpenFolder },
-            { id: "path", label: t("thread.copyPath"), icon: Copy, onSelect: () => void copy(project.path) },
+            { id: "path", label: t("thread.copyPath"), icon: Copy, onSelect: () => void copy(primaryPath(project)) },
             ...(threadId ? [{
               id: "id", label: t("thread.copyId"), icon: Copy, onSelect: () => void copy(threadId),
             }] : []),

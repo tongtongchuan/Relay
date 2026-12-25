@@ -1,9 +1,9 @@
 use rusqlite::{Row, params};
 use uuid::Uuid;
 
-use super::{Store, decode_attachments, encode_attachments};
-use crate::core::errors::CoreResult;
-use crate::core::model::{Attachment, QueuedMessage};
+use super::{Store, decode_attachments, encode_attachments, json_column};
+use crate::core::errors::{CoreError, CoreResult};
+use crate::core::model::{Attachment, QueuedMessage, ReferenceSnapshot};
 
 pub(crate) struct QueueBatch {
     claim_id: String,
@@ -22,6 +22,7 @@ fn queue_from_row(row: &Row<'_>) -> rusqlite::Result<(QueuedMessage, String)> {
             created_at: row.get(4)?,
             order_index: row.get(5)?,
             delivery_uncertain: row.get(6)?,
+            references: json_column(row, 7)?,
         },
         attachments_json,
     ))
@@ -48,7 +49,7 @@ impl Store {
             let mut stmt = tx.prepare(
                 "UPDATE queue_items SET claim_id = ?2
                  WHERE thread_id = ?1 AND claim_id IS NULL AND accepted = 0
-                 RETURNING order_index, id, text, attachments_json",
+                 RETURNING order_index, id, text, attachments_json, references_json",
             )?;
             stmt.query_map(params![thread_id, claim_id], |row| {
                 Ok((
@@ -56,6 +57,7 @@ impl Store {
                     row.get::<_, i64>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
+                    json_column::<Vec<ReferenceSnapshot>>(row, 4)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?
@@ -67,7 +69,13 @@ impl Store {
         items.sort_unstable_by_key(|(order, id, ..)| (*order, *id));
         let mut texts = Vec::new();
         let mut attachments = Vec::new();
-        for (_, _, text, json) in items {
+        for (_, _, text, json, references) in items {
+            // Until reference delivery is implemented, never silently omit a snapshot.
+            if !references.is_empty() {
+                return Err(CoreError::invalid_request(
+                    "Reference delivery is not available",
+                ));
+            }
             if !text.trim().is_empty() {
                 texts.push(text);
             }
@@ -101,7 +109,7 @@ impl Store {
         self.cleanup_queue(thread_id);
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, thread_id, text, attachments_json, created_at, order_index, claim_id IS NOT NULL \
+            "SELECT id, thread_id, text, attachments_json, created_at, order_index, claim_id IS NOT NULL, references_json \
              FROM queue_items WHERE thread_id = ?1 AND accepted = 0 ORDER BY order_index ASC, id ASC",
         )?;
         let rows = stmt.query_map(params![thread_id], queue_from_row)?;
@@ -119,6 +127,7 @@ impl Store {
         thread_id: &str,
         text: &str,
         attachments: &[Attachment],
+        references: &[ReferenceSnapshot],
         now: i64,
     ) -> CoreResult<QueuedMessage> {
         let json = encode_attachments(attachments)?;
@@ -130,9 +139,9 @@ impl Store {
             |row| row.get(0),
         )?;
         tx.execute(
-            "INSERT INTO queue_items (thread_id, text, attachments_json, created_at, order_index) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![thread_id, text, json, now, next_order],
+            "INSERT INTO queue_items (thread_id, text, attachments_json, created_at, order_index, references_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![thread_id, text, json, now, next_order, serde_json::to_string(references)?],
         )?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
@@ -144,6 +153,7 @@ impl Store {
             created_at: now,
             order_index: next_order,
             delivery_uncertain: false,
+            references: references.to_vec(),
         })
     }
 

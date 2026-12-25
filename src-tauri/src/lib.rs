@@ -25,6 +25,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             shell::commands::projects_add,
             shell::commands::projects_rename,
             shell::commands::projects_remove,
+            shell::commands::sessions_get,
+            shell::commands::resolve_target,
             shell::commands::sessions_list,
             shell::commands::drafts_get,
             shell::commands::drafts_save,
@@ -99,7 +101,7 @@ pub fn run() {
             logging::init(log_dir.join("relay.log"));
 
             let config = RelayCoreConfig {
-                database_path: app_data_dir.join("relay.db"),
+                database_path: app_data_dir.join(store::DATABASE_FILENAME),
                 codex_custom_path: None,
                 stderr_log_path: Some(log_dir.join("codex-app-server.log")),
             };

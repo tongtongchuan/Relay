@@ -1,11 +1,14 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { SessionSummary, TimelineItem } from "../lib/ipc";
+import { projectTarget, sessionScope } from "../lib/conversations";
+import type { ConversationTarget, SessionSummary, TimelineItem } from "../lib/ipc";
 import { useAppStore } from "../stores/appStore";
 import { useThreadStore } from "../stores/threadStore";
 import {
   createMockIpc,
+  makeProject,
+  makeSession,
   makeSessionSummary,
   makeSnapshot,
   sampleProject,
@@ -23,31 +26,31 @@ describe("Workspace", () => {
 
   it("does not show another project's defaults or block sending when config cannot be read", async () => {
     const ipc = createMockIpc({
-      projectsList: async () => [sampleProject, { ...sampleProject, id: 2, displayName: "Other" }],
+      projectsList: async () => [sampleProject, makeProject(2, "Other")],
       sessionsList: async () => [],
-      codexDefaults: vi.fn(async (projectId: number) => {
-        if (projectId === 2) throw new Error("config/read unavailable");
+      codexDefaults: vi.fn(async (target: ConversationTarget) => {
+        if (target.kind === "newProject" && target.projectId === 2) throw new Error("config/read unavailable");
         return { model: "custom", thinking: "xhigh", approvalPreset: null };
       }),
     });
     act(() => useAppStore.getState().selectProject(1));
     renderWithProviders(<Workspace />, { ipc });
     expect(await screen.findByRole("button", { name: "Model, custom" })).toBeEnabled();
-    expect(ipc.codexDefaults).toHaveBeenCalledWith(1);
+    expect(ipc.codexDefaults).toHaveBeenCalledWith(projectTarget(1));
     act(() => useAppStore.getState().selectProject(2));
-    await waitFor(() => expect(ipc.codexDefaults).toHaveBeenCalledWith(2));
+    await waitFor(() => expect(ipc.codexDefaults).toHaveBeenCalledWith(projectTarget(2)));
     await waitFor(() => expect(screen.getByRole("button", { name: "Model, Codex default" })).toBeEnabled());
     expect(screen.getByRole("button", { name: "Thinking level, Codex default" })).toBeEnabled();
     fireEvent.change(screen.getByRole("textbox", { name: "Message Codex…" }), { target: { value: "first" } });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(2, { text: "first", attachments: [] }));
+    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(projectTarget(2), { text: "first", attachments: [] }));
   });
 
   it("keeps a newer project draft when an earlier editor's first send fails", async () => {
     let reject!: (error: Error) => void;
     const start = new Promise<ReturnType<typeof makeSnapshot>>((_, fail) => { reject = fail; });
     const ipc = createMockIpc({
-      projectsList: async () => [sampleProject, { ...sampleProject, id: 2, displayName: "Second" }],
+      projectsList: async () => [sampleProject, makeProject(2, "Second")],
       sessionsList: async () => [],
       threadStart: vi.fn(() => start),
     });
@@ -58,15 +61,15 @@ describe("Workspace", () => {
     const input = await editor();
     fireEvent.change(input, { target: { value: "first" } });
     fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(1, { text: "first", attachments: [] }));
+    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(projectTarget(1), { text: "first", attachments: [] }));
 
     select(2);
     select(1);
     fireEvent.change(await editor(), { target: { value: "newer" } });
     select(2);
-    await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(1, { text: "newer", attachments: [] }));
+    await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(projectTarget(1), { text: "newer", attachments: [] }));
     await act(async () => reject(new Error("first rejected")));
-    expect(ipc.draftsSave).toHaveBeenLastCalledWith(1, { text: "newer", attachments: [] });
+    expect(ipc.draftsSave).toHaveBeenLastCalledWith(projectTarget(1), { text: "newer", attachments: [] });
   });
 
   it("opens the selected thread once and renders its timeline", async () => {
@@ -237,6 +240,41 @@ describe("Workspace", () => {
 
     await waitFor(() => expect(useAppStore.getState().activeThreadId).toBe("thread-1"));
     expect(ipc.subscribeOpenThread).toHaveBeenCalledTimes(1);
+  });
+
+  it("resolves independent notifications by thread id and clears the previous project", async () => {
+    let notify!: (threadId: string) => void;
+    const session = makeSession({ threadId: "solo", projectId: null, directoryId: 3 });
+    const ipc = createMockIpc({
+      subscribeOpenThread: async (handler) => { notify = handler; return () => undefined; },
+      sessionsGet: vi.fn(async () => session),
+      sessionsList: vi.fn(async (scope) => scope.kind === "independent" ? [makeSessionSummary({ session })] : []),
+      threadOpen: vi.fn(async () => makeSnapshot({ threadId: "solo", projectId: null, directoryId: 3 })),
+    });
+    useAppStore.getState().selectProject(1);
+    renderWithProviders(<Workspace />, { ipc });
+    await screen.findByRole("textbox", { name: "Message Codex…" });
+    act(() => notify("solo"));
+    await waitFor(() => expect(ipc.threadOpen).toHaveBeenCalledWith("solo"));
+    expect(ipc.sessionsGet).toHaveBeenCalledWith("solo");
+    expect(ipc.sessionsList).toHaveBeenCalledWith(sessionScope(null), true);
+    expect(useAppStore.getState()).toMatchObject({ activeProjectId: null, activeThreadId: "solo" });
+    expect(ipc.settingsUpdate).toHaveBeenCalledWith({ clearLastProject: true, lastThreadId: "solo" });
+  });
+
+  it("restores an existing independent session with no projects", async () => {
+    const session = makeSession({ threadId: "solo", projectId: null, directoryId: 4 });
+    const ipc = createMockIpc({
+      projectsList: async () => [],
+      sessionsList: vi.fn(async () => [makeSessionSummary({ session })]),
+      threadOpen: vi.fn(async () => makeSnapshot({ threadId: "solo", projectId: null, directoryId: 4 })),
+    });
+    useAppStore.getState().setSettings({ ...sampleSettings, lastThreadId: "solo" });
+    renderWithProviders(<Workspace />, { ipc });
+    await screen.findByRole("textbox", { name: "Message Codex…" });
+    expect(ipc.sessionsList).toHaveBeenCalledWith(sessionScope(null), true);
+    expect(ipc.threadOpen).toHaveBeenCalledWith("solo");
+    expect(ipc.draftsGet).not.toHaveBeenCalled();
   });
 
   it("keeps a new draft selected when startup history arrives late", async () => {

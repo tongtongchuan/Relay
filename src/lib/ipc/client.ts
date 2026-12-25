@@ -10,6 +10,10 @@ import type {
   CodexProbe,
   CollaborationModeInfo,
   CoreEvent,
+  ConversationTarget,
+  SessionScope,
+  Session,
+  SessionLocation,
   Draft,
   DraftInput,
   FileSearchResult,
@@ -31,21 +35,23 @@ import type {
 export interface RelayIpc {
   appInfo(): Promise<AppInfo>;
   codexProbe(): Promise<CodexProbe>;
-  codexDefaults(projectId: number): Promise<CodexDefaults>;
+  codexDefaults(target: ConversationTarget): Promise<CodexDefaults>;
 
   projectsList(): Promise<Project[]>;
   projectsAdd(path: string): Promise<Project>;
   projectsRename(projectId: number, displayName: string): Promise<Project>;
   projectsRemove(projectId: number): Promise<void>;
 
-  sessionsList(projectId: number, includeArchived?: boolean): Promise<SessionSummary[]>;
-  draftsGet(projectId: number): Promise<Draft | null>;
-  draftsSave(projectId: number, input: DraftInput): Promise<Draft>;
-  draftsClear(projectId: number): Promise<void>;
+  sessionsGet(threadId: string): Promise<Session>;
+  resolveTarget(target: ConversationTarget): Promise<SessionLocation | null>;
+  sessionsList(scope: SessionScope, includeArchived?: boolean): Promise<SessionSummary[]>;
+  draftsGet(target: ConversationTarget): Promise<Draft | null>;
+  draftsSave(target: ConversationTarget, input: DraftInput): Promise<Draft>;
+  draftsClear(target: ConversationTarget): Promise<void>;
 
   threadOpen(threadId: string): Promise<ThreadSnapshot>;
   threadReadArchived(threadId: string): Promise<TimelineItem[]>;
-  threadStart(projectId: number, input: DraftInput): Promise<ThreadSnapshot>;
+  threadStart(target: ConversationTarget, input: DraftInput): Promise<ThreadSnapshot>;
   threadResync(threadId: string): Promise<ThreadSnapshot>;
   threadSend(threadId: string, text: string, attachments: Attachment[]): Promise<SendOutcome>;
   threadSteer(threadId: string, text: string, attachments: Attachment[], expectedTurnId: string): Promise<void>;
@@ -68,7 +74,7 @@ export interface RelayIpc {
 
   modelsList(): Promise<ModelInfo[]>;
   collaborationModesList(): Promise<CollaborationModeInfo[]>;
-  filesSearch(projectId: number, query: string): Promise<FileSearchResult[]>;
+  filesSearch(target: ConversationTarget, query: string): Promise<FileSearchResult[]>;
 
   settingsGet(): Promise<AppSettings>;
   settingsUpdate(update: SettingsUpdate): Promise<AppSettings>;
@@ -76,7 +82,7 @@ export interface RelayIpc {
   attachmentSave(fileName: string, bytesBase64: string): Promise<Attachment>;
   dialogPickDirectory(): Promise<string | null>;
   dialogPickImage(): Promise<string | null>;
-  shellOpenPath(path: string): Promise<void>;
+  shellOpenPath(target: ConversationTarget): Promise<void>;
   shellOpenUrl(url: string): Promise<void>;
   updaterCheck(): Promise<UpdateCheckResult>;
   updaterInstall(confirmRunning: boolean): Promise<void>;
@@ -95,7 +101,7 @@ function voidCommand<T>(promise: Promise<T>): Promise<void> {
 export const tauriIpc: RelayIpc = {
   appInfo: () => commands.appInfo(),
   codexProbe: () => commands.codexProbe(),
-  codexDefaults: (projectId) => commands.codexDefaults(projectId),
+  codexDefaults: (target) => commands.codexDefaults(target),
 
   projectsList: () => commands.projectsList(),
   projectsAdd: (path) => commands.projectsAdd(path),
@@ -103,15 +109,17 @@ export const tauriIpc: RelayIpc = {
     commands.projectsRename(projectId, displayName),
   projectsRemove: (projectId) => voidCommand(commands.projectsRemove(projectId)),
 
-  sessionsList: (projectId, includeArchived = false) =>
-    commands.sessionsList(projectId, includeArchived),
-  draftsGet: (projectId) => commands.draftsGet(projectId),
-  draftsSave: (projectId, input) => commands.draftsSave(projectId, input),
-  draftsClear: (projectId) => voidCommand(commands.draftsClear(projectId)),
+  sessionsGet: (threadId) => commands.sessionsGet(threadId),
+  resolveTarget: (target) => commands.resolveTarget(target),
+  sessionsList: (scope, includeArchived = false) =>
+    commands.sessionsList(scope, includeArchived),
+  draftsGet: (target) => commands.draftsGet(target),
+  draftsSave: (target, input) => commands.draftsSave(target, input),
+  draftsClear: (target) => voidCommand(commands.draftsClear(target)),
 
   threadOpen: (threadId) => commands.threadOpen(threadId),
   threadReadArchived: (threadId) => commands.threadReadArchived(threadId),
-  threadStart: (projectId, input) => commands.threadStart(projectId, input),
+  threadStart: (target, input) => commands.threadStart(target, input),
   threadResync: (threadId) => commands.threadResync(threadId),
   threadSend: (threadId, text, attachments) =>
     commands.threadSend(threadId, text, attachments),
@@ -141,7 +149,7 @@ export const tauriIpc: RelayIpc = {
 
   modelsList: () => commands.modelsList(),
   collaborationModesList: () => commands.collaborationModesList(),
-  filesSearch: (projectId, query) => commands.filesSearch(projectId, query),
+  filesSearch: (target, query) => commands.filesSearch(target, query),
 
   settingsGet: () => commands.settingsGet(),
   settingsUpdate: (update) => commands.settingsUpdate(update),
@@ -150,7 +158,7 @@ export const tauriIpc: RelayIpc = {
     commands.attachmentSave(fileName, bytesBase64),
   dialogPickDirectory: () => commands.dialogPickDirectory(),
   dialogPickImage: () => commands.dialogPickImage(),
-  shellOpenPath: (path) => voidCommand(commands.shellOpenPath(path)),
+  shellOpenPath: (target) => voidCommand(commands.shellOpenPath(target)),
   shellOpenUrl: (url) => voidCommand(commands.shellOpenUrl(url)),
   updaterCheck: () => commands.updaterCheck(),
   updaterInstall: (confirmRunning) =>

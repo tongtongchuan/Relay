@@ -5,13 +5,13 @@ use tokio::sync::broadcast;
 
 use crate::codex::ProcessCodexEngine;
 use crate::core::catalog::CatalogService;
-use crate::core::errors::{CoreError, CoreResult, codes};
+use crate::core::errors::{CoreError, CoreResult};
 use crate::core::events::{CoreEvent, CoreEventSink, ThreadEvent};
 use crate::core::model::{
-    AppSettings, Attachment, CodexDefaults, CodexProbe, CollaborationModeInfo, Draft, DraftInput,
-    FileSearchResult, ModelInfo, PendingResponse, Project, QueuedMessage, SendOutcome,
-    SessionSummary, SettingsUpdate, ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot,
-    TimelineItem,
+    AppSettings, Attachment, CodexDefaults, CodexProbe, CollaborationModeInfo, ConversationTarget,
+    Draft, DraftInput, FileSearchResult, ModelInfo, PendingResponse, Project, QueuedMessage,
+    SendOutcome, Session, SessionLocation, SessionScope, SessionSummary, SettingsUpdate,
+    ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem,
 };
 use crate::core::runtime::RuntimeService;
 use crate::store::Store;
@@ -147,32 +147,49 @@ impl RelayCore {
         self.runtime.remove_project(project_id).await
     }
 
+    pub fn visible_session(&self, thread_id: &str) -> CoreResult<Session> {
+        self.store.visible_session(thread_id)
+    }
+
+    pub fn resolve_target(
+        &self,
+        target: &ConversationTarget,
+    ) -> CoreResult<Option<SessionLocation>> {
+        self.store.resolve_target(target)
+    }
+
     pub async fn list_sessions(
         &self,
-        project_id: i64,
+        scope: SessionScope,
         include_archived: bool,
     ) -> CoreResult<Vec<SessionSummary>> {
-        let live = self.runtime.live_summaries(project_id).await;
+        let live = self.runtime.live_summaries(scope).await;
         self.catalog
-            .sessions_list(project_id, include_archived, &live)
+            .sessions_list(scope, include_archived, &live)
             .await
     }
 
-    pub async fn get_draft(&self, project_id: i64) -> CoreResult<Option<Draft>> {
-        self.catalog.draft_get(project_id)
+    pub async fn get_draft(&self, target: &ConversationTarget) -> CoreResult<Option<Draft>> {
+        self.catalog.draft_get(target)
     }
 
-    pub async fn save_draft(&self, project_id: i64, input: DraftInput) -> CoreResult<Draft> {
-        self.catalog.draft_save(project_id, input)
+    pub async fn save_draft(
+        &self,
+        target: &ConversationTarget,
+        input: DraftInput,
+    ) -> CoreResult<Draft> {
+        self.catalog.draft_save(target, input)
     }
 
-    pub async fn clear_draft(&self, project_id: i64) -> CoreResult<()> {
-        self.catalog.draft_clear(project_id)
+    pub async fn clear_draft(&self, target: &ConversationTarget) -> CoreResult<()> {
+        self.catalog.draft_clear(target)
     }
 
-    pub async fn codex_defaults(&self, project_id: i64) -> CoreResult<CodexDefaults> {
-        let project = self.store.get_project(project_id)?;
-        self.engine.read_defaults(&project.path).await
+    pub async fn codex_defaults(&self, target: &ConversationTarget) -> CoreResult<CodexDefaults> {
+        match self.resolve_target(target)? {
+            Some(location) => self.engine.read_defaults(&location.cwd).await,
+            None => Ok(CodexDefaults::default()),
+        }
     }
 
     pub async fn list_models(&self) -> CoreResult<Vec<ModelInfo>> {
@@ -185,10 +202,10 @@ impl RelayCore {
 
     pub async fn search_files(
         &self,
-        project_id: i64,
+        target: &ConversationTarget,
         query: &str,
     ) -> CoreResult<Vec<FileSearchResult>> {
-        self.catalog.files_search(project_id, query).await
+        self.catalog.files_search(target, query).await
     }
 
     pub async fn get_settings(&self) -> CoreResult<AppSettings> {
@@ -259,10 +276,7 @@ impl RelayCore {
     }
 
     pub async fn read_archived_thread(&self, thread_id: &str) -> CoreResult<Vec<TimelineItem>> {
-        let (session, _) = self
-            .store
-            .get_session_with_project(thread_id)?
-            .ok_or_else(|| CoreError::new(codes::SESSION_NOT_FOUND, "Thread was not found"))?;
+        let session = self.visible_session(thread_id)?;
         if !session.is_archived() {
             return Err(CoreError::invalid_request("Thread is not archived"));
         }
@@ -275,10 +289,10 @@ impl RelayCore {
 
     pub async fn start_thread(
         &self,
-        project_id: i64,
+        target: &ConversationTarget,
         input: DraftInput,
     ) -> CoreResult<ThreadSnapshot> {
-        self.runtime.start_thread(project_id, input).await
+        self.runtime.start_thread(target, input).await
     }
 
     pub async fn resync_thread(&self, thread_id: &str) -> CoreResult<ThreadSnapshot> {

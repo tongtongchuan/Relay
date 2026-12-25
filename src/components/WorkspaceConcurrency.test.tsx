@@ -1,6 +1,7 @@
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 
+import { projectTarget } from "../lib/conversations";
 import type { Draft, RelayIpc } from "../lib/ipc";
 import { useAppStore } from "../stores/appStore";
 import { useThreadStore } from "../stores/threadStore";
@@ -20,8 +21,11 @@ it.each(["draft", "image"])("appends a paste to the stored draft when the %s loa
   const reading = gate();
   const saving = gate();
   const old: Draft = {
-    projectId: 1, text: "keep this", updatedAt: 1,
-    attachments: [{ id: "old", path: "/tmp/old.png", name: "old.png", mimeType: "image/png" }],
+    target: projectTarget(1), revision: 1, updatedAt: 1,
+    input: {
+      text: "keep this",
+      attachments: [{ id: "old", path: "/tmp/old.png", name: "old.png", mimeType: "image/png" }],
+    },
   };
   const ipc = createMockIpc({
     draftsGet: async () => { await reading.wait; return old; },
@@ -46,11 +50,11 @@ it.each(["draft", "image"])("appends a paste to the stored draft when the %s loa
     await act(async () => reading.release());
   }
   await screen.findByText("pasted.png");
-  expect(input).toHaveValue(old.text);
+  expect(input).toHaveValue(old.input.text);
   fireEvent.blur(window);
   await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalled());
-  expect(ipc.draftsSave).toHaveBeenLastCalledWith(1, { text: old.text, attachments: [
-    old.attachments[0], expect.objectContaining({ name: "pasted.png" }),
+  expect(ipc.draftsSave).toHaveBeenLastCalledWith(projectTarget(1), { text: old.input.text, attachments: [
+    old.input.attachments[0], expect.objectContaining({ name: "pasted.png" }),
   ] });
 });
 
@@ -58,9 +62,9 @@ it("keeps the selected project when a first send waits for a draft save before I
   const saving = gate();
   const ipc = createMockIpc({
     projectsList,
-    draftsSave: vi.fn<RelayIpc["draftsSave"]>(async (projectId, { text, attachments }) => {
+    draftsSave: vi.fn<RelayIpc["draftsSave"]>(async (target, { text, attachments }) => {
       await saving.wait;
-      return { projectId, text, attachments, updatedAt: 2 };
+      return { target, revision: 2, input: { text, attachments }, updatedAt: 2 };
     }),
   });
   select(1);
@@ -164,7 +168,7 @@ it.each([true, false])("waits for a replacement paste before resetting options (
   const options = { ...makeSnapshot().options, planMode: true };
   const image = { id: "new", name: "new.png", path: "/tmp/new.png", mimeType: "image/png" };
   const ipc = createMockIpc({
-    draftsGet: async () => ({ projectId: 1, text: "old", updatedAt: 1, attachments: [], options }),
+    draftsGet: async () => ({ target: projectTarget(1), revision: 1, input: { text: "old", attachments: [], options }, updatedAt: 1 }),
     attachmentSave: vi.fn(async () => {
       await saving.wait;
       if (!success) throw new Error("Paste failed");
@@ -182,20 +186,23 @@ it.each([true, false])("waits for a replacement paste before resetting options (
   const plan = screen.getByRole("button", { name: "Plan mode" });
   if (success) {
     expect(plan).toHaveAttribute("aria-pressed", "true");
-    await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(1, { text: "", attachments: [image], options }));
+    await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(projectTarget(1), { text: "", attachments: [image], options }));
     expect(ipc.draftsClear).not.toHaveBeenCalled();
   } else {
     expect(plan).toHaveAttribute("aria-pressed", "false");
-    await waitFor(() => expect(ipc.draftsClear).toHaveBeenCalledWith(1));
+    await waitFor(() => expect(ipc.draftsClear).toHaveBeenCalledWith(projectTarget(1)));
   }
 });
 
 it("keeps the saved attachment and options if the user types after pasting during the initial read", async () => {
   const reading = gate();
   const old: Draft = {
-    projectId: 1, text: "old text", updatedAt: 1,
-    options: { ...makeSnapshot().options, planMode: true },
-    attachments: [{ id: "old", path: "/tmp/old.png", name: "old.png", mimeType: "image/png" }],
+    target: projectTarget(1), revision: 1, updatedAt: 1,
+    input: {
+      text: "old text",
+      options: { ...makeSnapshot().options, planMode: true },
+      attachments: [{ id: "old", path: "/tmp/old.png", name: "old.png", mimeType: "image/png" }],
+    },
   };
   const ipc = createMockIpc({
     draftsGet: async () => { await reading.wait; return old; },
@@ -212,9 +219,9 @@ it("keeps the saved attachment and options if the user types after pasting durin
   await screen.findByText("new.png");
   fireEvent.blur(window);
   await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalled());
-  expect(ipc.draftsSave).toHaveBeenLastCalledWith(1, { text: "edited", attachments: [
-    old.attachments[0], expect.objectContaining({ name: "new.png" }),
-  ], options: old.options });
+  expect(ipc.draftsSave).toHaveBeenLastCalledWith(projectTarget(1), { text: "edited", attachments: [
+    old.input.attachments[0], expect.objectContaining({ name: "new.png" }),
+  ], options: old.input.options });
 });
 
 it("retries a failed initial read before saving more edits over stored images", async () => {
@@ -223,7 +230,7 @@ it("retries a failed initial read before saving more edits over stored images", 
   const ipc = createMockIpc({
     draftsGet: vi.fn<RelayIpc["draftsGet"]>()
       .mockImplementationOnce(async () => { await reading.wait; throw new Error("Read failed"); })
-      .mockResolvedValue({ projectId: 1, text: "old", attachments: [image], updatedAt: 1 }),
+      .mockResolvedValue({ target: projectTarget(1), revision: 1, input: { text: "old", attachments: [image] }, updatedAt: 1 }),
   });
   select(1);
   renderWithProviders(<Workspace />, { ipc });
@@ -235,7 +242,7 @@ it("retries a failed initial read before saving more edits over stored images", 
   fireEvent.change(input, { target: { value: "edited" } });
   await screen.findByText("old.png");
   fireEvent.blur(window);
-  await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledExactlyOnceWith(1, { text: "edited", attachments: [image] }));
+  await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledExactlyOnceWith(projectTarget(1), { text: "edited", attachments: [image] }));
 });
 
 it("reports uncertain delivery after returning to the draft before first send settles", async () => {
@@ -333,7 +340,7 @@ it.each(["before failure", "during retry", "after retry"])(
         .mockImplementationOnce(async () => { await reading.wait; throw new Error("Read failed"); })
         .mockImplementation(async () => {
           await retry.wait;
-          return { projectId: 1, text: "old", attachments: [image], updatedAt: 1 };
+          return { target: projectTarget(1), revision: 1, input: { text: "old", attachments: [image] }, updatedAt: 1 };
         }),
       attachmentSave: vi.fn(async (name: string) => {
         await upload.wait;
@@ -357,7 +364,7 @@ it.each(["before failure", "during retry", "after retry"])(
     if (timing === "after retry") await act(async () => upload.release());
     await screen.findByText("pasted.png");
     fireEvent.blur(window);
-    await waitFor(() => expect(ipc.draftsSave).toHaveBeenLastCalledWith(1, { text: "new text", attachments: [
+    await waitFor(() => expect(ipc.draftsSave).toHaveBeenLastCalledWith(projectTarget(1), { text: "new text", attachments: [
       image, expect.objectContaining({ name: "pasted.png" }),
     ] }));
   },

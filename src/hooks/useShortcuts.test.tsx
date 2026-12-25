@@ -3,6 +3,7 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { sessionScope } from "../lib/conversations";
 import { IpcProvider } from "../lib/ipc/context";
 import { queryKeys } from "../lib/queries";
 import { useAppStore } from "../stores/appStore";
@@ -28,7 +29,7 @@ describe("useShortcuts", () => {
   it("handles new thread, sidebar, settings, interrupt and recent-thread shortcuts", async () => {
     const queryClient = createTestQueryClient();
     queryClient.setQueryData(queryKeys.projects, [sampleProject]);
-    queryClient.setQueryData(queryKeys.sessions(1), [
+    queryClient.setQueryData(queryKeys.sessions(sessionScope(1)), [
       makeSessionSummary({
         session: { ...makeSessionSummary().session, threadId: "old-thread" },
         title: "Old",

@@ -42,7 +42,7 @@ interface AppStoreState {
   setAppInfo: (info: AppInfo) => void;
   setAvailableUpdate: (update: UpdateCheckResult | null) => void;
   setActiveProjectId: (projectId: number | null) => void;
-  setActiveThreadId: (threadId: string | null, projectId?: number) => void;
+  setActiveThreadId: (threadId: string | null, projectId?: number | null) => void;
   selectProject: (projectId: number) => void;
   selectThread: (threadId: string) => void;
   openSubagent: (parentThreadId: string, childThreadId: string) => void;
@@ -108,7 +108,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   setActiveThreadId: (activeThreadId, projectId) =>
     set((state) => ({
       navigationRevision: state.navigationRevision + 1,
-      activeProjectId: projectId ?? state.activeProjectId,
+      activeProjectId: projectId === undefined ? state.activeProjectId : projectId,
       activeThreadId,
       activeSubagent: null,
       subagentStack: [],

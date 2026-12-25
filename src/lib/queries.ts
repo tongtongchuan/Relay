@@ -1,8 +1,8 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { useAppStore } from "../stores/appStore";
 import { useIpc } from "./ipc/context";
-import type { AppSettings, SettingsUpdate } from "./ipc";
+import type { AppSettings, SettingsUpdate, ConversationTarget, SessionScope } from "./ipc";
 
 export const queryKeys = {
   appInfo: ["app-info"] as const,
@@ -10,9 +10,9 @@ export const queryKeys = {
   codexDefaults: ["codex-defaults"] as const,
   settings: ["settings"] as const,
   projects: ["projects"] as const,
-  sessions: (projectId: number | null) => ["sessions", projectId] as const,
+  sessions: (scope: SessionScope) => ["sessions", scope] as const,
   archivedHistory: (threadId: string, archivedAt: number) => ["archived-history", threadId, archivedAt] as const,
-  draft: (projectId: number | null) => ["draft", projectId] as const,
+  draft: (target: ConversationTarget | null) => ["draft", target] as const,
   models: ["models"] as const,
   collaborationModes: ["collaboration-modes"] as const,
 };
@@ -53,12 +53,12 @@ export function useProjectsQuery(enabled = true) {
   });
 }
 
-export function useSessionsQuery(projectId: number | null, enabled = true) {
+export function useSessionsQuery(scope: SessionScope, enabled = true) {
   const ipc = useIpc();
   return useQuery({
-    queryKey: queryKeys.sessions(projectId),
-    queryFn: () => ipc.sessionsList(projectId as number, true),
-    enabled: enabled && projectId != null,
+    queryKey: queryKeys.sessions(scope),
+    queryFn: () => ipc.sessionsList(scope, true),
+    enabled,
   });
 }
 
@@ -74,22 +74,20 @@ export function useArchivedHistoryQuery(threadId: string, archivedAt: number) {
   });
 }
 
-export function useDraftQuery(projectId: number | null, enabled = true) {
+export function useDraftQuery(target: ConversationTarget | null) {
   const ipc = useIpc();
   return useQuery({
-    queryKey: queryKeys.draft(projectId),
-    queryFn: () => ipc.draftsGet(projectId as number),
-    enabled: enabled && projectId != null,
+    queryKey: queryKeys.draft(target),
+    queryFn: target ? () => ipc.draftsGet(target) : skipToken,
   });
 }
 
-export function useCodexDefaultsQuery(projectId: number | null) {
+export function useCodexDefaultsQuery(target: ConversationTarget | null, folderRevision?: number) {
   const ipc = useIpc();
   const executable = useAppStore((state) => state.settings?.codexPath);
   return useQuery({
-    queryKey: [...queryKeys.codexDefaults, projectId, executable],
-    queryFn: () => ipc.codexDefaults(projectId as number),
-    enabled: projectId != null,
+    queryKey: [...queryKeys.codexDefaults, target, folderRevision, executable],
+    queryFn: target ? () => ipc.codexDefaults(target) : skipToken,
     retry: false,
     staleTime: 0,
     refetchOnWindowFocus: true,

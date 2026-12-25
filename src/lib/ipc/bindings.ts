@@ -8,17 +8,19 @@ import * as __TAURI_EVENT from "@tauri-apps/api/event";
 export const commands = {
 	appInfo: (options?: InvokeOptions) => __TAURI_INVOKE<AppInfo>("app_info", undefined, options),
 	codexProbe: (options?: InvokeOptions) => __TAURI_INVOKE<CodexProbe_Serialize>("codex_probe", undefined, options),
-	projectsList: (options?: InvokeOptions) => __TAURI_INVOKE<Project[]>("projects_list", undefined, options),
-	projectsAdd: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<Project>("projects_add", { path }, options),
-	projectsRename: (projectId: number, displayName: string, options?: InvokeOptions) => __TAURI_INVOKE<Project>("projects_rename", { projectId, displayName }, options),
+	projectsList: (options?: InvokeOptions) => __TAURI_INVOKE<Project_Serialize[]>("projects_list", undefined, options),
+	projectsAdd: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<Project_Serialize>("projects_add", { path }, options),
+	projectsRename: (projectId: number, displayName: string, options?: InvokeOptions) => __TAURI_INVOKE<Project_Serialize>("projects_rename", { projectId, displayName }, options),
 	projectsRemove: (projectId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("projects_remove", { projectId }, options),
-	sessionsList: (projectId: number, includeArchived: boolean, options?: InvokeOptions) => __TAURI_INVOKE<SessionSummary_Serialize[]>("sessions_list", { projectId, includeArchived }, options),
-	draftsGet: (projectId: number, options?: InvokeOptions) => __TAURI_INVOKE<Draft_Serialize | null>("drafts_get", { projectId }, options),
-	draftsSave: (projectId: number, input: DraftInput_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<Draft_Serialize>("drafts_save", { projectId, input }, options),
-	draftsClear: (projectId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("drafts_clear", { projectId }, options),
+	sessionsGet: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<Session_Serialize>("sessions_get", { threadId }, options),
+	resolveTarget: (target: ConversationTarget, options?: InvokeOptions) => __TAURI_INVOKE<SessionLocation_Serialize | null>("resolve_target", { target }, options),
+	sessionsList: (scope: SessionScope, includeArchived: boolean, options?: InvokeOptions) => __TAURI_INVOKE<SessionSummary_Serialize[]>("sessions_list", { scope, includeArchived }, options),
+	draftsGet: (target: ConversationTarget, options?: InvokeOptions) => __TAURI_INVOKE<Draft_Serialize | null>("drafts_get", { target }, options),
+	draftsSave: (target: ConversationTarget, input: DraftInput_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<Draft_Serialize>("drafts_save", { target, input }, options),
+	draftsClear: (target: ConversationTarget, options?: InvokeOptions) => __TAURI_INVOKE<null>("drafts_clear", { target }, options),
 	threadOpen: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("thread_open", { threadId }, options),
 	threadReadArchived: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<TimelineItem_Serialize[]>("thread_read_archived", { threadId }, options),
-	threadStart: (projectId: number, input: DraftInput_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("thread_start", { projectId, input }, options),
+	threadStart: (target: ConversationTarget, input: DraftInput_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("thread_start", { target, input }, options),
 	threadResync: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("thread_resync", { threadId }, options),
 	threadSend: (threadId: string, text: string, attachments: Attachment_Deserialize[], options?: InvokeOptions) => __TAURI_INVOKE<SendOutcome_Serialize>("thread_send", { threadId, text, attachments }, options),
 	threadSteer: (threadId: string, text: string, attachments: Attachment_Deserialize[], expectedTurnId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_steer", { threadId, text, attachments, expectedTurnId }, options),
@@ -37,16 +39,16 @@ export const commands = {
 	threadClearGoal: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_clear_goal", { threadId }, options),
 	subagentOpen: (parentThreadId: string, childThreadId: string, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("subagent_open", { parentThreadId, childThreadId }, options),
 	pendingRespond: (threadId: string, requestId: string, response: PendingResponse_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<null>("pending_respond", { threadId, requestId, response }, options),
-	codexDefaults: (projectId: number, options?: InvokeOptions) => __TAURI_INVOKE<CodexDefaults_Serialize>("codex_defaults", { projectId }, options),
+	codexDefaults: (target: ConversationTarget, options?: InvokeOptions) => __TAURI_INVOKE<CodexDefaults_Serialize>("codex_defaults", { target }, options),
 	modelsList: (options?: InvokeOptions) => __TAURI_INVOKE<ModelInfo[]>("models_list", undefined, options),
 	collaborationModesList: (options?: InvokeOptions) => __TAURI_INVOKE<CollaborationModeInfo_Serialize[]>("collaboration_modes_list", undefined, options),
-	filesSearch: (projectId: number, query: string, options?: InvokeOptions) => __TAURI_INVOKE<FileSearchResult_Serialize[]>("files_search", { projectId, query }, options),
+	filesSearch: (target: ConversationTarget, query: string, options?: InvokeOptions) => __TAURI_INVOKE<FileSearchResult_Serialize[]>("files_search", { target, query }, options),
 	settingsGet: (options?: InvokeOptions) => __TAURI_INVOKE<AppSettings_Serialize>("settings_get", undefined, options),
 	settingsUpdate: (update: SettingsUpdate_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<AppSettings_Serialize>("settings_update", { update }, options),
 	attachmentSave: (fileName: string, bytesBase64: string, options?: InvokeOptions) => __TAURI_INVOKE<Attachment_Serialize>("attachment_save", { fileName, bytesBase64 }, options),
 	dialogPickDirectory: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("dialog_pick_directory", undefined, options),
 	dialogPickImage: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("dialog_pick_image", undefined, options),
-	shellOpenPath: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("shell_open_path", { path }, options),
+	shellOpenPath: (target: ConversationTarget, options?: InvokeOptions) => __TAURI_INVOKE<null>("shell_open_path", { target }, options),
 	shellOpenUrl: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("shell_open_url", { url }, options),
 	updaterCheck: (options?: InvokeOptions) => __TAURI_INVOKE<UpdateCheckResult_Serialize>("updater_check", undefined, options),
 	updaterInstall: (confirmRunning: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("updater_install", { confirmRunning }, options),
@@ -244,6 +246,8 @@ export type CollaborationModeInfo_Serialize = {
 	reasoningEffort: string | null,
 };
 
+export type ConversationTarget = { kind: "newIndependent" } | { kind: "newProject"; projectId: number } | { kind: "session"; threadId: string };
+
 /**  Stable domain error returned across the RelayCore interface. */
 export type CoreError = CoreError_Serialize | CoreError_Deserialize;
 
@@ -265,10 +269,18 @@ export type CoreError_Serialize = {
 export type CoreEvent = CoreEvent_Serialize | CoreEvent_Deserialize;
 
 /**  Single event stream exposed by RelayCore and the Tauri shell. */
-export type CoreEvent_Deserialize = { type: "thread"; threadId: string; seq: number; event: ThreadEvent_Deserialize } | { type: "sessionsChanged"; projectId: number } | { type: "catalogChanged"; catalog: CatalogKind } | { type: "codexStatus"; probe: CodexProbe_Deserialize } | { type: "notification"; notification: AppNotification_Deserialize };
+export type CoreEvent_Deserialize = { type: "thread"; threadId: string; seq: number; event: ThreadEvent_Deserialize } | { type: "sessionsChanged"; scope: SessionScope } | { type: "catalogChanged"; catalog: CatalogKind } | { type: "codexStatus"; probe: CodexProbe_Deserialize } | { type: "notification"; notification: AppNotification_Deserialize };
 
 /**  Single event stream exposed by RelayCore and the Tauri shell. */
-export type CoreEvent_Serialize = { type: "thread"; threadId: string; seq: number; event: ThreadEvent_Serialize } | { type: "sessionsChanged"; projectId: number } | { type: "catalogChanged"; catalog: CatalogKind } | { type: "codexStatus"; probe: CodexProbe_Serialize } | { type: "notification"; notification: AppNotification_Serialize };
+export type CoreEvent_Serialize = { type: "thread"; threadId: string; seq: number; event: ThreadEvent_Serialize } | { type: "sessionsChanged"; scope: SessionScope } | { type: "catalogChanged"; catalog: CatalogKind } | { type: "codexStatus"; probe: CodexProbe_Serialize } | { type: "notification"; notification: AppNotification_Serialize };
+
+export type Directory = {
+	id: number,
+	path: string,
+	source: DirectorySource,
+};
+
+export type DirectorySource = "relay" | "user";
 
 export type Draft = Draft_Serialize | Draft_Deserialize;
 
@@ -280,6 +292,8 @@ export type DraftInput_Deserialize = {
 	text: string,
 	attachments: Attachment_Deserialize[],
 	options?: DraftOptions_Deserialize,
+	selection?: TextSelection | null,
+	references?: ReferenceSnapshot_Deserialize[],
 };
 
 /**  Input shared by draft persistence and first delivery. Missing options inherit defaults. */
@@ -287,6 +301,8 @@ export type DraftInput_Serialize = {
 	text: string,
 	attachments: Attachment_Serialize[],
 	options?: DraftOptions_Serialize,
+	selection?: TextSelection,
+	references?: ReferenceSnapshot_Serialize[],
 };
 
 /**  An unset preset follows the app setting until the first message is sent. */
@@ -309,18 +325,16 @@ export type DraftOptions_Serialize = {
 };
 
 export type Draft_Deserialize = {
-	projectId: number,
-	text: string,
-	attachments: Attachment_Deserialize[],
-	options?: DraftOptions_Deserialize | null,
+	target: ConversationTarget,
+	revision: number,
+	input: DraftInput_Deserialize,
 	updatedAt: number,
 };
 
 export type Draft_Serialize = {
-	projectId: number,
-	text: string,
-	attachments: Attachment_Serialize[],
-	options?: DraftOptions_Serialize,
+	target: ConversationTarget,
+	revision: number,
+	input: DraftInput_Serialize,
 	updatedAt: number,
 };
 
@@ -348,6 +362,11 @@ export type FileSearchResult_Serialize = {
 	matchType: string,
 	score: number,
 	indices: number[] | null,
+};
+
+export type ItemPosition = {
+	turnId: string,
+	itemId: string,
 };
 
 export type Language = "system" | "zhCn" | "en";
@@ -391,11 +410,34 @@ export type PendingResponse_Deserialize = { kind: "approval"; decision: string }
 
 export type PendingResponse_Serialize = { kind: "approval"; decision: string } | { kind: "permissions"; decision: string; scope: string | null } | { kind: "userInput"; answers: QuestionAnswer[] } | { kind: "elicitation"; action: string; contentJson: string | null; metaJson: string | null };
 
-export type Project = {
-	id: number,
+export type Project = Project_Serialize | Project_Deserialize;
+
+export type ProjectFolder = {
+	id: string,
+	projectId: number,
 	path: string,
+};
+
+export type Project_Deserialize = {
+	id: number,
 	displayName: string,
 	addedAt: number,
+	sortOrder: number,
+	removedAt?: number | null,
+	primaryFolderId: string,
+	folderRevision: number,
+	folders: ProjectFolder[],
+};
+
+export type Project_Serialize = {
+	id: number,
+	displayName: string,
+	addedAt: number,
+	sortOrder: number,
+	removedAt: number | null,
+	primaryFolderId: string,
+	folderRevision: number,
+	folders: ProjectFolder[],
 };
 
 export type QuestionAnswer = {
@@ -417,6 +459,7 @@ export type QueuedMessage_Deserialize = {
 	attachments: Attachment_Deserialize[],
 	createdAt: number,
 	orderIndex: number,
+	references?: ReferenceSnapshot_Deserialize[],
 	deliveryUncertain?: boolean,
 };
 
@@ -427,12 +470,49 @@ export type QueuedMessage_Serialize = {
 	attachments: Attachment_Serialize[],
 	createdAt: number,
 	orderIndex: number,
+	references?: ReferenceSnapshot_Serialize[],
 	deliveryUncertain: boolean,
+};
+
+export type ReadingState = ReadingState_Serialize | ReadingState_Deserialize;
+
+export type ReadingState_Deserialize = {
+	anchor?: ItemPosition | null,
+	offset: number,
+	atBottom: boolean,
+	lastRead?: ItemPosition | null,
+	manualUnread: boolean,
+};
+
+export type ReadingState_Serialize = {
+	anchor: ItemPosition | null,
+	offset: number,
+	atBottom: boolean,
+	lastRead: ItemPosition | null,
+	manualUnread: boolean,
 };
 
 export type ReasoningEffortOption = {
 	reasoningEffort: string,
 	description: string,
+};
+
+export type ReferenceSnapshot = ReferenceSnapshot_Serialize | ReferenceSnapshot_Deserialize;
+
+export type ReferenceSnapshot_Deserialize = {
+	threadId: string,
+	position: ItemPosition,
+	selection?: TextSelection | null,
+	author: string,
+	text: string,
+};
+
+export type ReferenceSnapshot_Serialize = {
+	threadId: string,
+	position: ItemPosition,
+	selection: TextSelection | null,
+	author: string,
+	text: string,
 };
 
 export type SendOutcome = SendOutcome_Serialize | SendOutcome_Deserialize;
@@ -442,6 +522,29 @@ export type SendOutcome_Deserialize = { type: "turnStarted"; turnId?: string | n
 export type SendOutcome_Serialize = { type: "turnStarted"; turnId: string | null } | { type: "queued"; item: QueuedMessage_Serialize } | { type: "compacted" };
 
 export type Session = Session_Serialize | Session_Deserialize;
+
+/**  A resolved snapshot. An independent draft has no location before allocation. */
+export type SessionLocation = SessionLocation_Serialize | SessionLocation_Deserialize;
+
+/**  A resolved snapshot. An independent draft has no location before allocation. */
+export type SessionLocation_Deserialize = {
+	scope: SessionScope,
+	cwd: string,
+	roots: string[],
+	folderRevision?: number | null,
+	directory?: Directory | null,
+};
+
+/**  A resolved snapshot. An independent draft has no location before allocation. */
+export type SessionLocation_Serialize = {
+	scope: SessionScope,
+	cwd: string,
+	roots: string[],
+	folderRevision: number | null,
+	directory: Directory | null,
+};
+
+export type SessionScope = { kind: "independent" } | { kind: "project"; projectId: number };
 
 export type SessionSummary = SessionSummary_Serialize | SessionSummary_Deserialize;
 
@@ -463,7 +566,9 @@ export type SessionSummary_Serialize = {
 
 export type Session_Deserialize = {
 	threadId: string,
-	projectId: number,
+	projectId?: number | null,
+	directoryId?: number | null,
+	forkPosition?: ItemPosition | null,
 	forkedFrom?: string | null,
 	createdAt: number,
 	archivedAt?: number | null,
@@ -471,11 +576,16 @@ export type Session_Deserialize = {
 	missing: boolean,
 	options: ThreadOptions_Deserialize,
 	lastOpenedAt?: number | null,
+	lastSentAt?: number | null,
+	pinOrder?: number | null,
+	readingState?: ReadingState_Deserialize | null,
 };
 
 export type Session_Serialize = {
 	threadId: string,
-	projectId: number,
+	projectId: number | null,
+	directoryId: number | null,
+	forkPosition: ItemPosition | null,
 	forkedFrom: string | null,
 	createdAt: number,
 	archivedAt: number | null,
@@ -483,6 +593,9 @@ export type Session_Serialize = {
 	missing: boolean,
 	options: ThreadOptions_Serialize,
 	lastOpenedAt: number | null,
+	lastSentAt: number | null,
+	pinOrder: number | null,
+	readingState: ReadingState_Serialize | null,
 };
 
 export type SettingsUpdate = SettingsUpdate_Serialize | SettingsUpdate_Deserialize;
@@ -525,6 +638,11 @@ export type SubAgentState_Serialize = {
 	threadId: string,
 	status: string,
 	message: string | null,
+};
+
+export type TextSelection = {
+	anchor: number,
+	focus: number,
 };
 
 export type Theme = "system" | "light" | "dark";
@@ -597,6 +715,7 @@ export type ThreadSnapshot = ThreadSnapshot_Serialize | ThreadSnapshot_Deseriali
 export type ThreadSnapshot_Deserialize = {
 	threadId: string,
 	projectId?: number | null,
+	directoryId?: number | null,
 	parentThreadId?: string | null,
 	readOnly: boolean,
 	title?: string | null,
@@ -622,6 +741,7 @@ export type ThreadSnapshot_Deserialize = {
 export type ThreadSnapshot_Serialize = {
 	threadId: string,
 	projectId: number | null,
+	directoryId: number | null,
 	parentThreadId: string | null,
 	readOnly: boolean,
 	title: string | null,

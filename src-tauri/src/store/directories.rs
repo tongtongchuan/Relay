@@ -1,0 +1,246 @@
+use rusqlite::{Connection, OptionalExtension, params};
+use uuid::Uuid;
+
+use super::{Store, now_ms};
+use crate::core::directories::{default_project_name, normalize_directory};
+use crate::core::errors::{CoreError, CoreResult, codes};
+use crate::core::model::{
+    ConversationTarget, Directory, DirectorySource, Project, ProjectFolder, SessionLocation,
+    SessionScope,
+};
+
+fn missing_project() -> CoreError {
+    CoreError::new(codes::PROJECT_NOT_FOUND, "Project was not found")
+}
+
+fn project(conn: &Connection, id: i64) -> CoreResult<Project> {
+    let mut project = conn.query_row(
+        "SELECT display_name, added_at, sort_order, removed_at, primary_folder_id, folder_revision
+         FROM projects WHERE id = ?1 AND removed_at IS NULL",
+        [id],
+        |row| Ok(Project {
+            id,
+            display_name: row.get(0)?,
+            added_at: row.get(1)?,
+            sort_order: row.get(2)?,
+            removed_at: row.get(3)?,
+            primary_folder_id: row.get(4)?,
+            folder_revision: row.get(5)?,
+            folders: Vec::new(),
+        }),
+    ).optional()?.ok_or_else(missing_project)?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, path FROM project_folders WHERE project_id = ?1 ORDER BY rowid",
+    )?;
+    project.folders = stmt
+        .query_map([id], |row| {
+            Ok(ProjectFolder {
+                id: row.get(0)?,
+                project_id: id,
+                path: row.get(1)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(project)
+}
+
+fn insert_folder(conn: &Connection, project_id: i64, id: &str, path: &str) -> CoreResult<()> {
+    let added = conn.execute(
+        "INSERT INTO project_folders(id, project_id, path) VALUES (?1, ?2, ?3)
+         ON CONFLICT(project_id, path) DO NOTHING",
+        params![id, project_id, path],
+    )?;
+    if added == 0 {
+        return Err(CoreError::new(
+            codes::PROJECT_ALREADY_EXISTS,
+            "Folder already belongs to this project",
+        ));
+    }
+    Ok(())
+}
+
+impl Store {
+    pub fn list_projects(&self) -> CoreResult<Vec<Project>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id FROM projects WHERE removed_at IS NULL ORDER BY sort_order DESC, id DESC",
+        )?;
+        stmt.query_map([], |row| row.get(0))?
+            .map(|id| project(&conn, id?))
+            .collect()
+    }
+
+    pub fn get_project(&self, id: i64) -> CoreResult<Project> {
+        project(&self.conn.lock(), id)
+    }
+
+    /// Re-adding a removed primary restores its registration. Active projects
+    /// can share any folder, including the primary.
+    pub fn add_project(
+        &self,
+        path: &str,
+        display_name: Option<&str>,
+        now: i64,
+    ) -> CoreResult<Project> {
+        let path = normalize_directory(path)?;
+        let display_name = display_name.map(str::trim).filter(|name| !name.is_empty());
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let removed: Option<i64> = tx.query_row(
+            "SELECT p.id FROM projects p JOIN project_folders f ON f.id = p.primary_folder_id
+             WHERE f.path = ?1 AND p.removed_at IS NOT NULL ORDER BY p.removed_at DESC, p.id DESC LIMIT 1",
+            [&path], |row| row.get(0),
+        ).optional()?;
+        let id = if let Some(id) = removed {
+            tx.execute(
+                "UPDATE projects SET removed_at = NULL, display_name = COALESCE(?1, display_name) WHERE id = ?2",
+                params![display_name, id],
+            )?;
+            id
+        } else {
+            let primary = Uuid::new_v4().to_string();
+            let display_name = display_name
+                .map(str::to_owned)
+                .unwrap_or_else(|| default_project_name(&path));
+            tx.execute(
+                "INSERT INTO projects(display_name, added_at, sort_order, primary_folder_id)
+                        SELECT ?1, ?2, COALESCE(MAX(sort_order), 0) + 1, ?3 FROM projects",
+                params![display_name, now, primary],
+            )?;
+            let id = tx.last_insert_rowid();
+            insert_folder(&tx, id, &primary, &path)?;
+            id
+        };
+        let result = project(&tx, id)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub fn add_project_folder(&self, id: i64, path: &str) -> CoreResult<Project> {
+        let path = normalize_directory(path)?;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        if tx.execute("UPDATE projects SET folder_revision = folder_revision + 1 WHERE id = ?1 AND removed_at IS NULL", [id])? == 0 {
+            return Err(missing_project());
+        }
+        insert_folder(&tx, id, &Uuid::new_v4().to_string(), &path)?;
+        let result = project(&tx, id)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub fn set_primary_folder(&self, id: i64, folder_id: &str) -> CoreResult<Project> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let current = project(&tx, id)?;
+        if !current.folders.iter().any(|f| f.id == folder_id) {
+            return Err(CoreError::invalid_request(
+                "Primary folder must belong to the project",
+            ));
+        }
+        tx.execute(
+            "UPDATE projects SET primary_folder_id = ?1, folder_revision = folder_revision + 1
+                    WHERE id = ?2 AND primary_folder_id <> ?1",
+            params![folder_id, id],
+        )?;
+        let result = project(&tx, id)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub fn rename_project(&self, id: i64, display_name: &str) -> CoreResult<Project> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE projects SET display_name = ?1 WHERE id = ?2 AND removed_at IS NULL",
+            params![display_name, id],
+        )?;
+        project(&conn, id)
+    }
+
+    pub fn remove_project(&self, id: i64) -> CoreResult<()> {
+        if self.conn.lock().execute(
+            "UPDATE projects SET removed_at = ?1 WHERE id = ?2 AND removed_at IS NULL",
+            params![now_ms(), id],
+        )? == 0
+        {
+            return Err(missing_project());
+        }
+        Ok(())
+    }
+
+    pub fn register_directory(&self, path: &str, source: DirectorySource) -> CoreResult<Directory> {
+        let path = normalize_directory(path)?;
+        let conn = self.conn.lock();
+        let origin = match source {
+            DirectorySource::Relay => "relay",
+            DirectorySource::User => "user",
+        };
+        conn.execute(
+            "INSERT INTO directories(path, source) VALUES (?1, ?2)",
+            params![path, origin],
+        )?;
+        Ok(Directory {
+            id: conn.last_insert_rowid(),
+            path,
+            source,
+        })
+    }
+
+    pub fn get_directory(&self, id: i64) -> CoreResult<Directory> {
+        let conn = self.conn.lock();
+        let (path, source): (String, String) = conn.query_row(
+            "SELECT path, source FROM directories WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let source = match source.as_str() {
+            "relay" => DirectorySource::Relay,
+            "user" => DirectorySource::User,
+            _ => return Err(CoreError::internal("Unknown directory source")),
+        };
+        Ok(Directory { id, path, source })
+    }
+
+    pub fn resolve_target(
+        &self,
+        target: &ConversationTarget,
+    ) -> CoreResult<Option<SessionLocation>> {
+        let project_id = match target {
+            ConversationTarget::NewIndependent => return Ok(None),
+            ConversationTarget::NewProject { project_id } => *project_id,
+            ConversationTarget::Session { thread_id } => {
+                let session = self.visible_session(thread_id)?;
+                if let Some(id) = session.directory_id {
+                    return self.directory_location(id).map(Some);
+                }
+                session
+                    .project_id
+                    .ok_or_else(|| CoreError::internal("Session has no owner"))?
+            }
+        };
+        let project = self.get_project(project_id)?;
+        let cwd = project
+            .primary_folder()
+            .ok_or_else(|| CoreError::internal("Missing primary folder"))?
+            .path
+            .clone();
+        Ok(Some(SessionLocation {
+            scope: SessionScope::Project { project_id },
+            cwd,
+            roots: project.folders.into_iter().map(|f| f.path).collect(),
+            folder_revision: Some(project.folder_revision),
+            directory: None,
+        }))
+    }
+
+    pub fn directory_location(&self, id: i64) -> CoreResult<SessionLocation> {
+        let directory = self.get_directory(id)?;
+        Ok(SessionLocation {
+            scope: SessionScope::Independent,
+            cwd: directory.path.clone(),
+            roots: vec![directory.path.clone()],
+            directory: Some(directory),
+            folder_revision: None,
+        })
+    }
+}

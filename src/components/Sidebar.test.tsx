@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useAppStore } from "../stores/appStore";
 import { createThreadReplica } from "../stores/threadStore";
-import { makeSessionSummary, makeSnapshot, sampleProject, sampleSettings } from "../test/mockIpc";
+import { makeProject, makeSessionSummary, makeSnapshot, sampleProject, sampleSettings } from "../test/mockIpc";
 import { renderWithProviders } from "../test/render";
 import { Sidebar, type SidebarProps } from "./Sidebar";
 
@@ -50,8 +50,8 @@ describe("Sidebar", () => {
   });
 
   it("filters only by project name and thread title, never by preview content", () => {
-    const alpha = { ...sampleProject, id: 1, displayName: "Alpha repo" };
-    const beta = { ...sampleProject, id: 2, displayName: "Beta repo", path: "/tmp/beta" };
+    const alpha = makeProject(1, "Alpha repo");
+    const beta = makeProject(2, "Beta repo", "/tmp/beta");
     const alphaSession = makeSessionSummary({
       session: { ...makeSessionSummary().session, projectId: 1, threadId: "a-1" },
       title: "Build pipeline",
@@ -128,7 +128,7 @@ describe("Sidebar", () => {
       title: "Recent notes",
     });
     const props = makeProps({
-      projects: [sampleProject, { ...sampleProject, id: 2, displayName: "Project B" }],
+      projects: [sampleProject, makeProject(2, "Project B")],
       sessionsByProject: { 1: [active, archived], 2: [recent] },
       collapsedProjects: { 2: true },
     });

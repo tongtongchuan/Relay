@@ -9,8 +9,8 @@ use relay_lib::codex::{CodexLaunch, ProcessCodexEngine};
 use relay_lib::core::errors::codes;
 use relay_lib::core::events::{CoreEvent, ThreadEvent};
 use relay_lib::core::model::{
-    ApprovalPreset, CodexProbe, DraftInput, DraftOptions, SendOutcome, ThreadLifecycleStatus,
-    ThreadOptions, TimelineItemKind,
+    ApprovalPreset, CodexProbe, ConversationTarget, DraftInput, DraftOptions, SendOutcome,
+    SessionScope, ThreadLifecycleStatus, ThreadOptions, TimelineItemKind,
 };
 use relay_lib::core::{RelayCore, RelayCoreConfig};
 use relay_lib::shell::events::{BridgeUpdate, EventBridge};
@@ -154,7 +154,11 @@ async fn wait_for_status(
 async fn project_defaults_are_read_without_creating_a_thread_or_returning_the_full_config() {
     let (h, path) = harness("complete").await;
     let project = h.core.add_project(path.to_str().unwrap()).await.unwrap();
-    let defaults = h.core.codex_defaults(project.id).await.unwrap();
+    let defaults = h
+        .core
+        .codex_defaults(&ConversationTarget::project(project.id))
+        .await
+        .unwrap();
     assert_eq!(
         serde_json::to_value(defaults).unwrap(),
         serde_json::json!({
@@ -164,7 +168,12 @@ async fn project_defaults_are_read_without_creating_a_thread_or_returning_the_fu
     let log = std::fs::read_to_string(h._dir.path().join("fake-codex.jsonl")).unwrap();
     assert!(!log.contains("thread/start"));
     assert!(!log.contains("turn/start"));
-    assert!(h.core.codex_defaults(project.id + 1).await.is_err());
+    assert!(
+        h.core
+            .codex_defaults(&ConversationTarget::project(project.id + 1))
+            .await
+            .is_err()
+    );
     h.core.shutdown().await.unwrap();
 }
 
@@ -178,19 +187,34 @@ async fn facade_covers_draft_start_stream_compact_fork_goal_archive_and_delete()
         .add_project(project_dir.to_str().unwrap())
         .await
         .unwrap();
-    core.save_draft(project.id, message("draft")).await.unwrap();
+    core.save_draft(&ConversationTarget::project(project.id), message("draft"))
+        .await
+        .unwrap();
     assert_eq!(
-        core.get_draft(project.id).await.unwrap().unwrap().text,
+        core.get_draft(&ConversationTarget::project(project.id))
+            .await
+            .unwrap()
+            .unwrap()
+            .input
+            .text,
         "draft"
     );
 
     let started = core
-        .start_thread(project.id, message("hello from Relay"))
+        .start_thread(
+            &ConversationTarget::project(project.id),
+            message("hello from Relay"),
+        )
         .await
         .unwrap();
     let thread_id = started.thread_id.clone();
     wait_for_status(&mut events, &thread_id, ThreadLifecycleStatus::Idle).await;
-    assert!(core.get_draft(project.id).await.unwrap().is_none());
+    assert!(
+        core.get_draft(&ConversationTarget::project(project.id))
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     let snapshot = core.open_thread(&thread_id).await.unwrap();
     assert!(snapshot.items.iter().any(|item| matches!(
@@ -267,7 +291,15 @@ async fn facade_covers_draft_start_stream_compact_fork_goal_archive_and_delete()
 
     let forked = core.fork_thread(&thread_id).await.unwrap();
     assert_ne!(forked.thread_id, thread_id);
-    let sessions = core.list_sessions(project.id, true).await.unwrap();
+    let sessions = core
+        .list_sessions(
+            SessionScope::Project {
+                project_id: project.id,
+            },
+            true,
+        )
+        .await
+        .unwrap();
     assert!(
         sessions
             .iter()
@@ -276,7 +308,12 @@ async fn facade_covers_draft_start_stream_compact_fork_goal_archive_and_delete()
 
     core.archive_thread(&thread_id).await.unwrap();
     let archived = core
-        .list_sessions(project.id, true)
+        .list_sessions(
+            SessionScope::Project {
+                project_id: project.id,
+            },
+            true,
+        )
         .await
         .unwrap()
         .into_iter()
@@ -289,7 +326,15 @@ async fn facade_covers_draft_start_stream_compact_fork_goal_archive_and_delete()
     core.unarchive_thread(&thread_id).await.unwrap();
     core.open_thread(&thread_id).await.unwrap();
     core.delete_thread(&forked.thread_id).await.unwrap();
-    let sessions = core.list_sessions(project.id, true).await.unwrap();
+    let sessions = core
+        .list_sessions(
+            SessionScope::Project {
+                project_id: project.id,
+            },
+            true,
+        )
+        .await
+        .unwrap();
     assert!(
         !sessions
             .iter()
@@ -310,7 +355,10 @@ async fn delete_thread_cleans_session_when_codex_reports_missing() {
         .await
         .unwrap();
     let started = core
-        .start_thread(project.id, message("delete after external removal"))
+        .start_thread(
+            &ConversationTarget::project(project.id),
+            message("delete after external removal"),
+        )
         .await
         .unwrap();
     wait_for_status(&mut events, &started.thread_id, ThreadLifecycleStatus::Idle).await;
@@ -325,7 +373,12 @@ async fn delete_thread_cleans_session_when_codex_reports_missing() {
     core.delete_thread(&started.thread_id).await.unwrap();
     assert!(
         !core
-            .list_sessions(project.id, true)
+            .list_sessions(
+                SessionScope::Project {
+                    project_id: project.id
+                },
+                true
+            )
             .await
             .unwrap()
             .iter()
@@ -343,13 +396,24 @@ async fn new_session_is_not_marked_missing_before_codex_indexes_it() {
         .await
         .unwrap();
     let started = core
-        .start_thread(project.id, message("fresh session message"))
+        .start_thread(
+            &ConversationTarget::project(project.id),
+            message("fresh session message"),
+        )
         .await
         .unwrap();
 
     // Codex can lag behind `thread/start` before the rollout appears in `thread/list`.
     // The live runtime is authoritative while that index catches up.
-    let sessions = core.list_sessions(project.id, false).await.unwrap();
+    let sessions = core
+        .list_sessions(
+            SessionScope::Project {
+                project_id: project.id,
+            },
+            false,
+        )
+        .await
+        .unwrap();
     let summary = sessions
         .iter()
         .find(|summary| summary.session.thread_id == started.thread_id)
@@ -373,7 +437,7 @@ async fn archived_history_reads_all_turns_without_resuming_or_enabling_writes() 
         .await
         .unwrap();
     let id = core
-        .start_thread(project.id, message("first"))
+        .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
         .unwrap()
         .thread_id;
@@ -427,10 +491,15 @@ async fn archived_history_reads_all_turns_without_resuming_or_enabling_writes() 
     }
     assert_eq!(calls, ["thread/read"]);
     assert!(
-        core.list_sessions(project.id, false)
-            .await
-            .unwrap()
-            .is_empty()
+        core.list_sessions(
+            SessionScope::Project {
+                project_id: project.id
+            },
+            false
+        )
+        .await
+        .unwrap()
+        .is_empty()
     );
     core.unarchive_thread(&id).await.unwrap();
     let restored = core.open_thread(&id).await.unwrap();
@@ -449,7 +518,10 @@ async fn archive_stops_runtime_without_draining_queue() {
         .await
         .unwrap();
     let started = core
-        .start_thread(project.id, message("first turn"))
+        .start_thread(
+            &ConversationTarget::project(project.id),
+            message("first turn"),
+        )
         .await
         .unwrap();
     wait_for_status(
@@ -479,7 +551,12 @@ async fn archive_stops_runtime_without_draining_queue() {
     assert_eq!(turn_starts, 1);
 
     let archived = core
-        .list_sessions(project.id, true)
+        .list_sessions(
+            SessionScope::Project {
+                project_id: project.id,
+            },
+            true,
+        )
         .await
         .unwrap()
         .into_iter()
@@ -499,7 +576,7 @@ async fn cleanup_failure_does_not_resubmit_an_accepted_message() {
         .await
         .unwrap();
     let id = core
-        .start_thread(project.id, message("first"))
+        .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
         .unwrap()
         .thread_id;
@@ -545,7 +622,7 @@ async fn compact_leaves_restored_messages_queued() {
         .await
         .unwrap();
     let id = core
-        .start_thread(project.id, message("first"))
+        .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
         .unwrap()
         .thread_id;
@@ -582,13 +659,21 @@ async fn unindexed_fork_remains_openable_after_runtime_closes() {
         .await
         .unwrap();
     let parent = core
-        .start_thread(project.id, message("first"))
+        .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
         .unwrap();
     let fork = core.fork_thread(&parent.thread_id).await.unwrap();
     core.shutdown().await.unwrap();
 
-    let sessions = core.list_sessions(project.id, true).await.unwrap();
+    let sessions = core
+        .list_sessions(
+            SessionScope::Project {
+                project_id: project.id,
+            },
+            true,
+        )
+        .await
+        .unwrap();
     let summary = sessions
         .iter()
         .find(|s| s.session.thread_id == fork.thread_id)
@@ -613,7 +698,7 @@ async fn late_open_does_not_overwrite_newer_draft_selection() {
         .await
         .unwrap();
     let id = core
-        .start_thread(project.id, message("first"))
+        .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
         .unwrap()
         .thread_id;
@@ -651,7 +736,7 @@ async fn live_session_edits_and_queue_removal_use_the_same_interface_as_the_shel
         .await
         .unwrap();
     let id = core
-        .start_thread(project.id, message("first"))
+        .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
         .unwrap()
         .thread_id;
@@ -720,7 +805,7 @@ async fn removing_a_project_cancels_an_inflight_resume_and_keeps_history() {
     let mut events = core.subscribe_events();
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
     let id = core
-        .start_thread(project.id, message("first"))
+        .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
         .unwrap()
         .thread_id;
@@ -740,7 +825,15 @@ async fn removing_a_project_cancels_an_inflight_resume_and_keeps_history() {
         .expect("removal should cancel the outstanding resume")
         .unwrap();
     assert_eq!(result.unwrap_err().code, codes::PROJECT_NOT_FOUND);
-    let sessions = core.list_sessions(restored.id, true).await.unwrap();
+    let sessions = core
+        .list_sessions(
+            SessionScope::Project {
+                project_id: restored.id,
+            },
+            true,
+        )
+        .await
+        .unwrap();
     assert_eq!(sessions[0].session.thread_id, id);
     core.shutdown().await.unwrap();
 }
@@ -752,7 +845,10 @@ async fn project_removal_cancels_creation_before_the_first_turn() {
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
     let starting = tokio::spawn({
         let core = core.clone();
-        async move { core.start_thread(project.id, message("first")).await }
+        async move {
+            core.start_thread(&ConversationTarget::project(project.id), message("first"))
+                .await
+        }
     });
     wait_for_rpc(&harness, "thread/start").await;
 
@@ -771,17 +867,22 @@ async fn project_removal_cancels_creation_before_the_first_turn() {
     );
     assert!(!core.has_running_threads().await);
     assert!(
-        core.list_sessions(project.id, true)
-            .await
-            .unwrap()
-            .is_empty()
+        core.list_sessions(
+            SessionScope::Project {
+                project_id: project.id
+            },
+            true
+        )
+        .await
+        .unwrap()
+        .is_empty()
     );
     assert!(
         !std::fs::read_to_string(harness._dir.path().join("fake-codex.jsonl"))
             .unwrap()
             .contains("\"turn/start\"")
     );
-    core.start_thread(restored.id, message("fresh"))
+    core.start_thread(&ConversationTarget::project(restored.id), message("fresh"))
         .await
         .unwrap();
     assert!(core.has_running_threads().await);
@@ -798,7 +899,7 @@ async fn selecting_second_amendment_sends_that_exact_choice() {
     let mut events = core.subscribe_events();
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
     let id = core
-        .start_thread(project.id, message("first"))
+        .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
         .unwrap()
         .thread_id;
@@ -846,7 +947,7 @@ async fn lost_first_reply_keeps_completed_history_and_draft_without_resending() 
     };
     let draft = core
         .save_draft(
-            project.id,
+            &ConversationTarget::project(project.id),
             DraftInput {
                 options: options.clone(),
                 ..message("first")
@@ -856,7 +957,7 @@ async fn lost_first_reply_keeps_completed_history_and_draft_without_resending() 
         .unwrap();
     let error = core
         .start_thread(
-            project.id,
+            &ConversationTarget::project(project.id),
             DraftInput {
                 options,
                 ..message("first")
@@ -864,10 +965,23 @@ async fn lost_first_reply_keeps_completed_history_and_draft_without_resending() 
         )
         .await
         .unwrap_err();
-    let sessions = core.list_sessions(project.id, true).await.unwrap();
+    let sessions = core
+        .list_sessions(
+            SessionScope::Project {
+                project_id: project.id,
+            },
+            true,
+        )
+        .await
+        .unwrap();
     assert_eq!(sessions.len(), 1, "the first turn may already have run");
     assert_eq!(error.code, codes::DELIVERY_UNCERTAIN);
-    assert_eq!(core.get_draft(project.id).await.unwrap(), Some(draft));
+    assert_eq!(
+        core.get_draft(&ConversationTarget::project(project.id))
+            .await
+            .unwrap(),
+        Some(draft)
+    );
     assert_eq!(
         sessions[0].session.options.approval_preset,
         ApprovalPreset::WorkspaceWrite
@@ -895,7 +1009,7 @@ async fn lost_queue_reply_survives_reopen_without_automatic_redelivery() {
     let mut events = core.subscribe_events();
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
     let first = core
-        .start_thread(project.id, message("first"))
+        .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
         .unwrap();
     let id = &first.thread_id;
@@ -937,7 +1051,7 @@ async fn late_completion_and_stale_actions_cannot_affect_the_next_turn() {
     let mut events = core.subscribe_events();
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
     let first = core
-        .start_thread(project.id, message("first"))
+        .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
         .unwrap();
     let id = &first.thread_id;
@@ -980,7 +1094,7 @@ async fn closed_thread(scenario: &str) -> (Harness, i64, String) {
     let mut events = core.subscribe_events();
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
     let started = core
-        .start_thread(project.id, message("first"))
+        .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
         .unwrap();
     let id = started.thread_id;
@@ -1051,7 +1165,11 @@ async fn an_earlier_lookup_cannot_undo_archive_in_codex() {
     h.core.archive_thread(&id).await.unwrap();
     std::fs::write(h._dir.path().join("state/release-lookup"), "").unwrap();
     let result = opening.await.unwrap();
-    let list = h.core.list_sessions(project_id, true).await.unwrap();
+    let list = h
+        .core
+        .list_sessions(SessionScope::Project { project_id }, true)
+        .await
+        .unwrap();
     h.core.shutdown().await.unwrap();
 
     assert!(result.is_err());
@@ -1083,7 +1201,7 @@ async fn check_approval_burst(fail_recovery: bool) {
     let core = &h.core;
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
     let first = core
-        .start_thread(project.id, message("first"))
+        .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
         .unwrap();
     let id = &first.thread_id;
@@ -1141,7 +1259,7 @@ async fn changing_options_after_a_crash_updates_the_thread_replica() {
     let mut events = core.subscribe_events();
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
     let first = core
-        .start_thread(project.id, message("first"))
+        .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
         .unwrap();
     let id = &first.thread_id;
@@ -1274,7 +1392,7 @@ async fn approval_reaches_a_slow_subscriber_after_another_threads_output_burst()
     let mut slow = EventBridge::new(core.clone());
     let mut fast = core.subscribe_events();
     let a = core
-        .start_thread(project.id, message("first"))
+        .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
         .unwrap();
     wait_for_status(
@@ -1284,7 +1402,10 @@ async fn approval_reaches_a_slow_subscriber_after_another_threads_output_burst()
     )
     .await;
     let b = core
-        .start_thread(project.id, message("stream-burst"))
+        .start_thread(
+            &ConversationTarget::project(project.id),
+            message("stream-burst"),
+        )
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1340,7 +1461,7 @@ async fn exit_delivers_a_buffered_final_turn() {
     let core = &h.core;
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
     let a = core
-        .start_thread(project.id, message("first"))
+        .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
         .unwrap();
     let mut events = core.subscribe_events();
@@ -1407,7 +1528,10 @@ async fn wait_for_stream_burst(
     fast: &mut broadcast::Receiver<CoreEvent>,
 ) {
     let b = core
-        .start_thread(project, message("stream-burst"))
+        .start_thread(
+            &ConversationTarget::project(project),
+            message("stream-burst"),
+        )
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1452,7 +1576,10 @@ async fn recovery_clears_a_pending_approval_after_process_exit() {
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
     let mut fast = core.subscribe_events();
     let a = core
-        .start_thread(project.id, message("exit-during-approval"))
+        .start_thread(
+            &ConversationTarget::project(project.id),
+            message("exit-during-approval"),
+        )
         .await
         .unwrap();
     let id = &a.thread_id;
@@ -1478,7 +1605,7 @@ async fn approval_notification_survives_bridge_lag() {
     let mut fast = core.subscribe_events();
     let slow = EventBridge::new(core.clone());
     let a = core
-        .start_thread(project.id, message("first"))
+        .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
         .unwrap();
     let id = &a.thread_id;
@@ -1499,7 +1626,7 @@ async fn bridge_recovery_does_not_repeat_a_delivered_approval() {
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
     let mut slow = EventBridge::new(core.clone());
     let a = core
-        .start_thread(project.id, message("first"))
+        .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -1561,7 +1688,7 @@ async fn remove_during_plan_validation(complete_first: bool) {
     let core = &h.core;
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
     let first = core
-        .start_thread(project.id, message("first"))
+        .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
         .unwrap();
     let id = &first.thread_id;
@@ -1638,7 +1765,7 @@ async fn paused_delivery_plan_check() -> (Harness, String) {
     let core = &h.core;
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
     let first = core
-        .start_thread(project.id, message("first"))
+        .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
         .unwrap();
     let id = &first.thread_id;
@@ -1684,7 +1811,10 @@ async fn recovery_includes_queue_removal_after_exit() {
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
     let mut fast = core.subscribe_events();
     let first = core
-        .start_thread(project.id, message("exit-during-approval"))
+        .start_thread(
+            &ConversationTarget::project(project.id),
+            message("exit-during-approval"),
+        )
         .await
         .unwrap();
     let id = &first.thread_id;
@@ -1755,7 +1885,10 @@ async fn lag_does_not_suppress_a_buffered_exit_error() {
     let project = core.add_project(path.to_str().unwrap()).await.unwrap();
     let mut fast = core.subscribe_events();
     let first = core
-        .start_thread(project.id, message("exit-during-approval"))
+        .start_thread(
+            &ConversationTarget::project(project.id),
+            message("exit-during-approval"),
+        )
         .await
         .unwrap();
     let id = &first.thread_id;
@@ -1854,4 +1987,65 @@ async fn closed_drain_must_not_publish_errors_into_a_reopened_thread() {
         "old runtime overtook new snapshot {}: {stale:?}",
         reopened.seq
     );
+}
+
+#[tokio::test]
+async fn unallocated_drafts_never_start_codex_or_borrow_a_project_directory() {
+    let (h, project_dir) = harness("complete").await;
+    let target = ConversationTarget::NewIndependent;
+    let draft = h
+        .core
+        .save_draft(
+            &target,
+            DraftInput {
+                options: DraftOptions {
+                    plan_mode: true,
+                    ..Default::default()
+                },
+                ..message("independent")
+            },
+        )
+        .await
+        .unwrap();
+    assert!(h.core.resolve_target(&target).unwrap().is_none());
+    assert_eq!(
+        h.core.codex_defaults(&target).await.unwrap(),
+        Default::default()
+    );
+    assert!(
+        h.core
+            .search_files(&target, "private")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        h.core
+            .list_sessions(SessionScope::Independent, true)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let project = h
+        .core
+        .add_project(project_dir.to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        h.core
+            .get_draft(&ConversationTarget::project(project.id))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        h.core
+            .start_thread(&target, draft.input.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(h.core.get_draft(&target).await.unwrap(), Some(draft));
+    assert!(!h._dir.path().join("fake-codex.jsonl").exists());
+    assert_eq!(std::fs::read_dir(project_dir).unwrap().count(), 0);
+    h.core.shutdown().await.unwrap();
 }

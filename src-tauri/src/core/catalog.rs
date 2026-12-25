@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -7,8 +6,8 @@ use crate::codex::CodexCatalog;
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::{CatalogKind, CoreEvent, CoreEventSink};
 use crate::core::model::{
-    CollaborationModeInfo, Draft, DraftInput, FileSearchResult, ModelInfo, Project, Session,
-    SessionSummary, SettingsUpdate, ThreadMetadata,
+    CollaborationModeInfo, ConversationTarget, Draft, DraftInput, FileSearchResult, ModelInfo,
+    Project, Session, SessionScope, SessionSummary, SettingsUpdate, ThreadMetadata,
 };
 use crate::store::Store;
 
@@ -19,61 +18,6 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
-}
-
-/// Canonicalizes a directory for storage and deduplication across platforms.
-pub fn normalize_project_path(path: &str) -> CoreResult<String> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return Err(CoreError::new(
-            codes::PROJECT_PATH_INVALID,
-            "Project directory path is empty",
-        ));
-    }
-
-    let canonical = std::fs::canonicalize(Path::new(trimmed)).map_err(|error| {
-        CoreError::new(
-            codes::PROJECT_PATH_INVALID,
-            "Project directory does not exist",
-        )
-        .with_detail(error.to_string())
-    })?;
-    if !canonical.is_dir() {
-        return Err(CoreError::new(
-            codes::PROJECT_PATH_INVALID,
-            "Project path is not a directory",
-        ));
-    }
-
-    let normalized = canonical.to_string_lossy().into_owned();
-    #[cfg(windows)]
-    let normalized = strip_windows_verbatim_prefix(&normalized);
-    Ok(normalized)
-}
-
-/// Converts Windows verbatim canonical paths back into the ordinary drive or UNC form
-/// expected by Codex and by path comparisons elsewhere in Relay.
-#[cfg(any(windows, test))]
-fn strip_windows_verbatim_prefix(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
-        return format!(r"\\{rest}");
-    }
-    if let Some(rest) = path.strip_prefix(r"\\?\")
-        && rest.as_bytes().get(1) == Some(&b':')
-    {
-        return rest.to_string();
-    }
-    path.to_string()
-}
-
-fn default_project_name(path: &str) -> String {
-    Path::new(path)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .unwrap_or(path)
-        .to_string()
 }
 
 fn fallback_title(preview: &str) -> String {
@@ -171,9 +115,7 @@ impl CatalogService {
     }
 
     fn require_session(&self, thread_id: &str) -> CoreResult<Session> {
-        self.store
-            .get_session(thread_id)?
-            .ok_or_else(|| CoreError::new(codes::SESSION_NOT_FOUND, "Thread was not found"))
+        self.store.visible_session(thread_id)
     }
 
     pub fn projects_list(&self) -> CoreResult<Vec<Project>> {
@@ -181,25 +123,11 @@ impl CatalogService {
     }
 
     pub fn projects_add(&self, path: &str, display_name: Option<&str>) -> CoreResult<Project> {
-        let normalized = normalize_project_path(path)?;
-        if self.store.find_project_by_path(&normalized)?.is_some() {
-            return Err(CoreError::new(
-                codes::PROJECT_ALREADY_EXISTS,
-                "This project has already been added",
-            ));
-        }
-
-        let display_name = display_name
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| default_project_name(&normalized));
-
-        let project = self
-            .store
-            .add_project(&normalized, &display_name, now_ms())?;
+        let project = self.store.add_project(path, display_name, now_ms())?;
         self.emit_catalog(CatalogKind::Projects);
-        self.events.sessions_changed(project.id);
+        self.events.sessions_changed(SessionScope::Project {
+            project_id: project.id,
+        });
         Ok(project)
     }
 
@@ -219,7 +147,8 @@ impl CatalogService {
         self.require_project(project_id)?;
         self.store.remove_project(project_id)?;
         self.emit_catalog(CatalogKind::Projects);
-        self.events.sessions_changed(project_id);
+        self.events
+            .sessions_changed(SessionScope::Project { project_id });
         Ok(())
     }
 
@@ -234,14 +163,14 @@ impl CatalogService {
 
     pub async fn sessions_list(
         &self,
-        project_id: i64,
+        scope: SessionScope,
         include_archived: bool,
         live: &HashMap<String, LiveSummary>,
     ) -> CoreResult<Vec<SessionSummary>> {
-        self.require_project(project_id)?;
-        let sessions = self
-            .store
-            .list_sessions(Some(project_id), include_archived)?;
+        if let SessionScope::Project { project_id } = scope {
+            self.require_project(project_id)?;
+        }
+        let sessions = self.store.list_sessions(Some(scope), include_archived)?;
         if sessions.is_empty() {
             return Ok(Vec::new());
         }
@@ -307,7 +236,7 @@ impl CatalogService {
         });
 
         if changed_missing {
-            self.events.sessions_changed(project_id);
+            self.events.sessions_changed(scope);
         }
         Ok(summaries)
     }
@@ -326,7 +255,7 @@ impl CatalogService {
             }
         };
         self.store.set_archive_pending(thread_id, pending)?;
-        self.events.sessions_changed(session.project_id);
+        self.events.sessions_changed(session.scope());
         self.require_session(thread_id)
     }
 
@@ -344,7 +273,7 @@ impl CatalogService {
             }
         };
         self.store.set_archive_pending(thread_id, pending)?;
-        self.events.sessions_changed(session.project_id);
+        self.events.sessions_changed(session.scope());
         self.require_session(thread_id)
     }
 
@@ -352,11 +281,11 @@ impl CatalogService {
         let session = self.require_session(thread_id)?;
         if !session.missing || self.verify_thread(thread_id).await?.is_some() {
             self.store.set_session_missing(thread_id, false)?;
-            self.events.sessions_changed(session.project_id);
+            self.events.sessions_changed(session.scope());
             return Err(CoreError::invalid_request("This thread is available again"));
         }
         self.store.delete_session(thread_id)?;
-        self.events.sessions_changed(session.project_id);
+        self.events.sessions_changed(session.scope());
         Ok(())
     }
 
@@ -371,7 +300,7 @@ impl CatalogService {
             Err(error) => return Err(error),
         }
         self.store.delete_session(thread_id)?;
-        self.events.sessions_changed(session.project_id);
+        self.events.sessions_changed(session.scope());
         Ok(())
     }
 
@@ -409,7 +338,7 @@ impl CatalogService {
         };
         if session.missing != metadata.is_none() {
             self.store.set_session_missing(id, metadata.is_none())?;
-            self.events.sessions_changed(session.project_id);
+            self.events.sessions_changed(session.scope());
         }
         let Some(metadata) = metadata else {
             return Ok(());
@@ -435,7 +364,7 @@ impl CatalogService {
         };
         if session.codex_archive_pending != pending {
             self.store.set_archive_pending(id, pending)?;
-            self.events.sessions_changed(session.project_id);
+            self.events.sessions_changed(session.scope());
         }
         Ok(())
     }
@@ -478,30 +407,32 @@ impl CatalogService {
 
     pub async fn files_search(
         &self,
-        project_id: i64,
+        target: &ConversationTarget,
         query: &str,
     ) -> CoreResult<Vec<FileSearchResult>> {
-        let project = self.require_project(project_id)?;
+        let Some(location) = self.store.resolve_target(target)? else {
+            return Ok(Vec::new());
+        };
         let query = query.trim();
         if query.is_empty() {
             return Ok(Vec::new());
         }
-        self.codex.fuzzy_file_search(&project.path, query).await
+        self.codex.fuzzy_file_search(&location.cwd, query).await
     }
 
-    pub fn draft_get(&self, project_id: i64) -> CoreResult<Option<Draft>> {
-        self.require_project(project_id)?;
-        self.store.get_draft(project_id)
+    pub fn draft_get(&self, target: &ConversationTarget) -> CoreResult<Option<Draft>> {
+        self.store.resolve_target(target)?;
+        self.store.get_draft(target)
     }
 
-    pub fn draft_save(&self, project_id: i64, input: DraftInput) -> CoreResult<Draft> {
-        self.require_project(project_id)?;
-        self.store.save_draft(project_id, input, now_ms())
+    pub fn draft_save(&self, target: &ConversationTarget, input: DraftInput) -> CoreResult<Draft> {
+        self.store.resolve_target(target)?;
+        self.store.save_draft(target, input, now_ms())
     }
 
-    pub fn draft_clear(&self, project_id: i64) -> CoreResult<()> {
-        self.require_project(project_id)?;
-        self.store.clear_draft(project_id)
+    pub fn draft_clear(&self, target: &ConversationTarget) -> CoreResult<()> {
+        self.store.resolve_target(target)?;
+        self.store.clear_draft(target)
     }
 
     pub fn settings_get(&self) -> CoreResult<crate::core::model::AppSettings> {
@@ -515,26 +446,5 @@ impl CatalogService {
         let settings = self.store.update_settings(update)?;
         self.emit_catalog(CatalogKind::Settings);
         Ok(settings)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::strip_windows_verbatim_prefix;
-
-    #[test]
-    fn strips_windows_verbatim_drive_and_unc_prefixes() {
-        assert_eq!(
-            strip_windows_verbatim_prefix(r"\\?\C:\work\relay"),
-            r"C:\work\relay"
-        );
-        assert_eq!(
-            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\relay"),
-            r"\\server\share\relay"
-        );
-        assert_eq!(
-            strip_windows_verbatim_prefix(r"C:\work\relay"),
-            r"C:\work\relay"
-        );
     }
 }

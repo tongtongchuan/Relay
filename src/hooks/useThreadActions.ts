@@ -3,8 +3,11 @@ import { createStore, useStore, type StoreApi } from "zustand";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { useI18n } from "../i18n";
+import { sessionScope } from "../lib/conversations";
 import { errorMessage } from "../lib/errors";
 import type {
+  ConversationTarget,
+  SessionScope,
   DraftInput,
   PendingResponse,
   RelayIpc,
@@ -66,8 +69,8 @@ export function useThreadActions() {
 
   const { mutate: persistSettings } = useUpdateSettings();
 
-  const invalidateSessions = useCallback((target: number | string) => {
-    if (typeof target === "number") {
+  const invalidateSessions = useCallback((target: SessionScope | string) => {
+    if (typeof target !== "string") {
       void queryClient.invalidateQueries({ queryKey: queryKeys.sessions(target) }, { cancelRefetch: false });
       return;
     }
@@ -87,9 +90,11 @@ export function useThreadActions() {
   );
 
   const selectThread = useCallback(
-    (projectId: number, threadId: string) => {
+    (projectId: number | null, threadId: string) => {
       useAppStore.getState().setActiveThreadId(threadId, projectId);
-      persistSettings({ lastProjectId: projectId, lastThreadId: threadId });
+      persistSettings(projectId === null
+        ? { clearLastProject: true, lastThreadId: threadId }
+        : { lastProjectId: projectId, lastThreadId: threadId });
     },
     [persistSettings],
   );
@@ -116,16 +121,16 @@ export function useThreadActions() {
 
   const startThread = useCallback(
     async (
-      projectId: number,
+      target: ConversationTarget,
       input: DraftInput,
       navigationRevision = useAppStore.getState().navigationRevision,
     ) => {
-      const snapshot = await ipc.threadStart(projectId, input);
+      const snapshot = await ipc.threadStart(target, input);
       useThreadStore.getState().upsertSnapshot(snapshot);
       if (useAppStore.getState().navigationRevision === navigationRevision) {
-        selectThread(projectId, snapshot.threadId);
+        selectThread(snapshot.projectId, snapshot.threadId);
       }
-      invalidateSessions(projectId);
+      invalidateSessions(sessionScope(snapshot.projectId));
       return snapshot;
     },
     [invalidateSessions, ipc, selectThread],
@@ -168,16 +173,15 @@ export function useThreadActions() {
   );
 
   const forkThread = useCallback(
-    async (threadId: string, projectId?: number) => {
+    async (threadId: string) => {
       const { navigationRevision } = useAppStore.getState();
       const snapshot = await ipc.threadFork(threadId);
       useThreadStore.getState().upsertSnapshot(snapshot);
       const app = useAppStore.getState();
-      const resolvedProjectId = projectId ?? snapshot.projectId ?? app.activeProjectId;
-      if (resolvedProjectId != null && app.navigationRevision === navigationRevision) {
-        selectThread(resolvedProjectId, snapshot.threadId);
+      if (app.navigationRevision === navigationRevision) {
+        selectThread(snapshot.projectId, snapshot.threadId);
       }
-      invalidateSessions(resolvedProjectId ?? threadId);
+      invalidateSessions(sessionScope(snapshot.projectId));
       app.showToast(t("sidebar.threadForked"), "success");
       return snapshot;
     },
