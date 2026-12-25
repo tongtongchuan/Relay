@@ -15,6 +15,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot, watch};
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::logging::RollingFileLog;
 
+use super::acknowledgement::valid_start_result;
 use super::process::{CodexLaunch, StderrBuffer, apply_launch_args};
 use super::protocol::{self, RpcError, RpcId};
 
@@ -98,7 +99,26 @@ pub struct TransportConfig {
 
 struct PendingRequest {
     method: String,
-    responder: oneshot::Sender<Result<Value, RequestFailure>>,
+    responder: oneshot::Sender<Reply>,
+}
+
+enum Reply {
+    Result(Value),
+    Error(RpcError),
+    Invalid,
+}
+
+impl Reply {
+    fn into_result(self, method: &str) -> Result<Value, RequestFailure> {
+        match self {
+            Self::Result(value) => Ok(value),
+            Self::Error(error) => Err(rpc_failure(method, error)),
+            Self::Invalid => Err(RequestFailure::Uncertain(CoreError::new(
+                codes::CODEX_PROTOCOL_ERROR,
+                "Codex returned an invalid response",
+            ))),
+        }
+    }
 }
 
 /// Only a definite rejection permits retrying a non-idempotent request.
@@ -297,6 +317,30 @@ impl Transport {
         timeout: Option<Duration>,
     ) -> CoreResult<T> {
         let value = self.request_value(method, params, timeout).await?;
+        Self::decode(method, value)
+    }
+
+    // Only this exact Codex 0.179.0 reply proves that this ID has no rollout.
+    // Do not use the broader "missing session" classification for replacement.
+    pub(crate) async fn resume_thread(
+        &self,
+        params: protocol::ThreadResumeParams,
+        timeout: Duration,
+    ) -> CoreResult<Option<protocol::ThreadResumeResponse>> {
+        const METHOD: &str = "thread/resume";
+        let reply = self
+            .exchange(METHOD, serde_json::to_value(&params)?, Some(timeout))
+            .await?;
+        if let Reply::Error(error) = &reply
+            && error.code == -32600
+            && error.message == format!("no rollout found for thread id {}", params.thread_id)
+        {
+            return Ok(None);
+        }
+        Self::decode(METHOD, reply.into_result(METHOD)?).map(Some)
+    }
+
+    fn decode<T: DeserializeOwned>(method: &str, value: Value) -> CoreResult<T> {
         serde_json::from_value(value).map_err(|error| {
             CoreError::new(
                 codes::CODEX_PROTOCOL_ERROR,
@@ -321,6 +365,17 @@ impl Transport {
         params: Value,
         timeout: Option<Duration>,
     ) -> Result<Value, RequestFailure> {
+        self.exchange(method, params, timeout)
+            .await?
+            .into_result(method)
+    }
+
+    async fn exchange(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Reply, RequestFailure> {
         use RequestFailure::{Rejected, Uncertain};
         if self.is_closed() {
             return Err(Rejected(CoreError::new(
@@ -351,7 +406,7 @@ impl Transport {
 
         let wait = timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT);
         match tokio::time::timeout(wait, response_rx).await {
-            Ok(Ok(result)) => result,
+            Ok(Ok(result)) => Ok(result),
             Ok(Err(_)) => Err(Uncertain(CoreError::new(
                 codes::CODEX_PROCESS_EXITED,
                 "Codex app-server exited before responding",
@@ -480,19 +535,16 @@ impl TransportInner {
                 // non-idempotent operation was rejected.
                 let result = match (value.get("result"), value.get("error")) {
                     (Some(result), None) if valid_start_result(&pending.method, result) => {
-                        Ok(result.clone())
+                        Reply::Result(result.clone())
                     }
                     (None, Some(error))
                         if error.is_object()
                             && let Ok(error) =
                                 serde_json::from_value::<RpcError>(error.clone()) =>
                     {
-                        Err(rpc_failure(&pending.method, error))
+                        Reply::Error(error)
                     }
-                    _ => Err(RequestFailure::Uncertain(CoreError::new(
-                        codes::CODEX_PROTOCOL_ERROR,
-                        "Codex returned an invalid response",
-                    ))),
+                    _ => Reply::Invalid,
                 };
                 let _ = pending.responder.send(result);
             }
@@ -521,14 +573,11 @@ impl TransportInner {
             data: Some(json!({ "exitCode": exit_code, "stderrTail": tail })),
         };
         for (_, pending) in pending {
-            let _ = pending.responder.send(Err(rpc_failure(
-                &pending.method,
-                RpcError {
-                    code: error.code,
-                    message: format!("Codex app-server exited during {}", pending.method),
-                    data: error.data.clone(),
-                },
-            )));
+            let _ = pending.responder.send(Reply::Error(RpcError {
+                code: error.code,
+                message: format!("Codex app-server exited during {}", pending.method),
+                data: error.data.clone(),
+            }));
         }
         self.events.send(TransportEvent::Exited {
             exit_code,
@@ -558,23 +607,6 @@ fn tracing_log(message: String) {
     // stdout is reserved for JSONL, so transport diagnostics go through the
     // bounded file logger configured by the shell.
     log::warn!("{message}");
-}
-
-// Serde also accepts positional arrays for structs. Only named objects with
-// an actual ID can acknowledge either of these non-idempotent operations.
-fn valid_start_result(method: &str, result: &Value) -> bool {
-    let field = match method {
-        "thread/start" => "thread",
-        "turn/start" => "turn",
-        _ => return true,
-    };
-    result
-        .get(field)
-        .and_then(|object| object.get("id"))
-        .and_then(Value::as_str)
-        .is_some_and(|id| {
-            !id.is_empty() && !id.contains(char::is_whitespace) && !id.contains(char::is_control)
-        })
 }
 
 fn rpc_failure(method: &str, error: RpcError) -> RequestFailure {

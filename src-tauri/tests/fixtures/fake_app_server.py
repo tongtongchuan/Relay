@@ -95,6 +95,11 @@ def new_thread(cwd, model=None):
     thread = {
         "id": thread_id,
         "sessionId": thread_id,
+        "projectId": None,
+        "modelProvider": "openai",
+        "source": "appServer",
+        "cliVersion": "0.179.0",
+        "ephemeral": False,
         "forkedFromId": None,
         "parentThreadId": None,
         "preview": "",
@@ -539,15 +544,28 @@ def handle_request(request_id, method, params):
             key + "_positional_success": [{"id": "unconfirmed-id"}],
             key + "_blank_success": {key: {"id": "  "}},
             key + "_numeric_success": {key: {"id": 1234}},
+            key + "_id_only_success": {key: {"id": "unconfirmed-id"}},
+            "turn_bad_status_success": {"turn": {"id": "unconfirmed-id", "items": [], "status": "bogus"}},
+            "turn_no_status_success": {"turn": {"id": "unconfirmed-id", "items": []}},
+            "turn_bad_item_success": {"turn": {"id": "unconfirmed-id", "items": [{}], "status": "inProgress"}},
+            "turn_no_items_success": {"turn": {"id": "unconfirmed-id", "status": "inProgress"}},
         }
-        if SCENARIO in malformed:
+        if SCENARIO.startswith(key + "_") and SCENARIO in malformed:
             respond(request_id, malformed[SCENARIO])
             return
     if method in ("thread/read", "thread/resume"):
         thread_id = params["threadId"]
         if (STATE_DIR / ("empty-" + thread_id)).exists():
-            if method == "thread/resume" and SCENARIO == "unconfirmed_resume":
-                respond_error(request_id, -32600, "thread not loaded: " + thread_id)
+            missing = "no rollout found for thread id " + thread_id
+            inconclusive = {
+                "unconfirmed_resume": (-32600, "thread not loaded: " + thread_id),
+                "wrapped_resume": (-32603, "storage unavailable, cannot confirm: " + missing),
+                "internal_resume": (-32603, missing),
+                "prefixed_resume": (-32600, "cannot confirm: " + missing),
+                "other_resume": (-32600, missing + "-other"),
+            }
+            if method == "thread/resume" and SCENARIO in inconclusive:
+                respond_error(request_id, *inconclusive[SCENARIO])
                 return
             reason = "thread not loaded: " if method == "thread/read" else "no rollout found for thread id "
             respond_error(request_id, -32600, reason + thread_id)
@@ -603,19 +621,28 @@ def handle_request(request_id, method, params):
             return
         if SCENARIO == "lost_start":
             sys.exit(7)
-        respond(
-            request_id,
-            {
-                "thread": public_thread(thread, include_turns=True),
-                "model": thread["model"],
-                "modelProvider": "openai",
-                "reasoningEffort": thread["reasoningEffort"],
-                "cwd": thread["cwd"],
-                "approvalPolicy": params.get("approvalPolicy", "on-request"),
-                "approvalsReviewer": params.get("approvalsReviewer", "user"),
-                "sandbox": params.get("sandbox", "read-only"),
-            },
-        )
+        sandbox = {
+            "workspace-write": "workspaceWrite",
+            "danger-full-access": "dangerFullAccess",
+            "read-only": "readOnly",
+        }[params.get("sandbox", "read-only")]
+        result = {
+            "thread": public_thread(thread, include_turns=True),
+            "model": thread["model"],
+            "modelProvider": "openai",
+            "reasoningEffort": thread["reasoningEffort"],
+            "cwd": thread["cwd"],
+            "approvalPolicy": params.get("approvalPolicy", "on-request"),
+            "approvalsReviewer": params.get("approvalsReviewer", "user"),
+            "sandbox": {"type": sandbox},
+        }
+        if SCENARIO == "thread_no_model_success":
+            del result["model"]
+        if SCENARIO == "thread_no_turns_success":
+            del result["thread"]["turns"]
+        if SCENARIO == "thread_bad_status_success":
+            result["thread"]["status"] = {"type": "bogus"}
+        respond(request_id, result)
         return
 
     if method == "thread/resume":

@@ -11,7 +11,8 @@ use crate::core::model::{
     AppSettings, Attachment, CodexDefaults, CodexProbe, CollaborationModeInfo, ConversationTarget,
     Draft, DraftInput, FileSearchResult, ModelInfo, PendingResponse, Project, ProjectAddResult,
     QueuedMessage, SendOutcome, Session, SessionLocation, SessionScope, SessionSummary,
-    SettingsUpdate, ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem,
+    SettingsUpdate, SubmissionId, ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot,
+    TimelineItem,
 };
 use crate::core::runtime::RuntimeService;
 use crate::store::Store;
@@ -273,7 +274,7 @@ impl RelayCore {
         &self,
         target: &ConversationTarget,
         path: &str,
-        submission_id: Option<&str>,
+        submission_id: Option<SubmissionId>,
     ) -> CoreResult<()> {
         self.runtime.relocate(target, path, submission_id).await
     }

@@ -356,26 +356,11 @@ impl RuntimeService {
                 // Resume for live state only; thread/read below is the authoritative history.
                 exclude_turns: Some(true),
             };
-            transport
-                .request::<ThreadResumeResponse>(
-                    "thread/resume",
-                    serde_json::to_value(params)?,
-                    Some(OPEN_TIMEOUT),
-                )
-                .await
+            transport.resume_thread(params, OPEN_TIMEOUT).await
         };
 
-        let mut resume = match resume_thread().await {
+        let resume = match resume_thread().await {
             Ok(response) => response,
-            Err(error)
-                if error.code == codes::SESSION_MISSING
-                    && error
-                        .message
-                        .ends_with(&format!("no rollout found for thread id {thread_id}")) =>
-            {
-                transport.close().await;
-                return Ok(None);
-            }
             Err(error) if is_archived_error(&error) && !session.is_archived() => {
                 // Relay is authoritative for archive state. A stale Codex archive flag is
                 // converged before resuming the thread.
@@ -411,6 +396,11 @@ impl RuntimeService {
                 }
                 return Err(error);
             }
+        };
+
+        let Some(mut resume) = resume else {
+            transport.close().await;
+            return Ok(None);
         };
 
         let mut thread = match transport

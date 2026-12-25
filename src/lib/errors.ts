@@ -48,6 +48,7 @@ const CODE_TO_KEY: Record<string, string> = {
   "project.not_found": "error.projectNotFound",
   "project.path_invalid": "error.projectPathInvalid",
   "project.already_exists": "error.projectAlreadyExists",
+  "directory.overlap": "directory.overlap",
   "directory.invalid": "directory.invalid",
   "thread.busy": "directory.busy",
   "thread.input_too_large": "error.inputTooLarge",

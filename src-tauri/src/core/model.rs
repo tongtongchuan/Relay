@@ -303,7 +303,7 @@ pub struct CodexDefaults {
 }
 
 /// None inherits the session preset (or the app setting before creation).
-/// AppDefault requests a one-time reset on an already created session.
+/// A selection (including AppDefault) is consumed once applied to the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum DraftApproval {
@@ -374,13 +374,16 @@ pub(crate) fn validate_reference_delivery(
     }
 }
 
+/// Serialized as a canonical hyphenated UUID in IPC, drafts and receipt keys.
+pub type SubmissionId = uuid::Uuid;
+
 /// Input shared by draft persistence and first delivery. Missing options inherit defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct DraftInput {
     /// Stable across retries and restarts, independent of the editor revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub submission_id: Option<String>,
+    pub submission_id: Option<SubmissionId>,
     pub text: String,
     pub attachments: Vec<Attachment>,
     #[serde(default, skip_serializing_if = "DraftOptions::is_default")]
@@ -389,6 +392,13 @@ pub struct DraftInput {
     pub selection: Option<TextSelection>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub references: Vec<ReferenceSnapshot>,
+}
+
+impl DraftInput {
+    pub(crate) fn required_submission_id(&self) -> super::errors::CoreResult<SubmissionId> {
+        self.submission_id
+            .ok_or_else(|| super::errors::CoreError::invalid_request("Missing draft submission id"))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]

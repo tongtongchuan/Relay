@@ -311,7 +311,8 @@ export function ThreadPane({
             <div className="thread-column mb-3">
               <Banner tone="info">
                 {recovery.phase === "uncertain" ? t("error.deliveryUncertain")
-                  : recovery.phase === "starting" ? t("error.startUncertain") : t("directory.retry")}
+                  : recovery.phase === "starting" ? t("error.startUncertain")
+                  : recovery.phase === "reserved" ? t("directory.reserved") : t("directory.retry")}
                 {reviewThread && (
                   <Button size="sm" variant="ghost" onClick={() => actions.selectThread(null, reviewThread)}>
                     {t("directory.review")}

@@ -434,7 +434,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let location = accepted(&store, "submission", "first");
+        let location = accepted(&store, uuid::Uuid::nil(), "first");
         fs::write(Path::new(&location.cwd).join("important.txt"), "keep").unwrap();
         (
             store,
@@ -447,7 +447,7 @@ mod tests {
         )
     }
 
-    fn accepted(store: &Store, id: &str, thread: &str) -> SessionLocation {
+    fn accepted(store: &Store, id: uuid::Uuid, thread: &str) -> SessionLocation {
         let location = store.allocate_directory(id, "CON").unwrap();
         let session = Session::new(thread.into(), &location, ThreadOptions::default(), 1);
         store
@@ -456,11 +456,14 @@ mod tests {
         let draft = store
             .save_draft(
                 &crate::core::model::ConversationTarget::NewIndependent,
-                Default::default(),
+                crate::core::model::DraftInput {
+                    submission_id: Some(id),
+                    ..Default::default()
+                },
                 1,
             )
             .unwrap();
-        store.register_first_thread(id, &session, &draft).unwrap();
+        store.register_first_thread(&session, &draft).unwrap();
         store
             .transition_start(id, FirstDelivery::Created, FirstDelivery::Uncertain)
             .unwrap();
@@ -472,7 +475,7 @@ mod tests {
     fn moved_retained_folder_does_not_block_an_unrelated_conversation() {
         let root = tempfile::tempdir().unwrap();
         let (store, a, bin) = setup(root.path());
-        let b = accepted(&store, "submission-b", "second");
+        let b = accepted(&store, uuid::Uuid::new_v4(), "second");
         let id = b.directory_id().unwrap();
         let eligible = || checked_directory(&store.conn.lock(), id, "second", &bin);
         assert_eq!(eligible().unwrap().0, Path::new(&b.cwd));
@@ -487,7 +490,7 @@ mod tests {
         fs::rename(&a.cwd, &moved).unwrap();
         assert_eq!(eligible().unwrap().0, Path::new(&b.cwd));
         assert_eq!(
-            store.first_start("submission").unwrap().unwrap().phase,
+            store.first_start(uuid::Uuid::nil()).unwrap().unwrap().phase,
             FirstDelivery::Accepted
         );
         store.delete_session("second").unwrap();
@@ -506,7 +509,7 @@ mod tests {
             let (store, a, bin) = setup(root.path());
             let path = if pending {
                 store
-                    .allocate_directory("unfinished", "unfinished")
+                    .allocate_directory(uuid::Uuid::new_v4(), "unfinished")
                     .unwrap()
                     .cwd
             } else {
@@ -562,7 +565,13 @@ mod tests {
         );
         assert!(!Path::new(path).exists());
         assert!(store.get_directory(id).is_err());
-        assert_eq!(store.allocate_directory("next", "CON").unwrap().cwd, *path);
+        assert_eq!(
+            store
+                .allocate_directory(uuid::Uuid::new_v4(), "CON")
+                .unwrap()
+                .cwd,
+            *path
+        );
     }
 
     #[test]
@@ -607,16 +616,37 @@ mod tests {
             fs::create_dir(&child).unwrap();
             match case {
                 "independent" => {
-                    store
-                        .register_directory(child.to_str().unwrap(), DirectorySource::User)
-                        .unwrap();
+                    assert!(
+                        store
+                            .register_directory(child.to_str().unwrap(), DirectorySource::User)
+                            .is_err()
+                    );
+                    // Inject a conflict directly to exercise the independent
+                    // trash safeguard even if registration now rejects it.
+                    Store::insert_directory_in(
+                        &store.conn.lock(),
+                        child.to_str().unwrap().into(),
+                        DirectorySource::User,
+                        None,
+                    )
+                    .unwrap();
                 }
                 "root" => {
+                    assert!(
+                        store
+                            .update_settings(&SettingsUpdate {
+                                independent_root: Some(path.clone()),
+                                ..Default::default()
+                            })
+                            .is_err()
+                    );
                     store
-                        .update_settings(&SettingsUpdate {
-                            independent_root: Some(path.clone()),
-                            ..Default::default()
-                        })
+                        .conn
+                        .lock()
+                        .execute(
+                            "UPDATE settings SET value=?1 WHERE key='independent_root'",
+                            [path],
+                        )
                         .unwrap();
                 }
                 "user" => {

@@ -8,13 +8,14 @@ use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
 use uuid::Uuid;
 
+use crate::core::attachments::{MAX_ATTACHMENT_BYTES, check_size};
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{
     AppInfo, AppSettings, Attachment, CodexDefaults, CodexProbe, CollaborationModeInfo,
     ConversationTarget, Draft, DraftInput, FileSearchResult, ModelInfo, PendingResponse, Project,
     ProjectAddResult, QueuedMessage, SendOutcome, Session, SessionLocation, SessionScope,
-    SessionSummary, SettingsUpdate, ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot,
-    TimelineItem, UpdateCheckResult,
+    SessionSummary, SettingsUpdate, SubmissionId, ThreadGoal, ThreadOptions, ThreadOptionsUpdate,
+    ThreadSnapshot, TimelineItem, UpdateCheckResult,
 };
 
 use super::{
@@ -22,7 +23,6 @@ use super::{
     state::AppState,
 };
 
-const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
 const MAX_BASE64_CHARS: usize = MAX_ATTACHMENT_BYTES.div_ceil(3) * 4 + 4;
 
 #[tauri::command]
@@ -263,11 +263,11 @@ pub async fn directory_relocate(
     state: State<'_, AppState>,
     target: ConversationTarget,
     path: String,
-    submission_id: Option<String>,
+    submission_id: Option<SubmissionId>,
 ) -> CoreResult<()> {
     state
         .core
-        .relocate_directory(&target, &path, submission_id.as_deref())
+        .relocate_directory(&target, &path, submission_id)
         .await
 }
 
@@ -384,13 +384,6 @@ pub async fn attachment_save(
         )
         .with_detail(error.to_string())
     })?;
-    if bytes.len() > MAX_ATTACHMENT_BYTES {
-        return Err(CoreError::new(
-            codes::ATTACHMENT_TOO_LARGE,
-            "Attachment exceeds the 25 MiB limit",
-        ));
-    }
-
     store_attachment_bytes(&state.app_data_dir, &file_name, bytes).await
 }
 
@@ -399,6 +392,7 @@ async fn store_attachment_bytes(
     file_name: &str,
     bytes: Vec<u8>,
 ) -> CoreResult<Attachment> {
+    check_size(bytes.len() as u64)?;
     let id = Uuid::new_v4().to_string();
     let safe_name = sanitize_file_name(file_name);
     let extension = Path::new(&safe_name)
@@ -489,12 +483,7 @@ pub async fn dialog_pick_image(
         return Ok(None);
     };
     let metadata = tokio::fs::metadata(&source).await?;
-    if metadata.len() > MAX_ATTACHMENT_BYTES as u64 {
-        return Err(CoreError::new(
-            codes::ATTACHMENT_TOO_LARGE,
-            "Attachment exceeds the 25 MiB limit",
-        ));
-    }
+    check_size(metadata.len())?;
     let bytes = tokio::fs::read(&source).await?;
     let file_name = source
         .file_name()

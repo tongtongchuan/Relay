@@ -90,6 +90,8 @@ export const en = {
   "directory.reset": "Restore default",
   "directory.locate": "Locate working folder",
   "directory.located": "Updated the working folder for this conversation and its forks.",
+  "directory.overlap": "This folder overlaps another independent conversation’s workspace. Choose a separate folder.",
+  "directory.reserved": "Relay can’t confirm where the working folder was created. Locate it before retrying.",
   "directory.retry": "First message progress saved. Send again to resume.",
   "directory.invalid": "Working folder unavailable or changed. Check its path and permissions, then retry or locate the folder.",
   "directory.busy": "Finish running tasks in this folder before locating it.",

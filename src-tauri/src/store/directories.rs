@@ -203,9 +203,14 @@ impl Store {
     }
 
     pub fn register_directory(&self, path: &str, source: DirectorySource) -> CoreResult<Directory> {
-        let conn = self.conn.lock();
+        use super::independent::{Destination, check_isolation};
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let path = normalize_directory(path)?;
-        Self::insert_directory_in(&conn, path, source, None)
+        check_isolation(&tx, std::path::Path::new(&path), Destination::Registration)?;
+        let directory = Self::insert_directory_in(&tx, path, source, None)?;
+        tx.commit()?;
+        Ok(directory)
     }
 
     pub(super) fn insert_directory_in(

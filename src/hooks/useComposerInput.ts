@@ -46,6 +46,7 @@ class ComposerInput {
   private failedWrite?: () => Promise<boolean>;
   private submitting: Input | null = null;
   private lastAttempt: Input | null = null;
+  private revision?: number;
   private listeners = new Set<() => void>();
   private writes = Promise.resolve();
   private pending?: () => void;
@@ -75,10 +76,28 @@ class ComposerInput {
     if (this.state.inputError) this.publish(this.state.value, this.dirty, null);
   };
 
+  saved(input: Input, revision: number) {
+    if (this.state.value === input) this.revision = revision;
+  }
+
+  // Applying a preset or detaching an empty session can change the stored
+  // permissions without changing the editor revision. Never overwrite an edit.
+  reconcile(draft: Draft | null) {
+    const { value, busy } = this.state;
+    if (busy || this.dirty || !value?.submissionId || !draft || draft.revision !== this.revision
+      || draft.input.submissionId !== value.submissionId) return;
+    this.readFailed = false;
+    if (value === this.lastAttempt) this.lastAttempt = draft.input;
+    if (value !== draft.input) this.publish(draft.input, false);
+  }
+
   load(loaded: Draft | null | undefined, read: () => Promise<Draft | null>, write: Write) {
     if (this.loading || (!this.readFailed && this.state.value)) return;
     if (loaded !== undefined && !this.readFailed) {
-      if (loaded) this.publish(loaded.input, false);
+      if (loaded) {
+        this.revision = loaded.revision;
+        this.publish(loaded.input, false);
+      }
       return;
     }
     // Until the initial read finishes only text is editable. Hold writes
@@ -86,7 +105,9 @@ class ComposerInput {
     this.loading = read().then((draft) => {
       this.readFailed = false;
       this.loading = null;
-      const stored = draft?.input ?? empty;
+      this.revision = draft?.revision;
+      const retry = this.lastAttempt?.submissionId && this.lastAttempt.submissionId === this.state.value?.submissionId;
+      const stored = draft?.input ?? (retry ? this.lastAttempt : null) ?? empty;
       if (this.dirty || this.pendingImages.length) {
         const text = this.state.value?.text ?? stored.text;
         const attachments = [...stored.attachments, ...this.pendingImages];
@@ -94,7 +115,8 @@ class ComposerInput {
         this.editDraft(stored, { ...stored, text, attachments }, write);
         if (!this.listeners.size) this.flush();
       } else {
-        this.publish(draft?.input ?? null, false);
+        if (retry) this.lastAttempt = stored;
+        this.publish(stored, false);
       }
     }, (error) => {
       // The text is still a partial edit. Retry on the next interaction
@@ -245,7 +267,12 @@ class ComposerInput {
       if (independent && this.state.value === input) {
         // A rejected turn can still commit a one-time permission edit. Reuse
         // the exact stored input without replaying that edit on the next send.
-        const restored = await recover?.(input);
+        const restored = await recover?.(input).catch(() => {
+          // Hold subsequent writes until the query refresh or a fresh read
+          // tells us whether the backend consumed the submitted selection.
+          if (this.state.value === input) this.readFailed = true;
+          return undefined;
+        });
         if (this.state.value === input) {
           this.lastAttempt = restored ?? input;
           this.publish(this.lastAttempt, false, error);
@@ -307,6 +334,10 @@ export function useComposerInput(
   const value = state.value ?? (isDraft ? draft?.input : null) ?? empty;
 
   useEffect(() => {
+    if (target.kind === "newIndependent") editor.reconcile(draft);
+  }, [draft, editor, target.kind]);
+
+  useEffect(() => {
     if (!isDraft) return;
     const { flush } = editor;
     const onVisibilityChange = () => {
@@ -330,7 +361,9 @@ export function useComposerInput(
   const write: Write = async (input) => {
     try {
       if (hasContent(input)) {
-        cache(await ipc.draftsSave(target, input));
+        const saved = await ipc.draftsSave(target, input);
+        editor.saved(input, saved.revision);
+        cache(saved);
       } else {
         await ipc.draftsClear(target);
         cache(null);
@@ -357,8 +390,9 @@ export function useComposerInput(
     const queryKey = queryKeys.draft(target);
     const initial = queryClient.getQueryState<Draft | null>(queryKey);
     const loaded = draft ?? (initial ? initial.data : null);
-    editor.load(loaded, () => queryClient.ensureQueryData({
+    editor.load(loaded, () => queryClient.fetchQuery({
       queryKey,
+      staleTime: 0,
       queryFn: () => ipc.draftsGet(target),
     }), write);
   }
@@ -382,7 +416,7 @@ export function useComposerInput(
       value, (input) => start(independent ? input : payload), write, independent ? payload : undefined,
       async (submitted) => {
         const revision = queryClient.getQueryData<Draft>(queryKeys.draft(target))?.revision;
-        const saved = await ipc.draftsGet(target).catch(() => null);
+        const saved = await ipc.draftsGet(target);
         if (!saved || saved.revision !== revision || saved.input.submissionId !== submitted.submissionId
           || editor.snapshot().value !== submitted) return;
         cache(saved);

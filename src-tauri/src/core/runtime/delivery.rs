@@ -3,6 +3,7 @@ use std::sync::atomic::Ordering;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use super::independent::{FirstSubmission, unknown_turn};
 use super::{
     COMMAND_TIMEOUT, PlanSupport, RuntimeState, ThreadRuntime, ensure_plan_mode_available,
     is_compact, resolve_collaboration_model, shutting_down_error,
@@ -15,8 +16,7 @@ use crate::codex::{mapping, presets};
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::ThreadEvent;
 use crate::core::model::{
-    ApprovalPreset, Attachment, Draft, DraftApproval, FirstDelivery, QueuedMessage, SendOutcome,
-    ThreadLifecycleStatus,
+    ApprovalPreset, Attachment, FirstDelivery, QueuedMessage, SendOutcome, ThreadLifecycleStatus,
 };
 
 pub(super) fn delivery_error(failure: RequestFailure) -> CoreError {
@@ -407,24 +407,23 @@ impl ThreadRuntime {
 }
 
 impl ThreadRuntime {
-    pub(super) async fn start_first_turn(
-        &self,
-        id: &str,
-        draft: &Draft,
-        app_default: ApprovalPreset,
-        plan: Option<PlanSupport>,
-    ) -> CoreResult<()> {
+    pub(super) async fn start_first_turn(&self, submission: FirstSubmission) -> CoreResult<()> {
         let _options = self.gate.options.lock().await;
+        let FirstSubmission {
+            draft,
+            app_default,
+            plan,
+        } = submission;
         let input = &draft.input;
+        let id = input.required_submission_id()?;
         let current = self.state.lock().await.options.clone();
         // An existing-session edit may have completed during model/Plan preflight.
         // Resolve inheritance only after acquiring the same lock as that edit.
         let requested = input
             .options
             .resolve(app_default, Some(current.approval_preset));
-        if current != requested || input.options.approval_preset == Some(DraftApproval::AppDefault)
-        {
-            self.set_options(requested, Some(draft)).await?;
+        if current != requested || input.options.approval_preset.is_some() {
+            self.set_options(requested, Some(&draft)).await?;
         }
         let prepared = self.prepare_turn_locked(plan).await?;
         self.store
@@ -433,7 +432,10 @@ impl ThreadRuntime {
             .submit_turn_locked(prepared, input.text.trim(), &input.attachments)
             .await
         {
-            Ok(_) => Ok(()),
+            Ok(_) => self
+                .store
+                .accept_first_turn(id, draft.revision)
+                .map_err(|_| unknown_turn()),
             Err(RequestFailure::Rejected(error)) => {
                 self.store.transition_start(
                     id,

@@ -1895,7 +1895,7 @@ async fn independent_delayed_thread_start_preserves_a_newer_draft_and_shutdown_r
             })
             .unwrap();
         let input = DraftInput {
-            submission_id: Some(uuid::Uuid::new_v4().to_string()),
+            submission_id: Some(uuid::Uuid::new_v4()),
             ..message("first")
         };
         h.store.save_draft(&target, input.clone(), 1).unwrap();

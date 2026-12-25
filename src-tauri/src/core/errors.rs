@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 
 pub mod codes {
+    pub const DIRECTORY_OVERLAP: &str = "directory.overlap";
     pub const DIRECTORY_INVALID: &str = "directory.invalid";
     pub const ALREADY_SENT: &str = "thread.already_sent";
     pub const INPUT_TOO_LARGE: &str = "thread.input_too_large";

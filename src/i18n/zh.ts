@@ -87,6 +87,8 @@ export const zh: Record<TranslationKey, string> = {
   "directory.reset": "恢复默认",
   "directory.locate": "重新定位工作目录",
   "directory.located": "已更新工作目录及共享它的分叉。",
+  "directory.overlap": "此目录与其他独立对话的工作目录重叠，请选择其他目录。",
+  "directory.reserved": "无法确认工作目录的创建位置，请重新定位后再试。",
   "directory.retry": "已保留首发进度。重新发送将继续上次的操作。",
   "directory.invalid": "工作目录不可用或已更改。请检查路径和权限后重试，或重新定位目录。",
   "directory.busy": "请先结束共享该目录的运行中任务。",

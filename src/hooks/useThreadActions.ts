@@ -3,7 +3,7 @@ import { createStore, useStore, type StoreApi } from "zustand";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { useI18n } from "../i18n";
-import { sessionScope } from "../lib/conversations";
+import { independentTarget, sessionScope } from "../lib/conversations";
 import { errorMessage } from "../lib/errors";
 import type {
   ConversationTarget,
@@ -234,10 +234,11 @@ export function useThreadActions() {
         persistSettings({ clearLastThread: true });
       }
       invalidateSessions(threadId);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.draft(independentTarget) });
       if (retainedPath) app.showToast(t("directory.trashFailed", { path: retainedPath }), "error", 8000);
       else app.showToast(t("sidebar.threadDeleted"), "success");
     },
-    [invalidateSessions, ipc, persistSettings, t],
+    [invalidateSessions, ipc, persistSettings, queryClient, t],
   );
 
   const openSubagent = useCallback(

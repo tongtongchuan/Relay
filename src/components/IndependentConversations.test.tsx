@@ -214,3 +214,94 @@ it("keeps a failed exit save in the editor and lets the user retry", async () =>
   await waitFor(() => expect(ipc.appConfirmQuit).toHaveBeenCalledExactlyOnceWith(false));
   expect(ipc.draftsSave).toHaveBeenCalledTimes(3);
 });
+
+function firstRetry(): Draft {
+  return {
+    target: independentTarget, revision: 1, updatedAt: 1,
+    input: {
+      submissionId: crypto.randomUUID(), text: "retry", attachments: [],
+      options: { model: null, thinking: null, approvalPreset: null, planMode: false },
+    },
+    recovery: { phase: "created", threadId: "solo", sessionApprovalPreset: "readOnly", canRetry: true },
+  };
+}
+
+it("refreshes a consumed App default reset after a failed recovery read before saving text", async () => {
+  const initial = firstRetry();
+  const consumed = { ...initial, revision: 2 };
+  const ipc = createMockIpc({
+    projectsList: async () => [],
+    draftsGet: vi.fn<RelayIpc["draftsGet"]>()
+      .mockResolvedValueOnce({ ...initial, recovery: { ...initial.recovery!, sessionApprovalPreset: "fullAccess" } })
+      .mockRejectedValueOnce(new Error("Read failed"))
+      .mockResolvedValue(consumed),
+    draftsSave: vi.fn<RelayIpc["draftsSave"]>(async (_, input) => ({ ...consumed, input })),
+    threadStart: vi.fn<RelayIpc["threadStart"]>().mockRejectedValue(new Error("Rejected")),
+  });
+  renderWithProviders(<Workspace />, { ipc });
+  fireEvent.click(await screen.findByRole("button", { name: "Approval, Full access" }));
+  fireEvent.click(screen.getByRole("menuitemradio", { name: "App default" }));
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  expect(await screen.findByText("Rejected")).toBeVisible();
+  expect(vi.mocked(ipc.threadStart).mock.calls[0][1].options?.approvalPreset).toBe("appDefault");
+  await waitFor(() => expect(ipc.draftsGet).toHaveBeenCalledTimes(3));
+  act(() => useAppStore.getState().setSettings({ ...sampleSettings, defaultApprovalPreset: "fullAccess" }));
+  expect(await screen.findByRole("button", { name: "Approval, Read only" })).toBeEnabled();
+  fireEvent.change(await findEditor(), { target: { value: "edited" } });
+  await waitFor(() => expect(ipc.draftsSave).toHaveBeenLastCalledWith(
+    independentTarget, { ...consumed.input, text: "edited" },
+  ));
+});
+
+it("refreshes the open draft after deleting an empty thread despite a higher global default", async () => {
+  const created = firstRetry();
+  const detached: Draft = {
+    ...created,
+    input: { ...created.input, options: { ...created.input.options!, approvalPreset: "readOnly" } },
+    recovery: { phase: "allocated", threadId: null, sessionApprovalPreset: null, canRetry: true },
+  };
+  let deleted = false;
+  const ipc = createMockIpc({
+    projectsList: async () => [],
+    sessionsList: async () => deleted ? [] : [summary],
+    draftsGet: vi.fn(async () => deleted ? detached : created),
+    draftsSave: vi.fn<RelayIpc["draftsSave"]>(async (_, input) => ({ ...created, input })),
+    threadStart: vi.fn<RelayIpc["threadStart"]>().mockRejectedValueOnce(new Error("Rejected"))
+      .mockResolvedValue(makeSnapshot({ ...solo, threadId: "new" })),
+    threadDelete: async () => { deleted = true; return null; },
+  });
+  renderWithProviders(<Workspace />, { ipc });
+  await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  expect(await screen.findByText("Rejected")).toBeVisible();
+  act(() => useAppStore.getState().setSettings({ ...sampleSettings, defaultApprovalPreset: "fullAccess" }));
+  expect(screen.getByRole("button", { name: "Approval, Read only" })).toBeEnabled();
+  const reads = vi.mocked(ipc.draftsGet).mock.calls.length;
+  fireEvent.contextMenu(await screen.findByText("Meeting notes"));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+  fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Delete permanently" }));
+  await waitFor(() => expect(vi.mocked(ipc.draftsGet).mock.calls.length).toBeGreaterThan(reads));
+  expect(screen.getByRole("button", { name: "Approval, Read only" })).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  await waitFor(() => expect(ipc.threadStart).toHaveBeenLastCalledWith(independentTarget, detached.input));
+  expect(ipc.draftsSave).toHaveBeenCalledTimes(1);
+});
+
+it("requires explicit relocation for a saved reservation even if the candidate disappeared", async () => {
+  const draft: Draft = {
+    ...firstRetry(),
+    recovery: { phase: "reserved", threadId: null, sessionApprovalPreset: null, canRetry: false },
+  };
+  const ipc = createMockIpc({
+    projectsList: async () => [],
+    draftsGet: async () => draft,
+    dialogPickDirectory: async () => "/moved",
+  });
+  renderWithProviders(<Workspace />, { ipc });
+  const locate = await screen.findByRole("button", { name: "Locate working folder" });
+  expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+  fireEvent.keyDown(await findEditor(), { key: "Enter" });
+  expect(ipc.threadStart).not.toHaveBeenCalled();
+  fireEvent.click(locate);
+  await waitFor(() => expect(ipc.directoryRelocate).toHaveBeenCalledWith(independentTarget, "/moved", draft.input.submissionId));
+});

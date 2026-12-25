@@ -292,7 +292,7 @@ export type Draft = Draft_Serialize | Draft_Deserialize;
 
 /**
  *  None inherits the session preset (or the app setting before creation).
- *  AppDefault requests a one-time reset on an already created session.
+ *  A selection (including AppDefault) is consumed once applied to the session.
  */
 export type DraftApproval = "appDefault" | ApprovalPreset;
 

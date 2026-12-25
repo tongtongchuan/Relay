@@ -405,7 +405,7 @@ impl Store {
             ));
         }
         if let Some(draft) = draft {
-            Self::consume_reset(&tx, draft)?;
+            Self::consume_approval(&tx, draft)?;
         }
         tx.commit()?;
         drop(conn);
@@ -436,6 +436,17 @@ impl Store {
         )?;
         // Only a definitively unsent first turn can release the deleted
         // thread. Accepted and ambiguous receipts must survive deletion.
+        // Keep the effective session policy if deleting the empty thread
+        // severs inheritance. A newer explicit selection wins.
+        tx.execute(
+            "UPDATE drafts SET input_json=json_set(input_json, '$.options.approvalPreset', s.approval_preset)
+             FROM independent_starts i JOIN sessions s ON i.thread_id=s.thread_id
+             WHERE i.thread_id=?1 AND i.phase='created'
+               AND drafts.project_id IS NULL AND drafts.thread_id IS NULL
+               AND json_extract(input_json,'$.submissionId')=i.submission_id
+               AND json_extract(input_json,'$.options.approvalPreset') IS NULL",
+            [thread_id],
+        )?;
         tx.execute(
             "UPDATE independent_starts SET phase='allocated',thread_id=NULL
              WHERE thread_id=?1 AND phase='created'",
@@ -523,6 +534,7 @@ impl Store {
             delete_setting(&tx, "independent_root")?;
         } else if let Some(path) = &update.independent_root {
             let root = crate::core::directories::normalize_directory(path)?;
+            independent::check_isolation(&tx, Path::new(&root), independent::Destination::Root)?;
             set_setting(&tx, "independent_root", &root)?;
         }
         if update.clear_last_thread

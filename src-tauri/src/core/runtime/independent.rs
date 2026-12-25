@@ -1,9 +1,15 @@
 use super::*;
-use crate::core::model::{Draft, DraftOptions, FirstDelivery};
+use crate::core::model::{Draft, DraftOptions, FirstDelivery, SubmissionId};
+
+pub(super) struct FirstSubmission {
+    pub draft: Draft,
+    pub app_default: ApprovalPreset,
+    pub plan: Option<PlanSupport>,
+}
 
 impl FirstDelivery {
     pub(crate) fn can_retry(self) -> bool {
-        matches!(self, Self::Reserved | Self::Allocated | Self::Created)
+        matches!(self, Self::Allocated | Self::Created)
     }
 }
 
@@ -36,7 +42,7 @@ fn unknown_start() -> CoreError {
     )
 }
 
-fn unknown_turn() -> CoreError {
+pub(super) fn unknown_turn() -> CoreError {
     CoreError::new(
         codes::DELIVERY_UNCERTAIN,
         "Check the conversation before resending.",
@@ -67,12 +73,7 @@ fn validate_input(input: &DraftInput) -> CoreResult<()> {
         }
         let file = std::fs::File::open(path)
             .map_err(|_| CoreError::new(codes::ATTACHMENT_INVALID, "Attachment cannot be read"))?;
-        if file.metadata()?.len() > 25 * 1024 * 1024 {
-            return Err(CoreError::new(
-                codes::ATTACHMENT_TOO_LARGE,
-                "Attachment is too large",
-            ));
-        }
+        crate::core::attachments::check_size(file.metadata()?.len())?;
     }
     Ok(())
 }
@@ -110,7 +111,6 @@ impl RuntimeService {
 
     async fn recover_first_runtime(
         &self,
-        id: &str,
         thread_id: &str,
         draft: &mut Draft,
     ) -> CoreResult<Option<Arc<ThreadRuntime>>> {
@@ -133,7 +133,7 @@ impl RuntimeService {
             let latest = self.inner.store.visible_session(thread_id)?;
             self.inner
                 .store
-                .release_unpersisted_thread(id, &latest, draft)?;
+                .release_unpersisted_thread(&latest, draft)?;
             if let Some(stale) = self.inner.runtimes.lock().await.remove(thread_id) {
                 stale.closing.store(true, Ordering::SeqCst);
             }
@@ -150,11 +150,7 @@ impl RuntimeService {
         input: DraftInput,
         epoch: u64,
     ) -> CoreResult<ThreadSnapshot> {
-        let id = input
-            .submission_id
-            .as_deref()
-            .filter(|id| uuid::Uuid::parse_str(id).is_ok())
-            .ok_or_else(|| CoreError::invalid_request("Missing draft submission id"))?;
+        let id = input.required_submission_id()?;
         let _serial = self.inner.independent.lock().await;
         if self.shutdown_started(epoch) {
             return Err(shutting_down_error());
@@ -169,6 +165,7 @@ impl RuntimeService {
                     self.open_thread(start.thread_id.as_deref().ok_or_else(unknown_start)?)
                         .await
                 }
+                FirstDelivery::Reserved => Err(start.reservation_error()),
                 FirstDelivery::Uncertain => Err(unknown_turn()),
                 _ => Err(unknown_start()),
             };
@@ -194,10 +191,7 @@ impl RuntimeService {
         let location = store.allocate_directory(id, &input.text)?;
         location.checked_cwd()?;
         let recovered = match start.and_then(|s| s.thread_id) {
-            Some(thread_id) => {
-                self.recover_first_runtime(id, &thread_id, &mut draft)
-                    .await?
-            }
+            Some(thread_id) => self.recover_first_runtime(&thread_id, &mut draft).await?,
             None => None,
         };
         let runtime = if let Some(runtime) = recovered {
@@ -235,7 +229,7 @@ impl RuntimeService {
                 Err(RequestFailure::Uncertain(_)) => return Err(unknown_start()),
             };
             let (session, mut state) = new_session_state(response, &location, options);
-            store.register_first_thread(id, &session, &draft)?;
+            store.register_first_thread(&session, &draft)?;
             // Registration has applied the selection. From here, honor any
             // session edits that complete before the first turn acquires its lock.
             draft.input.options.approval_preset = None;
@@ -255,7 +249,15 @@ impl RuntimeService {
                 .ok_or_else(shutting_down_error)?
         };
         let result = self
-            .deliver_first(&runtime, id, &draft, app_default, plan, epoch)
+            .deliver_first(
+                &runtime,
+                FirstSubmission {
+                    draft,
+                    app_default,
+                    plan,
+                },
+                epoch,
+            )
             .await;
         self.inner
             .event_sink
@@ -266,10 +268,7 @@ impl RuntimeService {
     async fn deliver_first(
         &self,
         runtime: &ThreadRuntime,
-        id: &str,
-        draft: &Draft,
-        app_default: ApprovalPreset,
-        plan: Option<PlanSupport>,
+        submission: FirstSubmission,
         epoch: u64,
     ) -> CoreResult<ThreadSnapshot> {
         let _op = runtime.op.lock().await;
@@ -282,16 +281,9 @@ impl RuntimeService {
                 return Err(unknown_turn());
             }
         }
-        let store = &self.inner.store;
         let _pending = runtime.first_delivery.begin();
-        let result = runtime.start_first_turn(id, draft, app_default, plan).await;
-        match result {
-            Ok(_) => {
-                store
-                    .accept_first_turn(id, draft.revision)
-                    .map_err(|_| unknown_turn())?;
-                Ok(runtime.snapshot().await)
-            }
+        match runtime.start_first_turn(submission).await {
+            Ok(()) => Ok(runtime.snapshot().await),
             Err(error) => {
                 runtime.mark_error(&error).await;
                 Err(error)
@@ -305,7 +297,7 @@ impl RuntimeService {
         &self,
         target: &ConversationTarget,
         path: &str,
-        submission_id: Option<&str>,
+        submission_id: Option<SubmissionId>,
     ) -> CoreResult<()> {
         let _serial = self.inner.independent.lock().await;
         let store = &self.inner.store;
