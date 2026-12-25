@@ -667,6 +667,41 @@ async fn compact_is_intercepted_and_leaves_one_marker() {
     harness.runtime.close_all().await.unwrap();
 }
 
+fn notices(harness: &Harness) -> Vec<(String, bool)> {
+    let events = harness.sink.events().into_iter();
+    events
+        .filter_map(|event| match event {
+            CoreEvent::Thread { event, .. } => match *event {
+                ThreadEvent::Notice {
+                    message,
+                    will_retry,
+                } => Some((message, will_retry)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_notice_says_whether_codex_tries_again() {
+    let harness = harness("retry").await;
+    let started = harness
+        .runtime
+        .start_thread(harness.project_id, message("hello"))
+        .await
+        .unwrap();
+    wait_snapshot(&harness.runtime, &started.thread_id, "idle", |s| {
+        s.status == ThreadLifecycleStatus::Idle && !assistant_texts(s).is_empty()
+    })
+    .await;
+    assert_eq!(
+        notices(&harness),
+        [("Reconnecting... 1/5".to_string(), true)]
+    );
+    harness.runtime.close_all().await.unwrap();
+}
+
 #[tokio::test]
 async fn goal_fork_and_plan_mode_round_trip() {
     let harness = harness("complete").await;

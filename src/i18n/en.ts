@@ -160,6 +160,7 @@ export const en = {
   "thread.interruptSent": "Interrupt requested",
   "thread.errorTitle": "Thread error",
   "thread.noticeDismiss": "Dismiss notice",
+  "thread.retrying": "{message} (trying again)",
   "thread.waitingForNetwork": "No connection. Trying again…",
   "thread.reconnecting": "Connection lost. Trying again ({attempt})…",
   "thread.disconnected": "The connection was lost before the answer was complete: {reason}",

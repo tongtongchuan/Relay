@@ -154,6 +154,7 @@ export const zh: Record<TranslationKey, string> = {
   "thread.interruptSent": "已请求中断",
   "thread.errorTitle": "会话错误",
   "thread.noticeDismiss": "忽略提示",
+  "thread.retrying": "{message}（正在重试）",
   "thread.waitingForNetwork": "网络不通，正在重试…",
   "thread.reconnecting": "连接中断，正在重试（{attempt}）…",
   "thread.disconnected": "回答还没完成，连接就断开了：{reason}",

@@ -239,7 +239,7 @@ export function ThreadPane({
               onDismiss={() => useThreadStore.getState().clearNotice(snapshot.threadId)}
               dismissLabel={t("thread.noticeDismiss")}
             >
-              {codexNotice(targetReplica.notice, t)}
+              {codexNotice(targetReplica.notice.message, t, targetReplica.notice.willRetry)}
             </Banner>
           ) : null}
         </div>

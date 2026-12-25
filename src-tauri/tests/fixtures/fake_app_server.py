@@ -438,6 +438,17 @@ def handle_turn_start(request_id, params):
         complete_turn(thread, turn, assistant_text="Patched")
         return
 
+    if SCENARIO == "retry":
+        notify(
+            "error",
+            {
+                "threadId": thread["id"],
+                "turnId": turn_id,
+                "error": {"message": "Reconnecting... 1/5"},
+                "willRetry": True,
+            },
+        )
+
     text = first_user_text(turn)
     complete_turn(thread, turn, assistant_text=f"Echo: {text}")
 

@@ -1405,13 +1405,25 @@ impl ThreadRuntime {
                 let message = format!(
                     "Codex emitted {dropped} updates faster than Relay could consume. Resyncing."
                 );
-                self.emit_state_event(&mut state, ThreadEvent::Notice { message });
+                self.emit_state_event(
+                    &mut state,
+                    ThreadEvent::Notice {
+                        message,
+                        will_retry: false,
+                    },
+                );
                 drop(state);
                 if let Err(error) = self.resync_locked().await {
                     // A failed history read says nothing about the active turn.
                     let message = format!("Failed to refresh Codex history: {error}");
                     let mut state = self.state.lock().await;
-                    self.emit_state_event(&mut state, ThreadEvent::Notice { message });
+                    self.emit_state_event(
+                        &mut state,
+                        ThreadEvent::Notice {
+                            message,
+                            will_retry: false,
+                        },
+                    );
                 }
             }
             TransportEvent::Notification { method, params } => {
@@ -1678,11 +1690,8 @@ impl ThreadRuntime {
                 self.emit_state_event(
                     &mut state,
                     ThreadEvent::Notice {
-                        message: if will_retry {
-                            format!("{message} (retrying)")
-                        } else {
-                            message
-                        },
+                        message,
+                        will_retry,
                     },
                 );
             }

@@ -16,7 +16,7 @@ export interface ThreadReplica {
   optionsSeq: number;
   needsResync: boolean;
   lastError: string | null;
-  notice: string | null;
+  notice: { message: string; willRetry: boolean } | null;
 }
 
 export type ReduceOutcome = "applied" | "duplicate" | "gap";
@@ -150,12 +150,12 @@ export function reduceThreadEvent(
       if (event.status === "running") notice = null;
     }
   } else if (event.type === "notice") {
-    notice = event.message;
+    notice = { message: event.message, willRetry: event.willRetry };
   }
   // Something arrived or the turn ended, so Codex is no longer trying again.
   const arrived = event.type === "timelineItemUpsert" || event.type === "timelineItemDelta";
-  const ended = event.type === "statusChanged" && event.status !== "running";
-  if ((arrived || ended) && notice?.endsWith(" (retrying)")) notice = null;
+  const ended = event.type === "statusChanged" && !isActiveTurnStatus(event.status);
+  if ((arrived || ended) && notice?.willRetry) notice = null;
 
   return {
     replica: {

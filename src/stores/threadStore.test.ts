@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
-import type { PendingRequest, ThreadEvent, TimelineItem } from "../lib/ipc";
+import type { PendingRequest, ThreadEvent, ThreadLifecycleStatus, TimelineItem } from "../lib/ipc";
 import { makeSnapshot } from "../test/mockIpc";
 import {
   createThreadReplica,
@@ -38,22 +38,25 @@ describe("thread event reducer", () => {
   });
 
   it("drops a notice about a retry once the connection is back or the turn has ended", () => {
-    const after = (message: string, event: ThreadEvent) => {
+    const after = (willRetry: boolean, event: ThreadEvent) => {
+      const message = "Codex says something";
       const replica = createThreadReplica(makeSnapshot({ seq: 1, status: "running", items: [assistantItem] }));
-      const noticed = reduceThreadEvent(replica, 2, { type: "notice", message }).replica;
-      expect(noticed.notice).toBe(message);
+      const noticed = reduceThreadEvent(replica, 2, { type: "notice", message, willRetry }).replica;
+      expect(noticed.notice).toEqual({ message, willRetry });
       return reduceThreadEvent(noticed, 3, event).replica.notice;
     };
-    const status = (value: "idle" | "interrupted" | "error"): ThreadEvent =>
+    const status = (value: ThreadLifecycleStatus): ThreadEvent =>
       ({ type: "statusChanged", status: value, activeTurnId: null, error: null });
-    const retry = "Reconnecting... 1/5 (retrying)";
-    expect(after(retry, { type: "timelineItemDelta", itemId: "item-1", delta: "lo" })).toBeNull();
-    expect(after(retry, { type: "timelineItemUpsert", item: assistantItem })).toBeNull();
+    expect(after(true, { type: "timelineItemDelta", itemId: "item-1", delta: "lo" })).toBeNull();
+    expect(after(true, { type: "timelineItemUpsert", item: assistantItem })).toBeNull();
     for (const ended of ["idle", "interrupted", "error"] as const) {
-      expect(after(retry, status(ended))).toBeNull();
-      expect(after("Something else", status(ended))).toBe("Something else");
+      expect(after(true, status(ended))).toBeNull();
+      expect(after(false, status(ended))).not.toBeNull();
     }
-    expect(after(retry, { type: "titleChanged", title: "New" })).toBe(retry);
+    for (const active of ["starting", "waitingApproval", "waitingInput"] as const) {
+      expect(after(true, status(active))).not.toBeNull();
+    }
+    expect(after(true, { type: "titleChanged", title: "New" })).not.toBeNull();
   });
 
   it("reduces timeline upserts, deltas, status, approvals, options, title, queue and goal", () => {
