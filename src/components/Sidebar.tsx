@@ -22,6 +22,7 @@ import {
   X,
 } from "lucide-react";
 
+import { primaryPath } from "../lib/conversations";
 import { cn } from "../lib/cn";
 import { formatRelativeTime, isMacPlatform } from "../lib/format";
 import type { Project, SessionSummary } from "../lib/ipc";
@@ -48,7 +49,7 @@ export interface SidebarProps {
   onFilterTextChange: (value: string) => void;
   onAddProject: () => void;
   onSelectProject: (projectId: number) => void;
-  onSelectThread: (projectId: number, threadId: string) => void;
+  onSelectThread: (projectId: number | null, threadId: string) => void;
   onNewThread: (projectId: number) => void;
   onRenameProject: (project: Project) => void;
   onRemoveProject: (project: Project) => void;
@@ -164,7 +165,7 @@ export function Sidebar({
     onFilterTextChange("");
     if (archivedAt != null) {
       if (!archivedExpanded) onToggleArchived();
-    } else if (collapsedProjects[projectId]) {
+    } else if (projectId !== null && collapsedProjects[projectId]) {
       onToggleProjectCollapsed(projectId);
     }
     onSelectThread(projectId, threadId);
@@ -352,7 +353,7 @@ export function Sidebar({
           <span className="min-w-0 flex-1">
             <span className="block truncate text-[13.5px]">{title}</span>
             {session.archivedAt != null && (
-              <span className="block truncate text-[11.5px] font-normal text-muted" title={project.path}>
+              <span className="block truncate text-[11.5px] font-normal text-muted" title={primaryPath(project)}>
                 {project.displayName}
               </span>
             )}
@@ -546,7 +547,7 @@ export function Sidebar({
                       type="button"
                       onClick={() => onSelectProject(project.id)}
                       className="flex h-full min-w-0 flex-1 items-center gap-2.5 text-left"
-                      title={project.path}
+                      title={primaryPath(project)}
                     >
                       <span className="truncate text-sm font-semibold">
                         {project.displayName}

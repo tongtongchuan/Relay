@@ -3,8 +3,11 @@ import { createStore, useStore, type StoreApi } from "zustand";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { useI18n } from "../i18n";
+import { sessionScope } from "../lib/conversations";
 import { errorMessage } from "../lib/errors";
 import type {
+  ConversationTarget,
+  SessionScope,
   DraftInput,
   PendingResponse,
   RelayIpc,
@@ -66,8 +69,8 @@ export function useThreadActions() {
 
   const { mutate: persistSettings } = useUpdateSettings();
 
-  const invalidateSessions = useCallback((target: number | string) => {
-    if (typeof target === "number") {
+  const invalidateSessions = useCallback((target: SessionScope | string) => {
+    if (typeof target !== "string") {
       void queryClient.invalidateQueries({ queryKey: queryKeys.sessions(target) }, { cancelRefetch: false });
       return;
     }
@@ -87,9 +90,11 @@ export function useThreadActions() {
   );
 
   const selectThread = useCallback(
-    (projectId: number, threadId: string) => {
+    (projectId: number | null, threadId: string) => {
       useAppStore.getState().setActiveThreadId(threadId, projectId);
-      persistSettings({ lastProjectId: projectId, lastThreadId: threadId });
+      persistSettings(projectId === null
+        ? { clearLastProject: true, lastThreadId: threadId }
+        : { lastProjectId: projectId, lastThreadId: threadId });
     },
     [persistSettings],
   );
@@ -114,21 +119,25 @@ export function useThreadActions() {
     [ipc],
   );
 
-  const startThread = useCallback(
-    async (
-      projectId: number,
-      input: DraftInput,
-      navigationRevision = useAppStore.getState().navigationRevision,
-    ) => {
-      const snapshot = await ipc.threadStart(projectId, input);
+  const publishNewThread = useCallback(
+    (snapshot: ThreadSnapshot, navigationRevision: number) => {
       useThreadStore.getState().upsertSnapshot(snapshot);
       if (useAppStore.getState().navigationRevision === navigationRevision) {
-        selectThread(projectId, snapshot.threadId);
+        selectThread(snapshot.projectId, snapshot.threadId);
       }
-      invalidateSessions(projectId);
+      invalidateSessions(sessionScope(snapshot.projectId));
       return snapshot;
     },
-    [invalidateSessions, ipc, selectThread],
+    [invalidateSessions, selectThread],
+  );
+
+  const startThread = useCallback(
+    async (
+      target: ConversationTarget,
+      input: DraftInput,
+      navigationRevision = useAppStore.getState().navigationRevision,
+    ) => publishNewThread(await ipc.threadStart(target, input), navigationRevision),
+    [ipc, publishNewThread],
   );
 
   const interrupt = useCallback(
@@ -168,20 +177,13 @@ export function useThreadActions() {
   );
 
   const forkThread = useCallback(
-    async (threadId: string, projectId?: number) => {
+    async (threadId: string) => {
       const { navigationRevision } = useAppStore.getState();
-      const snapshot = await ipc.threadFork(threadId);
-      useThreadStore.getState().upsertSnapshot(snapshot);
-      const app = useAppStore.getState();
-      const resolvedProjectId = projectId ?? snapshot.projectId ?? app.activeProjectId;
-      if (resolvedProjectId != null && app.navigationRevision === navigationRevision) {
-        selectThread(resolvedProjectId, snapshot.threadId);
-      }
-      invalidateSessions(resolvedProjectId ?? threadId);
-      app.showToast(t("sidebar.threadForked"), "success");
+      const snapshot = publishNewThread(await ipc.threadFork(threadId), navigationRevision);
+      useAppStore.getState().showToast(t("sidebar.threadForked"), "success");
       return snapshot;
     },
-    [invalidateSessions, ipc, selectThread, t],
+    [ipc, publishNewThread, t],
   );
 
   const archiveThread = useCallback(
@@ -250,12 +252,14 @@ export function useThreadActions() {
   );
 
   const addProject = useCallback(
-    async (path: string) => {
-      const project = await ipc.projectsAdd(path);
-      await queryClient.invalidateQueries({ queryKey: queryKeys.projects });
-      selectProject(project.id);
-      useAppStore.getState().showToast(t("sidebar.projectAdded"), "success");
-      return project;
+    async (path: string, restoreProjectId: number | null) => {
+      const result = await ipc.projectsAdd(path, restoreProjectId);
+      if (result.kind === "added") {
+        await queryClient.invalidateQueries({ queryKey: queryKeys.projects });
+        selectProject(result.project.id);
+        useAppStore.getState().showToast(t("sidebar.projectAdded"), "success");
+      }
+      return result;
     },
     [ipc, queryClient, selectProject, t],
   );

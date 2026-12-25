@@ -2,6 +2,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { independentTarget, projectTarget, sessionScope, sessionTarget } from "../lib/conversations";
 import type { CoreEvent, ThreadGoal, ThreadSnapshot } from "../lib/ipc";
 import { queryKeys } from "../lib/queries";
 import { useAppStore } from "../stores/appStore";
@@ -21,6 +22,15 @@ describe("useCoreEvents", () => {
     useAppStore.getState().reset();
     useAppStore.getState().setSettings(sampleSettings);
     useThreadStore.getState().reset();
+  });
+
+  it("keeps draft caches separate even when thread and project identifiers look alike", () => {
+    const { result } = renderHook(useQueryClient, { wrapper: createProviders(createMockIpc()) });
+    const targets = [independentTarget, projectTarget(1), projectTarget(2), sessionTarget("1")];
+    targets.forEach((target, index) => result.current.setQueryData(queryKeys.draft(target), index));
+    targets.forEach((target, index) => {
+      expect(result.current.getQueryData(queryKeys.draft(target))).toBe(index);
+    });
   });
 
   it("drops duplicates, resyncs gaps and routes notifications and quit requests", async () => {
@@ -105,11 +115,15 @@ describe("useCoreEvents", () => {
       return useQueryClient();
     }, { wrapper: createProviders(ipc) });
     const queryClient = result.current;
-    queryClient.setQueryData(queryKeys.sessions(1), []);
-    queryClient.setQueryData(queryKeys.sessions(2), []);
-    act(() => emit({ type: "sessionsChanged", projectId: 1 }));
-    expect(queryClient.getQueryState(queryKeys.sessions(1))?.isInvalidated).toBe(true);
-    expect(queryClient.getQueryState(queryKeys.sessions(2))?.isInvalidated).toBe(false);
+    queryClient.setQueryData(queryKeys.sessions(sessionScope(1)), []);
+    queryClient.setQueryData(queryKeys.sessions(sessionScope(2)), []);
+    queryClient.setQueryData(queryKeys.sessions(sessionScope(null)), []);
+    act(() => emit({ type: "sessionsChanged", scope: sessionScope(1) }));
+    expect(queryClient.getQueryState(queryKeys.sessions(sessionScope(null)))?.isInvalidated).toBe(false);
+    act(() => emit({ type: "sessionsChanged", scope: sessionScope(null) }));
+    expect(queryClient.getQueryState(queryKeys.sessions(sessionScope(null)))?.isInvalidated).toBe(true);
+    expect(queryClient.getQueryState(queryKeys.sessions(sessionScope(1)))?.isInvalidated).toBe(true);
+    expect(queryClient.getQueryState(queryKeys.sessions(sessionScope(2)))?.isInvalidated).toBe(false);
     await act(async () => emit({
       type: "thread",
       threadId: "thread-1",

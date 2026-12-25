@@ -3,7 +3,8 @@ import { useQueryClient } from "@tanstack/react-query";
 
 import { useI18n } from "../i18n";
 import { errorMessage } from "../lib/errors";
-import type { Attachment, Draft, DraftInput as Input, RelayIpc } from "../lib/ipc";
+import type { Attachment, ConversationTarget, Draft, DraftInput as Input, RelayIpc } from "../lib/ipc";
+import { targetKey } from "../lib/conversations";
 import { queryKeys } from "../lib/queries";
 import { useAppStore } from "../stores/appStore";
 
@@ -11,7 +12,7 @@ type Write = (input: Input) => Promise<boolean>;
 const empty: Input = { text: "", attachments: [] };
 
 function hasContent(input: Input) {
-  return input.text.trim().length > 0 || input.attachments.length > 0;
+  return input.text.trim().length > 0 || input.attachments.length > 0 || !!input.references?.length;
 }
 
 function draftTransition(
@@ -29,7 +30,7 @@ function draftTransition(
   return "save";
 }
 
-// A project can have successive editors while a save or first turn is in flight.
+// A draft can have successive editors while a save or first turn is in flight.
 // The input object identifies a revision, including an explicit empty edit.
 class ComposerInput {
   private state: {
@@ -75,7 +76,7 @@ class ComposerInput {
   load(loaded: Draft | null | undefined, read: () => Promise<Draft | null>, write: Write) {
     if (this.loading || (!this.readFailed && this.state.value)) return;
     if (loaded !== undefined && !this.readFailed) {
-      if (loaded) this.publish(loaded, false);
+      if (loaded) this.publish(loaded.input, false);
       return;
     }
     // Until the initial read finishes only text is editable. Hold writes
@@ -83,15 +84,15 @@ class ComposerInput {
     this.loading = read().then((draft) => {
       this.readFailed = false;
       this.loading = null;
-      const stored = draft ?? empty;
+      const stored = draft?.input ?? empty;
       if (this.dirty || this.pendingImages.length) {
         const text = this.state.value?.text ?? stored.text;
         const attachments = [...stored.attachments, ...this.pendingImages];
         this.pendingImages = [];
-        this.editDraft(stored, { text, attachments, options: stored.options }, write);
+        this.editDraft(stored, { ...stored, text, attachments }, write);
         if (!this.listeners.size) this.flush();
       } else {
-        this.publish(draft, false);
+        this.publish(draft?.input ?? null, false);
       }
     }, (error) => {
       // The text is still a partial edit. Retry on the next interaction
@@ -205,36 +206,38 @@ class ComposerInput {
   }
 }
 
-const projects = new WeakMap<RelayIpc, Map<number, ComposerInput>>();
+const editors = new WeakMap<RelayIpc, Map<string, ComposerInput>>();
 
-function projectDraft(ipc: RelayIpc, projectId: number) {
-  let drafts = projects.get(ipc);
+function draftEditor(ipc: RelayIpc, key: string) {
+  let drafts = editors.get(ipc);
   if (!drafts) {
     drafts = new Map();
-    projects.set(ipc, drafts);
+    editors.set(ipc, drafts);
   }
-  let draft = drafts.get(projectId);
+  let draft = drafts.get(key);
   if (!draft) {
     draft = new ComposerInput();
-    drafts.set(projectId, draft);
+    drafts.set(key, draft);
   }
   return draft;
 }
 
 export function useComposerInput(
   ipc: RelayIpc,
-  projectId: number,
-  isDraft: boolean,
+  target: ConversationTarget,
   draft: Draft | null,
 ) {
   const { t } = useI18n();
   const queryClient = useQueryClient();
+  // Existing thread restoration is handled separately from first-message drafts.
+  const isDraft = target.kind !== "session";
+  const key = targetKey(target);
   const editor = useMemo(
-    () => isDraft ? projectDraft(ipc, projectId) : new ComposerInput(),
-    [ipc, isDraft, projectId],
+    () => isDraft ? draftEditor(ipc, key) : new ComposerInput(),
+    [ipc, isDraft, key],
   );
   const state = useSyncExternalStore(editor.subscribe, editor.snapshot);
-  const value = state.value ?? (isDraft ? draft : null) ?? empty;
+  const value = state.value ?? (isDraft ? draft?.input : null) ?? empty;
 
   useEffect(() => {
     if (!isDraft) return;
@@ -252,7 +255,7 @@ export function useComposerInput(
   }, [editor, isDraft]);
 
   function cache(saved: Draft | null) {
-    const queryKey = queryKeys.draft(projectId);
+    const queryKey = queryKeys.draft(target);
     void queryClient.cancelQueries({ queryKey });
     queryClient.setQueryData(queryKey, saved);
   }
@@ -260,10 +263,9 @@ export function useComposerInput(
   const write: Write = async (input) => {
     try {
       if (hasContent(input)) {
-        const { text, attachments, options } = input;
-        cache(await ipc.draftsSave(projectId, { text, attachments, options }));
+        cache(await ipc.draftsSave(target, input));
       } else {
-        await ipc.draftsClear(projectId);
+        await ipc.draftsClear(target);
         cache(null);
       }
       return true;
@@ -276,12 +278,12 @@ export function useComposerInput(
 
   function loadInitialDraft() {
     if (!isDraft) return;
-    const queryKey = queryKeys.draft(projectId);
+    const queryKey = queryKeys.draft(target);
     const initial = queryClient.getQueryState<Draft | null>(queryKey);
     const loaded = draft ?? (initial ? initial.data : null);
     editor.load(loaded, () => queryClient.ensureQueryData({
       queryKey,
-      queryFn: () => ipc.draftsGet(projectId),
+      queryFn: () => ipc.draftsGet(target),
     }), write);
   }
 

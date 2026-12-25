@@ -2,7 +2,7 @@ import { useEffect } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { queryKeys } from "../lib/queries";
-import type { AppNotification, CoreEvent } from "../lib/ipc";
+import type { AppNotification, CoreEvent, SessionScope } from "../lib/ipc";
 import { useAppStore } from "../stores/appStore";
 import { createThreadSync } from "../stores/threadSync";
 import { useIpc } from "../lib/ipc/context";
@@ -30,8 +30,8 @@ export function useCoreEvents() {
     let active = true;
     let unlisteners: Array<() => void> = [];
 
-    const invalidateSessions = (projectId: number) => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.sessions(projectId) });
+    const invalidateSessions = (scope: SessionScope) => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.sessions(scope) });
     };
 
     const threads = createThreadSync(ipc, invalidateSessions);
@@ -43,7 +43,7 @@ export function useCoreEvents() {
           threads.receive(event);
           break;
         case "sessionsChanged":
-          invalidateSessions(event.projectId);
+          invalidateSessions(event.scope);
           break;
         case "catalogChanged": {
           switch (event.catalog) {

@@ -1,4 +1,5 @@
 pub mod catalog;
+pub mod directories;
 pub mod errors;
 pub mod events;
 pub mod model;

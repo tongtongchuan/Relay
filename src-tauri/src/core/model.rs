@@ -7,9 +7,145 @@ pub const MIN_CODEX_VERSION: &str = "0.179.0";
 #[serde(rename_all = "camelCase")]
 pub struct Project {
     pub id: i64,
-    pub path: String,
     pub display_name: String,
     pub added_at: i64,
+    pub sort_order: i64,
+    pub removed_at: Option<i64>,
+    pub primary_folder_id: String,
+    pub folder_revision: i64,
+    pub folders: Vec<ProjectFolder>,
+}
+
+impl Project {
+    pub fn primary_folder(&self) -> Option<&ProjectFolder> {
+        self.folders
+            .iter()
+            .find(|f| f.id == self.primary_folder_id && f.project_id == self.id)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRestoreCandidate {
+    pub id: i64,
+    pub display_name: String,
+    pub removed_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ProjectAddResult {
+    Added {
+        project: Project,
+    },
+    ChooseRestore {
+        candidates: Vec<ProjectRestoreCandidate>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectFolder {
+    pub id: String,
+    pub project_id: i64,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum DirectorySource {
+    Relay,
+    User,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct Directory {
+    pub id: i64,
+    pub path: String,
+    pub source: DirectorySource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ConversationTarget {
+    NewIndependent,
+    NewProject { project_id: i64 },
+    Session { thread_id: String },
+}
+
+impl ConversationTarget {
+    pub fn project(project_id: i64) -> Self {
+        Self::NewProject { project_id }
+    }
+
+    pub fn session(thread_id: &str) -> Self {
+        Self::Session {
+            thread_id: thread_id.to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum SessionScope {
+    Independent,
+    Project { project_id: i64 },
+}
+
+impl SessionScope {
+    pub fn project_id(self) -> Option<i64> {
+        match self {
+            Self::Independent => None,
+            Self::Project { project_id } => Some(project_id),
+        }
+    }
+}
+
+/// A resolved snapshot. An independent draft has no location before allocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionLocation {
+    pub scope: SessionScope,
+    pub cwd: String,
+    pub roots: Vec<String>,
+    pub folder_revision: Option<i64>,
+    pub directory: Option<Directory>,
+}
+
+impl SessionLocation {
+    pub fn directory_id(&self) -> Option<i64> {
+        self.directory.as_ref().map(|directory| directory.id)
+    }
+
+    pub fn owns(&self, session: &Session) -> bool {
+        self.scope == session.scope() && self.directory_id() == session.directory_id
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemPosition {
+    pub turn_id: String,
+    pub item_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadingState {
+    pub anchor: Option<ItemPosition>,
+    pub offset: i64,
+    pub at_bottom: bool,
+    pub last_read: Option<ItemPosition>,
+    pub manual_unread: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type, Default)]
@@ -73,7 +209,9 @@ pub struct ThreadOptionsUpdate {
 #[serde(rename_all = "camelCase")]
 pub struct Session {
     pub thread_id: String,
-    pub project_id: i64,
+    pub project_id: Option<i64>,
+    pub directory_id: Option<i64>,
+    pub fork_position: Option<ItemPosition>,
     pub forked_from: Option<String>,
     pub created_at: i64,
     pub archived_at: Option<i64>,
@@ -81,9 +219,54 @@ pub struct Session {
     pub missing: bool,
     pub options: ThreadOptions,
     pub last_opened_at: Option<i64>,
+    pub last_sent_at: Option<i64>,
+    pub pin_order: Option<i64>,
+    pub reading_state: Option<ReadingState>,
 }
 
 impl Session {
+    pub fn new(
+        thread_id: String,
+        location: &SessionLocation,
+        options: ThreadOptions,
+        created_at: i64,
+    ) -> Self {
+        Self {
+            thread_id,
+            options,
+            created_at,
+            project_id: location.scope.project_id(),
+            directory_id: location.directory_id(),
+            fork_position: None,
+            forked_from: None,
+            archived_at: None,
+            codex_archive_pending: false,
+            missing: false,
+            last_opened_at: None,
+            last_sent_at: None,
+            pin_order: None,
+            reading_state: None,
+        }
+    }
+
+    pub fn scope(&self) -> SessionScope {
+        match self.project_id {
+            Some(project_id) => SessionScope::Project { project_id },
+            None => SessionScope::Independent,
+        }
+    }
+
+    pub fn validate(&self) -> super::errors::CoreResult<()> {
+        if self.thread_id.trim().is_empty()
+            || self.project_id.is_some() == self.directory_id.is_some()
+        {
+            return Err(super::errors::CoreError::invalid_request(
+                "Expected a thread and exactly one project or directory",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn is_archived(&self) -> bool {
         self.archived_at.is_some()
     }
@@ -142,6 +325,36 @@ impl DraftOptions {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TextSelection {
+    pub anchor: u32,
+    pub focus: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ReferenceSnapshot {
+    pub thread_id: String,
+    pub position: ItemPosition,
+    pub selection: Option<TextSelection>,
+    pub author: String,
+    pub text: String,
+}
+
+/// Never acknowledge a message after silently dropping a reference.
+pub(crate) fn validate_reference_delivery(
+    references: &[ReferenceSnapshot],
+) -> super::errors::CoreResult<()> {
+    if references.is_empty() {
+        Ok(())
+    } else {
+        Err(super::errors::CoreError::invalid_request(
+            "Reference delivery is not available",
+        ))
+    }
+}
+
 /// Input shared by draft persistence and first delivery. Missing options inherit defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -150,16 +363,18 @@ pub struct DraftInput {
     pub attachments: Vec<Attachment>,
     #[serde(default, skip_serializing_if = "DraftOptions::is_default")]
     pub options: DraftOptions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<TextSelection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<ReferenceSnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct Draft {
-    pub project_id: i64,
-    pub text: String,
-    pub attachments: Vec<Attachment>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub options: Option<DraftOptions>,
+    pub target: ConversationTarget,
+    pub revision: i64,
+    pub input: DraftInput,
     pub updated_at: i64,
 }
 
@@ -172,6 +387,8 @@ pub struct QueuedMessage {
     pub attachments: Vec<Attachment>,
     pub created_at: i64,
     pub order_index: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<ReferenceSnapshot>,
     #[serde(default)]
     pub delivery_uncertain: bool,
 }
@@ -556,6 +773,7 @@ pub enum ThreadLifecycleStatus {
 pub struct ThreadSnapshot {
     pub thread_id: String,
     pub project_id: Option<i64>,
+    pub directory_id: Option<i64>,
     pub parent_thread_id: Option<String>,
     pub read_only: bool,
     pub title: Option<String>,

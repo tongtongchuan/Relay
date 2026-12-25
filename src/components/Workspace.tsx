@@ -4,22 +4,26 @@ import { PanelLeftOpen } from "lucide-react";
 
 import { useThreadActions } from "../hooks/useThreadActions";
 import { useI18n } from "../i18n";
+import { projectTarget, sessionScope } from "../lib/conversations";
 import { errorMessage } from "../lib/errors";
 import { useIpc } from "../lib/ipc/context";
-import type { Project, SessionSummary } from "../lib/ipc";
+import type { Project, ProjectRestoreCandidate, SessionSummary } from "../lib/ipc";
 import {
+  cacheNotificationSession,
   queryKeys,
   useCodexDefaultsQuery,
   useCollaborationModesQuery,
   useDraftQuery,
   useModelsQuery,
   useProjectsQuery,
+  useSessionsQuery,
 } from "../lib/queries";
 import { useAppStore } from "../stores/appStore";
 import { useThreadStore } from "../stores/threadStore";
 import { Sidebar } from "./Sidebar";
 import { ThreadPane } from "./ThreadPane";
 import { Button } from "./ui/Button";
+import { Modal } from "./ui/Modal";
 import { ConfirmModal, TextPromptModal } from "./ui/Dialogs";
 
 type PromptState =
@@ -33,8 +37,14 @@ type ConfirmState =
   | { kind: "cleanupThread"; threadId: string; title: string }
   | null;
 
+function restorableSession(sessions: SessionSummary[] | undefined, threadId: string | null) {
+  return sessions?.find(({ session }) =>
+    session.threadId === threadId && !session.missing && session.archivedAt == null,
+  )?.session;
+}
+
 export function Workspace({ dark = false }: { dark?: boolean }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const ipc = useIpc();
   const queryClient = useQueryClient();
   const actions = useThreadActions();
@@ -50,18 +60,17 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
   const threads = useThreadStore((state) => state.threads);
 
   const [addingProject, setAddingProject] = useState(false);
+  const [restoreChoice, setRestoreChoice] = useState<{
+    path: string;
+    candidates: ProjectRestoreCandidate[];
+  } | null>(null);
   const [prompt, setPrompt] = useState<PromptState>(null);
   const [confirm, setConfirm] = useState<ConfirmState>(null);
+  const [openingNotification, setOpeningNotification] = useState(false);
   const restoredRef = useRef(false);
   const restoredThreadRef = useRef(false);
   const restoreRevisionRef = useRef(0);
   const actionsRef = useRef(actions);
-  const threadLookupRef = useRef({
-    projects: [] as Project[],
-    sessionsByProject: {} as Record<number, SessionSummary[]>,
-  });
-  const pendingOpenThreadRef = useRef<string | null>(null);
-
   const projectsQuery = useProjectsQuery();
   const modelsQuery = useModelsQuery();
   const modesQuery = useCollaborationModesQuery();
@@ -69,8 +78,8 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
 
   const sessionQueries = useQueries({
     queries: projects.map((project) => ({
-      queryKey: queryKeys.sessions(project.id),
-      queryFn: () => ipc.sessionsList(project.id, true),
+      queryKey: queryKeys.sessions(sessionScope(project.id)),
+      queryFn: () => ipc.sessionsList(sessionScope(project.id), true),
     })),
   });
 
@@ -84,29 +93,40 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
 
   const activeProject = projects.find((project) => project.id === activeProjectId) ?? null;
   const activeProjectIndex = projects.findIndex((project) => project.id === activeProjectId);
-  const activeSessionsLoaded =
-    activeProjectIndex >= 0 && sessionQueries[activeProjectIndex]?.data !== undefined;
-  const activeSessions = activeProject ? sessionsByProject[activeProject.id] ?? [] : [];
-  const draftQuery = useDraftQuery(activeProjectId, activeProjectId != null);
-  const defaultsQuery = useCodexDefaultsQuery(activeThreadId == null ? activeProjectId : null);
+  const restoringIndependent = activeProjectId == null && settings?.lastProjectId == null && !!settings?.lastThreadId;
+  // A notification can select a project before projectsList has populated the sidebar.
+  const outsideSidebar = useSessionsQuery(sessionScope(activeProjectId),
+    activeProjectIndex < 0 && (!!activeThreadId || restoringIndependent));
+  const activeSessions = activeProjectIndex >= 0
+    ? sessionQueries[activeProjectIndex]?.data
+    : outsideSidebar.data;
+  const draftTarget = activeProjectId != null ? projectTarget(activeProjectId) : null;
+  const draftQuery = useDraftQuery(draftTarget);
+  const defaultsQuery = useCodexDefaultsQuery(activeThreadId == null ? draftTarget : null, activeProject?.folderRevision);
 
   useLayoutEffect(() => {
     actionsRef.current = actions;
   }, [actions]);
-
-  useLayoutEffect(() => {
-    threadLookupRef.current = { projects, sessionsByProject };
-  }, [projects, sessionsByProject]);
 
   const handleError = (error: unknown) => {
     useAppStore.getState().showToast(errorMessage(error, t), "error");
   };
 
   useEffect(() => {
-    if (restoredRef.current || projectsQuery.isLoading || !settings) return;
-    if (activeProjectId != null && projects.some((project) => project.id === activeProjectId)) {
+    if (openingNotification || restoredRef.current || projectsQuery.isLoading || !settings) return;
+    if (activeThreadId || (activeProjectId != null && projects.some((project) => project.id === activeProjectId))) {
       restoredRef.current = true;
       return;
+    }
+    if (restoringIndependent) {
+      if (!outsideSidebar.data && !outsideSidebar.isError) return;
+      const last = restorableSession(outsideSidebar.data, settings.lastThreadId);
+      if (last) {
+        restoredRef.current = true;
+        restoredThreadRef.current = true;
+        actionsRef.current.selectThread(null, last.threadId);
+        return;
+      }
     }
     if (projects.length === 0) {
       restoredRef.current = true;
@@ -117,25 +137,27 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
     useAppStore.getState().setActiveProjectId(selected.id);
     restoreRevisionRef.current = useAppStore.getState().navigationRevision;
     restoredRef.current = true;
-  }, [activeProjectId, projects, projectsQuery.isLoading, settings]);
+  }, [activeProjectId, activeThreadId, outsideSidebar.data, outsideSidebar.isError, openingNotification, projects, projectsQuery.isLoading, restoringIndependent, settings]);
 
   useEffect(() => {
     let active = true;
     let unlisten: (() => void) | undefined;
+    let request = 0;
     void ipc
       .subscribeOpenThread((threadId) => {
-        const lookup = threadLookupRef.current;
-        const owner = lookup.projects.find((project) =>
-          (lookup.sessionsByProject[project.id] ?? []).some(
-            (summary) => summary.session.threadId === threadId,
-          ),
-        );
-        if (owner) {
-          pendingOpenThreadRef.current = null;
-          actionsRef.current.selectThread(owner.id, threadId);
-        } else {
-          pendingOpenThreadRef.current = threadId;
-        }
+        // Automatic startup selection must not invalidate an explicit click.
+        setOpeningNotification(true);
+        const current = ++request;
+        const { navigationRevision } = useAppStore.getState();
+        void ipc.sessionsGet(threadId).then((session) => {
+          if (!active || current !== request || useAppStore.getState().navigationRevision !== navigationRevision) return;
+          cacheNotificationSession(queryClient, session);
+          actionsRef.current.selectThread(session.projectId, session.threadId);
+        }).catch(() => {
+          // The session may have been removed since the notification was sent.
+        }).finally(() => {
+          if (active && current === request) setOpeningNotification(false);
+        });
       })
       .then((cleanup) => {
         if (active) unlisten = cleanup;
@@ -145,49 +167,29 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
       active = false;
       unlisten?.();
     };
-  }, [ipc]);
+  }, [ipc, queryClient]);
 
   useEffect(() => {
-    const pendingThreadId = pendingOpenThreadRef.current;
-    if (!pendingThreadId) return;
-    const owner = projects.find((project) =>
-      (sessionsByProject[project.id] ?? []).some(
-        (summary) => summary.session.threadId === pendingThreadId,
-      ),
-    );
-    if (!owner) return;
-    pendingOpenThreadRef.current = null;
-    actions.selectThread(owner.id, pendingThreadId);
-  }, [actions, projects, sessionsByProject]);
-
-  useEffect(() => {
-    if (restoredThreadRef.current || !settings || activeProjectId == null) return;
-    if (!activeSessionsLoaded) return;
+    if (openingNotification || restoredThreadRef.current || !settings || activeProjectId == null) return;
+    if (!activeSessions) return;
     restoredThreadRef.current = true;
     // The user may have chosen a new draft while the initial session list loaded.
     if (activeThreadId != null || useAppStore.getState().navigationRevision !== restoreRevisionRef.current) return;
     if (settings.lastProjectId !== activeProjectId || !settings.lastThreadId) return;
-    const sessions = sessionsByProject[activeProjectId] ?? [];
-    const target = sessions.find(
-      (summary) =>
-        summary.session.threadId === settings.lastThreadId &&
-        !summary.session.missing &&
-        summary.session.archivedAt == null,
-    );
-    if (target) {
-      actions.selectThread(activeProjectId, target.session.threadId);
-    }
-    // Only restore the last thread once, when its project's session list becomes available.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeProjectId, activeThreadId, activeSessionsLoaded, sessionsByProject, settings]);
+    const target = restorableSession(activeSessions, settings.lastThreadId);
+    if (target) actionsRef.current.selectThread(activeProjectId, target.threadId);
+  }, [activeProjectId, activeThreadId, activeSessions, openingNotification, settings]);
 
-  const handleAddProject = async () => {
+  const handleAddProject = async (restore?: { path: string; projectId: number }) => {
     if (addingProject) return;
     setAddingProject(true);
     try {
-      const path = await ipc.dialogPickDirectory();
-      if (path) await actions.addProject(path);
+      const path = restore?.path ?? await ipc.dialogPickDirectory();
+      if (!path) return;
+      const result = await actions.addProject(path, restore?.projectId ?? null);
+      setRestoreChoice(result.kind === "chooseRestore" ? { path, candidates: result.candidates } : null);
     } catch (error) {
+      setRestoreChoice(null);
       handleError(error);
     } finally {
       setAddingProject(false);
@@ -245,7 +247,7 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
           onNewThread={actions.newThread}
           onRenameProject={(project) => setPrompt({ kind: "project", project })}
           onRemoveProject={(project) => setConfirm({ kind: "removeProject", project })}
-          onOpenProjectFolder={(project) => void ipc.shellOpenPath(project.path).catch(handleError)}
+          onOpenProjectFolder={(project) => void ipc.shellOpenPath(projectTarget(project.id)).catch(handleError)}
           onRenameThread={(_, session) =>
             setPrompt({
               kind: "thread",
@@ -253,8 +255,8 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
               currentTitle: session.title,
             })
           }
-          onForkThread={(projectId, session) =>
-            void actions.forkThread(session.session.threadId, projectId).catch(handleError)
+          onForkThread={(_, session) =>
+            void actions.forkThread(session.session.threadId).catch(handleError)
           }
           onArchiveThread={(_, session) =>
             void actions.archiveThread(session.session.threadId).catch(handleError)
@@ -308,7 +310,7 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
         ) : null}
         <ThreadPane
           project={activeProject}
-          sessions={activeSessions}
+          sessions={activeSessions ?? []}
           models={modelsQuery.data ?? []}
           collaborationModes={modesQuery.isPending ? undefined : modesQuery.data ?? []}
           draft={draftQuery.data}
@@ -324,6 +326,37 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
           }
         />
       </main>
+
+      {restoreChoice ? (
+        <Modal
+          open
+          size="sm"
+          title={t("sidebar.restoreProjectTitle")}
+          description={t("sidebar.restoreProjectBody")}
+          onClose={addingProject ? undefined : () => setRestoreChoice(null)}
+          closeLabel={t("common.cancel")}
+        >
+          <p className="mb-3 break-all text-xs text-muted">{restoreChoice.path}</p>
+          <div className="space-y-2">
+            {restoreChoice.candidates.map(({ id, displayName, removedAt }) => (
+              <Button
+                key={id}
+                disabled={addingProject}
+                className="h-auto w-full flex-col items-start py-2"
+                onClick={() => void handleAddProject({ path: restoreChoice.path, projectId: id })}
+              >
+                <span className="flex w-full gap-1">
+                  <span className="truncate" title={displayName}>{displayName}</span>{" "}
+                  <span className="shrink-0">· #{id}</span>
+                </span>{" "}
+                <span className="text-xs font-normal text-muted">
+                  {t("sidebar.projectRemovedAt", { date: new Date(removedAt).toLocaleString(locale) })}
+                </span>
+              </Button>
+            ))}
+          </div>
+        </Modal>
+      ) : null}
 
       {prompt ? (
         <TextPromptModal

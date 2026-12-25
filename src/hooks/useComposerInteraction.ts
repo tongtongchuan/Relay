@@ -3,7 +3,7 @@ import { useState } from "react";
 import { useI18n } from "../i18n";
 import { errorMessage } from "../lib/errors";
 import { basename } from "../lib/format";
-import type { Attachment, Draft, DraftOptions, ThreadOptions, ThreadSnapshot } from "../lib/ipc";
+import type { Attachment, ConversationTarget, Draft, DraftOptions, ThreadOptions, ThreadSnapshot } from "../lib/ipc";
 import { useAppStore } from "../stores/appStore";
 import { isActiveTurnStatus } from "../stores/threadStore";
 import { useComposerInput } from "./useComposerInput";
@@ -45,7 +45,7 @@ async function fileToBase64(file: File): Promise<string> {
 }
 
 export function useComposerInteraction(
-  projectId: number,
+  target: ConversationTarget,
   snapshot: ThreadSnapshot | null,
   draft: Draft | null,
   archived: boolean,
@@ -53,7 +53,7 @@ export function useComposerInteraction(
   const { t } = useI18n();
   const actions = useThreadActions();
   const { ipc } = actions;
-  const input = useComposerInput(ipc, projectId, !snapshot, draft);
+  const input = useComposerInput(ipc, target, draft);
   const running = snapshot ? isActiveTurnStatus(snapshot.status) : false;
   const [inlineError, setInlineError] = useState<string | null>(null);
   const [busy, setBusy] = useState<Action | null>(null);
@@ -99,7 +99,7 @@ export function useComposerInteraction(
       // A queued draft write can outlive this editor before IPC even starts.
       const { navigationRevision } = useAppStore.getState();
       return input.startThread(() =>
-        actions.startThread(projectId, { text: trimmed, attachments, options }, navigationRevision),
+        actions.startThread(target, { ...input.value, text: trimmed, options }, navigationRevision),
       );
     } else if (optionsPending) {
       setInlineError(t("composer.optionsPending"));
