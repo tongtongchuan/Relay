@@ -98,7 +98,7 @@ pub struct TransportConfig {
 
 struct PendingRequest {
     method: String,
-    responder: oneshot::Sender<Result<Value, RpcError>>,
+    responder: oneshot::Sender<Result<Value, RequestFailure>>,
 }
 
 /// Only a definite rejection permits retrying a non-idempotent request.
@@ -351,15 +351,7 @@ impl Transport {
 
         let wait = timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT);
         match tokio::time::timeout(wait, response_rx).await {
-            Ok(Ok(Ok(value))) => Ok(value),
-            Ok(Ok(Err(error))) => {
-                let error = classify_rpc_error(method, error);
-                if error.code == codes::CODEX_PROCESS_EXITED {
-                    Err(Uncertain(error))
-                } else {
-                    Err(Rejected(error))
-                }
-            }
+            Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(Uncertain(CoreError::new(
                 codes::CODEX_PROCESS_EXITED,
                 "Codex app-server exited before responding",
@@ -484,16 +476,19 @@ impl TransportInner {
                     tracing_log(format!("ignoring response for unknown request id {id}"));
                     return;
                 };
-                let result = if let Some(error) = value.get("error") {
-                    Err(
-                        serde_json::from_value::<RpcError>(error.clone()).unwrap_or(RpcError {
-                            code: -32603,
-                            message: "Codex returned an invalid error object".into(),
-                            data: Some(error.clone()),
-                        }),
-                    )
-                } else {
-                    Ok(value.get("result").cloned().unwrap_or(Value::Null))
+                // A malformed or conflicting envelope is not proof that a
+                // non-idempotent operation was rejected.
+                let result = match (value.get("result"), value.get("error")) {
+                    (Some(result), None) => Ok(result.clone()),
+                    (None, Some(error))
+                        if let Ok(error) = serde_json::from_value::<RpcError>(error.clone()) =>
+                    {
+                        Err(rpc_failure(&pending.method, error))
+                    }
+                    _ => Err(RequestFailure::Uncertain(CoreError::new(
+                        codes::CODEX_PROTOCOL_ERROR,
+                        "Codex returned an invalid response",
+                    ))),
                 };
                 let _ = pending.responder.send(result);
             }
@@ -522,11 +517,14 @@ impl TransportInner {
             data: Some(json!({ "exitCode": exit_code, "stderrTail": tail })),
         };
         for (_, pending) in pending {
-            let _ = pending.responder.send(Err(RpcError {
-                code: error.code,
-                message: format!("Codex app-server exited during {}", pending.method),
-                data: error.data.clone(),
-            }));
+            let _ = pending.responder.send(Err(rpc_failure(
+                &pending.method,
+                RpcError {
+                    code: error.code,
+                    message: format!("Codex app-server exited during {}", pending.method),
+                    data: error.data.clone(),
+                },
+            )));
         }
         self.events.send(TransportEvent::Exited {
             exit_code,
@@ -556,6 +554,15 @@ fn tracing_log(message: String) {
     // stdout is reserved for JSONL, so transport diagnostics go through the
     // bounded file logger configured by the shell.
     log::warn!("{message}");
+}
+
+fn rpc_failure(method: &str, error: RpcError) -> RequestFailure {
+    let error = classify_rpc_error(method, error);
+    if error.code == codes::CODEX_PROCESS_EXITED {
+        RequestFailure::Uncertain(error)
+    } else {
+        RequestFailure::Rejected(error)
+    }
 }
 
 fn classify_rpc_error(method: &str, error: RpcError) -> CoreError {

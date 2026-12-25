@@ -64,9 +64,9 @@ export interface RelayIpc {
   threadArchive(threadId: string): Promise<void>;
   threadUnarchive(threadId: string): Promise<void>;
   threadCleanupMissing(threadId: string): Promise<void>;
-  threadDelete(threadId: string, trashPath?: string): Promise<boolean>;
+  threadDelete(threadId: string, trashPath?: string): Promise<string | null>;
   trashCandidate(threadId: string): Promise<string | null>;
-  directoryRelocate(target: ConversationTarget, path: string): Promise<void>;
+  directoryRelocate(target: ConversationTarget, path: string, submissionId?: string): Promise<void>;
   threadFork(threadId: string): Promise<ThreadSnapshot>;
   threadCompact(threadId: string): Promise<void>;
   threadSetGoal(threadId: string, objective: string): Promise<ThreadGoal | null>;
@@ -141,7 +141,7 @@ export const tauriIpc: RelayIpc = {
   threadCleanupMissing: (threadId) => voidCommand(commands.threadCleanupMissing(threadId)),
   threadDelete: (threadId, path) => commands.threadDelete(threadId, path ?? null),
   trashCandidate: (threadId) => commands.trashCandidate(threadId),
-  directoryRelocate: (target, path) => voidCommand(commands.directoryRelocate(target, path)),
+  directoryRelocate: (target, path, submissionId) => voidCommand(commands.directoryRelocate(target, path, submissionId ?? null)),
   threadFork: (threadId) => commands.threadFork(threadId),
   threadCompact: (threadId) => voidCommand(commands.threadCompact(threadId)),
   threadSetGoal: (threadId, objective) => commands.threadSetGoal(threadId, objective),

@@ -251,12 +251,15 @@ def handle_turn_start(request_id, params):
     if params.get("effort"):
         thread["reasoningEffort"] = params["effort"]
     if (SCENARIO == "lost_queue_reply" and turn_number == 2) or (
-        SCENARIO == "lost_first_reply" and turn_number == 1
+        SCENARIO in ("lost_first_reply", "conflicting_turn") and turn_number == 1
     ):
         # The process accepted and completed the work but its reply never arrived.
         turn["status"] = "completed"
         thread["status"] = {"type": "idle"}
         save_thread(thread)
+        if SCENARIO == "conflicting_turn":
+            send({"id": request_id, "error": {"code": -32602, "message": "conflict"}, "result": {"turn": turn}})
+            return
         sys.exit(7)
     save_thread(thread)
     set_active(thread["id"], turn_id)
@@ -515,6 +518,8 @@ def handle_request(request_id, method, params):
                     time.sleep(0.01)
 
     if method == "initialize":
+        if SCENARIO == "initialization_failure":
+            sys.exit(7)
         respond(
             request_id,
             {
@@ -535,6 +540,9 @@ def handle_request(request_id, method, params):
             respond_error(request_id, -32602, "rejected start")
             return
         thread = new_thread(params.get("cwd"), params.get("model"))
+        if SCENARIO == "malformed_start":
+            send({"id": request_id, "error": None})
+            return
         if SCENARIO == "lost_start":
             sys.exit(7)
         respond(

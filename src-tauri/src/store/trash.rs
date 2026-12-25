@@ -154,13 +154,18 @@ mod linux {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     use super::*;
-    use rustix::fs::{RenameFlags, renameat_with};
+    use crate::store::staging::Staging;
+    use rustix::fs::{Access, AtFlags, RenameFlags, accessat, renameat_with};
 
     // Freedesktop home trash only. Require the desktop's private, existing
     // layout and a same-filesystem atomic move. Never copy or unlink files.
     fn open_trash(path: &Path) -> CoreResult<(File, File)> {
         let root = dirs::data_dir().ok_or_else(unsafe_path)?.join("Trash");
-        if root.canonicalize()? != root || path.starts_with(&root) || root.starts_with(path) {
+        open_layout(path, &root)
+    }
+
+    fn open_layout(path: &Path, root: &Path) -> CoreResult<(File, File)> {
+        if root.canonicalize()? != root || path.starts_with(root) || root.starts_with(path) {
             return Err(unsafe_path());
         }
         let dev = path.symlink_metadata()?.dev();
@@ -172,14 +177,21 @@ mod linux {
             let meta = file.metadata()?;
             if !meta.is_dir()
                 || meta.uid() != rustix::process::geteuid().as_raw()
-                || meta.mode() & 0o077 != 0
+                || meta.mode() & 0o777 != 0o700
                 || meta.dev() != dev
+                || accessat(
+                    &file,
+                    ".",
+                    Access::WRITE_OK | Access::EXEC_OK,
+                    AtFlags::EACCESS,
+                )
+                .is_err()
             {
                 return Err(unsafe_path());
             }
             Ok(file)
         };
-        private(&root)?;
+        private(root)?;
         Ok((private(&root.join("files"))?, private(&root.join("info"))?))
     }
 
@@ -190,7 +202,11 @@ mod linux {
 
     impl Trash for SystemTrash {
         fn available(&self, path: &Path) -> bool {
-            open_trash(path).is_ok() && Path::new("/proc/self/fd").is_dir()
+            open_trash(path).is_ok()
+                && Path::new("/proc/self/fd").is_dir()
+                && path.parent().is_some_and(|dir| {
+                    rustix::fs::access(dir, Access::WRITE_OK | Access::EXEC_OK).is_ok()
+                })
         }
 
         fn put(&self, path: &Path, identity: &str) -> CoreResult<()> {
@@ -199,7 +215,7 @@ mod linux {
     }
 
     fn put_in(path: &Path, identity: &str, (files, info): (File, File)) -> CoreResult<()> {
-        let parent = File::open(path.parent().ok_or_else(unsafe_path)?)?;
+        let stage = Staging::create(path.parent().ok_or_else(unsafe_path)?)?;
         let name = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -229,29 +245,107 @@ mod linux {
             chrono::Local::now().format("%Y-%m-%dT%H:%M:%S")
         )?;
         metadata.sync_all()?;
-        let source = fd_path(&parent, name);
-        let check = || -> CoreResult<()> {
-            if source.canonicalize()? != path || directory_identity(&source)? != identity {
+        let result = claim(&stage, path, name, identity, |claimed| {
+            if directory_identity(claimed)? != identity {
                 return Err(unsafe_path());
             }
-            renameat_with(&parent, name, &files, &unique, RenameFlags::NOREPLACE)
+            renameat_with(&stage.dir, "work", &files, &unique, RenameFlags::NOREPLACE)
                 .map_err(std::io::Error::from)?;
             Ok(())
-        };
-        if let Err(error) = check() {
-            // Only the metadata file we created. Never remove work files.
+        });
+        if result.is_err() {
+            // Only the .trashinfo record we created, never work files.
             let _ = std::fs::remove_file(record);
-            return Err(error);
         }
-        // A concurrent source swap cannot be made conditional in renameat2.
-        // Detect it after the atomic claim and restore without overwriting.
-        if directory_identity(&fd_path(&files, &unique)).as_deref() != Ok(identity) {
-            if renameat_with(&files, &unique, &parent, name, RenameFlags::NOREPLACE).is_ok() {
-                let _ = std::fs::remove_file(record);
-            }
+        result
+    }
+
+    // renameat2 cannot test an inode conditionally. Claim the entry outside
+    // the trash, then verify what was actually moved before recycling it.
+    fn claim(
+        stage: &Staging,
+        path: &Path,
+        name: &str,
+        identity: &str,
+        recycle: impl FnOnce(&Path) -> CoreResult<()>,
+    ) -> CoreResult<()> {
+        let source = fd_path(&stage.parent, name);
+        if source.canonicalize()? != path || directory_identity(&source)? != identity {
             return Err(unsafe_path());
         }
+        renameat_with(
+            &stage.parent,
+            name,
+            &stage.dir,
+            "work",
+            RenameFlags::NOREPLACE,
+        )
+        .map_err(std::io::Error::from)?;
+        let claimed = fd_path(&stage.dir, "work");
+        if let Err(err) = recycle(&claimed) {
+            if renameat_with(
+                &stage.dir,
+                "work",
+                &stage.parent,
+                name,
+                RenameFlags::NOREPLACE,
+            )
+            .is_err()
+            {
+                // Another entry took the original name. Keep both and tell
+                // the user exactly where the staged data remains.
+                let retained = std::fs::read_link(fd_path(&stage.dir, ""))
+                    .unwrap_or_else(|_| stage.path.clone());
+                return Err(unsafe_path().with_detail(retained.join("work").display().to_string()));
+            }
+            return Err(err);
+        }
         Ok(())
+    }
+
+    #[test]
+    fn failed_claim_never_overwrites_a_reoccupied_path_or_trashes_a_substitute() {
+        use std::fs;
+        let root = tempfile::tempdir().unwrap();
+        let stage = Staging::create(root.path()).unwrap();
+        let path = root.path().join("notes");
+        fs::create_dir(&path).unwrap();
+        let identity = directory_identity(&path).unwrap();
+        let error = claim(&stage, &path, "notes", &identity, |claimed| {
+            fs::rename(claimed, root.path().join("original"))?;
+            fs::create_dir(claimed)?;
+            fs::write(claimed.join("other"), "preserve")?;
+            fs::create_dir(&path)?;
+            Err(unsafe_path())
+        })
+        .unwrap_err();
+        drop(stage);
+        assert!(path.is_dir());
+        assert_eq!(
+            fs::read_to_string(Path::new(&error.detail.unwrap()).join("other")).unwrap(),
+            "preserve"
+        );
+        assert_eq!(
+            directory_identity(&root.path().join("original")).unwrap(),
+            identity
+        );
+    }
+
+    #[test]
+    fn read_only_trash_is_unavailable() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let trash = root.path().join("trash");
+        for path in [trash.clone(), trash.join("files"), trash.join("info")] {
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let notes = root.path().join("notes");
+        std::fs::create_dir(&notes).unwrap();
+        assert!(open_layout(&notes, &trash).is_ok());
+        std::fs::set_permissions(trash.join("files"), std::fs::Permissions::from_mode(0o500))
+            .unwrap();
+        assert!(open_layout(&notes, &trash).is_err());
     }
 
     #[test]
@@ -331,7 +425,7 @@ impl Trash for SystemTrash {
 mod tests {
     use super::*;
     use crate::core::model::{
-        DirectorySource, Session, SessionLocation, SettingsUpdate, ThreadOptions,
+        DirectorySource, FirstDelivery, Session, SessionLocation, SettingsUpdate, ThreadOptions,
     };
     use std::fs;
 
@@ -366,11 +460,19 @@ mod tests {
         let location = store.allocate_directory("submission", "CON").unwrap();
         let session = Session::new("first".into(), &location, ThreadOptions::default(), 1);
         store
-            .transition_start("submission", "allocated", "starting")
+            .transition_start(
+                "submission",
+                FirstDelivery::Allocated,
+                FirstDelivery::Starting,
+            )
             .unwrap();
         store.register_first_thread("submission", &session).unwrap();
         store
-            .transition_start("submission", "created", "uncertain")
+            .transition_start(
+                "submission",
+                FirstDelivery::Created,
+                FirstDelivery::Uncertain,
+            )
             .unwrap();
         store.accept_first_turn("submission", 100).unwrap();
         fs::write(Path::new(&location.cwd).join("important.txt"), "keep").unwrap();
@@ -484,6 +586,7 @@ mod tests {
                         .relocate_directory(
                             &crate::core::model::ConversationTarget::session("first"),
                             path,
+                            None,
                         )
                         .unwrap();
                 }

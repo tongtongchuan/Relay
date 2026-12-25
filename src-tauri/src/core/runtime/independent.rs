@@ -122,11 +122,7 @@ impl RuntimeService {
         let location = store.allocate_directory(id, &input.text)?;
         location.checked_cwd()?;
         let runtime = if let Some(thread_id) = start.and_then(|s| s.thread_id) {
-            let runtime = self.ensure_runtime(&thread_id).await?;
-            if runtime.state.lock().await.options != options {
-                self.set_options(&thread_id, options).await?;
-            }
-            runtime
+            self.ensure_runtime(&thread_id).await?
         } else {
             let transport = tokio::select! {
                 biased;
@@ -143,14 +139,18 @@ impl RuntimeService {
             }
             // Only an explicit rejection is safe to retry. Cancellation or a
             // malformed reply must leave a durable barrier to another start.
-            store.transition_start(id, "allocated", "starting")?;
+            store.transition_start(id, FirstDelivery::Allocated, FirstDelivery::Starting)?;
             let response: ThreadStartResponse = match transport
                 .request_with_outcome("thread/start", params, Some(OPEN_TIMEOUT))
                 .await
             {
                 Ok(value) => serde_json::from_value(value).map_err(|_| unknown_start())?,
                 Err(RequestFailure::Rejected(error)) => {
-                    store.transition_start(id, "starting", "allocated")?;
+                    store.transition_start(
+                        id,
+                        FirstDelivery::Starting,
+                        FirstDelivery::Allocated,
+                    )?;
                     return Err(error);
                 }
                 Err(RequestFailure::Uncertain(_)) => return Err(unknown_start()),
@@ -230,12 +230,17 @@ impl RuntimeService {
 }
 
 impl RuntimeService {
-    pub(crate) async fn relocate(&self, target: &ConversationTarget, path: &str) -> CoreResult<()> {
+    pub(crate) async fn relocate(
+        &self,
+        target: &ConversationTarget,
+        path: &str,
+        submission_id: Option<&str>,
+    ) -> CoreResult<()> {
         let _serial = self.inner.independent.lock().await;
         let store = &self.inner.store;
         let location = store.resolve_target(target)?;
         let Some(id) = location.as_ref().and_then(SessionLocation::directory_id) else {
-            return store.relocate_directory(target, path);
+            return store.relocate_directory(target, path, submission_id);
         };
         let mut ids = store
             .list_sessions(Some(SessionScope::Independent), true)?
@@ -272,7 +277,7 @@ impl RuntimeService {
         if store.resolve_target(target)? != location {
             return Err(CoreError::invalid_request("Directory changed"));
         }
-        store.relocate_directory(target, path)?;
+        store.relocate_directory(target, path, submission_id)?;
         let mut runtimes = self.inner.runtimes.lock().await;
         for rt in &current {
             rt.closing.store(true, Ordering::SeqCst);

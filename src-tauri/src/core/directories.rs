@@ -106,24 +106,32 @@ pub(crate) fn default_root() -> Option<std::path::PathBuf> {
         .map(|docs| docs.join("Relay"))
 }
 
+#[cfg(unix)]
+pub(crate) fn unix_identity(meta: &std::fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    format!("{}:{}:{}", meta.dev(), meta.ino(), birth_time(meta))
+}
+
+fn birth_time(meta: &std::fs::Metadata) -> u128 {
+    meta.created()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|time| time.as_nanos())
+        .unwrap_or(0)
+}
+
 pub(crate) fn directory_identity(path: &Path) -> CoreResult<String> {
     let meta = path.symlink_metadata().map_err(|_| directory_error(path))?;
     if !meta.is_dir() {
         return Err(directory_error(path));
     }
-    let birth = meta
-        .created()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|time| time.as_nanos())
-        .unwrap_or(0);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        Ok(format!("{}:{}:{birth}", meta.dev(), meta.ino()))
+        Ok(unix_identity(&meta))
     }
     #[cfg(windows)]
     {
+        let birth = birth_time(&meta);
         use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
         use windows_sys::Win32::Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandle,

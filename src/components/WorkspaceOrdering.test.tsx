@@ -81,9 +81,11 @@ it("shows the latest draft on a quick return to a project during a save", async 
   renderWithProviders(<Workspace />, { ipc });
   const input = await findEditor();
   await waitFor(() => expect(input).toHaveValue("before"));
-  fireEvent.change(input, { target: { value: "newer" } });
+  // Wait for capabilities before starting the debounced edit. The gate
+  // below deliberately blocks the first write until we return.
   const plan = () => screen.getByRole("button", { name: "Plan mode" });
   await waitFor(() => expect(plan()).toBeEnabled());
+  fireEvent.change(input, { target: { value: "newer" } });
   fireEvent.click(plan());
   select(2);
   await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(projectTarget(1), { text: "newer", attachments: [], options: expect.objectContaining({ planMode: true }) }));

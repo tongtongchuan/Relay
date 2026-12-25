@@ -101,6 +101,7 @@ it.each([false, true])("places independent sessions after projects and asks sepa
   const ipc = createMockIpc({
     sessionsList: async (scope) => scope.kind === "independent" ? [summary] : [],
     trashCandidate: vi.fn(async () => "/tmp/notes"),
+    threadDelete: vi.fn(async () => checked ? "/tmp/.relay-test/work" : null),
     resolveTarget: async () => ({
       cwd: "/tmp/notes", scope: { kind: "independent" }, roots: ["/tmp/notes"],
       directory: { id: 3, path: "/tmp/notes", source: "relay" }, folderRevision: null,
@@ -122,4 +123,74 @@ it.each([false, true])("places independent sessions after projects and asks sepa
   if (checked) fireEvent.click(box);
   fireEvent.click(dialog.getByRole("button", { name: "Delete permanently" }));
   await waitFor(() => expect(ipc.threadDelete).toHaveBeenCalledExactlyOnceWith("solo", checked ? "/tmp/notes" : undefined));
+  if (checked) {
+    await waitFor(() => expect(useAppStore.getState().toast?.message).toContain("/tmp/.relay-test/work"));
+  }
+});
+
+it("drains a new edit while idle quit is waiting for an earlier save", async () => {
+  let quit!: (running?: boolean) => void;
+  const first = gate();
+  const second = gate();
+  const ipc = createMockIpc({
+    projectsList: async () => [],
+    subscribeQuitRequested: async (handler) => { quit = handler; return () => undefined; },
+    draftsSave: vi.fn<RelayIpc["draftsSave"]>(async (target, input) => {
+      await (input.text === "before" ? first : second).wait;
+      return { target, input, revision: 1, updatedAt: 1 };
+    }),
+  });
+  renderWithProviders(<WithEvents />, { ipc });
+  const editor = await findEditor();
+  fireEvent.change(editor, { target: { value: "before" } });
+  act(() => quit(false));
+  await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledOnce());
+  fireEvent.change(editor, { target: { value: "after" } });
+  await act(async () => first.release());
+  await waitFor(() => expect(ipc.draftsSave).toHaveBeenLastCalledWith(independentTarget, { text: "after", attachments: [] }));
+  expect(ipc.appConfirmQuit).not.toHaveBeenCalled();
+  await act(async () => second.release());
+  await waitFor(() => expect(ipc.appConfirmQuit).toHaveBeenCalledExactlyOnceWith(false));
+});
+
+it("checks a lost success receipt without saving the submitted draft again", async () => {
+  const ipc = createMockIpc({
+    projectsList: async () => [],
+    threadStart: vi.fn<RelayIpc["threadStart"]>()
+      .mockRejectedValueOnce(new Error("Reply lost"))
+      .mockResolvedValue(makeSnapshot(solo)),
+  });
+  renderWithProviders(<Workspace />, { ipc });
+  const editor = await findEditor();
+  fireEvent.change(editor, { target: { value: "notes" } });
+  fireEvent.keyDown(editor, { key: "Enter" });
+  expect(await screen.findByText("Reply lost")).toBeVisible();
+  const saved = vi.mocked(ipc.draftsSave).mock.calls.length;
+  fireEvent.keyDown(editor, { key: "Enter" });
+  await waitFor(() => expect(useAppStore.getState().activeThreadId).toBe("solo"));
+  expect(ipc.draftsSave).toHaveBeenCalledTimes(saved);
+  const calls = vi.mocked(ipc.threadStart).mock.calls;
+  expect(calls[1]).toEqual(calls[0]);
+});
+
+it("keeps a failed exit save in the editor and lets the user retry", async () => {
+  let quit!: (running?: boolean) => void;
+  const ipc = createMockIpc({
+    projectsList: async () => [],
+    subscribeQuitRequested: async (handler) => { quit = handler; return () => undefined; },
+    draftsSave: vi.fn<RelayIpc["draftsSave"]>()
+      .mockRejectedValueOnce(new Error("Write failed"))
+      .mockRejectedValueOnce(new Error("Write failed"))
+      .mockImplementation(async (target, input) => ({ target, input, revision: 1, updatedAt: 1 })),
+  });
+  renderWithProviders(<WithEvents />, { ipc });
+  const editor = await findEditor();
+  fireEvent.change(editor, { target: { value: "must keep" } });
+  act(() => quit(false));
+  await waitFor(() => expect(useAppStore.getState().toast?.message).toContain("Could not save the draft"));
+  expect(ipc.appConfirmQuit).not.toHaveBeenCalled();
+  expect(editor).toHaveValue("must keep");
+  act(() => quit(false));
+  await waitFor(() => expect(ipc.appConfirmQuit).toHaveBeenCalledExactlyOnceWith(false));
+  expect(ipc.draftsSave).toHaveBeenCalledTimes(3);
 });

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useSyncExternalStore } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { useI18n } from "../i18n";
-import { errorMessage } from "../lib/errors";
+import { errorMessage, normalizeError } from "../lib/errors";
 import type { Attachment, ConversationTarget, Draft, DraftInput as Input, RelayIpc } from "../lib/ipc";
 import { targetKey } from "../lib/conversations";
 import { queryKeys } from "../lib/queries";
@@ -45,6 +45,7 @@ class ComposerInput {
   private dirty = false;
   private failedWrite?: () => Promise<boolean>;
   private submitting: Input | null = null;
+  private lastAttempt: Input | null = null;
   private listeners = new Set<() => void>();
   private writes = Promise.resolve();
   private pending?: () => void;
@@ -183,13 +184,23 @@ class ComposerInput {
     return saved;
   }
 
+  // A save can finish while another editor is still waiting. Return a
+  // checkpoint so quit can drain changes across every target as a group.
   async settle() {
     await Promise.all([this.loading, this.attaching]);
     this.flush();
-    await this.writes;
-    if ((this.failedWrite && !await this.failedWrite()) || (this.readFailed && this.dirty)) {
+    let checkpoint = this.writes;
+    await checkpoint;
+    if (this.writes === checkpoint && !this.pending && this.failedWrite) {
+      const retry = this.failedWrite;
+      this.writes = this.writes.then(async () => { await retry(); });
+      checkpoint = this.writes;
+      await checkpoint;
+    }
+    if (this.writes === checkpoint && !this.pending && (this.failedWrite || (this.readFailed && this.dirty))) {
       throw { code: "draft.unsaved", message: "Could not save the draft" };
     }
+    return () => !this.loading && !this.attaching && !this.pending && this.writes === checkpoint;
   }
 
   clearIfCurrent(input: Input) {
@@ -203,7 +214,7 @@ class ComposerInput {
     if (this.state.busy || (this.state.value && input !== this.state.value)) return false;
     clearTimeout(this.timer);
     this.pending = undefined;
-    if (independent) {
+    if (independent && input !== this.lastAttempt) {
       input = { ...independent, submissionId: input.submissionId ?? crypto.randomUUID() };
       // Persist the exact first message before crossing the process boundary.
       // New edits join the chain behind this save, never behind the turn.
@@ -218,7 +229,11 @@ class ComposerInput {
     await pending;
     try {
       if (independent && this.failedWrite) return false;
+      // The backend may already have accepted and cleared this exact draft
+      // when a reply is lost. Query its receipt without rewriting the draft.
+      if (independent) this.lastAttempt = input;
       await start(input);
+      this.lastAttempt = null;
       return this.clearIfCurrent(input);
     } catch (error) {
       if (independent && this.state.value === input) {
@@ -239,7 +254,12 @@ class ComposerInput {
 const editors = new WeakMap<RelayIpc, Map<string, ComposerInput>>();
 
 export async function flushDrafts(ipc: RelayIpc) {
-  await Promise.all(Array.from(editors.get(ipc)?.values() ?? [], (editor) => editor.settle()));
+  const drafts = editors.get(ipc);
+  if (!drafts) return;
+  for (;;) {
+    const checkpoints = await Promise.all(Array.from(drafts.values(), (editor) => editor.settle()));
+    if (checkpoints.length === drafts.size && checkpoints.every((current) => current())) return;
+  }
 }
 
 function draftEditor(ipc: RelayIpc, key: string) {
@@ -304,6 +324,15 @@ export function useComposerInput(
       }
       return true;
     } catch (error) {
+      // An edit after a lost success reply starts a fresh draft. Never
+      // turn a retry of the original message into a new submission.
+      if (input.submissionId && normalizeError(error).code === "thread.already_sent") {
+        const current = editor.snapshot();
+        if (current.value === input && current.busy !== "send") {
+          editor.edit({ ...input, submissionId: undefined }, write);
+          return true;
+        }
+      }
       // A failed revision stays available when the user returns to the project.
       useAppStore.getState().showToast(errorMessage(error, t), "error");
       return false;

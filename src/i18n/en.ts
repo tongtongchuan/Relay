@@ -90,7 +90,7 @@ export const en = {
   "directory.invalid": "Working folder unavailable or changed. Check its path and permissions, then retry or locate the folder.",
   "directory.busy": "Finish running tasks in this folder before locating it.",
   "directory.trash": "Move working folder to trash",
-  "directory.trashFailed": "Conversation deleted. Could not confirm the folder was moved to trash. Check its original location and the trash.",
+  "directory.trashFailed": "Conversation deleted. Could not confirm the folder was moved to trash. Check the trash and {path}.",
   "error.startUncertain": "Codex may have created a thread. Check your history first. Clear the draft to start another conversation.",
   "sidebar.noProjectsTitle": "No projects yet",
   "sidebar.noProjectsDescription": "Add a folder to organize ongoing work.",

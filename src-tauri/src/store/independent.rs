@@ -7,7 +7,9 @@ use crate::core::directories::{
     default_root, directory_error, directory_identity, directory_title, normalize_directory,
 };
 use crate::core::errors::{CoreError, CoreResult};
-use crate::core::model::{ConversationTarget, FirstDelivery, Session, SessionLocation};
+use crate::core::model::{
+    ConversationTarget, DirectorySource, FirstDelivery, Session, SessionLocation,
+};
 
 pub(crate) struct FirstStart {
     pub phase: FirstDelivery,
@@ -16,12 +18,27 @@ pub(crate) struct FirstStart {
     pub candidate: Option<String>,
 }
 
+fn phase_name(phase: FirstDelivery) -> &'static str {
+    match phase {
+        FirstDelivery::Reserved => "reserved",
+        FirstDelivery::Allocated => "allocated",
+        FirstDelivery::Starting => "starting",
+        FirstDelivery::Created => "created",
+        FirstDelivery::Uncertain => "uncertain",
+        FirstDelivery::Accepted => "accepted",
+    }
+}
+
 impl Store {
     pub(crate) fn first_start(&self, id: &str) -> CoreResult<Option<FirstStart>> {
         Ok(self.conn.lock().query_row(
             "SELECT json_quote(phase), directory_id, thread_id, candidate FROM independent_starts WHERE submission_id=?1",
-            [id], |row| Ok(FirstStart {
-                phase: super::json_column(row,0)?, directory_id: row.get(1)?, thread_id: row.get(2)?, candidate: row.get(3)?,
+            [id],
+            |row| Ok(FirstStart {
+                phase: super::json_column(row, 0)?,
+                directory_id: row.get(1)?,
+                thread_id: row.get(2)?,
+                candidate: row.get(3)?,
             }),
         ).optional()?)
     }
@@ -89,42 +106,66 @@ impl Store {
                     continue;
                 }
             }
-            if let Err(error) = std::fs::create_dir(&path) {
-                if reserved.is_some() {
+            // Capture the identity before making the predictable final name
+            // visible. Never grant trash eligibility to a later occupant.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let allocation = {
+                let leaf = path
+                    .file_name()
+                    .and_then(|part| part.to_str())
+                    .ok_or_else(|| directory_error(&path))?;
+                super::staging::Staging::create(&root)
+                    .and_then(|stage| stage.publish(leaf))
+                    .map(Some)
+            };
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let allocation = std::fs::create_dir(&path).map(|_| None::<String>);
+            let identity = match allocation {
+                Ok(identity) => identity,
+                Err(error) => {
+                    if reserved.is_some() {
+                        return Err(directory_error(&path));
+                    }
+                    self.conn.lock().execute(
+                        "DELETE FROM independent_starts WHERE submission_id=?1 AND phase='reserved'",
+                        [id],
+                    )?;
+                    if error.kind() == std::io::ErrorKind::AlreadyExists {
+                        continue;
+                    }
                     return Err(directory_error(&path));
                 }
-                self.conn.lock().execute(
-                    "DELETE FROM independent_starts WHERE submission_id=?1 AND phase='reserved'",
-                    [id],
-                )?;
-                if error.kind() == std::io::ErrorKind::AlreadyExists {
-                    continue;
-                }
+            };
+            let actual = directory_identity(&path)?;
+            if identity.is_some_and(|expected| expected != actual)
+                || normalize_directory(name)? != name
+            {
                 return Err(directory_error(&path));
             }
-            let identity = directory_identity(&path)?;
-            if normalize_directory(name)? != name {
-                return Err(directory_error(&path));
-            }
-            let directory_id = self.register_allocation(id, name, Some(&identity))?;
+            let directory_id =
+                self.register_allocation(id, name, DirectorySource::Relay, actual)?;
             return self.directory_location(directory_id);
         }
         Err(directory_error(&root))
     }
 
-    fn register_allocation(&self, id: &str, path: &str, identity: Option<&str>) -> CoreResult<i64> {
+    fn register_allocation(
+        &self,
+        id: &str,
+        path: &str,
+        source: DirectorySource,
+        identity: String,
+    ) -> CoreResult<i64> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        let source = if identity.is_some() { "relay" } else { "user" };
-        tx.execute(
-            "INSERT INTO directories(path,source,identity) VALUES(?1,?2,?3)",
-            params![path, source, identity],
-        )?;
-        let directory_id = tx.last_insert_rowid();
+        let directory_id =
+            Self::insert_directory_in(&tx, path.to_owned(), source, Some(identity))?.id;
         if tx.execute(
             "UPDATE independent_starts SET phase='allocated',directory_id=?2,candidate=NULL
-                       WHERE submission_id=?1 AND phase='reserved'",
-            params![id, directory_id],
+                       WHERE submission_id=?1 AND phase='reserved'
+                       AND (?3 OR EXISTS (SELECT 1 FROM drafts
+                         WHERE project_id IS NULL AND thread_id IS NULL AND json_extract(input_json,'$.submissionId')=?1))",
+            params![id, directory_id, source == DirectorySource::Relay],
         )? != 1
         {
             return Err(CoreError::invalid_request("Directory reservation changed"));
@@ -133,10 +174,15 @@ impl Store {
         Ok(directory_id)
     }
 
-    pub(crate) fn transition_start(&self, id: &str, from: &str, to: &str) -> CoreResult<()> {
+    pub(crate) fn transition_start(
+        &self,
+        id: &str,
+        from: FirstDelivery,
+        to: FirstDelivery,
+    ) -> CoreResult<()> {
         let count = self.conn.lock().execute(
             "UPDATE independent_starts SET phase=?3 WHERE submission_id=?1 AND phase=?2",
-            params![id, from, to],
+            params![id, phase_name(from), phase_name(to)],
         )?;
         if count != 1 {
             return Err(CoreError::invalid_request("Submission changed"));
@@ -163,7 +209,10 @@ impl Store {
     pub(crate) fn accept_first_turn(&self, id: &str, revision: i64) -> CoreResult<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        if tx.execute("UPDATE independent_starts SET phase='accepted' WHERE submission_id=?1 AND phase='uncertain'",[id])? != 1 {
+        if tx.execute(
+            "UPDATE independent_starts SET phase='accepted' WHERE submission_id=?1 AND phase='uncertain'",
+            [id],
+        )? != 1 {
             return Err(CoreError::invalid_request("Submission changed"));
         }
         tx.execute(
@@ -178,6 +227,7 @@ impl Store {
         &self,
         target: &ConversationTarget,
         path: &str,
+        submission_id: Option<&str>,
     ) -> CoreResult<()> {
         let path = normalize_directory(path)?;
         let requested = Path::new(&path);
@@ -194,14 +244,23 @@ impl Store {
         {
             return Err(directory_error(requested));
         }
+        let draft_id = if *target == ConversationTarget::NewIndependent {
+            Some(submission_id.ok_or_else(|| CoreError::invalid_request("Missing submission id"))?)
+        } else {
+            None
+        };
         let Some(location) = self.resolve_target(target)? else {
-            if *target == ConversationTarget::NewIndependent
-                && let Some(id) = self.get_draft(target)?.and_then(|d| d.input.submission_id)
+            if let Some(id) = draft_id
                 && self
-                    .first_start(&id)?
+                    .first_start(id)?
                     .is_some_and(|s| s.phase == FirstDelivery::Reserved)
             {
-                self.register_allocation(&id, &path, None)?;
+                self.register_allocation(
+                    id,
+                    &path,
+                    DirectorySource::User,
+                    directory_identity(requested)?,
+                )?;
                 return Ok(());
             }
             return Err(CoreError::invalid_request("No allocated directory"));
@@ -213,8 +272,10 @@ impl Store {
         // Relocation is a user selection. Never transfer trash eligibility.
         if self.conn.lock().execute(
             "UPDATE directories SET path=?1, identity=?2, source='user'
-            WHERE id=?3 AND path=?4",
-            params![path, identity, dir.id, dir.path],
+            WHERE id=?3 AND path=?4 AND trashed=0 AND (?5 IS NULL OR EXISTS (
+                SELECT 1 FROM drafts JOIN independent_starts ON submission_id=json_extract(input_json,'$.submissionId')
+                WHERE project_id IS NULL AND drafts.thread_id IS NULL AND submission_id=?5 AND directory_id=?3))",
+            params![path, identity, dir.id, dir.path, draft_id],
         )? != 1
         {
             return Err(CoreError::invalid_request("Directory changed"));
@@ -227,6 +288,49 @@ impl Store {
 mod tests {
     use super::*;
     use crate::core::model::SettingsUpdate;
+    #[test]
+    fn locating_a_reserved_draft_checks_the_submission_and_binds_the_selected_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("recovered");
+        std::fs::create_dir(&path).unwrap();
+        let selected = path.to_str().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let target = ConversationTarget::NewIndependent;
+        let id = uuid::Uuid::new_v4().to_string();
+        store.conn.lock().execute(
+            "INSERT INTO independent_starts(submission_id,phase,candidate) VALUES(?1,'reserved',?2)",
+            params![id, selected],
+        ).unwrap();
+        let draft = crate::core::model::DraftInput {
+            submission_id: Some(id.clone()),
+            text: "notes".into(),
+            ..Default::default()
+        };
+        store.save_draft(&target, draft, 1).unwrap();
+        assert!(
+            store
+                .relocate_directory(&target, selected, Some("stale"))
+                .is_err()
+        );
+        store
+            .relocate_directory(&target, selected, Some(&id))
+            .unwrap();
+        let location = store.resolve_target(&target).unwrap().unwrap();
+        assert!(location.checked_cwd().is_ok());
+        assert_eq!(
+            location.directory.as_ref().unwrap().source,
+            DirectorySource::User
+        );
+        std::fs::rename(&path, root.path().join("moved")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(location.checked_cwd().is_err());
+        assert!(
+            store
+                .relocate_directory(&target, selected, Some("stale"))
+                .is_err()
+        );
+    }
+
     #[test]
     fn collision_and_reservation_recovery_never_adopt_unidentified_files() {
         let root = tempfile::tempdir().unwrap();

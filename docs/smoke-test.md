@@ -24,7 +24,10 @@ Run this checklist on macOS, Windows, and Linux before promoting a release.
 - Press Ctrl/Cmd+N from a project and check the independent draft. Use the project plus button and menu to return to the project draft. Switch between both, open a notification and verify approvals and queued messages stay with their threads.
 - Move the disposable folder while Relay is closed. Reopen the conversation, locate the moved folder and retry. Verify the next turn uses the selected folder and does not change the permission preset.
 - Fork the whole conversation. Archive the fork, delete the source and check the shared folder survives. Restore the fork and verify its files. Deleting the last thread keeps files by default. Only test the optional trash action with an isolated test bin. Confirm no option appears for a replaced folder, a link, an overlapping project or an unavailable trash service.
-- Interrupt startup and first delivery using the scripted server. Retry explicit rejection, check persisted progress after restart and confirm a lost reply never sends a second request.
+- Interrupt startup and first delivery using the scripted server. Retry explicit rejection, check persisted progress after restart and confirm a lost or malformed reply never sends a second request. Change the global permission default after a rejected first turn and verify the existing session keeps its original preset.
+- Test a read-only trash location and a failed move. Verify the failure notice identifies where to look for retained files. After relocating a folder, confirm that it is treated as user-selected and cannot be trashed.
+
+Linux only offers recycling with an existing private, writable FreeDesktop home trash on the same filesystem. macOS requires a file reference URL and a system trash location on the volume. Windows keeps the folder because this build has no verified recycle-only operation. Other unavailable or unverified configurations also keep the folder.
 
 The Linux 0.179.0 protocol probe used a temporary Codex profile, a read-only sandbox and a local offline model endpoint. It confirmed empty-thread resume across process restarts, a turn acknowledgement and history item, single-root file search, whole-thread fork with the same cwd and parent ID, archive and unarchive. It did not exercise a model response or a system trash service.
 

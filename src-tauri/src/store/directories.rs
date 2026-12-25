@@ -190,19 +190,28 @@ impl Store {
     pub fn register_directory(&self, path: &str, source: DirectorySource) -> CoreResult<Directory> {
         let conn = self.conn.lock();
         let path = normalize_directory(path)?;
+        Self::insert_directory_in(&conn, path, source, None)
+    }
+
+    pub(super) fn insert_directory_in(
+        conn: &Connection,
+        path: String,
+        source: DirectorySource,
+        identity: Option<String>,
+    ) -> CoreResult<Directory> {
         let origin = match source {
             DirectorySource::Relay => "relay",
             DirectorySource::User => "user",
         };
         conn.execute(
-            "INSERT INTO directories(path, source) VALUES (?1, ?2)",
-            params![path, origin],
+            "INSERT INTO directories(path, source, identity) VALUES (?1, ?2, ?3)",
+            params![path, origin, identity],
         )?;
         Ok(Directory {
             id: conn.last_insert_rowid(),
             path,
             source,
-            identity: None,
+            identity,
         })
     }
 

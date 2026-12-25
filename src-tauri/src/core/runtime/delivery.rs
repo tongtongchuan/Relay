@@ -14,7 +14,9 @@ use crate::codex::transport::RequestFailure;
 use crate::codex::{mapping, presets};
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::ThreadEvent;
-use crate::core::model::{Attachment, QueuedMessage, SendOutcome, ThreadLifecycleStatus};
+use crate::core::model::{
+    Attachment, FirstDelivery, QueuedMessage, SendOutcome, ThreadLifecycleStatus,
+};
 
 pub(super) fn delivery_error(failure: RequestFailure) -> CoreError {
     match failure {
@@ -395,8 +397,16 @@ impl ThreadRuntime {
         plan: Option<PlanSupport>,
     ) -> CoreResult<()> {
         let _options = self.gate.options.lock().await;
+        // A retry uses the session's permissions unless the user explicitly
+        // edited the draft. A new global default only applies at creation.
+        let current = self.state.lock().await.options.clone();
+        let requested = input.options.clone().resolve(current.approval_preset);
+        if current != requested {
+            self.set_options(requested).await?;
+        }
         let prepared = self.prepare_turn_locked(plan).await?;
-        self.store.transition_start(id, "created", "uncertain")?;
+        self.store
+            .transition_start(id, FirstDelivery::Created, FirstDelivery::Uncertain)?;
         match self
             .submit_turn_locked(prepared, input.text.trim(), &input.attachments)
             .await
@@ -406,7 +416,11 @@ impl ThreadRuntime {
             }
             Ok(_) => Ok(()),
             Err(RequestFailure::Rejected(error)) => {
-                self.store.transition_start(id, "uncertain", "created")?;
+                self.store.transition_start(
+                    id,
+                    FirstDelivery::Uncertain,
+                    FirstDelivery::Created,
+                )?;
                 Err(error)
             }
             Err(failure) => Err(delivery_error(failure)),

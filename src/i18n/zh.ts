@@ -87,7 +87,7 @@ export const zh: Record<TranslationKey, string> = {
   "directory.invalid": "工作目录不可用或已更改。请检查路径和权限后重试，或重新定位目录。",
   "directory.busy": "请先结束共享该目录的运行中任务。",
   "directory.trash": "将工作目录移至回收站",
-  "directory.trashFailed": "对话已删除，无法确认工作目录已移至回收站。请检查原路径和回收站。",
+  "directory.trashFailed": "对话已删除，无法确认工作目录已移至回收站。请检查回收站和以下路径。{path}",
   "error.startUncertain": "无法确认 Codex 是否已创建线程。请先核对记录。清空草稿后可以开始新对话。",
   "sidebar.noProjectsTitle": "还没有项目",
   "sidebar.noProjectsDescription": "可添加文件夹来组织长期工作。",

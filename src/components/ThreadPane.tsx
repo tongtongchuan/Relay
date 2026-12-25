@@ -115,7 +115,7 @@ export function ThreadPane({
     try {
       const path = await ipc.dialogPickDirectory();
       if (!path) return;
-      await ipc.directoryRelocate(directoryTarget, path);
+      await ipc.directoryRelocate(directoryTarget, path, activeThreadId ? undefined : draft?.input.submissionId);
       await Promise.all([
         client.invalidateQueries({ queryKey: ["location"] }),
         client.invalidateQueries({ queryKey: queryKeys.codexDefaults }),

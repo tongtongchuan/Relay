@@ -1,6 +1,8 @@
 import { useEffect } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
+import { resolveLanguage, translate } from "../i18n";
+import { errorMessage } from "../lib/errors";
 import { flushDrafts } from "./useComposerInput";
 import { queryKeys } from "../lib/queries";
 import type { AppNotification, CoreEvent, SessionScope } from "../lib/ipc";
@@ -76,8 +78,10 @@ export function useCoreEvents() {
       ipc.subscribe(handleCoreEvent),
       ipc.subscribeQuitRequested((running) => {
         if (running === false) {
-          void flushDrafts(ipc).then(() => ipc.appConfirmQuit(false)).catch(() => {
-            // The draft writer already showed the error. Keep the window alive.
+          void flushDrafts(ipc).then(() => ipc.appConfirmQuit(false)).catch((error) => {
+            const app = useAppStore.getState();
+            const language = resolveLanguage(app.settings?.language);
+            app.showToast(errorMessage(error, (key) => translate(language, key)), "error");
           });
           return;
         }

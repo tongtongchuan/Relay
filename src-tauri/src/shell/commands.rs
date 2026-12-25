@@ -242,12 +242,12 @@ pub async fn thread_delete(
     state: State<'_, AppState>,
     thread_id: String,
     trash_path: Option<String>,
-) -> CoreResult<bool> {
+) -> CoreResult<Option<String>> {
     if let Some(path) = trash_path {
         return state.core.delete_with_trash(&thread_id, &path).await;
     }
     state.core.delete_thread(&thread_id).await?;
-    Ok(true)
+    Ok(None)
 }
 
 #[tauri::command]
@@ -263,8 +263,12 @@ pub async fn directory_relocate(
     state: State<'_, AppState>,
     target: ConversationTarget,
     path: String,
+    submission_id: Option<String>,
 ) -> CoreResult<()> {
-    state.core.relocate_directory(&target, &path).await
+    state
+        .core
+        .relocate_directory(&target, &path, submission_id.as_deref())
+        .await
 }
 
 #[tauri::command]

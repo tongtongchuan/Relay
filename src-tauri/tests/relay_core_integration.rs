@@ -2211,7 +2211,14 @@ async fn independent_zero_projects_restart_double_send_and_shared_fork_lifetime(
     assert_eq!(first.directory_id, fork.directory_id);
     h.core.archive_thread(&fork.thread_id).await.unwrap();
     assert!(h.core.trash_candidate(id).unwrap().is_none());
-    assert!(!h.core.delete_with_trash(id, &location.cwd).await.unwrap());
+    assert_eq!(
+        h.core
+            .delete_with_trash(id, &location.cwd)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&location.cwd)
+    );
     assert!(path.is_dir());
     assert_eq!(
         h.core
@@ -2237,14 +2244,21 @@ async fn independent_zero_projects_restart_double_send_and_shared_fork_lifetime(
 async fn independent_restart_reuses_only_confirmed_steps() {
     use relay_lib::core::model::FirstDelivery;
     for (scenario, stage, starts, turns) in [
+        ("initialization_failure", FirstDelivery::Allocated, 1, 1),
         ("reject_start", FirstDelivery::Allocated, 2, 1),
         ("turn_start_error", FirstDelivery::Created, 1, 2),
         ("lost_first_reply", FirstDelivery::Uncertain, 1, 1),
         ("lost_start", FirstDelivery::Starting, 1, 0),
+        ("malformed_start", FirstDelivery::Starting, 1, 0),
+        ("conflicting_turn", FirstDelivery::Uncertain, 1, 1),
     ] {
         let (mut h, root) = harness(scenario).await;
         let target = ConversationTarget::NewIndependent;
-        let input = independent_input();
+        let mut input = independent_input();
+        if scenario == "initialization_failure" {
+            // Do not launch an auxiliary model-list process before allocation.
+            input.options = DraftOptions::default();
+        }
         h.set_root(&root).await;
         h.core.save_draft(&target, input.clone()).await.unwrap();
         h.core
@@ -2340,10 +2354,17 @@ async fn independent_validates_before_allocating_and_can_locate_a_moved_director
         .unwrap_err();
     let location = h.core.resolve_target(&target).unwrap().unwrap();
     std::fs::rename(&location.cwd, &moved).unwrap();
-    h.core.start_thread(&target, input).await.unwrap_err();
+    h.core
+        .start_thread(&target, input.clone())
+        .await
+        .unwrap_err();
     assert_eq!(h.count_rpc("thread/start"), 1);
     h.core
-        .relocate_directory(&target, moved.to_str().unwrap())
+        .relocate_directory(
+            &target,
+            moved.to_str().unwrap(),
+            input.submission_id.as_deref(),
+        )
         .await
         .unwrap();
     let relocated = h.core.resolve_target(&target).unwrap().unwrap();
@@ -2353,4 +2374,54 @@ async fn independent_validates_before_allocating_and_can_locate_a_moved_director
         relay_lib::core::directories::normalize_directory(moved.to_str().unwrap()).unwrap()
     );
     h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn rejected_turn_keeps_the_original_preset_and_allows_deleting_the_empty_thread() {
+    for delete in [false, true] {
+        let (mut h, root) = harness("turn_start_error").await;
+        h.set_root(&root).await;
+        let target = ConversationTarget::NewIndependent;
+        let mut input = independent_input();
+        input.options.approval_preset = None;
+        h.core
+            .update_settings(relay_lib::core::model::SettingsUpdate {
+                default_approval_preset: Some(ApprovalPreset::ReadOnly),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        h.core.save_draft(&target, input.clone()).await.unwrap();
+        h.core
+            .start_thread(&target, input.clone())
+            .await
+            .unwrap_err();
+        let old = h
+            .core
+            .list_sessions(SessionScope::Independent, true)
+            .await
+            .unwrap()
+            .remove(0)
+            .session;
+        assert_eq!(old.options.approval_preset, ApprovalPreset::ReadOnly);
+        if delete {
+            h.core.delete_thread(&old.thread_id).await.unwrap();
+        } else {
+            h.core
+                .update_settings(relay_lib::core::model::SettingsUpdate {
+                    default_approval_preset: Some(ApprovalPreset::FullAccess),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        h.restart("complete").await;
+        let snapshot = h.core.start_thread(&target, input).await.unwrap();
+        assert_eq!(snapshot.options.approval_preset, ApprovalPreset::ReadOnly);
+        assert_eq!(snapshot.directory_id, old.directory_id);
+        assert_eq!(snapshot.thread_id == old.thread_id, !delete);
+        assert_eq!(h.count_rpc("thread/start"), if delete { 2 } else { 1 });
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
+        h.core.shutdown().await.unwrap();
+    }
 }

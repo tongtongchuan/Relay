@@ -34,6 +34,8 @@ import { DropdownMenu, MenuItems, type MenuAction } from "./ui/Menu";
 import { RelayMark } from "./ui/Logo";
 import { StatusDot } from "./ui/Status";
 
+type ThreadAction = (projectId: number | null, session: SessionSummary) => void;
+
 export interface SidebarProps {
   projects: Project[];
   sessionsByProject: Record<number, SessionSummary[]>;
@@ -56,13 +58,13 @@ export interface SidebarProps {
   onRenameProject: (project: Project) => void;
   onRemoveProject: (project: Project) => void;
   onOpenProjectFolder: (project: Project) => void;
-  onRenameThread: (projectId: number | null, session: SessionSummary) => void;
-  onForkThread: (projectId: number | null, session: SessionSummary) => void;
-  onArchiveThread: (projectId: number | null, session: SessionSummary) => void;
-  onUnarchiveThread: (projectId: number | null, session: SessionSummary) => void;
-  onDeleteThread: (projectId: number | null, session: SessionSummary) => void;
-  onInterruptThread: (projectId: number | null, session: SessionSummary) => void;
-  onCleanupThread: (projectId: number | null, session: SessionSummary) => void;
+  onRenameThread: ThreadAction;
+  onForkThread: ThreadAction;
+  onArchiveThread: ThreadAction;
+  onUnarchiveThread: ThreadAction;
+  onDeleteThread: ThreadAction;
+  onInterruptThread: ThreadAction;
+  onCleanupThread: ThreadAction;
   onToggleProjectCollapsed: (projectId: number) => void;
   onToggleArchived: () => void;
   onOpenSettings: () => void;

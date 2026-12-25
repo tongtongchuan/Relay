@@ -221,8 +221,8 @@ export function useThreadActions() {
 
   const deleteThread = useCallback(
     async (threadId: string, cleanupOnly = false, trashPath?: string) => {
-      const done = cleanupOnly
-        ? await ipc.threadCleanupMissing(threadId).then(() => true)
+      const retainedPath = cleanupOnly
+        ? await ipc.threadCleanupMissing(threadId).then(() => null)
         : await ipc.threadDelete(threadId, trashPath);
       useThreadStore.getState().removeThread(threadId);
       const app = useAppStore.getState();
@@ -231,7 +231,7 @@ export function useThreadActions() {
         persistSettings({ clearLastThread: true });
       }
       invalidateSessions(threadId);
-      if (!done) app.showToast(t("directory.trashFailed"), "error", 8000);
+      if (retainedPath) app.showToast(t("directory.trashFailed", { path: retainedPath }), "error", 8000);
       else app.showToast(t("sidebar.threadDeleted"), "success");
     },
     [invalidateSessions, ipc, persistSettings, t],

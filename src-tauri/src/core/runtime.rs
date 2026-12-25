@@ -783,7 +783,19 @@ impl RuntimeService {
     }
 
     pub async fn fork(&self, thread_id: &str) -> CoreResult<ThreadSnapshot> {
-        // A delete cannot pass its final sharing check during a fork.
+        // Serialize publication with relocation, which locks all sibling
+        // runtimes. A delete cannot pass its sharing check during a fork.
+        let independent = if self
+            .inner
+            .store
+            .visible_session(thread_id)?
+            .directory_id
+            .is_some()
+        {
+            Some(self.inner.independent.lock().await)
+        } else {
+            None
+        };
         let gate = self.open_gate_for(thread_id);
         let _source = gate.lock.read().await;
         let lifetime = self.target_lifetime(&ConversationTarget::session(thread_id))?;
@@ -797,7 +809,7 @@ impl RuntimeService {
             )
             .await?;
         let new_thread_id = response.thread.id.clone();
-        if new_thread_id.trim().is_empty() {
+        if new_thread_id.trim().is_empty() || new_thread_id == thread_id {
             return Err(CoreError::new(
                 codes::CODEX_PROTOCOL_ERROR,
                 "Codex did not return a forked thread id",
@@ -818,6 +830,8 @@ impl RuntimeService {
             lifetime.check()?;
             self.inner.store.insert_session(&forked_session)?;
         }
+        drop(_source);
+        drop(independent);
         let result = lifetime.run(self.open_thread(&new_thread_id)).await;
         self.inner.event_sink.sessions_changed(session.scope());
         result

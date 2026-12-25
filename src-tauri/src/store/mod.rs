@@ -3,6 +3,8 @@ mod drafts;
 mod independent;
 mod queue;
 mod schema;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod staging;
 mod trash;
 
 use std::collections::HashMap;
@@ -417,6 +419,13 @@ impl Store {
         tx.execute(
             "DELETE FROM queue_items WHERE thread_id = ?1",
             params![thread_id],
+        )?;
+        // Only a definitively unsent first turn can release the deleted
+        // thread. Accepted and ambiguous receipts must survive deletion.
+        tx.execute(
+            "UPDATE independent_starts SET phase='allocated',thread_id=NULL
+             WHERE thread_id=?1 AND phase='created'",
+            [thread_id],
         )?;
         tx.execute(
             "DELETE FROM sessions WHERE thread_id = ?1",

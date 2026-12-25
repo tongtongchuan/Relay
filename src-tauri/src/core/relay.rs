@@ -5,7 +5,7 @@ use tokio::sync::broadcast;
 
 use crate::codex::ProcessCodexEngine;
 use crate::core::catalog::CatalogService;
-use crate::core::errors::{CoreError, CoreResult};
+use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::{CoreEvent, CoreEventSink, ThreadEvent};
 use crate::core::model::{
     AppSettings, Attachment, CodexDefaults, CodexProbe, CollaborationModeInfo, ConversationTarget,
@@ -273,25 +273,38 @@ impl RelayCore {
         &self,
         target: &ConversationTarget,
         path: &str,
+        submission_id: Option<&str>,
     ) -> CoreResult<()> {
-        self.runtime.relocate(target, path).await
+        self.runtime.relocate(target, path, submission_id).await
     }
 
     pub fn trash_candidate(&self, thread_id: &str) -> CoreResult<Option<String>> {
         self.store.trash_candidate(thread_id)
     }
 
-    /// A false result means the conversation was deleted but trash was not confirmed.
-    pub async fn delete_with_trash(&self, thread_id: &str, expected: &str) -> CoreResult<bool> {
+    /// A successful delete may still have a folder the user needs to check.
+    pub async fn delete_with_trash(
+        &self,
+        thread_id: &str,
+        expected: &str,
+    ) -> CoreResult<Option<String>> {
         self.runtime
             .with_closed_thread(thread_id, async {
                 let session = self.store.visible_session(thread_id)?;
                 let allowed = self.store.trash_candidate(thread_id)?.as_deref() == Some(expected);
                 self.catalog.thread_delete(thread_id).await?;
-                Ok(allowed
-                    && session
-                        .directory_id
-                        .is_some_and(|id| self.store.trash_unreferenced(id, expected).is_ok()))
+                if allowed && let Some(id) = session.directory_id {
+                    match self.store.trash_unreferenced(id, expected) {
+                        Ok(()) => return Ok(None),
+                        Err(error)
+                            if error.code == codes::INVALID_REQUEST && error.detail.is_some() =>
+                        {
+                            return Ok(error.detail);
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(Some(expected.to_owned()))
             })
             .await
     }
