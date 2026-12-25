@@ -1,8 +1,9 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { useAppStore } from "../stores/appStore";
+import { sessionScope } from "./conversations";
 import { useIpc } from "./ipc/context";
-import type { AppSettings, SettingsUpdate } from "./ipc";
+import type { AppSettings, SettingsUpdate, ConversationTarget, Session, SessionScope, SessionSummary } from "./ipc";
 
 export const queryKeys = {
   appInfo: ["app-info"] as const,
@@ -10,9 +11,9 @@ export const queryKeys = {
   codexDefaults: ["codex-defaults"] as const,
   settings: ["settings"] as const,
   projects: ["projects"] as const,
-  sessions: (projectId: number | null) => ["sessions", projectId] as const,
+  sessions: (scope: SessionScope) => ["sessions", scope] as const,
   archivedHistory: (threadId: string, archivedAt: number) => ["archived-history", threadId, archivedAt] as const,
-  draft: (projectId: number | null) => ["draft", projectId] as const,
+  draft: (target: ConversationTarget | null) => ["draft", target] as const,
   models: ["models"] as const,
   collaborationModes: ["collaboration-modes"] as const,
 };
@@ -53,13 +54,32 @@ export function useProjectsQuery(enabled = true) {
   });
 }
 
-export function useSessionsQuery(projectId: number | null, enabled = true) {
+export function useSessionsQuery(scope: SessionScope, enabled = true) {
   const ipc = useIpc();
   return useQuery({
-    queryKey: queryKeys.sessions(projectId),
-    queryFn: () => ipc.sessionsList(projectId as number, true),
-    enabled: enabled && projectId != null,
+    queryKey: queryKeys.sessions(scope),
+    queryFn: () => ipc.sessionsList(scope, true),
+    enabled,
   });
+}
+
+// Seed routing before navigation can mount ThreadAutoOpen. Keep loaded metadata,
+// but replace a list request that may have captured an older archive state.
+export function cacheNotificationSession(client: QueryClient, session: Session) {
+  const queryKey = queryKeys.sessions(sessionScope(session.projectId));
+  const state = client.getQueryState<SessionSummary[]>(queryKey);
+  const summaries = state?.data ?? [];
+  const index = summaries.findIndex((item) => item.session.threadId === session.threadId);
+  const next = summaries.slice();
+  if (index >= 0) {
+    next[index] = { ...summaries[index], session };
+  } else {
+    next.push({ session, title: "", preview: "", updatedAt: null, codexStatus: null });
+  }
+  client.setQueryData(queryKey, next);
+  if (index < 0 || state?.fetchStatus === "fetching") {
+    void client.invalidateQueries({ queryKey }, { cancelRefetch: true });
+  }
 }
 
 // A historical read must never populate the live store or overwrite a restored thread.
@@ -74,22 +94,20 @@ export function useArchivedHistoryQuery(threadId: string, archivedAt: number) {
   });
 }
 
-export function useDraftQuery(projectId: number | null, enabled = true) {
+export function useDraftQuery(target: ConversationTarget | null) {
   const ipc = useIpc();
   return useQuery({
-    queryKey: queryKeys.draft(projectId),
-    queryFn: () => ipc.draftsGet(projectId as number),
-    enabled: enabled && projectId != null,
+    queryKey: queryKeys.draft(target),
+    queryFn: target ? () => ipc.draftsGet(target) : skipToken,
   });
 }
 
-export function useCodexDefaultsQuery(projectId: number | null) {
+export function useCodexDefaultsQuery(target: ConversationTarget | null, folderRevision?: number) {
   const ipc = useIpc();
   const executable = useAppStore((state) => state.settings?.codexPath);
   return useQuery({
-    queryKey: [...queryKeys.codexDefaults, projectId, executable],
-    queryFn: () => ipc.codexDefaults(projectId as number),
-    enabled: projectId != null,
+    queryKey: [...queryKeys.codexDefaults, target, folderRevision, executable],
+    queryFn: target ? () => ipc.codexDefaults(target) : skipToken,
     retry: false,
     staleTime: 0,
     refetchOnWindowFocus: true,

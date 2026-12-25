@@ -31,9 +31,10 @@ use crate::core::events::{
     AppNotification, CoreEvent, CoreEventSink, NotificationKind, ThreadEvent,
 };
 use crate::core::model::{
-    ApprovalPreset, Attachment, DraftInput, PendingRequest, PendingRequestKind, PendingResponse,
-    Project, QueuedMessage, SendOutcome, Session, ThreadGoal, ThreadLifecycleStatus, ThreadOptions,
-    ThreadOptionsUpdate, ThreadSnapshot, TimelineItem, TimelineItemKind,
+    ApprovalPreset, Attachment, ConversationTarget, DraftInput, PendingRequest, PendingRequestKind,
+    PendingResponse, QueuedMessage, SendOutcome, Session, SessionLocation, SessionScope,
+    ThreadGoal, ThreadLifecycleStatus, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot,
+    TimelineItem, TimelineItemKind, validate_reference_delivery,
 };
 use crate::store::Store;
 
@@ -86,24 +87,28 @@ impl ProjectRegistrations {
 
 // Dropping the project's sole sender cancels operations that have no runtime
 // yet. Re-adding the same directory reuses the id but starts a new lifetime.
-struct ProjectLifetime {
-    project: Project,
-    cancel: watch::Receiver<u64>,
+struct LocationLifetime {
+    location: SessionLocation,
+    cancel: Option<watch::Receiver<u64>>,
 }
 
-impl ProjectLifetime {
+impl LocationLifetime {
     fn check_registration(&self, started: u64) -> CoreResult<()> {
-        if *self.cancel.borrow() > started {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|cancel| *cancel.borrow() > started)
+        {
             return Err(Self::removed());
         }
         self.check()
     }
 
     fn check(&self) -> CoreResult<()> {
-        self.cancel
-            .has_changed()
-            .map(|_| ())
-            .map_err(|_| Self::removed())
+        if let Some(cancel) = &self.cancel {
+            cancel.has_changed().map_err(|_| Self::removed())?;
+        }
+        Ok(())
     }
 
     fn removed() -> CoreError {
@@ -111,7 +116,9 @@ impl ProjectLifetime {
     }
 
     async fn run<T>(&self, work: impl Future<Output = CoreResult<T>>) -> CoreResult<T> {
-        let mut cancel = self.cancel.clone();
+        let Some(mut cancel) = self.cancel.clone() else {
+            return work.await;
+        };
         tokio::select! {
             biased;
             _ = cancel.changed() => Err(Self::removed()),
@@ -198,8 +205,7 @@ struct PendingEntry {
 
 struct ThreadRuntime {
     thread_id: String,
-    project_id: Option<i64>,
-    project_path: String,
+    location: SessionLocation,
     ancestors: Vec<String>,
     read_only: bool,
     store: Arc<Store>,
@@ -248,13 +254,13 @@ impl RuntimeService {
         Arc::clone(&self.inner.engine)
     }
 
-    fn project_lifetime(&self, project_id: i64) -> CoreResult<ProjectLifetime> {
+    fn target_lifetime(&self, target: &ConversationTarget) -> CoreResult<LocationLifetime> {
         let mut projects = self.inner.projects.lock();
-        let project = self.inner.store.get_project(project_id)?;
-        Ok(ProjectLifetime {
-            project,
-            cancel: projects.subscribe(project_id),
-        })
+        let location = self.inner.store.resolve_target(target)?.ok_or_else(|| {
+            CoreError::invalid_request("Independent draft has no allocated directory")
+        })?;
+        let cancel = location.scope.project_id().map(|id| projects.subscribe(id));
+        Ok(LocationLifetime { location, cancel })
     }
 
     pub(super) async fn remove_project(&self, project_id: i64) -> CoreResult<()> {
@@ -266,7 +272,7 @@ impl RuntimeService {
             self.catalog.projects_remove(project_id)?;
             projects.remove(project_id);
             runtimes
-                .extract_if(|_, runtime| runtime.project_id == Some(project_id))
+                .extract_if(|_, runtime| runtime.location.scope.project_id() == Some(project_id))
                 .map(|(_, runtime)| {
                     runtime.closing.store(true, Ordering::SeqCst);
                     runtime
@@ -310,7 +316,7 @@ impl RuntimeService {
         open: &OpenOperation<'_>,
     ) -> CoreResult<ThreadSnapshot> {
         let thread_id = session.thread_id.as_str();
-        let project = &open.lifetime.project;
+        let location = &open.lifetime.location;
         if session.is_archived() {
             return Err(CoreError::new(
                 codes::THREAD_NOT_READY,
@@ -321,25 +327,29 @@ impl RuntimeService {
         let transport = self
             .inner
             .engine
-            .spawn_initialized(Some(PathBuf::from(&project.path)))
+            .spawn_initialized(Some(PathBuf::from(location.checked_cwd()?)))
             .await?;
 
-        let mut resume_params = ThreadResumeParams {
-            thread_id: thread_id.to_string(),
-            overrides: presets::thread_overrides(&session.options),
-            cwd: Some(project.path.clone()),
-            // Resume for live state only; thread/read below is the authoritative history.
-            exclude_turns: Some(true),
+        // Initialization and archive reconciliation both yield. Validate the
+        // directory again for each request, including the retry after unarchive.
+        let resume_thread = async || {
+            let params = ThreadResumeParams {
+                thread_id: thread_id.to_string(),
+                overrides: presets::thread_overrides(&session.options),
+                cwd: Some(location.checked_cwd()?.to_owned()),
+                // Resume for live state only; thread/read below is the authoritative history.
+                exclude_turns: Some(true),
+            };
+            transport
+                .request::<ThreadResumeResponse>(
+                    "thread/resume",
+                    serde_json::to_value(params)?,
+                    Some(OPEN_TIMEOUT),
+                )
+                .await
         };
 
-        let mut resume = match transport
-            .request::<ThreadResumeResponse>(
-                "thread/resume",
-                serde_json::to_value(&resume_params)?,
-                Some(OPEN_TIMEOUT),
-            )
-            .await
-        {
+        let mut resume = match resume_thread().await {
             Ok(response) => response,
             Err(error) if is_archived_error(&error) && !session.is_archived() => {
                 // Relay is authoritative for archive state. A stale Codex archive flag is
@@ -353,14 +363,7 @@ impl RuntimeService {
                         )
                         .await?;
                     let _ = self.inner.store.set_archive_pending(thread_id, false);
-                    resume_params.exclude_turns = Some(true);
-                    transport
-                        .request::<ThreadResumeResponse>(
-                            "thread/resume",
-                            serde_json::to_value(&resume_params)?,
-                            Some(OPEN_TIMEOUT),
-                        )
-                        .await
+                    resume_thread().await
                 }
                 .await;
                 match converged {
@@ -374,7 +377,7 @@ impl RuntimeService {
             Err(error) => {
                 let _ = transport.close().await;
                 if is_missing_error(&error) {
-                    self.inner.event_sink.sessions_changed(session.project_id);
+                    self.inner.event_sink.sessions_changed(session.scope());
                     return Err(CoreError::new(
                         codes::SESSION_MISSING,
                         format!("Thread {thread_id} no longer exists in Codex"),
@@ -397,7 +400,7 @@ impl RuntimeService {
             Err(error) => {
                 let _ = transport.close().await;
                 if is_missing_error(&error) {
-                    self.inner.event_sink.sessions_changed(session.project_id);
+                    self.inner.event_sink.sessions_changed(session.scope());
                     return Err(CoreError::new(
                         codes::SESSION_MISSING,
                         format!("Thread {thread_id} no longer exists in Codex"),
@@ -432,11 +435,7 @@ impl RuntimeService {
 
         let goal = fetch_goal(&transport, thread_id).await;
         let _publication = open.gate.publication.lock().await;
-        let latest = self
-            .inner
-            .store
-            .get_session(thread_id)?
-            .ok_or_else(|| CoreError::not_found("Thread", thread_id))?;
+        let latest = self.inner.store.visible_session(thread_id)?;
         let queue = self.inner.store.list_queue(thread_id)?;
         let mut runtime_state = state_from_thread(
             &thread,
@@ -454,7 +453,7 @@ impl RuntimeService {
 
     pub async fn start_thread(
         &self,
-        project_id: i64,
+        target: &ConversationTarget,
         input: DraftInput,
     ) -> CoreResult<ThreadSnapshot> {
         let text = input.text.as_str();
@@ -470,9 +469,15 @@ impl RuntimeService {
                 "Start the thread before running /compact",
             ));
         }
-        let lifetime = self.project_lifetime(project_id)?;
-        let project = &lifetime.project;
-        let submitted_draft = self.inner.store.get_draft(project_id)?;
+        if matches!(target, ConversationTarget::Session { .. }) {
+            return Err(CoreError::invalid_request(
+                "Cannot start an existing conversation",
+            ));
+        }
+        validate_reference_delivery(&input.references)?;
+        let lifetime = self.target_lifetime(target)?;
+        let location = &lifetime.location;
+        let submitted_draft = self.inner.store.get_draft(target)?;
         let settings = self.inner.store.get_settings()?;
         let options = input.options.resolve(settings.default_approval_preset);
         let (transport, plan_support) = tokio::select! {
@@ -486,7 +491,7 @@ impl RuntimeService {
                 } else {
                     None
                 };
-                let transport = self.inner.engine.spawn_initialized(Some(PathBuf::from(&project.path))).await?;
+                let transport = self.inner.engine.spawn_initialized(Some(PathBuf::from(location.checked_cwd()?))).await?;
                 Ok((transport, plan_support))
             }) => result?,
         };
@@ -494,17 +499,21 @@ impl RuntimeService {
             let _ = transport.close().await;
             return Err(shutting_down_error());
         }
-        let params = ThreadStartParams {
-            overrides: presets::thread_overrides(&options),
-            cwd: Some(project.path.clone()),
-            ephemeral: None,
-        };
         let response = match lifetime
-            .run(transport.request::<ThreadStartResponse>(
-                "thread/start",
-                serde_json::to_value(params)?,
-                Some(OPEN_TIMEOUT),
-            ))
+            .run(async {
+                let params = ThreadStartParams {
+                    overrides: presets::thread_overrides(&options),
+                    cwd: Some(location.checked_cwd()?.to_owned()),
+                    ephemeral: None,
+                };
+                transport
+                    .request::<ThreadStartResponse>(
+                        "thread/start",
+                        serde_json::to_value(params)?,
+                        Some(OPEN_TIMEOUT),
+                    )
+                    .await
+            })
             .await
         {
             Ok(response) => response,
@@ -534,15 +543,9 @@ impl RuntimeService {
         }
         let now = mapping::now_ms();
         let session = Session {
-            thread_id: thread_id.clone(),
-            project_id,
             forked_from: thread.forked_from_id.clone(),
-            created_at: now,
-            archived_at: None,
-            codex_archive_pending: false,
-            missing: false,
-            options: options.clone(),
             last_opened_at: Some(now),
+            ..Session::new(thread_id.clone(), location, options.clone(), now)
         };
         let thread_model = response_model.or(thread.model.clone());
         let thread_reasoning_effort = response_reasoning_effort.or(thread.reasoning_effort.clone());
@@ -561,7 +564,7 @@ impl RuntimeService {
         let runtime = Arc::new(ThreadRuntime::new(
             &self.inner,
             thread_id.clone(),
-            project,
+            location,
             Vec::new(),
             transport,
             runtime_state,
@@ -600,7 +603,7 @@ impl RuntimeService {
                 {
                     log::warn!("Failed to clear submitted draft: {error}");
                 }
-                self.inner.event_sink.sessions_changed(project_id);
+                self.inner.event_sink.sessions_changed(location.scope);
                 Ok(runtime.snapshot().await)
             }
             Err(RequestFailure::Rejected(error)) => {
@@ -614,7 +617,7 @@ impl RuntimeService {
                         "Could not roll back Relay session after failed first turn: {cleanup_error}"
                     );
                 }
-                self.inner.event_sink.sessions_changed(project_id);
+                self.inner.event_sink.sessions_changed(location.scope);
                 if let Err(cleanup_error) = self.inner.engine.delete_thread(&thread_id).await {
                     log::warn!(
                         "Could not delete Codex thread after failed first turn: {cleanup_error}"
@@ -627,7 +630,7 @@ impl RuntimeService {
                 // or an explicit history read can still confirm this submission.
                 let error = delivery::delivery_error(failure);
                 runtime.mark_error(&error).await;
-                self.inner.event_sink.sessions_changed(project_id);
+                self.inner.event_sink.sessions_changed(location.scope);
                 Err(error)
             }
         }
@@ -714,10 +717,10 @@ impl RuntimeService {
         let _publication = gate.publication.lock().await;
         if let Some(runtime) = self.registered_runtime(thread_id).await {
             let update = runtime.set_options(options).await?;
-            if runtime.transport.is_closed()
-                && let Some(project_id) = runtime.project_id
-            {
-                self.inner.event_sink.sessions_changed(project_id);
+            if runtime.transport.is_closed() {
+                self.inner
+                    .event_sink
+                    .sessions_changed(runtime.location.scope);
             }
             return Ok(update);
         }
@@ -733,7 +736,7 @@ impl RuntimeService {
                 options,
             },
         );
-        self.inner.event_sink.sessions_changed(session.project_id);
+        self.inner.event_sink.sessions_changed(session.scope());
         Ok(ThreadOptionsUpdate {
             options: session.options,
             seq,
@@ -763,27 +766,20 @@ impl RuntimeService {
         // snapshot between the rename request and the title update.
         let gate = self.open_gate_for(thread_id);
         let _open_guard = gate.lock.read().await;
-        let session = self
-            .inner
-            .store
-            .get_session(thread_id)?
-            .ok_or_else(|| CoreError::not_found("Thread", thread_id))?;
+        let session = self.inner.store.visible_session(thread_id)?;
         if let Some(runtime) = self.registered_runtime(thread_id).await {
             runtime.rename(name).await?;
         } else {
             self.inner.engine.rename_thread(thread_id, name).await?;
         }
-        self.inner.event_sink.sessions_changed(session.project_id);
+        self.inner.event_sink.sessions_changed(session.scope());
         Ok(())
     }
 
     pub async fn fork(&self, thread_id: &str) -> CoreResult<ThreadSnapshot> {
-        let (session, project) = self
-            .inner
-            .store
-            .get_session_with_project(thread_id)?
-            .ok_or_else(|| CoreError::not_found("Thread", thread_id))?;
-        let lifetime = self.project_lifetime(session.project_id)?;
+        let lifetime = self.target_lifetime(&ConversationTarget::session(thread_id))?;
+        let session = self.inner.store.visible_session(thread_id)?;
+        let location = &lifetime.location;
         let sandbox = presets::thread_overrides(&session.options)
             .approval
             .map(|approval| approval.sandbox);
@@ -791,7 +787,7 @@ impl RuntimeService {
             .run(
                 self.inner
                     .engine
-                    .fork_thread(thread_id, &project.path, sandbox),
+                    .fork_thread(thread_id, location.checked_cwd()?, sandbox),
             )
             .await?;
         let new_thread_id = response.thread.id.clone();
@@ -803,15 +799,13 @@ impl RuntimeService {
         }
         let now = mapping::now_ms();
         let forked_session = Session {
-            thread_id: new_thread_id.clone(),
-            project_id: session.project_id,
-            forked_from: Some(thread_id.to_string()),
-            created_at: now,
-            archived_at: None,
-            codex_archive_pending: false,
-            missing: false,
-            options: session.options.clone(),
-            last_opened_at: None,
+            forked_from: Some(thread_id.to_owned()),
+            ..Session::new(
+                new_thread_id.clone(),
+                location,
+                session.options.clone(),
+                now,
+            )
         };
         {
             let _guard = self.inner.runtimes.lock().await;
@@ -819,7 +813,7 @@ impl RuntimeService {
             self.inner.store.insert_session(&forked_session)?;
         }
         let result = lifetime.run(self.open_thread(&new_thread_id)).await;
-        self.inner.event_sink.sessions_changed(session.project_id);
+        self.inner.event_sink.sessions_changed(session.scope());
         result
     }
 
@@ -923,13 +917,13 @@ impl RuntimeService {
         options: ThreadOptions,
     ) -> CoreResult<ThreadSnapshot> {
         let child_thread_id = open.thread_id;
-        let project_path = &open.lifetime.project.path;
+        let location = &open.lifetime.location;
         let transport = self
             .inner
             .engine
-            .spawn_initialized(Some(PathBuf::from(project_path)))
+            .spawn_initialized(Some(PathBuf::from(location.checked_cwd()?)))
             .await?;
-        let thread = match load_readonly_thread(&transport, child_thread_id, project_path).await {
+        let thread = match load_readonly_thread(&transport, child_thread_id, location).await {
             Ok(thread) => thread,
             Err(error) => {
                 let _ = transport.close().await;
@@ -1052,7 +1046,7 @@ impl RuntimeService {
             .collect()
     }
 
-    async fn live_roots(&self, project: Option<i64>) -> Vec<Arc<ThreadRuntime>> {
+    async fn live_roots(&self, scope: SessionScope) -> Vec<Arc<ThreadRuntime>> {
         self.inner
             .runtimes
             .lock()
@@ -1060,7 +1054,7 @@ impl RuntimeService {
             .values()
             .filter(|rt| {
                 !rt.read_only
-                    && project.is_none_or(|id| rt.project_id == Some(id))
+                    && rt.location.scope == scope
                     && !rt.transport.is_closed()
                     && !rt.closing.load(Ordering::SeqCst)
             })
@@ -1068,9 +1062,9 @@ impl RuntimeService {
             .collect()
     }
 
-    pub(super) async fn live_summaries(&self, project_id: i64) -> HashMap<String, LiveSummary> {
+    pub(super) async fn live_summaries(&self, scope: SessionScope) -> HashMap<String, LiveSummary> {
         let mut summaries = HashMap::new();
-        for runtime in self.live_roots(Some(project_id)).await {
+        for runtime in self.live_roots(scope).await {
             let state = runtime.state.lock().await;
             let preview = state
                 .items
@@ -1203,7 +1197,7 @@ impl ThreadRuntime {
     fn new(
         inner: &RuntimeInner,
         thread_id: String,
-        project: &Project,
+        location: &SessionLocation,
         ancestors: Vec<String>,
         transport: Transport,
         mut state: RuntimeState,
@@ -1212,8 +1206,7 @@ impl ThreadRuntime {
         state.seq = gate.seq.fetch_add(1, Ordering::SeqCst) + 1;
         Self {
             thread_id,
-            project_id: Some(project.id),
-            project_path: project.path.clone(),
+            location: location.clone(),
             read_only: !ancestors.is_empty(),
             ancestors,
             store: Arc::clone(&inner.store),
@@ -1247,7 +1240,8 @@ impl ThreadRuntime {
             .or_else(|| state.thread_reasoning_effort.clone());
         ThreadSnapshot {
             thread_id: self.thread_id.clone(),
-            project_id: self.project_id,
+            project_id: self.location.scope.project_id(),
+            directory_id: self.location.directory_id(),
             parent_thread_id: self.ancestors.last().cloned(),
             read_only: self.read_only,
             title: state.title.clone(),
@@ -1773,11 +1767,8 @@ impl ThreadRuntime {
         if release_queue {
             self.drain_queue_locked().await;
         }
-        if !self.read_only
-            && !self.closing.load(Ordering::SeqCst)
-            && let Some(id) = self.project_id
-        {
-            self.event_sink.sessions_changed(id);
+        if !self.read_only && !self.closing.load(Ordering::SeqCst) {
+            self.event_sink.sessions_changed(self.location.scope);
         }
     }
 
@@ -2404,7 +2395,7 @@ async fn fetch_goal(transport: &Transport, thread_id: &str) -> Option<ThreadGoal
 async fn load_readonly_thread(
     transport: &Transport,
     thread_id: &str,
-    cwd: &str,
+    location: &SessionLocation,
 ) -> CoreResult<protocol::Thread> {
     let read_result = transport
         .request::<ThreadReadResponse>(
@@ -2424,7 +2415,7 @@ async fn load_readonly_thread(
             "thread/resume",
             json!({
                 "threadId": thread_id,
-                "cwd": cwd,
+                "cwd": location.checked_cwd()?,
                 "excludeTurns": false
             }),
             Some(OPEN_TIMEOUT),

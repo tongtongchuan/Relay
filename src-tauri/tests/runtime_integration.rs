@@ -10,9 +10,9 @@ use relay_lib::codex::{CodexCatalog, ProcessCodexEngine};
 use relay_lib::core::errors::{CoreError, codes};
 use relay_lib::core::events::{CoreEvent, CoreEventSink, NotificationKind, ThreadEvent};
 use relay_lib::core::model::{
-    ApprovalPreset, CodexProbe, DraftInput, DraftOptions, PendingRequestKind, PendingResponse,
-    QuestionAnswer, SendOutcome, SettingsUpdate, ThreadLifecycleStatus, ThreadOptions,
-    ThreadSnapshot, TimelineItemKind,
+    ApprovalPreset, CodexProbe, ConversationTarget, DraftInput, DraftOptions, PendingRequestKind,
+    PendingResponse, ProjectAddResult, QuestionAnswer, SendOutcome, SessionScope, SettingsUpdate,
+    ThreadLifecycleStatus, ThreadOptions, ThreadSnapshot, TimelineItemKind,
 };
 use relay_lib::core::runtime::RuntimeService;
 use relay_lib::store::Store;
@@ -96,9 +96,17 @@ async fn harness(scenario: &str) -> Harness {
 
     let store = Arc::new(Store::open_in_memory().unwrap());
     let canonical = project_dir.canonicalize().unwrap();
-    let project = store
-        .add_project(canonical.to_str().unwrap(), "Fixture project", now_ms())
-        .unwrap();
+    let ProjectAddResult::Added { project } = store
+        .add_project(
+            canonical.to_str().unwrap(),
+            Some("Fixture project"),
+            None,
+            now_ms(),
+        )
+        .unwrap()
+    else {
+        panic!("expected a unique project")
+    };
 
     let launch = CodexLaunch::custom(
         python_program(),
@@ -217,7 +225,10 @@ async fn start_thread_streams_timeline_and_resume_keeps_history() {
         .unwrap();
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, message("hello world"))
+        .start_thread(
+            &ConversationTarget::project(harness.project_id),
+            message("hello world"),
+        )
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -298,7 +309,10 @@ async fn approval_request_is_emitted_and_response_completes_turn() {
     let harness = harness("approval").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, message("run a command"))
+        .start_thread(
+            &ConversationTarget::project(harness.project_id),
+            message("run a command"),
+        )
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -369,7 +383,10 @@ async fn user_question_response_is_sent() {
     let harness = harness("question").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, message("ask me"))
+        .start_thread(
+            &ConversationTarget::project(harness.project_id),
+            message("ask me"),
+        )
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -432,7 +449,7 @@ async fn rename_after_exit_updates_the_retained_snapshot_and_emits_the_new_title
     let h = harness("lost_queue_reply").await;
     let runtime = &h.runtime;
     let id = runtime
-        .start_thread(h.project_id, message("first"))
+        .start_thread(&ConversationTarget::project(h.project_id), message("first"))
         .await
         .unwrap()
         .thread_id;
@@ -472,7 +489,10 @@ async fn queue_merges_in_order_after_interrupt() {
     let harness = harness("hold_first").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, message("first message"))
+        .start_thread(
+            &ConversationTarget::project(harness.project_id),
+            message("first message"),
+        )
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -553,7 +573,10 @@ async fn persisted_queue_does_not_auto_send_after_restart() {
     let harness = harness("hold_first").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, message("first"))
+        .start_thread(
+            &ConversationTarget::project(harness.project_id),
+            message("first"),
+        )
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -587,7 +610,10 @@ async fn steer_sends_expected_turn_and_completes() {
     let harness = harness("steer_complete").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, message("initial"))
+        .start_thread(
+            &ConversationTarget::project(harness.project_id),
+            message("initial"),
+        )
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -625,7 +651,10 @@ async fn compact_is_intercepted_and_leaves_one_marker() {
     let harness = harness("complete").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, message("hello"))
+        .start_thread(
+            &ConversationTarget::project(harness.project_id),
+            message("hello"),
+        )
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -672,7 +701,10 @@ async fn goal_fork_and_plan_mode_round_trip() {
     let harness = harness("complete").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, message("original"))
+        .start_thread(
+            &ConversationTarget::project(harness.project_id),
+            message("original"),
+        )
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -781,7 +813,12 @@ async fn goal_fork_and_plan_mode_round_trip() {
     );
     let sessions = harness
         .store
-        .get_project_sessions(harness.project_id)
+        .list_sessions(
+            Some(SessionScope::Project {
+                project_id: harness.project_id,
+            }),
+            true,
+        )
         .unwrap();
     let forked_session = sessions
         .iter()
@@ -813,7 +850,7 @@ async fn forks_start_read_only_unless_codex_decides() {
         };
         let original = harness
             .runtime
-            .start_thread(harness.project_id, draft)
+            .start_thread(&ConversationTarget::project(harness.project_id), draft)
             .await
             .unwrap();
         wait_snapshot(
@@ -844,12 +881,16 @@ async fn first_turn_uses_submitted_options_and_reopening_keeps_them() {
     // The editor can send a newer selection before the debounced save fires.
     harness
         .store
-        .save_draft(harness.project_id, message("plan"), now_ms())
+        .save_draft(
+            &ConversationTarget::project(harness.project_id),
+            message("plan"),
+            now_ms(),
+        )
         .unwrap();
     let first = harness
         .runtime
         .start_thread(
-            harness.project_id,
+            &ConversationTarget::project(harness.project_id),
             DraftInput {
                 options: options.clone(),
                 ..message("plan")
@@ -862,7 +903,7 @@ async fn first_turn_uses_submitted_options_and_reopening_keeps_them() {
     assert!(
         harness
             .store
-            .get_draft(harness.project_id)
+            .get_draft(&ConversationTarget::project(harness.project_id))
             .unwrap()
             .is_none()
     );
@@ -918,7 +959,11 @@ async fn first_message_uses_the_selected_models_fallback_with_native_permissions
         "options": { "model": "gpt-5.2", "thinking": "medium" }
     }))
     .unwrap();
-    let first = h.runtime.start_thread(h.project_id, input).await.unwrap();
+    let first = h
+        .runtime
+        .start_thread(&ConversationTarget::project(h.project_id), input)
+        .await
+        .unwrap();
     assert_eq!(first.effective_reasoning_effort.as_deref(), Some("medium"));
     let start = &requests(&h.log_path, "thread/start")[0]["params"];
     let turn = &requests(&h.log_path, "turn/start")[0]["params"];
@@ -938,7 +983,11 @@ async fn codex_defaults_do_not_inject_overrides_on_start_turn_or_resume() {
         "text": "use config", "attachments": []
     }))
     .unwrap();
-    let first = h.runtime.start_thread(h.project_id, input).await.unwrap();
+    let first = h
+        .runtime
+        .start_thread(&ConversationTarget::project(h.project_id), input)
+        .await
+        .unwrap();
     assert_eq!(first.options.approval_preset, ApprovalPreset::CodexDefault);
     assert_eq!(first.codex_approval_preset, Some(ApprovalPreset::ReadOnly));
     let id = &first.thread_id;
@@ -993,7 +1042,7 @@ async fn only_an_explicit_approval_selection_overrides_the_app_default() {
         let snapshot = harness
             .runtime
             .start_thread(
-                harness.project_id,
+                &ConversationTarget::project(harness.project_id),
                 DraftInput {
                     options,
                     ..message("hello")
@@ -1026,7 +1075,7 @@ async fn plan_mode_is_rejected_when_codex_does_not_advertise_it() {
     let error = harness
         .runtime
         .start_thread(
-            harness.project_id,
+            &ConversationTarget::project(harness.project_id),
             DraftInput {
                 options,
                 ..message("plan")
@@ -1039,7 +1088,10 @@ async fn plan_mode_is_rejected_when_codex_does_not_advertise_it() {
     assert!(requests(&harness.log_path, "turn/start").is_empty());
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, message("hello"))
+        .start_thread(
+            &ConversationTarget::project(harness.project_id),
+            message("hello"),
+        )
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -1063,7 +1115,10 @@ async fn process_crash_marks_thread_error_and_notifies() {
     let harness = harness("crash").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, message("boom"))
+        .start_thread(
+            &ConversationTarget::project(harness.project_id),
+            message("boom"),
+        )
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -1108,7 +1163,10 @@ async fn resync_replaces_timeline_and_advances_seq() {
     let harness = harness("complete").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, message("sync me"))
+        .start_thread(
+            &ConversationTarget::project(harness.project_id),
+            message("sync me"),
+        )
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -1158,7 +1216,10 @@ async fn recovery_snapshot_clears_the_pending_count_without_a_separate_delta() {
     let harness = harness("approval").await;
     let started = harness
         .runtime
-        .start_thread(harness.project_id, message("first"))
+        .start_thread(
+            &ConversationTarget::project(harness.project_id),
+            message("first"),
+        )
         .await
         .unwrap();
     let id = &started.thread_id;
@@ -1191,7 +1252,10 @@ async fn resync_recovers_lost_turn_completion_and_drains_queue() {
     let harness = harness("hold_first").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, message("first"))
+        .start_thread(
+            &ConversationTarget::project(harness.project_id),
+            message("first"),
+        )
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -1241,7 +1305,10 @@ async fn close_all_emits_interrupted_snapshot_for_running_threads() {
     let harness = harness("hold_first").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, message("interrupt on close"))
+        .start_thread(
+            &ConversationTarget::project(harness.project_id),
+            message("interrupt on close"),
+        )
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -1273,7 +1340,10 @@ async fn close_thread_cancels_inflight_open() {
     let harness = harness("slow_open").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, message("slow reopen"))
+        .start_thread(
+            &ConversationTarget::project(harness.project_id),
+            message("slow reopen"),
+        )
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -1315,7 +1385,10 @@ async fn close_all_cancels_inflight_open() {
     let harness = harness("slow_open").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, message("slow shutdown"))
+        .start_thread(
+            &ConversationTarget::project(harness.project_id),
+            message("slow shutdown"),
+        )
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -1350,7 +1423,10 @@ async fn subagent_history_is_read_only_and_nested_children_open() {
     let harness = harness("complete").await;
     let root = harness
         .runtime
-        .start_thread(harness.project_id, message("root"))
+        .start_thread(
+            &ConversationTarget::project(harness.project_id),
+            message("root"),
+        )
         .await
         .unwrap();
     wait_snapshot(&harness.runtime, &root.thread_id, "root idle", |snapshot| {
@@ -1449,12 +1525,80 @@ async fn subagent_history_is_read_only_and_nested_children_open() {
     harness.runtime.close_all().await.unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn redirected_cwd_blocks_start_resume_and_unarchive_retry_before_rpc() {
+    use std::fs;
+
+    for (start, pause, expected_resumes) in [
+        (true, "initialize", 0),
+        (false, "initialize", 0),
+        (false, "thread/unarchive", 1),
+    ] {
+        let h = harness("paused_cwd").await;
+        let target = ConversationTarget::project(h.project_id);
+        let existing = if start {
+            None
+        } else {
+            let snapshot = h
+                .runtime
+                .start_thread(&target, message("seed"))
+                .await
+                .unwrap();
+            wait_snapshot(&h.runtime, &snapshot.thread_id, "idle", |s| {
+                s.status == ThreadLifecycleStatus::Idle
+            })
+            .await;
+            h.runtime.close_thread(&snapshot.thread_id).await.unwrap();
+            Some(snapshot.thread_id)
+        };
+        fs::write(h.state_dir.join("pause"), pause).unwrap();
+        let operation = async {
+            match &existing {
+                Some(id) => h.runtime.open_thread(id).await,
+                None => h.runtime.start_thread(&target, message("blocked")).await,
+            }
+        };
+        let redirect = async {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !h.state_dir.join("paused").exists() {
+                assert!(Instant::now() < deadline, "did not pause at {pause}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let path = h._dir.path().join("project");
+            let other = h._dir.path().join("other");
+            fs::create_dir(&other).unwrap();
+            fs::rename(&path, h._dir.path().join("original")).unwrap();
+            std::os::unix::fs::symlink(other, path).unwrap();
+            fs::write(h.state_dir.join("release"), "").unwrap();
+        };
+        let (result, ()) = tokio::join!(operation, redirect);
+        assert_eq!(result.unwrap_err().code, codes::PROJECT_PATH_INVALID);
+        assert_eq!(
+            requests(&h.log_path, "thread/start").len(),
+            usize::from(!start)
+        );
+        assert_eq!(
+            requests(&h.log_path, "thread/resume").len(),
+            expected_resumes
+        );
+        assert_eq!(
+            requests(&h.log_path, "thread/unarchive").len(),
+            expected_resumes
+        );
+        h.runtime.close_all().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn stale_codex_archive_is_converged_before_open() {
     let harness = harness("complete").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, message("archive me"))
+        .start_thread(
+            &ConversationTarget::project(harness.project_id),
+            message("archive me"),
+        )
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -1485,7 +1629,10 @@ async fn catalog_adapter_uses_short_lived_codex_processes() {
     let harness = harness("complete").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, message("catalog me"))
+        .start_thread(
+            &ConversationTarget::project(harness.project_id),
+            message("catalog me"),
+        )
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -1525,6 +1672,8 @@ async fn catalog_adapter_uses_short_lived_codex_processes() {
                 .store
                 .get_project(harness.project_id)
                 .unwrap()
+                .primary_folder()
+                .unwrap()
                 .path
                 .as_str(),
             "read",
@@ -1557,7 +1706,10 @@ async fn file_changes_stream_and_finalize_with_inline_diff() {
     let harness = harness("file_patch").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, message("change a file"))
+        .start_thread(
+            &ConversationTarget::project(harness.project_id),
+            message("change a file"),
+        )
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -1594,7 +1746,10 @@ async fn closing_pending_thread_emits_empty_pending_requests() {
     let harness = harness("approval").await;
     let snapshot = harness
         .runtime
-        .start_thread(harness.project_id, message("needs approval"))
+        .start_thread(
+            &ConversationTarget::project(harness.project_id),
+            message("needs approval"),
+        )
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
@@ -1632,7 +1787,7 @@ async fn failed_first_turn_rolls_back_session_and_preserves_draft() {
     harness
         .store
         .save_draft(
-            harness.project_id,
+            &ConversationTarget::project(harness.project_id),
             DraftInput {
                 options: options.clone(),
                 ..message("keep this draft")
@@ -1644,7 +1799,7 @@ async fn failed_first_turn_rolls_back_session_and_preserves_draft() {
     let error = harness
         .runtime
         .start_thread(
-            harness.project_id,
+            &ConversationTarget::project(harness.project_id),
             DraftInput {
                 options: options.clone(),
                 ..message("keep this draft")
@@ -1656,17 +1811,22 @@ async fn failed_first_turn_rolls_back_session_and_preserves_draft() {
     assert!(
         harness
             .store
-            .list_sessions(Some(harness.project_id), true)
+            .list_sessions(
+                Some(SessionScope::Project {
+                    project_id: harness.project_id
+                }),
+                true
+            )
             .unwrap()
             .is_empty()
     );
     let draft = harness
         .store
-        .get_draft(harness.project_id)
+        .get_draft(&ConversationTarget::project(harness.project_id))
         .unwrap()
         .unwrap();
-    assert_eq!(draft.text, "keep this draft");
-    assert_eq!(draft.options, Some(options));
+    assert_eq!(draft.input.text, "keep this draft");
+    assert_eq!(draft.input.options, options);
     assert_eq!(requests(&harness.log_path, "thread/delete").len(), 1);
     assert!(harness.runtime.running_thread_ids().await.is_empty());
     harness.runtime.close_all().await.unwrap();
@@ -1687,4 +1847,76 @@ async fn rename_rejects_non_relay_threads() {
 #[allow(dead_code)]
 fn assert_core_error_code(error: CoreError, code: &str) {
     assert_eq!(error.code, code);
+}
+
+#[tokio::test]
+async fn independent_resume_send_and_whole_thread_fork_share_the_registered_directory() {
+    use relay_lib::core::model::{DirectorySource, Session};
+    let h = harness("complete").await;
+    let path = h._dir.path().join("independent");
+    std::fs::create_dir(&path).unwrap();
+    let directory = h
+        .store
+        .register_directory(path.to_str().unwrap(), DirectorySource::Relay)
+        .unwrap();
+    let location = h.store.directory_location(directory.id).unwrap();
+    let source = Session::new("solo".into(), &location, ThreadOptions::default(), 1);
+    h.store.insert_session(&source).unwrap();
+    std::fs::write(
+        h.state_dir.join("solo.json"),
+        serde_json::json!({
+            "id": "solo", "sessionId": "solo", "cwd": directory.path, "preview": "",
+            "model": "gpt-5", "createdAt": 1, "updatedAt": 1, "turnCounter": 0, "turns": [],
+            "archived": false, "status": {"type": "idle"}, "indexed": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let opened = h.runtime.open_thread("solo").await.unwrap();
+    assert_eq!(opened.project_id, None);
+    assert_eq!(opened.directory_id, Some(directory.id));
+    h.runtime.send("solo", "hello", &[]).await.unwrap();
+    wait_snapshot(&h.runtime, "solo", "independent turn", |snapshot| {
+        snapshot.status == ThreadLifecycleStatus::Idle
+            && assistant_texts(snapshot)
+                .iter()
+                .any(|s| s.contains("Echo: hello"))
+    })
+    .await;
+    let fork = h.runtime.fork("solo").await.unwrap();
+    assert_eq!(fork.project_id, None);
+    assert_eq!(fork.directory_id, opened.directory_id);
+    assert_eq!(
+        h.store
+            .visible_session(&fork.thread_id)
+            .unwrap()
+            .forked_from
+            .as_deref(),
+        Some("solo")
+    );
+    for method in ["thread/resume", "thread/fork", "turn/start"] {
+        let calls = requests(&h.log_path, method);
+        assert!(!calls.is_empty());
+        assert!(
+            calls
+                .iter()
+                .all(|call| call["params"]["cwd"] == directory.path)
+        );
+    }
+    assert!(h.sink.events().iter().any(|event| matches!(
+        event,
+        CoreEvent::SessionsChanged {
+            scope: SessionScope::Independent
+        }
+    )));
+    h.runtime.close_all().await.unwrap();
+    h.store.delete_session("solo").unwrap();
+    assert_eq!(h.store.get_directory(directory.id).unwrap(), directory);
+    assert_eq!(
+        h.store
+            .resolve_target(&ConversationTarget::session(&fork.thread_id))
+            .unwrap(),
+        Some(location)
+    );
+    assert!(path.is_dir());
 }

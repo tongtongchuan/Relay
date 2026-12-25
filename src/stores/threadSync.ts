@@ -1,5 +1,6 @@
+import { sessionScope } from "../lib/conversations";
 import { normalizeError } from "../lib/errors";
-import type { CoreEvent, RelayIpc } from "../lib/ipc";
+import type { CoreEvent, RelayIpc, SessionScope } from "../lib/ipc";
 import { useThreadStore } from "./threadStore";
 
 type ThreadUpdate = Extract<CoreEvent, { type: "thread" }>;
@@ -9,7 +10,7 @@ interface Recovery {
   inFlight: boolean;
 }
 
-export function createThreadSync(ipc: RelayIpc, invalidateSessions: (projectId: number) => void) {
+export function createThreadSync(ipc: RelayIpc, invalidateSessions: (scope: SessionScope) => void) {
   // Only deltas that cannot yet be applied wait here. A full snapshot can
   // close a gap immediately, even while the recovery request is in flight.
   const pending = new Map<string, Recovery>();
@@ -21,7 +22,7 @@ export function createThreadSync(ipc: RelayIpc, invalidateSessions: (projectId: 
       (event.type === "titleChanged" || event.type === "archivedChanged")
     ) {
       const { projectId } = useThreadStore.getState().threads[threadId].snapshot;
-      if (projectId != null) invalidateSessions(projectId);
+      invalidateSessions(sessionScope(projectId));
     }
     return outcome;
   }

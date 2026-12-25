@@ -15,8 +15,9 @@ use relay_lib::core::catalog::CatalogService;
 use relay_lib::core::errors::{CoreError, CoreResult, codes};
 use relay_lib::core::events::{CoreEvent, CoreEventSink};
 use relay_lib::core::model::{
-    AppSettings, ApprovalPreset, Attachment, CollaborationModeInfo, DraftInput, FileSearchResult,
-    Language, ModelInfo, Project, Session, SettingsUpdate, Theme, ThreadMetadata, ThreadOptions,
+    AppSettings, ApprovalPreset, Attachment, CollaborationModeInfo, ConversationTarget, DraftInput,
+    FileSearchResult, Language, ModelInfo, Project, ProjectAddResult, Session, SessionScope,
+    SettingsUpdate, Theme, ThreadMetadata, ThreadOptions,
 };
 use relay_lib::store::Store;
 
@@ -182,23 +183,17 @@ struct RecordingSink {
 impl RecordingSink {
     fn changed_project(&self, id: i64) -> bool {
         self.events.lock().iter().any(
-            |event| matches!(event, CoreEvent::SessionsChanged { project_id } if *project_id == id),
+            |event| matches!(event, CoreEvent::SessionsChanged { scope: SessionScope::Project{project_id} } if *project_id == id),
         )
     }
 }
 
 fn seed_session(store: &Store, project_id: i64, thread_id: &str) -> Session {
-    let session = Session {
-        thread_id: thread_id.into(),
-        project_id,
-        forked_from: None,
-        created_at: 1,
-        archived_at: None,
-        codex_archive_pending: false,
-        missing: false,
-        options: ThreadOptions::default(),
-        last_opened_at: None,
-    };
+    let location = store
+        .resolve_target(&ConversationTarget::project(project_id))
+        .unwrap()
+        .unwrap();
+    let session = Session::new(thread_id.into(), &location, ThreadOptions::default(), 1);
     store.insert_session(&session).unwrap();
     session
 }
@@ -218,9 +213,13 @@ fn new_service(
 }
 
 fn add_project(service: &CatalogService, path: &Path, name: &str) -> Project {
-    service
-        .projects_add(path.to_str().expect("utf-8 path"), Some(name))
+    let ProjectAddResult::Added { project } = service
+        .projects_add(path.to_str().expect("utf-8 path"), Some(name), None)
         .expect("project should be added")
+    else {
+        panic!("unexpected restore choice")
+    };
+    project
 }
 
 fn attachment(name: &str) -> Attachment {
@@ -240,17 +239,17 @@ async fn projects_remove_hides_sessions_and_readd_restores_them() {
     let db_path = temp.path().join("relay.sqlite");
 
     let store = Arc::new(Store::open(&db_path).unwrap());
-    assert_eq!(store.schema_version().unwrap(), 3);
+    assert_eq!(store.schema_version().unwrap(), 1);
     let codex = Arc::new(FakeCodex::default());
     let sink = Arc::new(RecordingSink::default());
     let service = new_service(store.clone(), codex.clone(), sink.clone());
 
     let project = add_project(&service, &project_dir, "Alpha");
     assert_eq!(project.display_name, "Alpha");
-    assert!(Path::new(&project.path).is_absolute());
+    assert!(Path::new(&project.primary_folder().unwrap().path).is_absolute());
 
-    let duplicate = service
-        .projects_add(project_dir.to_str().unwrap(), Some("Again"))
+    let duplicate = store
+        .add_project_folder(project.id, project_dir.join(".").to_str().unwrap())
         .unwrap_err();
     assert_eq!(duplicate.code, codes::PROJECT_ALREADY_EXISTS);
 
@@ -258,7 +257,7 @@ async fn projects_remove_hides_sessions_and_readd_restores_them() {
     codex.add_thread("thread-1", Some("First"), "preview", 2_000);
     service
         .draft_save(
-            project.id,
+            &ConversationTarget::project(project.id),
             DraftInput {
                 attachments: vec![attachment("paste.png")],
                 ..message("draft text")
@@ -266,13 +265,25 @@ async fn projects_remove_hides_sessions_and_readd_restores_them() {
         )
         .unwrap();
     store
-        .enqueue_message(&session.thread_id, "queued", &[attachment("queued.png")], 1)
+        .enqueue_message(
+            &session.thread_id,
+            "queued",
+            &[attachment("queued.png")],
+            &[],
+            1,
+        )
         .unwrap();
 
     service.projects_remove(project.id).unwrap();
     assert!(service.projects_list().unwrap().is_empty());
     let hidden_error = service
-        .sessions_list(project.id, false, &HashMap::new())
+        .sessions_list(
+            SessionScope::Project {
+                project_id: project.id,
+            },
+            false,
+            &HashMap::new(),
+        )
         .await
         .unwrap_err();
     assert_eq!(hidden_error.code, codes::PROJECT_NOT_FOUND);
@@ -283,15 +294,24 @@ async fn projects_remove_hides_sessions_and_readd_restores_them() {
     assert_eq!(restored.display_name, "Alpha Restored");
 
     let summaries = service
-        .sessions_list(project.id, false, &HashMap::new())
+        .sessions_list(
+            SessionScope::Project {
+                project_id: project.id,
+            },
+            false,
+            &HashMap::new(),
+        )
         .await
         .unwrap();
     assert_eq!(summaries.len(), 1);
     assert_eq!(summaries[0].title, "First");
 
-    let draft = service.draft_get(project.id).unwrap().unwrap();
-    assert_eq!(draft.text, "draft text");
-    assert_eq!(draft.attachments.len(), 1);
+    let draft = service
+        .draft_get(&ConversationTarget::project(project.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(draft.input.text, "draft text");
+    assert_eq!(draft.input.attachments.len(), 1);
     assert_eq!(store.list_queue("thread-1").unwrap().len(), 1);
 
     drop(service);
@@ -299,11 +319,16 @@ async fn projects_remove_hides_sessions_and_readd_restores_them() {
     drop(store);
 
     let reopened = Store::open(&db_path).unwrap();
-    assert_eq!(reopened.schema_version().unwrap(), 3);
+    assert_eq!(reopened.schema_version().unwrap(), 1);
     assert_eq!(reopened.list_projects().unwrap().len(), 1);
     assert_eq!(reopened.list_queue("thread-1").unwrap().len(), 1);
     assert_eq!(
-        reopened.get_draft(project.id).unwrap().unwrap().text,
+        reopened
+            .get_draft(&ConversationTarget::project(project.id))
+            .unwrap()
+            .unwrap()
+            .input
+            .text,
         "draft text"
     );
 }
@@ -347,7 +372,13 @@ async fn sessions_only_include_relay_roots_and_track_missing_threads() {
     );
 
     let active = service
-        .sessions_list(project.id, false, &HashMap::new())
+        .sessions_list(
+            SessionScope::Project {
+                project_id: project.id,
+            },
+            false,
+            &HashMap::new(),
+        )
         .await
         .unwrap();
     assert_eq!(active.len(), 2);
@@ -366,7 +397,13 @@ async fn sessions_only_include_relay_roots_and_track_missing_threads() {
         base_time + 5_000,
     );
     let active = service
-        .sessions_list(project.id, false, &HashMap::new())
+        .sessions_list(
+            SessionScope::Project {
+                project_id: project.id,
+            },
+            false,
+            &HashMap::new(),
+        )
         .await
         .unwrap();
     assert_eq!(active.len(), 2);
@@ -375,7 +412,13 @@ async fn sessions_only_include_relay_roots_and_track_missing_threads() {
     assert!(!active[0].session.missing);
 
     let with_archived = service
-        .sessions_list(project.id, true, &HashMap::new())
+        .sessions_list(
+            SessionScope::Project {
+                project_id: project.id,
+            },
+            true,
+            &HashMap::new(),
+        )
         .await
         .unwrap();
     assert_eq!(with_archived.len(), 3);
@@ -454,7 +497,9 @@ async fn delete_calls_codex_for_present_threads_and_cleans_missing_locally() {
     let service = new_service(store.clone(), codex.clone(), sink);
     let project = add_project(&service, &project_dir, "Project");
     seed_session(&store, project.id, "thread-1");
-    store.enqueue_message("thread-1", "queued", &[], 1).unwrap();
+    store
+        .enqueue_message("thread-1", "queued", &[], &[], 1)
+        .unwrap();
     codex.add_thread("thread-1", Some("Thread"), "", 1_000);
 
     codex.state.lock().fail_delete = true;
@@ -474,7 +519,13 @@ async fn delete_calls_codex_for_present_threads_and_cleans_missing_locally() {
 
     seed_session(&store, project.id, "thread-missing");
     let listed = service
-        .sessions_list(project.id, false, &HashMap::new())
+        .sessions_list(
+            SessionScope::Project {
+                project_id: project.id,
+            },
+            false,
+            &HashMap::new(),
+        )
         .await
         .unwrap();
     assert!(listed[0].session.missing);
@@ -509,17 +560,30 @@ async fn drafts_and_settings_roundtrip() {
     let draft_attachments = vec![attachment("one.png"), attachment("two.png")];
     let saved = service
         .draft_save(
-            project.id,
+            &ConversationTarget::project(project.id),
             DraftInput {
                 attachments: draft_attachments.clone(),
                 ..message("hello")
             },
         )
         .unwrap();
-    assert_eq!(saved.attachments, draft_attachments);
-    assert_eq!(service.draft_get(project.id).unwrap().unwrap(), saved);
-    service.draft_clear(project.id).unwrap();
-    assert!(service.draft_get(project.id).unwrap().is_none());
+    assert_eq!(saved.input.attachments, draft_attachments);
+    assert_eq!(
+        service
+            .draft_get(&ConversationTarget::project(project.id))
+            .unwrap()
+            .unwrap(),
+        saved
+    );
+    service
+        .draft_clear(&ConversationTarget::project(project.id))
+        .unwrap();
+    assert!(
+        service
+            .draft_get(&ConversationTarget::project(project.id))
+            .unwrap()
+            .is_none()
+    );
 
     let defaults = service.settings_get().unwrap();
     assert_eq!(defaults, AppSettings::default());
@@ -572,14 +636,14 @@ async fn project_validation_rename_models_and_search_work() {
     let sink = Arc::new(RecordingSink::default());
     let service = new_service(store.clone(), codex.clone(), sink);
 
-    let missing = service.projects_add("", None).unwrap_err();
+    let missing = service.projects_add("", None, None).unwrap_err();
     assert_eq!(missing.code, codes::PROJECT_PATH_INVALID);
     let not_found = service
-        .projects_add(temp.path().join("nope").to_str().unwrap(), None)
+        .projects_add(temp.path().join("nope").to_str().unwrap(), None, None)
         .unwrap_err();
     assert_eq!(not_found.code, codes::PROJECT_PATH_INVALID);
     let not_dir = service
-        .projects_add(file_path.to_str().unwrap(), None)
+        .projects_add(file_path.to_str().unwrap(), None, None)
         .unwrap_err();
     assert_eq!(not_dir.code, codes::PROJECT_PATH_INVALID);
 
@@ -593,22 +657,28 @@ async fn project_validation_rename_models_and_search_work() {
 
     assert_eq!(service.models_list().await.unwrap().len(), 1);
     assert_eq!(service.collaboration_modes_list().await.unwrap().len(), 1);
-    let files = service.files_search(project.id, "  main ").await.unwrap();
+    let files = service
+        .files_search(&ConversationTarget::project(project.id), "  main ")
+        .await
+        .unwrap();
     assert_eq!(files[0].file_name, "main.rs");
     assert_eq!(
         codex.state.lock().file_search_calls,
-        vec![(project.path.clone(), "main".to_string())]
+        vec![(
+            project.primary_folder().unwrap().path.clone(),
+            "main".to_string()
+        )]
     );
     assert!(
         service
-            .files_search(project.id, "   ")
+            .files_search(&ConversationTarget::project(project.id), "   ")
             .await
             .unwrap()
             .is_empty()
     );
     assert_eq!(
         service
-            .files_search(999_999, "main")
+            .files_search(&ConversationTarget::project(999_999), "main")
             .await
             .unwrap_err()
             .code,
@@ -691,7 +761,13 @@ async fn transient_read_and_recovered_history_never_allow_local_cleanup() {
     seed_session(&store, project.id, "fork");
     codex.state.lock().fail_read = true;
     let sessions = service
-        .sessions_list(project.id, false, &HashMap::new())
+        .sessions_list(
+            SessionScope::Project {
+                project_id: project.id,
+            },
+            false,
+            &HashMap::new(),
+        )
         .await
         .unwrap();
     assert!(!sessions[0].session.missing);
@@ -706,4 +782,273 @@ async fn transient_read_and_recovered_history_never_allow_local_cleanup() {
     assert!(service.cleanup_missing("fork").await.is_err());
     assert!(!store.get_session("fork").unwrap().unwrap().missing);
     assert!(codex.state.lock().delete_calls.is_empty());
+}
+
+#[tokio::test]
+async fn folder_membership_revision_and_visibility_follow_the_project_not_the_path() {
+    use relay_lib::core::model::DirectorySource;
+    let root = tempdir().unwrap();
+    let extra = root.path().join("extra");
+    fs::create_dir(&extra).unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let codex = Arc::new(FakeCodex::default());
+    let service = new_service(
+        store.clone(),
+        codex.clone(),
+        Arc::new(RecordingSink::default()),
+    );
+    let a = add_project(&service, root.path(), "A");
+    let b = add_project(&service, root.path(), "B");
+    assert_ne!(a.id, b.id);
+    assert_ne!(a.primary_folder_id, b.primary_folder_id);
+    assert_eq!(
+        a.primary_folder().unwrap().path,
+        b.primary_folder().unwrap().path
+    );
+    assert!(
+        store
+            .set_primary_folder(a.id, &b.primary_folder_id)
+            .is_err()
+    );
+    let extended = store
+        .add_project_folder(a.id, extra.to_str().unwrap())
+        .unwrap();
+    assert_eq!(extended.folders.len(), 2);
+    assert_eq!(extended.folder_revision, a.folder_revision + 1);
+    assert!(
+        store
+            .add_project_folder(a.id, extra.join(".").to_str().unwrap())
+            .is_err()
+    );
+    assert_eq!(store.get_project(a.id).unwrap(), extended);
+    let session = seed_session(&store, a.id, "project-root");
+    let target = ConversationTarget::session(&session.thread_id);
+    let switched = store
+        .set_primary_folder(a.id, &extended.folders[1].id)
+        .unwrap();
+    let location = store.resolve_target(&target).unwrap().unwrap();
+    assert_eq!(location.folder_revision, Some(a.folder_revision + 2));
+    assert_eq!(location.roots.len(), 2);
+    assert_eq!(location.cwd, extended.folders[1].path);
+    assert_eq!(
+        location,
+        store
+            .resolve_target(&ConversationTarget::project(a.id))
+            .unwrap()
+            .unwrap()
+    );
+    service.files_search(&target, "notes").await.unwrap();
+
+    let dir = store
+        .register_directory(root.path().to_str().unwrap(), DirectorySource::User)
+        .unwrap();
+    let independent = store.directory_location(dir.id).unwrap();
+    store
+        .insert_session(&Session::new(
+            "solo".into(),
+            &independent,
+            ThreadOptions::default(),
+            2,
+        ))
+        .unwrap();
+    codex.add_thread("solo", Some("Notes"), "Notes", 3);
+    let solo = ConversationTarget::session("solo");
+    assert_eq!(
+        store.resolve_target(&solo).unwrap(),
+        Some(independent.clone())
+    );
+    service.files_search(&solo, "solo").await.unwrap();
+    assert!(
+        service
+            .files_search(&ConversationTarget::NewIndependent, "blank")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        codex.state.lock().file_search_calls,
+        vec![(location.cwd, "notes".into()), (dir.path, "solo".into())]
+    );
+    assert_eq!(store.list_sessions(None, true).unwrap().len(), 2);
+    service.projects_remove(a.id).unwrap();
+    assert!(store.visible_session("project-root").is_err());
+    assert!(store.resolve_target(&target).is_err());
+    assert!(service.draft_get(&target).is_err());
+    assert!(service.thread_delete("project-root").await.is_err());
+    assert!(codex.state.lock().delete_calls.is_empty());
+    assert_eq!(store.list_sessions(None, true).unwrap().len(), 1);
+    let summaries = service
+        .sessions_list(SessionScope::Independent, false, &HashMap::new())
+        .await
+        .unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].session.thread_id, "solo");
+    service.thread_archive("solo").await.unwrap();
+    assert!(store.visible_session("solo").unwrap().is_archived());
+    assert!(
+        store
+            .list_sessions(Some(SessionScope::Independent), false)
+            .unwrap()
+            .is_empty()
+    );
+    service.thread_unarchive("solo").await.unwrap();
+    assert!(!store.visible_session("solo").unwrap().is_archived());
+    let restored = add_project(&service, &extra, "Restored");
+    assert_eq!(restored.id, switched.id);
+    assert_eq!(restored.folders, switched.folders);
+    assert_eq!(store.visible_session("project-root").unwrap(), session);
+}
+
+#[test]
+fn shared_primary_requires_an_explicit_restore_and_rechecks_the_choice() {
+    let root = tempdir().unwrap();
+    let path = root.path().to_str().unwrap();
+    let other = tempdir().unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let sink = Arc::new(RecordingSink::default());
+    let service = new_service(store.clone(), Arc::new(FakeCodex::default()), sink.clone());
+    let a = add_project(&service, root.path(), "Same name");
+    let b = add_project(&service, root.path(), "Same name");
+    let unrelated = add_project(&service, other.path(), "Unrelated");
+    let a_session = seed_session(&store, a.id, "thread-a");
+    let b_session = seed_session(&store, b.id, "thread-b");
+    let a_target = ConversationTarget::project(a.id);
+    let b_target = ConversationTarget::project(b.id);
+    let a_draft = service.draft_save(&a_target, message("draft A")).unwrap();
+    let b_draft = service.draft_save(&b_target, message("draft B")).unwrap();
+    for id in [a.id, b.id, unrelated.id] {
+        service.projects_remove(id).unwrap();
+    }
+    sink.events.lock().clear();
+
+    let ProjectAddResult::ChooseRestore { candidates } = service
+        .projects_add(root.path().join(".").to_str().unwrap(), None, None)
+        .unwrap()
+    else {
+        panic!("must choose among removed projects")
+    };
+    let ids: HashSet<_> = candidates.iter().map(|item| item.id).collect();
+    assert_eq!(ids, HashSet::from([a.id, b.id]));
+    assert!(
+        service
+            .projects_add(path, None, Some(unrelated.id))
+            .is_err()
+    );
+    assert!(service.projects_list().unwrap().is_empty());
+    assert!(store.list_sessions(None, true).unwrap().is_empty());
+    assert!(sink.events.lock().is_empty());
+
+    let result = service.projects_add(path, None, Some(a.id)).unwrap();
+    assert_eq!(result, ProjectAddResult::Added { project: a.clone() });
+    assert!(sink.changed_project(a.id));
+    assert!(!sink.changed_project(b.id));
+    assert_eq!(store.list_sessions(None, true).unwrap(), vec![a_session]);
+    assert_eq!(service.draft_get(&a_target).unwrap(), Some(a_draft));
+    assert!(service.draft_get(&b_target).is_err());
+
+    // A stale selection must not fall through to the now unique candidate B.
+    assert!(service.projects_add(path, None, Some(a.id)).is_err());
+    assert_eq!(service.projects_list().unwrap(), vec![a]);
+    let restored = service.projects_add(path, None, None).unwrap();
+    assert_eq!(restored, ProjectAddResult::Added { project: b });
+    assert_eq!(store.visible_session("thread-b").unwrap(), b_session);
+    assert_eq!(service.draft_get(&b_target).unwrap(), Some(b_draft));
+}
+
+#[test]
+fn drafts_are_isolated_across_targets_and_snapshots_survive_restart() {
+    use relay_lib::core::model::{ItemPosition, ReadingState, ReferenceSnapshot, TextSelection};
+    let root = tempdir().unwrap();
+    let path = root.path().join(relay_lib::store::DATABASE_FILENAME);
+    let store = Store::open(&path).unwrap();
+    let ProjectAddResult::Added { project: a } = store
+        .add_project(root.path().to_str().unwrap(), Some("A"), None, 1)
+        .unwrap()
+    else {
+        panic!("expected a unique project")
+    };
+    let ProjectAddResult::Added { project: b } = store
+        .add_project(root.path().to_str().unwrap(), Some("B"), None, 2)
+        .unwrap()
+    else {
+        panic!("expected a unique project")
+    };
+    seed_session(&store, a.id, "one");
+    let position = ItemPosition {
+        turn_id: "turn".into(),
+        item_id: "item".into(),
+    };
+    let mut fork = Session::new(
+        "two".into(),
+        &store
+            .resolve_target(&ConversationTarget::project(a.id))
+            .unwrap()
+            .unwrap(),
+        ThreadOptions::default(),
+        3,
+    );
+    fork.forked_from = Some("one".into());
+    fork.fork_position = Some(position.clone());
+    fork.pin_order = Some(2);
+    fork.last_sent_at = Some(10);
+    fork.reading_state = Some(ReadingState {
+        anchor: Some(position.clone()),
+        offset: -10,
+        at_bottom: false,
+        last_read: None,
+        manual_unread: true,
+    });
+    store.insert_session(&fork).unwrap();
+    let selection = TextSelection {
+        anchor: 1,
+        focus: 2,
+    };
+    let reference = ReferenceSnapshot {
+        thread_id: "one".into(),
+        position,
+        selection: Some(selection.clone()),
+        author: "user".into(),
+        text: "excerpt".into(),
+    };
+    let targets = [
+        ConversationTarget::NewIndependent,
+        ConversationTarget::project(a.id),
+        ConversationTarget::project(b.id),
+        ConversationTarget::session("one"),
+        ConversationTarget::session("two"),
+    ];
+    let mut saved = Vec::new();
+    for (i, target) in targets.iter().enumerate() {
+        let input = DraftInput {
+            selection: Some(selection.clone()),
+            references: vec![reference.clone()],
+            attachments: vec![attachment("note.png")],
+            ..message(&format!("draft {i}"))
+        };
+        saved.push(store.save_draft(target, input, 42).unwrap());
+    }
+    let queued = store
+        .enqueue_message("two", "queued", &[attachment("file.png")], &[reference], 42)
+        .unwrap();
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    for draft in &saved {
+        assert_eq!(
+            store.get_draft(&draft.target).unwrap().as_ref(),
+            Some(draft)
+        );
+    }
+    assert_eq!(store.visible_session("two").unwrap(), fork);
+    store.clear_draft(&targets[1]).unwrap();
+    store.delete_session("one").unwrap();
+    assert!(store.get_draft(&targets[1]).unwrap().is_none());
+    assert!(store.get_draft(&targets[3]).unwrap().is_none());
+    for i in [0, 2, 4] {
+        assert_eq!(
+            store.get_draft(&targets[i]).unwrap().as_ref(),
+            Some(&saved[i])
+        );
+    }
+    assert_eq!(store.list_queue("two").unwrap(), vec![queued]);
+    assert_eq!(store.visible_session("two").unwrap(), fork);
 }

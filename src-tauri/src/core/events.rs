@@ -3,7 +3,7 @@ use specta::Type;
 use tauri_specta::Event;
 
 use super::model::{
-    CodexProbe, PendingRequest, PendingRequestKind, QueuedMessage, ThreadGoal,
+    CodexProbe, PendingRequest, PendingRequestKind, QueuedMessage, SessionScope, ThreadGoal,
     ThreadLifecycleStatus, ThreadOptions, ThreadSnapshot, TimelineItem,
 };
 
@@ -199,7 +199,7 @@ pub enum CoreEvent {
         event: Box<ThreadEvent>,
     },
     SessionsChanged {
-        project_id: i64,
+        scope: SessionScope,
     },
     CatalogChanged {
         catalog: CatalogKind,
@@ -215,7 +215,7 @@ pub enum CoreEvent {
 pub trait CoreEventSink: Send + Sync {
     fn emit(&self, event: CoreEvent);
 
-    fn sessions_changed(&self, project_id: i64) {
-        self.emit(CoreEvent::SessionsChanged { project_id });
+    fn sessions_changed(&self, scope: SessionScope) {
+        self.emit(CoreEvent::SessionsChanged { scope });
     }
 }

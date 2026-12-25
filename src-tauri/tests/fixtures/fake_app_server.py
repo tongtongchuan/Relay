@@ -500,6 +500,20 @@ def handle_thread_list(request_id, params):
 
 
 def handle_request(request_id, method, params):
+    if SCENARIO == "paused_cwd" and pathlib.Path.cwd() == (STATE_DIR.parent / "project").resolve():
+        # Ignore short-lived catalog processes. Only pause the live runtime.
+        pause = STATE_DIR / "pause"
+        if pause.exists():
+            target = pause.read_text()
+            if target == "thread/unarchive" and method == "thread/resume":
+                respond_error(request_id, -32009, "thread is archived")
+                return
+            if target == method:
+                (STATE_DIR / "paused").touch()
+                deadline = time.monotonic() + 8
+                while not (STATE_DIR / "release").exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+
     if method == "initialize":
         respond(
             request_id,

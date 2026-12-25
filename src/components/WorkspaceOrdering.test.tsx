@@ -1,6 +1,7 @@
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 
+import { projectTarget, sessionScope } from "../lib/conversations";
 import { useCoreEvents } from "../hooks/useCoreEvents";
 import type { CoreEvent, Draft, RelayIpc } from "../lib/ipc";
 import { useAppStore } from "../stores/appStore";
@@ -42,7 +43,7 @@ it("keeps the saved approval preset when the next edit only changes plan mode", 
     threadSetOptions: vi.fn(async (_, options) => {
       session = { ...session, options };
       // The options event has not reached the editor yet.
-      publish({ type: "sessionsChanged", projectId: 1 });
+      publish({ type: "sessionsChanged", scope: sessionScope(1) });
       return { options, seq: ++seq };
     }),
   });
@@ -64,15 +65,15 @@ it("keeps the saved approval preset when the next edit only changes plan mode", 
 });
 
 it("shows the latest draft on a quick return to a project during a save", async () => {
-  let saved: Draft = { projectId: 1, text: "before", attachments: [], updatedAt: 1 };
+  let saved: Draft = { target: projectTarget(1), revision: 1, input: { text: "before", attachments: [] }, updatedAt: 1 };
   const { wait: pending, release: finish } = gate();
   const ipc = createMockIpc({
     projectsList,
     sessionsList: async () => [],
-    draftsGet: async (id) => id === 1 ? saved : null,
-    draftsSave: vi.fn<RelayIpc["draftsSave"]>(async (projectId, { text, attachments, options }) => {
+    draftsGet: async (target) => target.kind === "newProject" && target.projectId === 1 ? saved : null,
+    draftsSave: vi.fn<RelayIpc["draftsSave"]>(async (target, { text, attachments, options }) => {
       await pending;
-      saved = { projectId, text, attachments, options, updatedAt: 2 };
+      saved = { target, revision: 2, input: { text, attachments, options }, updatedAt: 2 };
       return saved;
     }),
   });
@@ -85,19 +86,19 @@ it("shows the latest draft on a quick return to a project during a save", async 
   await waitFor(() => expect(plan()).toBeEnabled());
   fireEvent.click(plan());
   select(2);
-  await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(1, { text: "newer", attachments: [], options: expect.objectContaining({ planMode: true }) }));
+  await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(projectTarget(1), { text: "newer", attachments: [], options: expect.objectContaining({ planMode: true }) }));
   await waitFor(() => expect(plan()).toBeEnabled());
   expect(plan()).toHaveAttribute("aria-pressed", "false");
   select(1);
   const reloaded = await findEditor();
   await act(async () => finish());
-  expect(saved.text).toBe("newer");
+  expect(saved.input.text).toBe("newer");
   await waitFor(() => expect(reloaded).toHaveValue("newer"));
   expect(plan()).toHaveAttribute("aria-pressed", "true");
   fireEvent.change(reloaded, { target: { value: "  " } });
   expect(plan()).toHaveAttribute("aria-pressed", "false");
   fireEvent.blur(window);
-  await waitFor(() => expect(ipc.draftsClear).toHaveBeenCalledWith(1));
+  await waitFor(() => expect(ipc.draftsClear).toHaveBeenCalledWith(projectTarget(1)));
 });
 
 it("prevents sending a partial paste when the second image is still saving", async () => {
@@ -136,7 +137,7 @@ it("reports a failed save and retains the unsaved input across navigation", asyn
   const ipc = createMockIpc({
     projectsList,
     sessionsList: async () => [],
-    draftsGet: async (projectId) => ({ projectId, text: "old", attachments: [], updatedAt: 1 }),
+    draftsGet: async (target) => ({ target, revision: 1, input: { text: "old", attachments: [] }, updatedAt: 1 }),
     draftsSave: vi.fn(async () => { throw new Error("Draft could not be saved"); }),
   });
   select(1);
@@ -157,11 +158,11 @@ async function projectDraftWithPendingWork() {
   const ipc = createMockIpc({
     projectsList,
     sessionsList: async () => [],
-    draftsSave: vi.fn<RelayIpc["draftsSave"]>(async (projectId, { text, attachments }) => {
-      saved = { projectId, text, attachments, updatedAt: Date.now() };
+    draftsSave: vi.fn<RelayIpc["draftsSave"]>(async (target, { text, attachments }) => {
+      saved = { target, revision: 2, input: { text, attachments }, updatedAt: Date.now() };
       return saved;
     }),
-    draftsGet: async (id) => id === 1 ? saved : null,
+    draftsGet: async (target) => target.kind === "newProject" && target.projectId === 1 ? saved : null,
     attachmentSave: vi.fn(async (name: string) => {
       await pending;
       return { id: name, name, path: "/tmp/" + name, mimeType: "image/png" };
@@ -196,9 +197,9 @@ it("preserves edits made after pasting when the images finish saving after navig
   await paste();
   fireEvent.change(editor, { target: { value: "newer" } });
   select(2);
-  await waitFor(() => expect(ipc.draftsSave).toHaveBeenLastCalledWith(1, { text: "newer", attachments: [] }));
+  await waitFor(() => expect(ipc.draftsSave).toHaveBeenLastCalledWith(projectTarget(1), { text: "newer", attachments: [] }));
   await act(async () => finish());
-  await waitFor(async () => expect(await ipc.draftsGet(1)).toMatchObject({
+  await waitFor(async () => expect((await ipc.draftsGet(projectTarget(1)))?.input).toMatchObject({
     text: "newer", attachments: [{ name: "first.png" }, { name: "second.png" }],
   }));
 });
@@ -213,7 +214,7 @@ it("keeps delivery blocked after returning to a draft with a pending paste", asy
   expect(earlyCalls).toEqual([]);
   await screen.findByText("second.png");
   fireEvent.keyDown(returned, { key: "Enter" });
-  await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledExactlyOnceWith(1, { text: "message", attachments: [
+  await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledExactlyOnceWith(projectTarget(1), { text: "message", attachments: [
       expect.objectContaining({ name: "first.png" }),
       expect.objectContaining({ name: "second.png" }),
     ] }));
@@ -226,5 +227,5 @@ it("cannot start the same draft twice across project changes", async () => {
   const returned = await returnToDraft();
   await act(async () => { fireEvent.keyDown(returned, { key: "Enter" }); });
   await act(async () => finish());
-  expect(ipc.threadStart).toHaveBeenCalledExactlyOnceWith(1, { text: "message", attachments: [] });
+  expect(ipc.threadStart).toHaveBeenCalledExactlyOnceWith(projectTarget(1), { text: "message", attachments: [] });
 });
