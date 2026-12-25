@@ -29,6 +29,9 @@ async-trait = "0.1"
 base64 = "0.22"
 log = { version = "0.4", features = ["std"] }
 parking_lot = "0.12"
+percent-encoding = "2"
+pulldown-cmark = { version = "0.13", default-features = false }
+regex = "1"
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -41,7 +44,9 @@ tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
 tauri-specta = { version = "=2.0.0-rc.30", features = ["derive", "typescript"] }
+tempfile = "3"
 thiserror = "2"
+time = { version = "0.3", features = ["formatting"] }
 tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 
@@ -53,6 +58,3 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Threading"] }
-
-[dev-dependencies]
-tempfile = "3"

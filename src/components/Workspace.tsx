@@ -3,6 +3,7 @@ import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { flushTarget } from "../hooks/useComposerInput";
 import { useThreadActions } from "../hooks/useThreadActions";
+import { ThreadExportContext, type ExportTarget } from "../hooks/useThreadExport";
 import { useI18n } from "../i18n";
 import { independentTarget, projectTarget, sessionTarget, sessionScope, targetKey } from "../lib/conversations";
 import { errorMessage } from "../lib/errors";
@@ -23,6 +24,7 @@ import { useAppStore } from "../stores/appStore";
 import { itemPosition, updateReading } from "../stores/reading";
 import { useThreadStore } from "../stores/threadStore";
 import { Sidebar } from "./Sidebar";
+import { ThreadExportModal } from "./ThreadExportModal";
 import { ThreadPane } from "./ThreadPane";
 import { Button } from "./ui/Button";
 import { Modal } from "./ui/Modal";
@@ -81,6 +83,7 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
   const [openingNotification, setOpeningNotification] = useState(false);
   const [settingsProjectId, setSettingsProjectId] = useState<number | null>(null);
   const navigationRevision = useAppStore((state) => state.navigationRevision);
+  const [exportTarget, setExportTarget] = useState<ExportTarget | null>(null);
   const restoredRef = useRef(false);
   const [trashPath, setTrashPath] = useState<string>();
   const deleteId = confirm?.kind === "deleteThread" ? confirm.threadId : null;
@@ -304,6 +307,7 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
 
   return (
     <div className="relative flex h-full min-h-0 overflow-hidden bg-canvas">
+      <ThreadExportContext value={{ request: setExportTarget, open: !!exportTarget }}>
       <Activity mode={sidebarVisible ? "visible" : "hidden"}>
         <Sidebar
           projects={projects}
@@ -437,6 +441,9 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
           />
         )}
       </main>
+      </ThreadExportContext>
+
+      {exportTarget && <ThreadExportModal target={exportTarget} onClose={() => setExportTarget(null)} />}
 
       {settingsProject ? (
         <ProjectSettingsModal

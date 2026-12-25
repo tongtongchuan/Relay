@@ -25,7 +25,7 @@ fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
-fn fallback_title(preview: &str) -> String {
+pub(super) fn fallback_title(preview: &str) -> String {
     let Some(first_line) = preview.lines().map(str::trim).find(|line| !line.is_empty()) else {
         return String::new();
     };

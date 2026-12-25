@@ -29,6 +29,7 @@ export type {
   Draft_Serialize as Draft,
   DraftInput_Serialize as DraftInput,
   DraftOptions_Serialize as DraftOptions,
+  ExportOptions,
   FileDiff,
   FileSearchResult_Serialize as FileSearchResult,
   Language,

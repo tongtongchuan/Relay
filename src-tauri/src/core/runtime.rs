@@ -1,4 +1,5 @@
 mod delivery;
+mod history;
 mod independent;
 mod location;
 mod open;
@@ -222,6 +223,7 @@ struct RuntimeState {
     permissions_overridden: bool,
     goal: Option<ThreadGoal>,
     title: Option<String>,
+    history: history::HistoryState,
     items: Vec<TimelineItem>,
     pending: Vec<PendingRequest>,
     queue: Vec<QueuedMessage>,
@@ -1602,6 +1604,7 @@ impl ThreadRuntime {
                     break;
                 }
                 if matches!(&event, TransportEvent::Malformed { .. }) {
+                    runtime.state.lock().await.history.gap = true;
                     continue;
                 }
                 let _guard = runtime.op.lock().await;
@@ -1618,6 +1621,7 @@ impl ThreadRuntime {
         match event {
             TransportEvent::Lagged { dropped } => {
                 let mut state = self.state.lock().await;
+                state.history.gap = true;
                 let message = format!(
                     "Codex emitted {dropped} updates faster than Relay could consume. Resyncing."
                 );
@@ -1692,6 +1696,7 @@ impl ThreadRuntime {
             Ok(mapped) => mapped,
             Err(error) => {
                 log::warn!("dropping invalid Codex notification {method}: {error}");
+                self.state.lock().await.history.gap = true;
                 return;
             }
         };
@@ -1975,6 +1980,7 @@ impl ThreadRuntime {
             {
                 return;
             }
+            state.history.record(&turn);
             for item in final_items {
                 self.upsert_item(&mut state, item);
             }
@@ -2423,6 +2429,7 @@ impl ThreadRuntime {
         };
         let mut state = self.state.lock().await;
         state.items = mapping::map_history(&read.thread);
+        state.history = history::HistoryState::from_thread(&read.thread);
         if read.thread.name.is_some() {
             state.title = read.thread.name.clone();
         }
@@ -2674,6 +2681,10 @@ fn new_session_state(
         Vec::new(),
         false,
     );
+    // A newly created thread has no unloaded prefix, even in paginated mode.
+    if thread.turns.is_empty() {
+        state.history = history::HistoryState::fresh();
+    }
     state.codex_approval_preset = mapping::thread_approval_hint(&response.permissions);
     state.runtime_roots_acknowledged = !response.runtime_workspace_roots.is_empty();
     (session, state)
@@ -2700,6 +2711,7 @@ fn state_from_thread(
         permissions_overridden,
         goal,
         title: thread.name.clone(),
+        history: history::HistoryState::from_thread(thread),
         items: mapping::map_history(thread),
         pending: Vec::new(),
         queue,

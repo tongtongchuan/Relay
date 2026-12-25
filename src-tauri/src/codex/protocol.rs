@@ -381,6 +381,8 @@ pub struct TurnInterruptParams {
 pub struct Thread {
     pub id: String,
     #[serde(default)]
+    pub history_mode: Option<String>,
+    #[serde(default)]
     pub preview: String,
     #[serde(default)]
     pub cwd: String,
@@ -441,6 +443,8 @@ impl ThreadStatus {
 #[serde(rename_all = "camelCase")]
 pub struct Turn {
     pub id: String,
+    #[serde(default)]
+    pub items_view: Option<String>,
     #[serde(default)]
     pub items: Vec<ThreadItem>,
     #[serde(default)]

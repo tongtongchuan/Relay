@@ -534,10 +534,25 @@ async fn archived_history_reads_all_turns_without_resuming_or_enabling_writes() 
         if method.starts_with("thread/") || method.starts_with("turn/") {
             calls.push(method.to_string());
             assert_eq!(message["params"]["threadId"], id);
-            assert_eq!(message["params"]["includeTurns"], true);
+            let params = &message["params"];
+            match calls.len() {
+                1 => assert_eq!(params["includeTurns"], false),
+                2 => {
+                    assert_eq!(params["itemsView"], "full");
+                    assert_eq!(params["sortDirection"], "asc");
+                }
+                3 => {
+                    assert_eq!(params["itemsView"], "notLoaded");
+                    assert_eq!(params["sortDirection"], "desc");
+                }
+                _ => panic!("unexpected history RPC {method}"),
+            }
         }
     }
-    assert_eq!(calls, ["thread/read"]);
+    assert_eq!(
+        calls,
+        ["thread/read", "thread/turns/list", "thread/turns/list"]
+    );
     assert!(
         core.list_sessions(
             SessionScope::Project {
@@ -5016,4 +5031,260 @@ async fn startup_archive_retry_cannot_override_a_newer_restore() {
     assert!(!local.is_archived());
     assert!(!local.codex_archive_pending);
     assert_eq!(remote["archived"], false);
+}
+
+#[tokio::test]
+async fn independent_history_preserves_reading_state_even_without_a_working_directory() {
+    use relay_lib::core::model::{DirectorySource, ItemPosition, ReadingState, Session};
+    use relay_lib::store::Store;
+    use std::fs;
+
+    let (h, path) = harness("complete").await;
+    let store = Store::open(&h._dir.path().join("relay.sqlite")).unwrap();
+    let dir = store
+        .register_directory(path.to_str().unwrap(), DirectorySource::Relay)
+        .unwrap();
+    let location = store.directory_location(dir.id).unwrap();
+    fs::remove_dir(&path).unwrap();
+    for (id, archived) in [("solo", false), ("old-solo", true)] {
+        let mut session = Session::new(id.into(), &location, ThreadOptions::default(), 1);
+        session.archived_at = archived.then_some(10);
+        session.pin_order = (!archived).then_some(1);
+        session.last_sent_at = Some(4);
+        session.last_opened_at = Some(5);
+        session.reading_state = Some(ReadingState {
+            anchor: Some(ItemPosition {
+                turn_id: "t".into(),
+                item_id: "a".into(),
+            }),
+            anchor_index: Some(0),
+            offset: 17,
+            at_bottom: false,
+            last_read: None,
+            manual_unread: true,
+            auto_unread: false,
+            first_unread: Some(ItemPosition {
+                turn_id: "t".into(),
+                item_id: "a".into(),
+            }),
+        });
+        store.insert_session(&session).unwrap();
+        let data = serde_json::json!({
+            "id": id, "sessionId": id, "cwd": dir.path, "archived": archived,
+            "preview": "solo", "createdAt": 1, "updatedAt": 2, "status":{"type":"idle"},
+            "turns": [{"id":"t", "status":"completed", "items":[
+                {"id":"a", "type":"agentMessage", "text":"独立会话"}
+            ]}]
+        });
+        fs::write(
+            h._dir.path().join(format!("state/{id}.json")),
+            data.to_string(),
+        )
+        .unwrap();
+        let history = h.core.read_history(id).await.unwrap();
+        assert_eq!(history.thread_id, id);
+        assert_eq!(history.fragments()[0].display, "独立会话");
+        if archived {
+            assert_eq!(
+                h.core.read_archived_thread(id).await.unwrap(),
+                history.items
+            );
+        }
+        assert_eq!(h.core.visible_session(id).unwrap(), session);
+    }
+    let log = h._dir.path().join("fake-codex.jsonl");
+    let before = fs::read_to_string(&log).unwrap();
+    assert!(!before.contains("thread/resume") && !before.contains("turn/start"));
+    store.set_session_missing("solo", true).unwrap();
+    assert_eq!(
+        h.core.read_history("solo").await.unwrap_err().code,
+        codes::SESSION_NOT_FOUND
+    );
+    assert_eq!(fs::read_to_string(log).unwrap(), before);
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn history_pages_without_opening_and_rejects_gaps_and_invisible_sessions() {
+    use serde_json::json;
+    use std::fs;
+    let (harness, project_dir) = harness("complete").await;
+    let core = &harness.core;
+    let project = add_project(core, &project_dir).await;
+    let mut events = core.subscribe_events();
+    let id = core
+        .start_thread(&ConversationTarget::project(project.id), message("start"))
+        .await
+        .unwrap()
+        .thread_id;
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+    core.shutdown().await.unwrap();
+    let log = harness._dir.path().join("fake-codex.jsonl");
+    let path = harness._dir.path().join("state").join(format!("{id}.json"));
+    let mut thread: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let snapshot_before = core.get_settings().await.unwrap();
+    let mut events = core.subscribe_events();
+    let before = fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        core.read_history("other-cli").await.unwrap_err().code,
+        codes::SESSION_NOT_FOUND
+    );
+    assert_eq!(fs::read_to_string(&log).unwrap(), before);
+
+    thread["turns"] = json!([]);
+    fs::write(&path, thread.to_string()).unwrap();
+    assert!(core.read_history(&id).await.unwrap().items.is_empty());
+    let count = 1025;
+    let turns: Vec<_> = (0..count)
+        .map(|i| {
+            let item =
+                json!({"type":"agentMessage","id":format!("a{i}"),"text":format!("会议纪要 {i}")});
+            json!({"id":format!("t{i}"),"status":"completed","items":[
+            {"type":"userMessage","id":format!("u{i}"),"content":[{"type":"text","text":"hi"}]},
+            item,item]})
+        })
+        .collect();
+    thread["turns"] = json!(turns);
+    fs::write(&path, thread.to_string()).unwrap();
+    let loaded = core.read_history(&id).await.unwrap();
+    assert_eq!(loaded.turns.len(), count);
+    assert_eq!(loaded.items.len(), count * 2);
+    for (i, item) in loaded.items.iter().enumerate() {
+        assert_eq!(item.turn_id.as_ref().unwrap(), &format!("t{}", i / 2));
+    }
+    assert_eq!(loaded.fragments().last().unwrap().display, "会议纪要 1024");
+    assert_eq!(core.get_settings().await.unwrap(), snapshot_before);
+    assert!(matches!(
+        events.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    ));
+    let calls = fs::read_to_string(&log).unwrap();
+    for line in calls[before.len()..].lines() {
+        let entry: serde_json::Value = serde_json::from_str(line).unwrap();
+        if let Some(method) = entry["message"]["method"].as_str() {
+            assert!(
+                matches!(
+                    method,
+                    "initialize" | "initialized" | "thread/read" | "thread/turns/list"
+                ),
+                "{method}"
+            );
+        }
+    }
+    core.archive_thread(&id).await.unwrap();
+    assert_eq!(core.read_archived_thread(&id).await.unwrap(), loaded.items);
+    thread["archived"] = true.into();
+    thread["turns"].as_array_mut().unwrap().truncate(40);
+    for mode in ["missing", "empty", "cycle", "failure"] {
+        thread["historyTest"] = mode.into();
+        fs::write(&path, thread.to_string()).unwrap();
+        assert_eq!(
+            core.read_history(&id).await.unwrap_err().code,
+            codes::HISTORY_INCOMPLETE,
+            "{mode}"
+        );
+    }
+    thread["turns"].as_array_mut().unwrap().truncate(1);
+    thread["historyMode"] = "paginated".into();
+    for mode in ["deferred", "unsupported", "partial", "changed", "slow"] {
+        thread["historyTest"] = mode.into();
+        fs::write(&path, thread.to_string()).unwrap();
+        match mode {
+            "partial" => assert_eq!(
+                core.read_history(&id).await.unwrap().items,
+                loaded.items[..2]
+            ),
+            "slow" => {
+                let core = core.clone();
+                let thread_id = id.clone();
+                let before = fs::read_to_string(&log).unwrap().len();
+                let task = tokio::spawn(async move { core.read_history(&thread_id).await });
+                tokio::time::timeout(Duration::from_secs(4), async {
+                    while !fs::read_to_string(&log).unwrap()[before..].contains("thread/turns/list")
+                    {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            }
+            _ => assert_eq!(
+                core.read_history(&id).await.unwrap_err().code,
+                codes::HISTORY_INCOMPLETE
+            ),
+        }
+    }
+    core.remove_project(project.id).await.unwrap();
+    assert_eq!(
+        core.read_history(&id).await.unwrap_err().code,
+        codes::SESSION_NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn history_freezes_stream_and_excludes_queue_without_a_new_rpc() {
+    check_stream_history(false).await;
+}
+
+#[tokio::test]
+async fn independent_history_freezes_the_first_turn_without_a_new_rpc() {
+    check_stream_history(true).await;
+}
+
+async fn check_stream_history(independent: bool) {
+    let (harness, project_dir) = harness("history_stream").await;
+    let core = &harness.core;
+    let mut input = message("question");
+    let target = if independent {
+        harness.set_root(&project_dir).await;
+        input.submission_id = Some(uuid::Uuid::new_v4());
+        core.save_draft(&ConversationTarget::NewIndependent, input.clone())
+            .await
+            .unwrap();
+        ConversationTarget::NewIndependent
+    } else {
+        ConversationTarget::project(add_project(core, &project_dir).await.id)
+    };
+    let mut events = core.subscribe_events();
+    let id = core.start_thread(&target, input).await.unwrap().thread_id;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let CoreEvent::Thread { event, .. } = events.recv().await.unwrap()
+                && matches!(*event, ThreadEvent::TimelineItemDelta { .. })
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let queued = core
+        .queue_message(&id, "unsent", &[], "turn-1")
+        .await
+        .unwrap();
+    let log = harness._dir.path().join("fake-codex.jsonl");
+    let before = std::fs::read_to_string(&log).unwrap();
+    let snapshot = core.read_history(&id).await.unwrap();
+    assert!(snapshot.running);
+    assert_eq!(snapshot.turns[0].status, "inProgress");
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), before);
+    core.remove_queue_item(&id, queued.id).await.unwrap();
+    std::fs::write(harness._dir.path().join("state/continue"), "").unwrap();
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+    let finished = core.read_history(&id).await.unwrap();
+    assert!(!finished.running);
+    assert_eq!(finished.turns[0].status, "completed");
+    for (snapshot, expected) in [(&snapshot, "first"), (&finished, "first second")] {
+        assert_eq!(
+            snapshot
+                .fragments()
+                .iter()
+                .map(|f| f.display.as_str())
+                .collect::<Vec<_>>(),
+            ["question", "final plan", expected]
+        );
+    }
+    core.shutdown().await.unwrap();
 }

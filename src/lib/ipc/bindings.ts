@@ -26,6 +26,11 @@ export const commands = {
 	draftsClear: (target: ConversationTarget, options?: InvokeOptions) => __TAURI_INVOKE<null>("drafts_clear", { target }, options),
 	threadOpen: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("thread_open", { threadId }, options),
 	threadReadArchived: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<TimelineItem_Serialize[]>("thread_read_archived", { threadId }, options),
+	/**
+	 * The webview supplies neither a file path nor arbitrary bytes. Only the
+	 * native picker grants a destination. False means the user cancelled.
+	 */
+	threadExport: (threadId: string, options: ExportOptions, _options?: InvokeOptions) => __TAURI_INVOKE<boolean>("thread_export", { threadId, options }, _options),
 	threadStart: (target: ConversationTarget, input: DraftInput_Deserialize, revision: number, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("thread_start", { target, input, revision }, options),
 	threadResync: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("thread_resync", { threadId }, options),
 	threadSubmitDraft: (threadId: string, revision: number, intent: DeliveryIntent, options?: InvokeOptions) => __TAURI_INVOKE<SendOutcome_Serialize>("thread_submit_draft", { threadId, revision, intent }, options),
@@ -368,6 +373,13 @@ export type Draft_Serialize = {
 	revision: number,
 	input: DraftInput_Serialize,
 	updatedAt: number,
+};
+
+export type ExportOptions = {
+	timestamps: boolean,
+	reasoning: boolean,
+	tools: boolean,
+	fileChanges: boolean,
 };
 
 export type FileDiff = {

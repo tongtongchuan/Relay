@@ -317,6 +317,20 @@ def handle_turn_start(request_id, params):
     respond(request_id, {"turn": turn})
     notify("turn/started", {"threadId": thread["id"], "turn": turn})
 
+    if SCENARIO == "history_stream":
+        ref = {"threadId": thread["id"], "turnId": turn_id}
+        notify("turn/plan/updated", {**ref, "plan": [{"step": "temporary", "status": "pending"}]})
+        notify("item/completed", {**ref, "item": {"type": "plan", "id": "real-plan", "text": "final plan"}})
+        notify("item/started", {**ref, "item": {"type": "agentMessage", "id": "stream", "text": ""}})
+        notify("item/agentMessage/delta", {**ref, "itemId": "stream", "delta": "first"})
+        deadline = time.monotonic() + 8
+        while not (STATE_DIR / "continue").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        notify("item/agentMessage/delta", {**ref, "itemId": "stream", "delta": " second"})
+        turn["items"].append({"type": "agentMessage", "id": "stream", "text": "first second"})
+        complete_turn(thread, turn)
+        return
+
     if SCENARIO == "burst_then_exit":
         deadline = time.monotonic() + 4
         while not (STATE_DIR / "exit-now").exists() and time.monotonic() < deadline:
@@ -644,6 +658,9 @@ def handle_request(request_id, method, params):
         requested_roots = params.get("runtimeWorkspaceRoots")
         roots = list(requested_roots) if requested_roots is not None else [cwd]
         thread = new_thread(cwd, params.get("model"), roots)
+        if SCENARIO == "history_stream":
+            thread["historyMode"] = "paginated"
+            save_thread(thread)
         # Windows locks a process's cwd. Let offline-folder tests move it
         # while the simulated thread keeps its original working directory.
         if (STATE_DIR / "release-cwd").exists():
@@ -751,6 +768,50 @@ def handle_request(request_id, method, params):
             request_id,
             {"thread": public_thread(thread, include_turns=bool(params.get("includeTurns")))},
         )
+        return
+
+    if method in ("thread/turns/list", "thread/items/list"):
+        thread = load_thread(params["threadId"])
+        if not thread:
+            respond_error(request_id, -32004, "thread not found")
+            return
+        mode = thread.get("historyTest")
+        start = int(params.get("cursor", "opaque/0").split("/")[1])
+        if method == "thread/items/list":
+            if mode == "unsupported":
+                respond_error(request_id, -32601, "thread/items/list is not supported yet")
+                return
+            turn = next(t for t in thread["turns"] if t["id"] == params["turnId"])
+            rows = [{"turnId": turn["id"], "item": item, "outputDeferred": mode == "deferred"}
+                    for item in turn["items"]]
+            limit = 1
+        else:
+            rows = list(thread["turns"])
+            if params["sortDirection"] == "desc":
+                rows.reverse()
+            view = params.get("itemsView", "summary")
+            if view == "full" and mode in ("partial", "deferred", "unsupported"):
+                view = "summary"
+            rows = [dict(t, itemsView=view, items=t["items"] if view == "full" else []) for t in rows]
+            limit = params["limit"]
+        end = start + limit
+        data = rows[start:end]
+        cursor = f"opaque/{end}" if end < len(rows) else None
+        if start and mode == "failure":
+            respond_error(request_id, -32000, "failed to read next page")
+            return
+        if start and mode == "empty":
+            data = []
+        if start and mode == "cycle":
+            cursor = params["cursor"]
+        if start and mode == "missing":
+            data = data[1:]
+        if mode == "slow":
+            time.sleep(5)
+        page = {"data": data, "nextCursor": cursor}
+        if thread.get("historyMode") == "paginated" and params.get("itemsView") == "notLoaded":
+            page["itemsRevision"] = "v2" if mode == "changed" and params["sortDirection"] == "desc" else "v1"
+        respond(request_id, page)
         return
 
     if method == "thread/list":

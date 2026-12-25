@@ -249,29 +249,56 @@ fn map_item_kind(item: &ThreadItem) -> TimelineItemKind {
             for (index, input) in content.iter().enumerate() {
                 match input {
                     UserInput::Text { text, .. } => text_parts.push(text.clone()),
-                    UserInput::LocalImage { path, .. } => attachments.push(Attachment {
-                        id: format!("image-{id}-{index}"),
-                        path: path.clone(),
-                        name: file_name(path),
-                        mime_type: Some("image/*".to_string()),
-                    }),
-                    UserInput::Image { url: Some(url), .. } => {
-                        attachments.push(Attachment {
-                            id: format!("image-{id}-{index}"),
-                            path: url.clone(),
-                            name: file_name(url),
-                            mime_type: Some("image/*".to_string()),
-                        });
+                    UserInput::LocalImage { path, .. } | UserInput::LocalAudio { path } => {
+                        attachments.push(media_attachment(
+                            id,
+                            index,
+                            path,
+                            matches!(input, UserInput::LocalAudio { .. }),
+                        ));
+                    }
+                    UserInput::Image { url, .. } | UserInput::Audio { url, .. } => {
+                        attachments.push(media_attachment(
+                            id,
+                            index,
+                            url.as_deref().unwrap_or_default(),
+                            matches!(input, UserInput::Audio { .. }),
+                        ));
                     }
                     UserInput::Mention { name, .. } | UserInput::Skill { name, .. } => {
-                        text_parts.push(format!("@{name}"));
+                        text_parts.push(format!(
+                            "@{}",
+                            display_name(name).unwrap_or_else(|| "file".into())
+                        ));
                     }
-                    _ => {}
                 }
             }
+            let mut text = text_parts.join("\n");
+            // Non-image files sent by build_user_input are trailing markers.
+            // Restore them as chips, keeping their filesystem paths out of prose.
+            let mut files = Vec::new();
+            while let Some(marker) = text
+                .lines()
+                .next_back()
+                .and_then(|line| line.strip_prefix("[Attachment: "))
+                .and_then(|line| line.strip_suffix(']'))
+            {
+                let Some((name, path)) = marker.split_once(" at ") else {
+                    break;
+                };
+                files.push(Attachment {
+                    id: format!("file-{id}-{}", files.len()),
+                    path: path.to_owned(),
+                    name: Some(display_name(name).unwrap_or_else(|| "file".into())),
+                    mime_type: None,
+                });
+                text.truncate(text.rfind('\n').unwrap_or(0));
+            }
+            files.reverse();
+            files.append(&mut attachments);
             TimelineItemKind::UserMessage {
-                text: text_parts.join("\n"),
-                attachments,
+                text,
+                attachments: files,
             }
         }
         ThreadItem::AgentMessage { text, .. } => {
@@ -830,6 +857,41 @@ pub fn build_server_response(
             "Response kind does not match the pending request",
         )),
     }
+}
+
+fn media_attachment(id: &str, index: usize, path: &str, audio: bool) -> Attachment {
+    let kind = if audio { "audio" } else { "image" };
+    Attachment {
+        id: format!("{kind}-{id}-{index}"),
+        path: path.to_owned(),
+        name: Some(display_name(path).unwrap_or_else(|| kind.into())),
+        mime_type: Some(format!("{kind}/*")),
+    }
+}
+
+pub(crate) fn display_name(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("data:") || s.eq_ignore_ascii_case("blob:"))
+    {
+        return None;
+    }
+    let path = value.split(['?', '#']).next()?;
+    let name = if let Some((_, url)) = path.split_once("://") {
+        let (_, path) = url.split_once('/')?;
+        percent_encoding::percent_decode_str(path.rsplit('/').next()?).decode_utf8_lossy()
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    };
+    let name = name
+        .split(['?', '#'])
+        .next()?
+        .rsplit(['/', '\\'])
+        .next()?
+        .trim();
+    (!matches!(name, "" | "." | "..") && !name.chars().any(char::is_control))
+        .then(|| name.to_owned())
 }
 
 pub fn file_name(path: &str) -> Option<String> {

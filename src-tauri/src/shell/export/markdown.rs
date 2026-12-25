@@ -1,0 +1,179 @@
+use std::{fmt::Write, sync::LazyLock};
+
+use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag};
+use regex::Regex;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+use super::{ExportOptions, ShellLanguage};
+use crate::core::history::{HistorySnapshot, fragments::attachment_name};
+use crate::core::model::TimelineItemKind as Kind;
+
+pub(super) fn title(history: &HistorySnapshot, lang: ShellLanguage) -> String {
+    let title = history.title.trim();
+    if title.is_empty() {
+        return match lang {
+            ShellLanguage::En => "Untitled conversation",
+            ShellLanguage::ZhCn => "未命名对话",
+        }
+        .to_owned();
+    }
+    redact(title)
+}
+
+// Only mapped timeline fields reach this serializer. Also mask recognizable
+// credentials pasted into text or printed by a selected command.
+fn redact(text: &str) -> String {
+    static CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)\bbearer[ \t]+[a-z0-9._~+/=-]{6,}|\bsk-[a-z0-9_-]{16,}|",
+            r"\b(?:[a-z0-9_-]*api[_-]?key|(?:access|refresh|id)[_-]?token|password|authorization|cookie)",
+            r#"["']?[ \t]*[:=][ \t]*(?:(?:bearer|basic)[ \t]+)?(?:"[^"\n]*"|'[^'\n]*'|[^\s,;]+)"#,
+        )).expect("constant credential patterns")
+    });
+    CREDENTIAL.replace_all(text, "[redacted]").into_owned()
+}
+
+fn timestamp(ms: i64) -> Option<String> {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+        .ok()?
+        .format(&Rfc3339)
+        .ok()
+}
+
+// Only generated labels are escaped. Message bodies retain their Markdown.
+fn label(value: &str) -> String {
+    let mut result = String::new();
+    for ch in value.chars() {
+        if r#"\`*_{}[]<>#|~"#.contains(ch) {
+            result.push('\\')
+        }
+        result.push(if ch.is_control() { ' ' } else { ch });
+    }
+    result
+}
+
+fn fence(out: &mut String, language: &str, value: &str) {
+    let length = value
+        .split(|ch| ch != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or_default();
+    let marker = "`".repeat((length + 1).max(3));
+    writeln!(out, "{marker}{language}\n{value}").unwrap();
+    writeln!(out, "{marker}\n").unwrap();
+}
+
+fn body(out: &mut String, value: &str) {
+    out.push_str(value);
+    if !value.ends_with('\n') {
+        out.push('\n')
+    }
+    // A streaming message may stop mid-fence. Close it before the next role.
+    for (event, range) in Parser::new(value).into_offset_iter() {
+        if let Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) = event {
+            if range.end < value.trim_end().len() {
+                continue;
+            }
+            let block = &value[range];
+            let marker = block.chars().next().unwrap_or('`');
+            let count = block.chars().take_while(|&ch| ch == marker).count();
+            let last = block
+                .lines()
+                .next_back()
+                .unwrap_or("")
+                .trim_start_matches([' ', '>', '\t'])
+                .trim_end();
+            if !block.contains('\n') || last.len() < count || !last.chars().all(|c| c == marker) {
+                out.extend(std::iter::repeat_n(marker, count));
+                out.push('\n');
+            }
+        }
+    }
+    out.push('\n');
+}
+
+pub(super) fn render(
+    history: &HistorySnapshot,
+    opts: &ExportOptions,
+    lang: ShellLanguage,
+) -> String {
+    let tr = |en: &'static str, zh: &'static str| if lang == ShellLanguage::ZhCn { zh } else { en };
+    let mut out = format!("# {}\n\n", label(&title(history, lang)));
+    if history.running {
+        writeln!(
+            out,
+            "> {} {}\n",
+            tr("In progress · Snapshot at", "会话进行中 · 内容截至"),
+            timestamp(history.captured_at_ms).unwrap_or_default()
+        )
+        .unwrap();
+    }
+    for item in &history.items {
+        let heading = match &item.kind {
+            Kind::UserMessage { .. } => tr("User", "用户"),
+            Kind::AssistantMessage { .. } => "Codex",
+            Kind::Plan { .. } => "Plan",
+            Kind::Reasoning { .. } if opts.reasoning => tr("Reasoning", "思考记录"),
+            Kind::CommandExecution { .. } if opts.tools => tr("Command", "命令"),
+            Kind::McpToolCall { .. }
+            | Kind::DynamicToolCall { .. }
+            | Kind::SubAgentActivity { .. }
+                if opts.tools =>
+            {
+                tr("Tool call", "工具调用")
+            }
+            Kind::FileChange { .. } if opts.file_changes => tr("File changes", "文件变更"),
+            _ => continue,
+        };
+        writeln!(out, "## {heading}\n").unwrap();
+        if opts.timestamps
+            && item.created_at > 0
+            && let Some(at) = timestamp(item.created_at)
+        {
+            writeln!(out, "_{at}_\n").unwrap();
+        }
+        match &item.kind {
+            Kind::UserMessage { text, attachments } => {
+                if !text.is_empty() {
+                    body(&mut out, text)
+                }
+                for name in attachments.iter().filter_map(attachment_name) {
+                    writeln!(out, "- **{}** {}", tr("Attachment", "附件"), label(&name)).unwrap();
+                }
+                if !attachments.is_empty() {
+                    out.push('\n')
+                }
+            }
+            Kind::AssistantMessage { text } | Kind::Plan { text } => body(&mut out, text),
+            Kind::Reasoning { summary, content } => {
+                if !summary.is_empty() {
+                    body(&mut out, summary)
+                }
+                if !content.is_empty() && content != summary {
+                    body(&mut out, content)
+                }
+            }
+            Kind::CommandExecution {
+                command, output, ..
+            } => {
+                fence(&mut out, "sh", command);
+                if let Some(text) = output {
+                    fence(&mut out, "text", text)
+                }
+            }
+            Kind::McpToolCall { tool, status, .. }
+            | Kind::DynamicToolCall { tool, status, .. }
+            | Kind::SubAgentActivity { tool, status, .. } => {
+                writeln!(out, "{} · {}\n", label(tool), label(status)).unwrap();
+            }
+            Kind::FileChange { files, .. } => {
+                for file in files {
+                    writeln!(out, "**{}** · {}\n", label(&file.path), label(&file.kind)).unwrap();
+                    fence(&mut out, "diff", &file.diff);
+                }
+            }
+            _ => {}
+        }
+    }
+    redact(&out)
+}

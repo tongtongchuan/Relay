@@ -3,6 +3,7 @@ pub mod catalog;
 pub mod directories;
 pub mod errors;
 pub mod events;
+pub mod history;
 pub mod model;
 pub mod relay;
 pub mod runtime;

@@ -1,0 +1,248 @@
+//! Read-only app-server adapter. 0.179.0 advertises items/list but may
+//! reject it with -32601, so ask for full turns on the first pass.
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::HashSet;
+
+use super::engine::{HISTORY_TIMEOUT, ProcessCodexEngine};
+use super::mapping;
+use super::protocol::{ThreadItem, ThreadReadResponse, ThreadStatus, Turn};
+use super::transport::Transport;
+use crate::core::errors::CoreResult;
+use crate::core::history::{HistorySnapshot, TurnBoundary, incomplete};
+use crate::core::model::TimelineItem;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Page {
+    data: Vec<Value>,
+    next_cursor: Option<String>,
+    items_revision: Option<String>,
+}
+
+struct Pages<'a> {
+    transport: &'a Transport,
+    method: &'static str,
+    params: Value,
+    seen: HashSet<String>,
+    done: bool,
+}
+
+impl<'a> Pages<'a> {
+    fn new(transport: &'a Transport, method: &'static str, params: Value) -> Self {
+        Self {
+            transport,
+            method,
+            params,
+            seen: HashSet::new(),
+            done: false,
+        }
+    }
+    async fn next(&mut self) -> CoreResult<Option<Page>> {
+        if self.done {
+            return Ok(None);
+        }
+        let page: Page = self
+            .transport
+            .request(self.method, self.params.clone(), Some(HISTORY_TIMEOUT))
+            .await?;
+        if page.data.is_empty() && (page.next_cursor.is_some() || !self.seen.is_empty()) {
+            return Err(incomplete("Empty continuation page"));
+        }
+        if let Some(cursor) = &page.next_cursor {
+            if cursor.is_empty() || !self.seen.insert(cursor.clone()) {
+                return Err(incomplete("Invalid continuation cursor"));
+            }
+            self.params["cursor"] = json!(cursor);
+        } else {
+            self.done = true;
+        }
+        Ok(Some(page))
+    }
+}
+
+impl ProcessCodexEngine {
+    pub(crate) async fn read_history(&self, id: &str) -> CoreResult<HistorySnapshot> {
+        let transport = self.spawn_initialized(None).await?;
+        let result = read(&transport, id).await;
+        transport.close().await;
+        result.map_err(|err| {
+            if err.code == crate::core::errors::codes::HISTORY_INCOMPLETE {
+                err
+            } else {
+                incomplete(&err.to_string())
+            }
+        })
+    }
+}
+
+async fn read(transport: &Transport, id: &str) -> CoreResult<HistorySnapshot> {
+    let meta: ThreadReadResponse = transport
+        .request(
+            "thread/read",
+            json!({"threadId":id,"includeTurns":false}),
+            Some(HISTORY_TIMEOUT),
+        )
+        .await?;
+    if meta.thread.id != id {
+        return Err(incomplete("Unexpected thread ID"));
+    }
+    // Full pages can omit the revision even on paginated threads. Obtain
+    // one before requesting items and check it again on the header walk.
+    let mut revision = if meta.thread.history_mode.as_deref() == Some("paginated") {
+        let first: Page = transport
+            .request(
+                "thread/turns/list",
+                json!({"threadId":id,"itemsView":"notLoaded","sortDirection":"asc","limit":1}),
+                Some(HISTORY_TIMEOUT),
+            )
+            .await?;
+        first.items_revision
+    } else {
+        None
+    };
+    let mut turns = Vec::new();
+    let mut items = Vec::new();
+    let mut pages = Pages::new(
+        transport,
+        "thread/turns/list",
+        json!({"threadId":id,"itemsView":"full","sortDirection":"asc","limit":32,"deferImages":true}),
+    );
+    while let Some(page) = pages.next().await? {
+        check_revision(&mut revision, page.items_revision)?;
+        let before = turns.len();
+        for mut raw in page.data {
+            let data = take_items(&mut raw)?;
+            let turn: Turn = serde_json::from_value(raw)?;
+            let header = TurnBoundary::from(&turn);
+            let mut batch = match turn.items_view.as_deref() {
+                None | Some("full") => data
+                    .into_iter()
+                    .map(|v| map_item(v, &header, None))
+                    .collect::<CoreResult<Vec<_>>>()?,
+                Some("summary" | "notLoaded") => read_items(transport, id, &header, &data).await?,
+                _ => return Err(incomplete("Unknown history view")),
+            };
+            if turns.last() == Some(&header) {
+                if !items.ends_with(&batch) {
+                    return Err(incomplete("Changed turn at page boundary"));
+                }
+                continue;
+            }
+            turns.push(header);
+            items.append(&mut batch);
+        }
+        if before == turns.len() && !pages.done {
+            return Err(incomplete("No new turns"));
+        }
+    }
+    // The CLI can return null revisions. An independent, cheap reverse walk
+    // checks missing pages, order and terminal states without decoding cursors.
+    let mut headers = Pages::new(
+        transport,
+        "thread/turns/list",
+        json!({"threadId":id,"itemsView":"notLoaded","sortDirection":"desc","limit":256}),
+    );
+    let mut expected = turns.iter().rev();
+    let mut previous = None;
+    while let Some(page) = headers.next().await? {
+        if revision.is_some() && page.items_revision.is_none() {
+            return Err(incomplete("Lost history revision"));
+        }
+        check_revision(&mut revision, page.items_revision)?;
+        for raw in page.data {
+            let header = TurnBoundary::from(&serde_json::from_value::<Turn>(raw)?);
+            if previous.as_ref() == Some(&header) {
+                continue;
+            }
+            if expected.next() != Some(&header) {
+                return Err(incomplete("Turn list changed or missing a page"));
+            }
+            previous = Some(header);
+        }
+    }
+    if expected.next().is_some() {
+        return Err(incomplete("Incomplete turn list"));
+    }
+    let running = matches!(meta.thread.status, Some(ThreadStatus::Active { .. }))
+        || turns.last().is_some_and(|t| t.status == "inProgress");
+    HistorySnapshot::new(id, meta.thread.name, running, turns, items)
+}
+
+fn check_revision(saved: &mut Option<String>, current: Option<String>) -> CoreResult<()> {
+    if let Some(current) = current
+        && *saved.get_or_insert_with(|| current.clone()) != current
+    {
+        return Err(incomplete("History revision changed"));
+    }
+    Ok(())
+}
+
+fn take_items(raw: &mut Value) -> CoreResult<Vec<Value>> {
+    let items = raw
+        .get_mut("items")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| incomplete("Missing turn items"))?;
+    Ok(std::mem::take(items))
+}
+
+fn map_item(raw: Value, turn: &TurnBoundary, time: Option<i64>) -> CoreResult<TimelineItem> {
+    let missing = match raw["type"].as_str() {
+        Some("agentMessage" | "plan") => !raw["text"].is_string(),
+        Some("userMessage") => !raw["content"].is_array(),
+        Some("fileChange") => !raw["changes"].is_array(),
+        _ => false,
+    };
+    if missing || raw["outputDeferred"] == true || raw["id"].as_str().is_none_or(str::is_empty) {
+        return Err(incomplete("Incomplete item"));
+    }
+    let created = time
+        .or_else(|| raw["startedAtMs"].as_i64())
+        .or(turn.started_at_ms)
+        .unwrap_or_default();
+    let id = raw["id"].as_str().unwrap_or_default().to_owned();
+    let mut item = mapping::map_item(
+        &turn.id,
+        &serde_json::from_value::<ThreadItem>(raw)?,
+        created,
+    );
+    // Unknown kinds are never searched/exported. Preserve their actual ID for boundaries.
+    item.id = id;
+    Ok(item)
+}
+
+async fn read_items(
+    transport: &Transport,
+    id: &str,
+    turn: &TurnBoundary,
+    summary: &[Value],
+) -> CoreResult<Vec<TimelineItem>> {
+    let mut pages = Pages::new(
+        transport,
+        "thread/items/list",
+        json!({"threadId":id,"turnId":turn.id,"sortDirection":"asc","limit":128,"deferImages":true}),
+    );
+    let mut items = Vec::new();
+    while let Some(page) = pages.next().await? {
+        for mut entry in page.data {
+            if entry["turnId"] != turn.id || entry["outputDeferred"] == true {
+                return Err(incomplete("Wrong turn or output deferred"));
+            }
+            items.push(map_item(
+                entry["item"].take(),
+                turn,
+                entry["startedAtMs"].as_i64(),
+            )?);
+        }
+    }
+    if items.is_empty() {
+        return Err(incomplete("No items for partial turn"));
+    }
+    let mut ordered = items.iter();
+    for anchor in summary {
+        if !ordered.any(|item| anchor["id"] == item.id) {
+            return Err(incomplete("Item page missing a summary anchor"));
+        }
+    }
+    Ok(items)
+}

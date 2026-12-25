@@ -651,6 +651,7 @@ impl ThreadRuntime {
             state.last_error = None;
             self.set_status(&mut state, ThreadLifecycleStatus::Running, id, None);
         }
+        state.history.record(turn);
         for item in mapping::map_turn_items(turn) {
             self.upsert_item(&mut state, item);
         }

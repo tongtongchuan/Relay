@@ -23,6 +23,7 @@ pub mod codes {
     pub const PROJECT_MULTI_ROOT_UNSUPPORTED: &str = "project.multi_root_unsupported";
     pub const SESSION_NOT_FOUND: &str = "thread.not_found";
     pub const SESSION_MISSING: &str = "thread.missing";
+    pub const HISTORY_INCOMPLETE: &str = "thread.history_incomplete";
     pub const THREAD_NOT_READY: &str = "thread.not_ready";
     pub const THREAD_NOT_ACTIVE: &str = "thread.not_active";
     pub const DELIVERY_UNCERTAIN: &str = "thread.delivery_uncertain";

@@ -10,7 +10,7 @@ use crate::core::directories::{is_same_path, path_key};
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{
     CodexDefaults, CodexProbe, CodexProbeStatus, CollaborationModeInfo, FileSearchResult,
-    ModelInfo, ThreadMetadata, TimelineItem,
+    ModelInfo, ThreadMetadata,
 };
 
 use super::CodexCatalog;
@@ -167,23 +167,6 @@ impl ProcessCodexEngine {
             .await;
         let _ = transport.close().await;
         result
-    }
-
-    /// Archived history never needs a live runtime, even when the thread is empty.
-    pub(crate) async fn read_history(&self, thread_id: &str) -> CoreResult<Vec<TimelineItem>> {
-        let value = self
-            .request_one_shot(
-                None,
-                "thread/read",
-                serde_json::to_value(ThreadReadParams {
-                    thread_id: thread_id.to_string(),
-                    include_turns: Some(true),
-                })?,
-                Some(HISTORY_TIMEOUT),
-            )
-            .await?;
-        let response: ThreadReadResponse = serde_json::from_value(value)?;
-        Ok(mapping::map_history(&response.thread))
     }
 
     async fn request_one_shot(
