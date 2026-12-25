@@ -15,6 +15,8 @@ export interface ThreadHeaderProps {
   sidebarVisible: boolean;
   onShowSidebar: () => void;
   onBackToParent?: () => void;
+  directoryPath?: string;
+  onRelocate?: () => void;
   onOpenFolder?: () => void;
   onUnarchive?: () => void;
   onDelete?: () => void;
@@ -27,11 +29,14 @@ export function ThreadHeader({
   sidebarVisible,
   onShowSidebar,
   onBackToParent,
+  directoryPath,
+  onRelocate,
   onOpenFolder,
   onUnarchive,
   onDelete,
 }: ThreadHeaderProps) {
   const { t } = useI18n();
+  const path = project ? primaryPath(project) : directoryPath;
   const archived = session?.session.archivedAt != null;
   const threadId = snapshot?.threadId ?? session?.session.threadId;
   const title = snapshot || session
@@ -97,7 +102,12 @@ export function ThreadHeader({
           {snapshot.status === "idle" ? t("app.ready") : t(`sidebar.status.${snapshot.status}`)}
         </span>
       ) : null}
-      {project && onOpenFolder ? (
+      {directoryPath && onOpenFolder && (
+        <Button variant="ghost" size="icon" title={directoryPath} aria-label={t("sidebar.menu.openFolder")} onClick={onOpenFolder}>
+          <FolderOpen className="size-4" aria-hidden="true" />
+        </Button>
+      )}
+      {path && onOpenFolder ? (
         <DropdownMenu
           label={t("thread.more")}
           trigger={
@@ -107,7 +117,10 @@ export function ThreadHeader({
           }
           items={[
             { id: "open", label: t("sidebar.menu.openFolder"), icon: FolderOpen, onSelect: onOpenFolder },
-            { id: "path", label: t("thread.copyPath"), icon: Copy, onSelect: () => void copy(primaryPath(project)) },
+            { id: "path", label: t("thread.copyPath"), icon: Copy, onSelect: () => void copy(path) },
+            ...(onRelocate ? [{
+              id: "locate", label: t("directory.locate"), icon: FolderOpen, onSelect: onRelocate,
+            }] : []),
             ...(threadId ? [{
               id: "id", label: t("thread.copyId"), icon: Copy, onSelect: () => void copy(threadId),
             }] : []),

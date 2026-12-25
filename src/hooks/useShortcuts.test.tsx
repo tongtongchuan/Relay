@@ -61,7 +61,10 @@ describe("useShortcuts", () => {
     renderHook(() => useShortcuts(actions, true), { wrapper });
 
     fireEvent.keyDown(window, { key: "n", ctrlKey: true });
-    expect(actions.newThread).toHaveBeenCalledWith(1);
+    expect(actions.newThread).toHaveBeenCalledExactlyOnceWith(null);
+    fireEvent.keyDown(window, { key: "n", metaKey: true });
+    expect(actions.newThread).toHaveBeenCalledTimes(2);
+    expect(actions.newThread).toHaveBeenLastCalledWith(null);
 
     fireEvent.keyDown(window, { key: "b", metaKey: true });
     expect(useAppStore.getState().sidebarVisible).toBe(false);

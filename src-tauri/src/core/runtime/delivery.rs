@@ -386,3 +386,30 @@ impl ThreadRuntime {
         Ok(())
     }
 }
+
+impl ThreadRuntime {
+    pub(super) async fn start_first_turn(
+        &self,
+        id: &str,
+        input: &crate::core::model::DraftInput,
+        plan: Option<PlanSupport>,
+    ) -> CoreResult<()> {
+        let _options = self.gate.options.lock().await;
+        let prepared = self.prepare_turn_locked(plan).await?;
+        self.store.transition_start(id, "created", "uncertain")?;
+        match self
+            .submit_turn_locked(prepared, input.text.trim(), &input.attachments)
+            .await
+        {
+            Ok(turn_id) if turn_id.trim().is_empty() => {
+                Err(CoreError::new(codes::DELIVERY_UNCERTAIN, "Missing turn id"))
+            }
+            Ok(_) => Ok(()),
+            Err(RequestFailure::Rejected(error)) => {
+                self.store.transition_start(id, "uncertain", "created")?;
+                Err(error)
+            }
+            Err(failure) => Err(delivery_error(failure)),
+        }
+    }
+}

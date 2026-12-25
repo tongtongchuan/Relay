@@ -138,9 +138,11 @@ export function Composer({
   }, [mentionIndex, mentionResults]);
 
   const conversationKey = targetKey(target);
+  const canSearch = target.kind !== "newIndependent"
+    || (!!draft?.recovery && !!input.value.submissionId && draft.input.submissionId === input.value.submissionId);
   const mentionKey = mention ? `${mention.start}:${mention.end}:${mention.query}` : "";
   useEffect(() => {
-    if (!mention) return;
+    if (!mention || !canSearch) return;
     const seq = ++mentionSeq.current;
     const timer = setTimeout(() => {
       if (seq !== mentionSeq.current) return;
@@ -162,7 +164,7 @@ export function Composer({
     return () => { clearTimeout(timer); mentionSeq.current++; };
     // mentionKey is a stable serialization of the mention state.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ipc, mentionKey, conversationKey]);
+  }, [ipc, mentionKey, conversationKey, canSearch]);
 
   const refreshModels = () => {
     void queryClient.refetchQueries(
@@ -200,7 +202,7 @@ export function Composer({
   const controlsDisabled = draftLoading || archived || busyAction !== null;
 
   const updateMentionFromCaret = (value: string, caret: number) => {
-    const next = detectMention(value, caret);
+    const next = canSearch ? detectMention(value, caret) : null;
     setMention(next);
     if (!next) {
       mentionSeq.current += 1;

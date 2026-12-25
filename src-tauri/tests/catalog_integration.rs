@@ -1052,3 +1052,39 @@ fn drafts_are_isolated_across_targets_and_snapshots_survive_restart() {
     assert_eq!(store.list_queue("two").unwrap(), vec![queued]);
     assert_eq!(store.visible_session("two").unwrap(), fork);
 }
+
+#[test]
+fn independent_root_and_draft_selection_persist_without_creating_a_project() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("catalog.db");
+    let root = dir.path().join("custom");
+    fs::create_dir(&root).unwrap();
+    let store = Store::open(&db).unwrap();
+    store
+        .update_settings(&SettingsUpdate {
+            independent_root: Some(root.to_str().unwrap().into()),
+            clear_last_project: true,
+            clear_last_thread: true,
+            ..Default::default()
+        })
+        .unwrap();
+    drop(store);
+    let store = Store::open(&db).unwrap();
+    let settings = store.get_settings().unwrap();
+    assert!(settings.last_independent_draft);
+    assert_eq!(
+        settings.independent_root.unwrap(),
+        relay_lib::core::directories::normalize_directory(root.to_str().unwrap()).unwrap()
+    );
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    assert!(store.list_projects().unwrap().is_empty());
+    let reset = store
+        .update_settings(&SettingsUpdate {
+            clear_independent_root: true,
+            last_project_id: Some(3),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!reset.last_independent_draft);
+    assert!(reset.independent_root.is_none());
+}

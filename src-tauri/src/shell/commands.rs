@@ -238,8 +238,33 @@ pub async fn thread_cleanup_missing(
 }
 
 #[tauri::command]
-pub async fn thread_delete(state: State<'_, AppState>, thread_id: String) -> CoreResult<()> {
-    state.core.delete_thread(&thread_id).await
+pub async fn thread_delete(
+    state: State<'_, AppState>,
+    thread_id: String,
+    trash_path: Option<String>,
+) -> CoreResult<bool> {
+    if let Some(path) = trash_path {
+        return state.core.delete_with_trash(&thread_id, &path).await;
+    }
+    state.core.delete_thread(&thread_id).await?;
+    Ok(true)
+}
+
+#[tauri::command]
+pub async fn trash_candidate(
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> CoreResult<Option<String>> {
+    state.core.trash_candidate(&thread_id)
+}
+
+#[tauri::command]
+pub async fn directory_relocate(
+    state: State<'_, AppState>,
+    target: ConversationTarget,
+    path: String,
+) -> CoreResult<()> {
+    state.core.relocate_directory(&target, &path).await
 }
 
 #[tauri::command]
@@ -622,7 +647,15 @@ pub async fn updater_install(
 }
 
 #[tauri::command]
-pub async fn app_confirm_quit(app: AppHandle, state: State<'_, AppState>) -> CoreResult<()> {
+pub async fn app_confirm_quit(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    confirmed: bool,
+) -> CoreResult<()> {
+    if !confirmed && state.core.has_running_threads().await {
+        super::lifecycle::request_app_quit(&app);
+        return Ok(());
+    }
     finish_quit(&app, &state).await;
     Ok(())
 }

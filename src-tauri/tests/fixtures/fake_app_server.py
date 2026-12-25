@@ -531,7 +531,12 @@ def handle_request(request_id, method, params):
             deadline = time.monotonic() + 8
             while not (STATE_DIR / "release-start").exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
+        if SCENARIO == "reject_start":
+            respond_error(request_id, -32602, "rejected start")
+            return
         thread = new_thread(params.get("cwd"), params.get("model"))
+        if SCENARIO == "lost_start":
+            sys.exit(7)
         respond(
             request_id,
             {

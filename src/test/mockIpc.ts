@@ -30,6 +30,8 @@ export function makeProject(id: number, displayName: string, path = "/home/dev/d
 export const sampleProject = makeProject(1, "Demo Project");
 
 export const sampleSettings: AppSettings = {
+  independentRoot: null,
+  lastIndependentDraft: false,
   theme: "light",
   language: "en",
   defaultApprovalPreset: "readOnly",
@@ -172,6 +174,7 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
     threadOpen: vi.fn(async () => makeSnapshot()),
     threadReadArchived: vi.fn(async () => []),
     threadStart: vi.fn<RelayIpc["threadStart"]>(async (target) => {
+      if (target.kind === "newIndependent") return makeSnapshot({ projectId: null, directoryId: 1 });
       if (target.kind !== "newProject") throw new Error("Expected a new project conversation");
       return makeSnapshot({ projectId: target.projectId });
     }),
@@ -194,7 +197,9 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
     threadArchive: vi.fn(async () => undefined),
     threadUnarchive: vi.fn(async () => undefined),
     threadCleanupMissing: vi.fn(async () => undefined),
-    threadDelete: vi.fn(async () => undefined),
+    threadDelete: vi.fn(async () => true),
+    trashCandidate: vi.fn(async () => null),
+    directoryRelocate: vi.fn(async () => undefined),
     threadFork: vi.fn(async () => makeSnapshot({ threadId: "thread-fork" })),
     threadCompact: vi.fn(async () => undefined),
     threadSetGoal: vi.fn(async () => null),

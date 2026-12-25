@@ -84,10 +84,10 @@ impl Store {
         restore_project_id: Option<i64>,
         now: i64,
     ) -> CoreResult<ProjectAddResult> {
-        let path = normalize_directory(path)?;
         let display_name = display_name.map(str::trim).filter(|name| !name.is_empty());
         let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let path = normalize_directory(path)?;
         let candidates = tx
             .prepare(
                 "SELECT p.id, p.display_name, p.removed_at FROM projects p
@@ -136,9 +136,9 @@ impl Store {
     }
 
     pub fn add_project_folder(&self, id: i64, path: &str) -> CoreResult<Project> {
-        let path = normalize_directory(path)?;
         let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let path = normalize_directory(path)?;
         if tx.execute("UPDATE projects SET folder_revision = folder_revision + 1 WHERE id = ?1 AND removed_at IS NULL", [id])? == 0 {
             return Err(missing_project());
         }
@@ -188,8 +188,8 @@ impl Store {
     }
 
     pub fn register_directory(&self, path: &str, source: DirectorySource) -> CoreResult<Directory> {
-        let path = normalize_directory(path)?;
         let conn = self.conn.lock();
+        let path = normalize_directory(path)?;
         let origin = match source {
             DirectorySource::Relay => "relay",
             DirectorySource::User => "user",
@@ -202,22 +202,28 @@ impl Store {
             id: conn.last_insert_rowid(),
             path,
             source,
+            identity: None,
         })
     }
 
     pub fn get_directory(&self, id: i64) -> CoreResult<Directory> {
         let conn = self.conn.lock();
-        let (path, source): (String, String) = conn.query_row(
-            "SELECT path, source FROM directories WHERE id = ?1",
+        let (path, source, identity): (String, String, Option<String>) = conn.query_row(
+            "SELECT path, source, identity FROM directories WHERE id = ?1 AND trashed=0",
             [id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         let source = match source.as_str() {
             "relay" => DirectorySource::Relay,
             "user" => DirectorySource::User,
             _ => return Err(CoreError::internal("Unknown directory source")),
         };
-        Ok(Directory { id, path, source })
+        Ok(Directory {
+            id,
+            path,
+            source,
+            identity,
+        })
     }
 
     pub fn resolve_target(
@@ -225,7 +231,12 @@ impl Store {
         target: &ConversationTarget,
     ) -> CoreResult<Option<SessionLocation>> {
         let project_id = match target {
-            ConversationTarget::NewIndependent => return Ok(None),
+            ConversationTarget::NewIndependent => {
+                return self
+                    .draft_directory_id()?
+                    .map(|id| self.directory_location(id))
+                    .transpose();
+            }
             ConversationTarget::NewProject { project_id } => *project_id,
             ConversationTarget::Session { thread_id } => {
                 let session = self.visible_session(thread_id)?;

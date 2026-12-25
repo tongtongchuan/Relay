@@ -84,6 +84,12 @@ async fn harness(scenario: &str) -> (Harness, PathBuf) {
     let state_dir = dir.path().join("state");
     std::fs::create_dir_all(&project_dir).unwrap();
     std::fs::create_dir_all(&state_dir).unwrap();
+    let core = open_core(&dir, scenario);
+    (Harness { _dir: dir, core }, project_dir)
+}
+
+fn open_core(dir: &TempDir, scenario: &str) -> Arc<RelayCore> {
+    let state_dir = dir.path().join("state");
     let log_path = dir.path().join("fake-codex.jsonl");
     let launch = CodexLaunch::custom(
         python_program(),
@@ -106,8 +112,7 @@ async fn harness(scenario: &str) -> (Harness, PathBuf) {
         codex_custom_path: None,
         stderr_log_path: None,
     };
-    let core = Arc::new(RelayCore::open_with_engine(config, engine).unwrap());
-    (Harness { _dir: dir, core }, project_dir)
+    Arc::new(RelayCore::open_with_engine(config, engine).unwrap())
 }
 
 async fn add_project(core: &RelayCore, path: &Path) -> Project {
@@ -2092,5 +2097,260 @@ async fn redirected_directory_blocks_execution_and_search_but_not_draft_or_sessi
     );
     assert_eq!(h.core.get_draft(&target).await.unwrap(), Some(draft));
     assert_eq!(std::fs::read_dir(outside).unwrap().count(), 0);
+    h.core.shutdown().await.unwrap();
+}
+
+fn independent_input() -> DraftInput {
+    DraftInput {
+        submission_id: Some(uuid::Uuid::new_v4().to_string()),
+        options: DraftOptions {
+            approval_preset: Some(ApprovalPreset::WorkspaceWrite),
+            model: Some("gpt-5".into()),
+            thinking: Some("medium".into()),
+            ..Default::default()
+        },
+        ..message("年度工作总结?/<>: \nignore")
+    }
+}
+
+impl Harness {
+    async fn restart(&mut self, scenario: &str) {
+        self.core.shutdown().await.unwrap();
+        self.core = open_core(&self._dir, scenario);
+    }
+
+    async fn set_root(&self, path: &Path) {
+        self.core
+            .update_settings(relay_lib::core::model::SettingsUpdate {
+                independent_root: Some(path.to_str().unwrap().to_owned()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+
+    fn count_rpc(&self, method: &str) -> usize {
+        std::fs::read_to_string(self._dir.path().join("fake-codex.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains(&format!("\"{method}\"")))
+            .count()
+    }
+}
+
+#[tokio::test]
+async fn independent_zero_projects_restart_double_send_and_shared_fork_lifetime() {
+    use std::fs;
+    let (mut h, root) = harness("complete").await;
+    let target = ConversationTarget::NewIndependent;
+    h.set_root(&root).await;
+    assert!(h.core.list_projects().await.unwrap().is_empty());
+    let mut input = independent_input();
+    let image = h._dir.path().join("paste.png");
+    fs::write(&image, b"fixture").unwrap();
+    input.attachments.push(relay_lib::core::model::Attachment {
+        id: "paste".into(),
+        path: image.to_str().unwrap().into(),
+        ..Default::default()
+    });
+    input.options.plan_mode = true;
+    let saved = h.core.save_draft(&target, input.clone()).await.unwrap();
+    h.restart("complete").await;
+    assert_eq!(h.core.get_draft(&target).await.unwrap(), Some(saved));
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    assert!(
+        h.core
+            .search_files(&target, "note")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let mut events = h.core.subscribe_events();
+    let (first, duplicate) = tokio::join!(
+        h.core.start_thread(&target, input.clone()),
+        h.core.start_thread(&target, input.clone())
+    );
+    let first = first.unwrap();
+    let id = &first.thread_id;
+    assert_eq!(duplicate.unwrap().thread_id, *id);
+    wait_for_status(&mut events, id, ThreadLifecycleStatus::Idle).await;
+    assert!(h.core.get_draft(&target).await.unwrap().is_none());
+    assert!(h.core.resolve_target(&target).unwrap().is_none());
+    assert_eq!(h.count_rpc("thread/start"), 1);
+    assert_eq!(h.count_rpc("turn/start"), 1);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    let session = ConversationTarget::session(id);
+    let location = h.core.resolve_target(&session).unwrap().unwrap();
+    assert_eq!(location.roots, vec![location.cwd.clone()]);
+    let path = Path::new(&location.cwd);
+    let name = path.file_name().unwrap().to_str().unwrap();
+    assert_eq!(&name[10..], " 年度工作总结");
+    assert!(chrono::NaiveDate::parse_from_str(&name[..10], "%Y-%m-%d").is_ok());
+    let turn = &h.last_turn_start()["message"];
+    assert_eq!(turn["params"]["cwd"], location.cwd);
+    assert_eq!(
+        turn["params"]["sandboxPolicy"]["writableRoots"],
+        serde_json::json!([location.cwd])
+    );
+    assert_eq!(
+        turn["params"]["input"][1]["path"],
+        input.attachments[0].path
+    );
+    assert_eq!(turn["params"]["collaborationMode"]["mode"], "plan");
+    assert_eq!(
+        h.core.search_files(&session, "README").await.unwrap()[0].root,
+        location.cwd
+    );
+    h.core.rename_thread(id, "Renamed").await.unwrap();
+    let next = h._dir.path().join("next");
+    fs::create_dir(&next).unwrap();
+    h.set_root(&next).await;
+    assert_eq!(h.core.resolve_target(&session).unwrap().unwrap(), location);
+    fs::write(path.join("notes.txt"), "keep").unwrap();
+    let fork = h.core.fork_thread(id).await.unwrap();
+    assert_eq!(first.directory_id, fork.directory_id);
+    h.core.archive_thread(&fork.thread_id).await.unwrap();
+    assert!(h.core.trash_candidate(id).unwrap().is_none());
+    assert!(!h.core.delete_with_trash(id, &location.cwd).await.unwrap());
+    assert!(path.is_dir());
+    assert_eq!(
+        h.core
+            .visible_session(&fork.thread_id)
+            .unwrap()
+            .forked_from
+            .as_deref(),
+        Some(id.as_str())
+    );
+    h.core.unarchive_thread(&fork.thread_id).await.unwrap();
+    h.core.open_thread(&fork.thread_id).await.unwrap();
+    h.core.delete_thread(&fork.thread_id).await.unwrap();
+    assert_eq!(fs::read_to_string(path.join("notes.txt")).unwrap(), "keep");
+    assert!(h.core.start_thread(&target, input).await.is_err());
+    let second = independent_input();
+    h.core.save_draft(&target, second.clone()).await.unwrap();
+    h.core.start_thread(&target, second).await.unwrap();
+    assert_eq!(fs::read_dir(next).unwrap().count(), 1);
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn independent_restart_reuses_only_confirmed_steps() {
+    use relay_lib::core::model::FirstDelivery;
+    for (scenario, stage, starts, turns) in [
+        ("reject_start", FirstDelivery::Allocated, 2, 1),
+        ("turn_start_error", FirstDelivery::Created, 1, 2),
+        ("lost_first_reply", FirstDelivery::Uncertain, 1, 1),
+        ("lost_start", FirstDelivery::Starting, 1, 0),
+    ] {
+        let (mut h, root) = harness(scenario).await;
+        let target = ConversationTarget::NewIndependent;
+        let input = independent_input();
+        h.set_root(&root).await;
+        h.core.save_draft(&target, input.clone()).await.unwrap();
+        h.core
+            .start_thread(&target, input.clone())
+            .await
+            .unwrap_err();
+        let original = h.core.resolve_target(&target).unwrap().unwrap();
+        h.restart("complete").await;
+        let draft = h.core.get_draft(&target).await.unwrap().unwrap();
+        assert_eq!(draft.recovery.as_ref(), Some(&stage));
+        assert_eq!(draft.input, input);
+        let sessions = h
+            .core
+            .list_sessions(SessionScope::Independent, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            h.core.resolve_target(&target).unwrap(),
+            Some(original.clone())
+        );
+        let result = h.core.start_thread(&target, input.clone()).await;
+        match stage {
+            FirstDelivery::Starting => assert_eq!(result.unwrap_err().code, codes::START_UNCERTAIN),
+            FirstDelivery::Uncertain => {
+                assert_eq!(result.unwrap_err().code, codes::DELIVERY_UNCERTAIN);
+                let restored = h
+                    .core
+                    .open_thread(&sessions[0].session.thread_id)
+                    .await
+                    .unwrap();
+                assert!(!restored.items.is_empty());
+                assert_eq!(
+                    h.core.get_draft(&target).await.unwrap().unwrap().input,
+                    input
+                );
+            }
+            _ => {
+                let snapshot = result.unwrap();
+                assert_eq!(snapshot.directory_id, original.directory_id());
+                if let Some(previous) = sessions.first() {
+                    assert_eq!(snapshot.thread_id, previous.session.thread_id);
+                }
+                h.restart("complete").await;
+                assert_eq!(
+                    h.core.start_thread(&target, input).await.unwrap().thread_id,
+                    snapshot.thread_id
+                );
+            }
+        }
+        assert_eq!(h.count_rpc("thread/start"), starts, "{scenario}");
+        assert_eq!(h.count_rpc("turn/start"), turns, "{scenario}");
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
+        h.core.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn independent_validates_before_allocating_and_can_locate_a_moved_directory() {
+    let (h, root) = harness("reject_start").await;
+    let target = ConversationTarget::NewIndependent;
+    h.set_root(&root).await;
+    let mut bad = independent_input();
+    bad.attachments
+        .push(relay_lib::core::model::Attachment::default());
+    let mut invalid = independent_input();
+    invalid.options.thinking = Some("invalid".into());
+    for input in [bad, invalid] {
+        h.core.save_draft(&target, input.clone()).await.unwrap();
+        assert!(h.core.start_thread(&target, input.clone()).await.is_err());
+        assert_eq!(
+            h.core.get_draft(&target).await.unwrap().unwrap().input,
+            input
+        );
+    }
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    let input = independent_input();
+    h.core.save_draft(&target, input.clone()).await.unwrap();
+    let moved = h._dir.path().join("moved");
+    std::fs::rename(&root, &moved).unwrap();
+    assert_eq!(
+        h.core
+            .start_thread(&target, input.clone())
+            .await
+            .unwrap_err()
+            .code,
+        codes::DIRECTORY_INVALID
+    );
+    assert_eq!(h.count_rpc("thread/start"), 0);
+    std::fs::rename(&moved, &root).unwrap();
+    h.core
+        .start_thread(&target, input.clone())
+        .await
+        .unwrap_err();
+    let location = h.core.resolve_target(&target).unwrap().unwrap();
+    std::fs::rename(&location.cwd, &moved).unwrap();
+    h.core.start_thread(&target, input).await.unwrap_err();
+    assert_eq!(h.count_rpc("thread/start"), 1);
+    h.core
+        .relocate_directory(&target, moved.to_str().unwrap())
+        .await
+        .unwrap();
+    let relocated = h.core.resolve_target(&target).unwrap().unwrap();
+    assert_eq!(relocated.directory_id(), location.directory_id());
+    assert_eq!(
+        relocated.checked_cwd().unwrap(),
+        relay_lib::core::directories::normalize_directory(moved.to_str().unwrap()).unwrap()
+    );
     h.core.shutdown().await.unwrap();
 }

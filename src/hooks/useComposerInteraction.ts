@@ -98,8 +98,8 @@ export function useComposerInteraction(
       setInlineError(null);
       // A queued draft write can outlive this editor before IPC even starts.
       const { navigationRevision } = useAppStore.getState();
-      return input.startThread(() =>
-        actions.startThread(target, { ...input.value, text: trimmed, options }, navigationRevision),
+      return input.startThread({ ...input.value, text: trimmed, options },
+        (message) => actions.startThread(target, message, navigationRevision),
       );
     } else if (optionsPending) {
       setInlineError(t("composer.optionsPending"));

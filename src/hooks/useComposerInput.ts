@@ -43,6 +43,7 @@ class ComposerInput {
   private readFailed = false;
   private attaching: Promise<void> | null = null;
   private dirty = false;
+  private failedWrite?: () => Promise<boolean>;
   private submitting: Input | null = null;
   private listeners = new Set<() => void>();
   private writes = Promise.resolve();
@@ -163,7 +164,7 @@ class ComposerInput {
     clearTimeout(this.timer);
     this.pending = () => {
       this.writes = this.writes.then(async () => {
-        const saved = await write(input);
+        const saved = await this.persist(input, write);
         if (saved && input === this.state.value && input !== this.submitting) this.publish(input, false);
       });
     };
@@ -176,24 +177,53 @@ class ComposerInput {
     this.pending = undefined;
   };
 
+  private async persist(input: Input, write: Write) {
+    const saved = await write(input);
+    this.failedWrite = saved ? undefined : () => this.persist(input, write);
+    return saved;
+  }
+
+  async settle() {
+    await Promise.all([this.loading, this.attaching]);
+    this.flush();
+    await this.writes;
+    if ((this.failedWrite && !await this.failedWrite()) || (this.readFailed && this.dirty)) {
+      throw { code: "draft.unsaved", message: "Could not save the draft" };
+    }
+  }
+
   clearIfCurrent(input: Input) {
     if (this.state.value !== input) return false;
+    this.failedWrite = undefined;
     this.publish(empty, false);
     return true;
   }
 
-  async submit(input: Input, start: () => Promise<unknown>, write: Write) {
+  async submit(input: Input, start: (value: Input) => Promise<unknown>, write: Write, independent?: Input) {
     if (this.state.busy || (this.state.value && input !== this.state.value)) return false;
     clearTimeout(this.timer);
     this.pending = undefined;
+    if (independent) {
+      input = { ...independent, submissionId: input.submissionId ?? crypto.randomUUID() };
+      // Persist the exact first message before crossing the process boundary.
+      // New edits join the chain behind this save, never behind the turn.
+      const submitted = input;
+      this.writes = this.writes.then(async () => {
+        await this.persist(submitted, write);
+      });
+    }
     this.submitting = input;
     this.publish(input, true, null);
-    await this.writes;
+    const pending = this.writes;
+    await pending;
     try {
-      await start();
+      if (independent && this.failedWrite) return false;
+      await start(input);
       return this.clearIfCurrent(input);
     } catch (error) {
-      if (this.state.value === input) {
+      if (independent && this.state.value === input) {
+        this.dirty = false;
+      } else if (this.state.value === input) {
         this.edit(input, write);
         this.flush();
       }
@@ -207,6 +237,10 @@ class ComposerInput {
 }
 
 const editors = new WeakMap<RelayIpc, Map<string, ComposerInput>>();
+
+export async function flushDrafts(ipc: RelayIpc) {
+  await Promise.all(Array.from(editors.get(ipc)?.values() ?? [], (editor) => editor.settle()));
+}
 
 function draftEditor(ipc: RelayIpc, key: string) {
   let drafts = editors.get(ipc);
@@ -299,9 +333,15 @@ export function useComposerInput(
     editor.attach(value, files, isDraft ? write : undefined);
   }
 
-  async function startThread(start: () => Promise<unknown>) {
+  async function startThread(payload: Input, start: (input: Input) => Promise<unknown>) {
     loadInitialDraft();
-    const cleared = await editor.submit(value, start, write);
+    const independent = target.kind === "newIndependent";
+    const cleared = await editor.submit(value, (input) => start(independent ? input : payload), write, independent ? payload : undefined);
+    if (independent) {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.location(target) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.codexDefaults });
+      if (!cleared) void queryClient.invalidateQueries({ queryKey: queryKeys.draft(target) });
+    }
     if (cleared) cache(null);
     return cleared;
   }

@@ -98,6 +98,7 @@ export function ConfirmModal({
   cancelLabel,
   formatError,
   danger = false,
+  children,
   onCancel,
   onConfirm,
 }: {
@@ -108,6 +109,7 @@ export function ConfirmModal({
   cancelLabel: string;
   formatError?: (error: unknown) => string;
   danger?: boolean;
+  children?: React.ReactNode;
   onCancel: () => void;
   onConfirm: () => void | Promise<void>;
 }) {
@@ -151,6 +153,7 @@ export function ConfirmModal({
       }
     >
       <p className="text-sm leading-relaxed text-ink-soft">{body}</p>
+      {children}
       {error ? (
         <div role="alert" className="mt-3 rounded-lg border border-danger/25 bg-danger-soft px-3 py-2 text-xs text-danger">
           {error}

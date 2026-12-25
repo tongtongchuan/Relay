@@ -1,4 +1,5 @@
 mod delivery;
+mod independent;
 mod open;
 
 use open::OpenOperation;
@@ -55,6 +56,7 @@ struct RuntimeInner {
     runtimes: AsyncMutex<HashMap<String, Arc<ThreadRuntime>>>,
     projects: SyncMutex<ProjectRegistrations>,
     open_gates: SyncMutex<HashMap<String, Arc<OpenGate>>>,
+    independent: AsyncMutex<()>,
     shutdown_lock: AsyncMutex<()>,
     shutdown_in_progress: AtomicBool,
     shutdown_epoch: AtomicU64,
@@ -242,6 +244,7 @@ impl RuntimeService {
                 runtimes: AsyncMutex::new(HashMap::new()),
                 projects: SyncMutex::new(ProjectRegistrations::default()),
                 open_gates: SyncMutex::new(HashMap::new()),
+                independent: AsyncMutex::new(()),
                 shutdown_lock: AsyncMutex::new(()),
                 shutdown_in_progress: AtomicBool::new(false),
                 shutdown_epoch: AtomicU64::new(0),
@@ -475,6 +478,9 @@ impl RuntimeService {
             ));
         }
         validate_reference_delivery(&input.references)?;
+        if matches!(target, ConversationTarget::NewIndependent) {
+            return self.start_independent(input, shutdown_epoch).await;
+        }
         let lifetime = self.target_lifetime(target)?;
         let location = &lifetime.location;
         let submitted_draft = self.inner.store.get_draft(target)?;
@@ -777,6 +783,9 @@ impl RuntimeService {
     }
 
     pub async fn fork(&self, thread_id: &str) -> CoreResult<ThreadSnapshot> {
+        // A delete cannot pass its final sharing check during a fork.
+        let gate = self.open_gate_for(thread_id);
+        let _source = gate.lock.read().await;
         let lifetime = self.target_lifetime(&ConversationTarget::session(thread_id))?;
         let session = self.inner.store.visible_session(thread_id)?;
         let location = &lifetime.location;

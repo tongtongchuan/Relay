@@ -269,6 +269,33 @@ impl RelayCore {
         self.catalog.cleanup_missing(thread_id).await
     }
 
+    pub async fn relocate_directory(
+        &self,
+        target: &ConversationTarget,
+        path: &str,
+    ) -> CoreResult<()> {
+        self.runtime.relocate(target, path).await
+    }
+
+    pub fn trash_candidate(&self, thread_id: &str) -> CoreResult<Option<String>> {
+        self.store.trash_candidate(thread_id)
+    }
+
+    /// A false result means the conversation was deleted but trash was not confirmed.
+    pub async fn delete_with_trash(&self, thread_id: &str, expected: &str) -> CoreResult<bool> {
+        self.runtime
+            .with_closed_thread(thread_id, async {
+                let session = self.store.visible_session(thread_id)?;
+                let allowed = self.store.trash_candidate(thread_id)?.as_deref() == Some(expected);
+                self.catalog.thread_delete(thread_id).await?;
+                Ok(allowed
+                    && session
+                        .directory_id
+                        .is_some_and(|id| self.store.trash_unreferenced(id, expected).is_ok()))
+            })
+            .await
+    }
+
     pub async fn delete_thread(&self, thread_id: &str) -> CoreResult<()> {
         self.runtime
             .with_closed_thread(thread_id, self.catalog.thread_delete(thread_id))

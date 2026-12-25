@@ -1,7 +1,9 @@
 mod directories;
 mod drafts;
+mod independent;
 mod queue;
 mod schema;
+mod trash;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -16,7 +18,7 @@ use crate::core::model::{
     Theme, ThreadOptions,
 };
 
-pub const DATABASE_FILENAME: &str = "relay-conversations.sqlite3";
+pub const DATABASE_FILENAME: &str = "relay-independent.sqlite3";
 
 /// Concrete SQLite store owned by Relay.
 ///
@@ -247,8 +249,11 @@ impl Store {
     }
 
     pub fn insert_session(&self, session: &Session) -> CoreResult<()> {
+        Self::insert_session_in(&self.conn.lock(), session)
+    }
+
+    fn insert_session_in(conn: &Connection, session: &Session) -> CoreResult<()> {
         session.validate()?;
-        let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO sessions (\
                 thread_id, project_id, forked_from, created_at, archived_at, \
@@ -433,7 +438,11 @@ impl Store {
             values.insert(key, value);
         }
 
-        let mut settings = AppSettings::default();
+        let mut settings = AppSettings {
+            independent_root: values.remove("independent_root"),
+            last_independent_draft: values.contains_key("last_independent_draft"),
+            ..Default::default()
+        };
         if let Some(value) = values.get("theme") {
             settings.theme = theme_from_str(value);
         }
@@ -485,6 +494,24 @@ impl Store {
             } else {
                 set_setting(&tx, "codex_path", trimmed)?;
             }
+        }
+
+        if update.clear_independent_root {
+            delete_setting(&tx, "independent_root")?;
+        } else if let Some(path) = &update.independent_root {
+            let root = crate::core::directories::normalize_directory(path)?;
+            set_setting(&tx, "independent_root", &root)?;
+        }
+        if update.clear_last_thread
+            && (update.clear_last_project
+                || (update.last_project_id.is_none()
+                    && !tx
+                        .prepare("SELECT 1 FROM settings WHERE key='last_project_id'")?
+                        .exists([])?))
+        {
+            set_setting(&tx, "last_independent_draft", "1")?;
+        } else if update.last_project_id.is_some() || update.last_thread_id.is_some() {
+            delete_setting(&tx, "last_independent_draft")?;
         }
 
         if update.clear_last_project {

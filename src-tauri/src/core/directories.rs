@@ -7,12 +7,27 @@ impl SessionLocation {
     /// Revalidate at the point of use. Drafts and history must remain
     /// accessible even when the working directory is offline.
     pub fn checked_cwd(&self) -> CoreResult<&str> {
-        let canonical = normalize_directory(&self.cwd)?;
-        if canonical != self.cwd {
-            return Err(CoreError::new(
+        let invalid = |err| {
+            if self.directory.is_some() {
+                directory_error(Path::new(&self.cwd))
+            } else {
+                err
+            }
+        };
+        let canonical = normalize_directory(&self.cwd).map_err(invalid)?;
+        if canonical != self.cwd
+            || self
+                .directory
+                .as_ref()
+                .and_then(|d| d.identity.as_ref())
+                .is_some_and(|expected| {
+                    directory_identity(Path::new(&canonical)).as_ref().ok() != Some(expected)
+                })
+        {
+            return Err(invalid(CoreError::new(
                 codes::PROJECT_PATH_INVALID,
                 "Working directory has changed",
-            ));
+            )));
         }
         Ok(&self.cwd)
     }
@@ -72,6 +87,88 @@ pub(crate) fn default_project_name(path: &str) -> String {
         .filter(|name| !name.is_empty())
         .unwrap_or(path)
         .to_string()
+}
+
+pub(crate) fn directory_error(path: &Path) -> CoreError {
+    CoreError::new(
+        codes::DIRECTORY_INVALID,
+        "Working directory unavailable or changed",
+    )
+    .with_detail(path.display().to_string())
+}
+
+pub(crate) fn default_root() -> Option<std::path::PathBuf> {
+    dirs::document_dir()
+        .or_else(|| {
+            // Minimal Linux installations may not have XDG user-dirs configured.
+            dirs::home_dir().map(|home| home.join("Documents"))
+        })
+        .map(|docs| docs.join("Relay"))
+}
+
+pub(crate) fn directory_identity(path: &Path) -> CoreResult<String> {
+    let meta = path.symlink_metadata().map_err(|_| directory_error(path))?;
+    if !meta.is_dir() {
+        return Err(directory_error(path));
+    }
+    let birth = meta
+        .created()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|time| time.as_nanos())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(format!("{}:{}:{birth}", meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandle,
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+        // SAFETY: the handle remains open for the call, and success initializes info.
+        let info = unsafe {
+            if GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) == 0 {
+                return Err(directory_error(path));
+            }
+            info.assume_init()
+        };
+        Ok(format!(
+            "{}:{}:{}:{birth}",
+            info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
+        ))
+    }
+}
+
+pub(crate) fn directory_title(text: &str) -> String {
+    let first = text
+        .lines()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+    let safe: String = first
+        .chars()
+        .take(40)
+        .map(|ch| {
+            if ch.is_control() || r#"<>:"/\|?*"#.contains(ch) {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let title = safe.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = title.trim_matches([' ', '.']);
+    // The date prefix also prevents DOS device names (CON, AUX, COM1, ...).
+    let title = if title.is_empty() { "新对话" } else { title };
+    format!("{} {title}", chrono::Local::now().format("%Y-%m-%d"))
 }
 
 #[cfg(test)]

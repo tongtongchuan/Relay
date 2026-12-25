@@ -1876,3 +1876,56 @@ async fn independent_resume_send_and_whole_thread_fork_share_the_registered_dire
     );
     assert!(path.is_dir());
 }
+
+#[tokio::test]
+async fn independent_delayed_thread_start_preserves_a_newer_draft_and_shutdown_receipt() {
+    for shutdown in [false, true] {
+        let h = harness("delayed_start").await;
+        let target = ConversationTarget::NewIndependent;
+        let root = h._dir.path().join("solo");
+        std::fs::create_dir(&root).unwrap();
+        h.store
+            .update_settings(&SettingsUpdate {
+                independent_root: Some(root.to_str().unwrap().into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let input = DraftInput {
+            submission_id: Some(uuid::Uuid::new_v4().to_string()),
+            ..message("first")
+        };
+        h.store.save_draft(&target, input.clone(), 1).unwrap();
+        let runtime = h.runtime.clone();
+        let first = input.clone();
+        let pending = tokio::spawn(async move {
+            runtime
+                .start_thread(&ConversationTarget::NewIndependent, first)
+                .await
+        });
+        wait_for_requests(&h.log_path, "thread/start", 1).await;
+        if shutdown {
+            h.runtime.close_all().await.unwrap();
+        } else {
+            h.store.save_draft(&target, message("next"), 2).unwrap();
+        }
+        std::fs::write(h.state_dir.join("release-start"), "").unwrap();
+        let result = pending.await.unwrap();
+        if shutdown {
+            assert!(result.is_err());
+            assert!(requests(&h.log_path, "turn/start").is_empty());
+            assert!(requests(&h.log_path, "thread/delete").is_empty());
+            let restored = h.runtime.start_thread(&target, input).await.unwrap();
+            assert!(restored.directory_id.is_some());
+        } else {
+            result.unwrap();
+            assert_eq!(
+                h.store.get_draft(&target).unwrap().unwrap().input,
+                message("next")
+            );
+        }
+        assert_eq!(requests(&h.log_path, "thread/start").len(), 1);
+        assert_eq!(requests(&h.log_path, "turn/start").len(), 1);
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
+        h.runtime.close_all().await.unwrap();
+    }
+}

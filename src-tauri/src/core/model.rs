@@ -64,6 +64,8 @@ pub struct Directory {
     pub id: i64,
     pub path: String,
     pub source: DirectorySource,
+    #[serde(skip)]
+    pub(crate) identity: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -359,6 +361,9 @@ pub(crate) fn validate_reference_delivery(
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct DraftInput {
+    /// Stable across retries and restarts, independent of the editor revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_id: Option<String>,
     pub text: String,
     pub attachments: Vec<Attachment>,
     #[serde(default, skip_serializing_if = "DraftOptions::is_default")]
@@ -369,9 +374,24 @@ pub struct DraftInput {
     pub references: Vec<ReferenceSnapshot>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum FirstDelivery {
+    Reserved,
+    Allocated,
+    Starting,
+    Created,
+    Uncertain,
+    Accepted,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct Draft {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<FirstDelivery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_thread_id: Option<String>,
     pub target: ConversationTarget,
     pub revision: i64,
     pub input: DraftInput,
@@ -396,6 +416,8 @@ pub struct QueuedMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    pub independent_root: Option<String>,
+    pub last_independent_draft: bool,
     pub theme: Theme,
     pub language: Language,
     pub default_approval_preset: ApprovalPreset,
@@ -408,6 +430,8 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            independent_root: None,
+            last_independent_draft: false,
             theme: Theme::System,
             language: Language::System,
             default_approval_preset: ApprovalPreset::CodexDefault,
@@ -422,6 +446,8 @@ impl Default for AppSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SettingsUpdate {
+    pub independent_root: Option<String>,
+    pub clear_independent_root: bool,
     pub theme: Option<Theme>,
     pub language: Option<Language>,
     pub default_approval_preset: Option<ApprovalPreset>,

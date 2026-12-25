@@ -99,7 +99,11 @@ export function useThreadActions() {
     [persistSettings],
   );
 
-  const newThread = selectProject;
+  const newThread = useCallback((projectId: number | null) => {
+    if (projectId !== null) return selectProject(projectId);
+    useAppStore.getState().setActiveProjectId(null);
+    persistSettings({ clearLastProject: true, clearLastThread: true });
+  }, [persistSettings, selectProject]);
 
   const openThread = useCallback(
     async (threadId: string): Promise<ThreadSnapshot> => {
@@ -216,9 +220,10 @@ export function useThreadActions() {
   );
 
   const deleteThread = useCallback(
-    async (threadId: string, cleanupOnly = false) => {
-      if (cleanupOnly) await ipc.threadCleanupMissing(threadId);
-      else await ipc.threadDelete(threadId);
+    async (threadId: string, cleanupOnly = false, trashPath?: string) => {
+      const done = cleanupOnly
+        ? await ipc.threadCleanupMissing(threadId).then(() => true)
+        : await ipc.threadDelete(threadId, trashPath);
       useThreadStore.getState().removeThread(threadId);
       const app = useAppStore.getState();
       if (app.activeThreadId === threadId) {
@@ -226,7 +231,8 @@ export function useThreadActions() {
         persistSettings({ clearLastThread: true });
       }
       invalidateSessions(threadId);
-      app.showToast(t("sidebar.threadDeleted"), "success");
+      if (!done) app.showToast(t("directory.trashFailed"), "error", 8000);
+      else app.showToast(t("sidebar.threadDeleted"), "success");
     },
     [invalidateSessions, ipc, persistSettings, t],
   );

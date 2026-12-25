@@ -16,15 +16,12 @@ export function useShortcuts(actions: ReturnType<typeof useThreadActions>, enabl
     const onKeyDown = (event: KeyboardEvent) => {
       if (!event.metaKey && !event.ctrlKey) return;
       const app = useAppStore.getState();
-      if (app.settingsOpen || app.quitPromptOpen) return;
+      if (app.settingsOpen || app.quitPromptOpen || event.isComposing || document.querySelector('[role="dialog"], [role="menu"]')) return;
 
       const key = event.key.toLowerCase();
       if (key === "n") {
         event.preventDefault();
-        const projectId =
-          app.activeProjectId ??
-          queryClient.getQueryData<Array<{ id: number }>>(queryKeys.projects)?.[0]?.id;
-        if (projectId != null) actions.newThread(projectId);
+        actions.newThread(null);
         return;
       }
       if (key === "b") {
@@ -54,11 +51,11 @@ export function useShortcuts(actions: ReturnType<typeof useThreadActions>, enabl
         const index = Number(event.key) - 1;
         const projects =
           queryClient.getQueryData<Project[]>(queryKeys.projects) ?? [];
-        const recent = projects
-          .flatMap((project) =>
+        const recent = [...projects.map(({ id }) => id), null]
+          .flatMap((projectId) =>
             (
-              queryClient.getQueryData<SessionSummary[]>(queryKeys.sessions(sessionScope(project.id))) ?? []
-            ).map((summary) => ({ projectId: project.id, summary })),
+              queryClient.getQueryData<SessionSummary[]>(queryKeys.sessions(sessionScope(projectId))) ?? []
+            ).map((summary) => ({ projectId, summary })),
           )
           .filter(
             ({ summary }) =>

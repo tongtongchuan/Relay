@@ -10,7 +10,7 @@ pub(super) fn initialize(conn: &mut Connection, in_memory: bool) -> CoreResult<(
     conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
     initialize_schema(conn, INITIAL_SCHEMA)?;
     if !in_memory {
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
     }
     Ok(())
 }

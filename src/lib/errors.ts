@@ -48,6 +48,12 @@ const CODE_TO_KEY: Record<string, string> = {
   "project.not_found": "error.projectNotFound",
   "project.path_invalid": "error.projectPathInvalid",
   "project.already_exists": "error.projectAlreadyExists",
+  "directory.invalid": "directory.invalid",
+  "thread.busy": "directory.busy",
+  "thread.options_invalid": "error.invalidOptions",
+  "draft.unsaved": "error.saveDraft",
+  "thread.already_sent": "error.alreadySent",
+  "thread.start_uncertain": "error.startUncertain",
   "thread.not_found": "error.threadNotFound",
   "thread.missing": "error.threadNotFound",
   "thread.not_ready": "error.threadNotReady",
@@ -68,6 +74,7 @@ export function errorMessage(
 ): string {
   const normalized = normalizeError(error);
   const key = CODE_TO_KEY[normalized.code];
+  if (normalized.code === "directory.invalid" && normalized.detail) return t(key) + " " + normalized.detail;
   if (key) return t(key);
   if (normalized.message) return normalized.message;
   return t("error.generic");

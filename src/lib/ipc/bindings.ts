@@ -31,7 +31,9 @@ export const commands = {
 	threadRename: (threadId: string, name: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_rename", { threadId, name }, options),
 	threadArchive: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_archive", { threadId }, options),
 	threadUnarchive: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_unarchive", { threadId }, options),
-	threadDelete: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_delete", { threadId }, options),
+	threadDelete: (threadId: string, trashPath: string | null, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("thread_delete", { threadId, trashPath }, options),
+	trashCandidate: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("trash_candidate", { threadId }, options),
+	directoryRelocate: (target: ConversationTarget, path: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("directory_relocate", { target, path }, options),
 	threadCleanupMissing: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_cleanup_missing", { threadId }, options),
 	threadFork: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("thread_fork", { threadId }, options),
 	threadCompact: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_compact", { threadId }, options),
@@ -52,7 +54,7 @@ export const commands = {
 	shellOpenUrl: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("shell_open_url", { url }, options),
 	updaterCheck: (options?: InvokeOptions) => __TAURI_INVOKE<UpdateCheckResult_Serialize>("updater_check", undefined, options),
 	updaterInstall: (confirmRunning: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("updater_install", { confirmRunning }, options),
-	appConfirmQuit: (options?: InvokeOptions) => __TAURI_INVOKE<null>("app_confirm_quit", undefined, options),
+	appConfirmQuit: (confirmed: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("app_confirm_quit", { confirmed }, options),
 	appSetActiveThread: (threadId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<void>("app_set_active_thread", { threadId }, options),
 };
 
@@ -124,6 +126,8 @@ export type AppNotification_Serialize = {
 export type AppSettings = AppSettings_Serialize | AppSettings_Deserialize;
 
 export type AppSettings_Deserialize = {
+	independentRoot?: string | null,
+	lastIndependentDraft: boolean,
 	theme: Theme,
 	language: Language,
 	defaultApprovalPreset: ApprovalPreset,
@@ -134,6 +138,8 @@ export type AppSettings_Deserialize = {
 };
 
 export type AppSettings_Serialize = {
+	independentRoot: string | null,
+	lastIndependentDraft: boolean,
 	theme: Theme,
 	language: Language,
 	defaultApprovalPreset: ApprovalPreset,
@@ -289,6 +295,8 @@ export type DraftInput = DraftInput_Serialize | DraftInput_Deserialize;
 
 /**  Input shared by draft persistence and first delivery. Missing options inherit defaults. */
 export type DraftInput_Deserialize = {
+	/**  Stable across retries and restarts, independent of the editor revision. */
+	submissionId?: string | null,
 	text: string,
 	attachments: Attachment_Deserialize[],
 	options?: DraftOptions_Deserialize,
@@ -298,6 +306,8 @@ export type DraftInput_Deserialize = {
 
 /**  Input shared by draft persistence and first delivery. Missing options inherit defaults. */
 export type DraftInput_Serialize = {
+	/**  Stable across retries and restarts, independent of the editor revision. */
+	submissionId?: string,
 	text: string,
 	attachments: Attachment_Serialize[],
 	options?: DraftOptions_Serialize,
@@ -325,6 +335,8 @@ export type DraftOptions_Serialize = {
 };
 
 export type Draft_Deserialize = {
+	recovery?: FirstDelivery | null,
+	recoveryThreadId?: string | null,
 	target: ConversationTarget,
 	revision: number,
 	input: DraftInput_Deserialize,
@@ -332,6 +344,8 @@ export type Draft_Deserialize = {
 };
 
 export type Draft_Serialize = {
+	recovery?: FirstDelivery,
+	recoveryThreadId?: string,
 	target: ConversationTarget,
 	revision: number,
 	input: DraftInput_Serialize,
@@ -363,6 +377,8 @@ export type FileSearchResult_Serialize = {
 	score: number,
 	indices: number[] | null,
 };
+
+export type FirstDelivery = "reserved" | "allocated" | "starting" | "created" | "uncertain" | "accepted";
 
 export type ItemPosition = {
 	turnId: string,
@@ -613,6 +629,8 @@ export type Session_Serialize = {
 export type SettingsUpdate = SettingsUpdate_Serialize | SettingsUpdate_Deserialize;
 
 export type SettingsUpdate_Deserialize = {
+	independentRoot?: string | null,
+	clearIndependentRoot?: boolean,
 	theme?: Theme | null,
 	language?: Language | null,
 	defaultApprovalPreset?: ApprovalPreset | null,
@@ -626,6 +644,8 @@ export type SettingsUpdate_Deserialize = {
 };
 
 export type SettingsUpdate_Serialize = {
+	independentRoot: string | null,
+	clearIndependentRoot: boolean,
 	theme: Theme | null,
 	language: Language | null,
 	defaultApprovalPreset: ApprovalPreset | null,

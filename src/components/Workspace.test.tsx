@@ -355,7 +355,7 @@ describe("Workspace", () => {
     renderWithProviders(<Workspace />, { ipc });
     await waitFor(() => expect(notify).toBeDefined());
     act(() => notify(session.threadId));
-    expect(await screen.findByRole("button", { name: "Clean up record" })).toBeVisible();
+    expect(await within(screen.getByRole("main")).findByRole("button", { name: "Clean up record" })).toBeVisible();
     expect(ipc.threadOpen).not.toHaveBeenCalled();
     await act(async () => list.release());
     expect(await screen.findByRole("heading", { name: "Removed in Codex" })).toBeVisible();
