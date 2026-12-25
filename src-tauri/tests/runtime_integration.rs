@@ -1477,6 +1477,71 @@ async fn subagent_history_is_read_only_and_nested_children_open() {
     harness.runtime.close_all().await.unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn redirected_cwd_blocks_start_resume_and_unarchive_retry_before_rpc() {
+    use std::fs;
+
+    for (start, pause, expected_resumes) in [
+        (true, "initialize", 0),
+        (false, "initialize", 0),
+        (false, "thread/unarchive", 1),
+    ] {
+        let h = harness("paused_cwd").await;
+        let target = ConversationTarget::project(h.project_id);
+        let existing = if start {
+            None
+        } else {
+            let snapshot = h
+                .runtime
+                .start_thread(&target, message("seed"))
+                .await
+                .unwrap();
+            wait_snapshot(&h.runtime, &snapshot.thread_id, "idle", |s| {
+                s.status == ThreadLifecycleStatus::Idle
+            })
+            .await;
+            h.runtime.close_thread(&snapshot.thread_id).await.unwrap();
+            Some(snapshot.thread_id)
+        };
+        fs::write(h.state_dir.join("pause"), pause).unwrap();
+        let operation = async {
+            match &existing {
+                Some(id) => h.runtime.open_thread(id).await,
+                None => h.runtime.start_thread(&target, message("blocked")).await,
+            }
+        };
+        let redirect = async {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !h.state_dir.join("paused").exists() {
+                assert!(Instant::now() < deadline, "did not pause at {pause}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let path = h._dir.path().join("project");
+            let other = h._dir.path().join("other");
+            fs::create_dir(&other).unwrap();
+            fs::rename(&path, h._dir.path().join("original")).unwrap();
+            std::os::unix::fs::symlink(other, path).unwrap();
+            fs::write(h.state_dir.join("release"), "").unwrap();
+        };
+        let (result, ()) = tokio::join!(operation, redirect);
+        assert_eq!(result.unwrap_err().code, codes::PROJECT_PATH_INVALID);
+        assert_eq!(
+            requests(&h.log_path, "thread/start").len(),
+            usize::from(!start)
+        );
+        assert_eq!(
+            requests(&h.log_path, "thread/resume").len(),
+            expected_resumes
+        );
+        assert_eq!(
+            requests(&h.log_path, "thread/unarchive").len(),
+            expected_resumes
+        );
+        h.runtime.close_all().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn stale_codex_archive_is_converged_before_open() {
     let harness = harness("complete").await;

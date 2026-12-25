@@ -330,22 +330,26 @@ impl RuntimeService {
             .spawn_initialized(Some(PathBuf::from(location.checked_cwd()?)))
             .await?;
 
-        let mut resume_params = ThreadResumeParams {
-            thread_id: thread_id.to_string(),
-            overrides: presets::thread_overrides(&session.options),
-            cwd: Some(location.cwd.clone()),
-            // Resume for live state only; thread/read below is the authoritative history.
-            exclude_turns: Some(true),
+        // Initialization and archive reconciliation both yield. Validate the
+        // directory again for each request, including the retry after unarchive.
+        let resume_thread = async || {
+            let params = ThreadResumeParams {
+                thread_id: thread_id.to_string(),
+                overrides: presets::thread_overrides(&session.options),
+                cwd: Some(location.checked_cwd()?.to_owned()),
+                // Resume for live state only; thread/read below is the authoritative history.
+                exclude_turns: Some(true),
+            };
+            transport
+                .request::<ThreadResumeResponse>(
+                    "thread/resume",
+                    serde_json::to_value(params)?,
+                    Some(OPEN_TIMEOUT),
+                )
+                .await
         };
 
-        let mut resume = match transport
-            .request::<ThreadResumeResponse>(
-                "thread/resume",
-                serde_json::to_value(&resume_params)?,
-                Some(OPEN_TIMEOUT),
-            )
-            .await
-        {
+        let mut resume = match resume_thread().await {
             Ok(response) => response,
             Err(error) if is_archived_error(&error) && !session.is_archived() => {
                 // Relay is authoritative for archive state. A stale Codex archive flag is
@@ -359,14 +363,7 @@ impl RuntimeService {
                         )
                         .await?;
                     let _ = self.inner.store.set_archive_pending(thread_id, false);
-                    resume_params.exclude_turns = Some(true);
-                    transport
-                        .request::<ThreadResumeResponse>(
-                            "thread/resume",
-                            serde_json::to_value(&resume_params)?,
-                            Some(OPEN_TIMEOUT),
-                        )
-                        .await
+                    resume_thread().await
                 }
                 .await;
                 match converged {
@@ -502,17 +499,21 @@ impl RuntimeService {
             let _ = transport.close().await;
             return Err(shutting_down_error());
         }
-        let params = ThreadStartParams {
-            overrides: presets::thread_overrides(&options),
-            cwd: Some(location.cwd.clone()),
-            ephemeral: None,
-        };
         let response = match lifetime
-            .run(transport.request::<ThreadStartResponse>(
-                "thread/start",
-                serde_json::to_value(params)?,
-                Some(OPEN_TIMEOUT),
-            ))
+            .run(async {
+                let params = ThreadStartParams {
+                    overrides: presets::thread_overrides(&options),
+                    cwd: Some(location.checked_cwd()?.to_owned()),
+                    ephemeral: None,
+                };
+                transport
+                    .request::<ThreadStartResponse>(
+                        "thread/start",
+                        serde_json::to_value(params)?,
+                        Some(OPEN_TIMEOUT),
+                    )
+                    .await
+            })
             .await
         {
             Ok(response) => response,
@@ -913,13 +914,13 @@ impl RuntimeService {
         options: ThreadOptions,
     ) -> CoreResult<ThreadSnapshot> {
         let child_thread_id = open.thread_id;
-        let cwd = open.lifetime.location.checked_cwd()?;
+        let location = &open.lifetime.location;
         let transport = self
             .inner
             .engine
-            .spawn_initialized(Some(PathBuf::from(cwd)))
+            .spawn_initialized(Some(PathBuf::from(location.checked_cwd()?)))
             .await?;
-        let thread = match load_readonly_thread(&transport, child_thread_id, cwd).await {
+        let thread = match load_readonly_thread(&transport, child_thread_id, location).await {
             Ok(thread) => thread,
             Err(error) => {
                 let _ = transport.close().await;
@@ -2391,7 +2392,7 @@ async fn fetch_goal(transport: &Transport, thread_id: &str) -> Option<ThreadGoal
 async fn load_readonly_thread(
     transport: &Transport,
     thread_id: &str,
-    cwd: &str,
+    location: &SessionLocation,
 ) -> CoreResult<protocol::Thread> {
     let read_result = transport
         .request::<ThreadReadResponse>(
@@ -2411,7 +2412,7 @@ async fn load_readonly_thread(
             "thread/resume",
             json!({
                 "threadId": thread_id,
-                "cwd": cwd,
+                "cwd": location.checked_cwd()?,
                 "excludeTurns": false
             }),
             Some(OPEN_TIMEOUT),
