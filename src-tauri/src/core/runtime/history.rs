@@ -1,5 +1,5 @@
 use super::{RuntimeService, RuntimeState};
-use crate::codex::protocol::{Thread, Turn};
+use crate::codex::protocol::{HistoryMode, ItemsView, Thread, Turn};
 use crate::core::errors::CoreResult;
 use crate::core::history::{HistorySnapshot, TurnBoundary, incomplete};
 
@@ -23,16 +23,33 @@ impl HistoryState {
     pub(super) fn from_thread(thread: &Thread) -> Self {
         Self {
             turns: thread.turns.iter().map(TurnBoundary::from).collect(),
-            complete: matches!(thread.history_mode.as_deref(), None | Some("legacy"))
-                && thread
-                    .turns
-                    .iter()
-                    .all(|t| matches!(t.items_view.as_deref(), None | Some("full"))),
-            gap: false,
+            complete: thread.history_mode == HistoryMode::Legacy
+                && thread.turns.iter().all(|t| t.items_view == ItemsView::Full),
+            // Even a full persisted read can omit deltas already shown in
+            // an active turn. Re-check storage once that turn has ended.
+            gap: thread
+                .turns
+                .last()
+                .is_some_and(|t| t.status == "inProgress"),
         }
     }
 
     pub(super) fn record(&mut self, turn: &Turn) {
+        if self.gap
+            && self
+                .turns
+                .last()
+                .is_some_and(|last| last.id != turn.id && last.status != "inProgress")
+        {
+            // The new turn is tracked from its first event. Page the older turns.
+            self.complete = false;
+            self.gap = false;
+        }
+        // A start acknowledgement can use notLoaded before item/started.
+        // A display summary, however, cannot stand in for earlier events.
+        if matches!(turn.items_view, ItemsView::Summary | ItemsView::Unknown) {
+            self.gap = true;
+        }
         let header = TurnBoundary::from(turn);
         if let Some(last) = self.turns.last_mut().filter(|last| last.id == turn.id) {
             last.status = header.status;
@@ -61,7 +78,7 @@ impl RuntimeService {
         let Some(runtime) = self.live_runtime(id).await else {
             return Ok(None);
         };
-        let (mut live, active) = {
+        let (live, active) = {
             let state = runtime.state.lock().await;
             if !state.history.gap && state.history.complete {
                 return state.capture(id).map(Some);
@@ -87,29 +104,7 @@ impl RuntimeService {
 
         // A paginated runtime can have an unloaded prefix. Freeze the active
         // turn first, then use only persisted turns strictly before it.
-        let mut saved = self.inner.engine.read_history(id).await?;
-        let index = saved
-            .turns
-            .iter()
-            .position(|t| t.id == active)
-            .ok_or_else(|| incomplete("Active turn is not yet persisted"))?;
-        saved.turns.truncate(index);
-        let prefix: std::collections::HashSet<_> = saved.turns.iter().map(|t| &t.id).collect();
-        saved
-            .items
-            .retain(|i| i.turn_id.as_ref().is_some_and(|id| prefix.contains(id)));
-        saved.turns.push(
-            live.turns
-                .pop()
-                .ok_or_else(|| incomplete("Missing active turn"))?,
-        );
-        saved.items.extend(
-            live.items
-                .into_iter()
-                .filter(|i| i.turn_id.as_ref() == Some(&active)),
-        );
-        saved.captured_at_ms = live.captured_at_ms;
-        saved.running = true;
-        Ok(Some(saved))
+        let saved = self.inner.engine.read_history(id).await?;
+        saved.with_live_turn(live, &active).map(Some)
     }
 }

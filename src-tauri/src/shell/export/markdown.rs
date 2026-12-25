@@ -26,7 +26,8 @@ fn redact(text: &str) -> String {
     static CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"(?i)\bbearer[ \t]+[a-z0-9._~+/=-]{6,}|\bsk-[a-z0-9_-]{16,}|",
-            r"\b(?:[a-z0-9_-]*api[_-]?key|(?:access|refresh|id)[_-]?token|password|authorization|cookie)",
+            r"\b(?:set-cookie|cookie|authorization)[ \t]*:[^\r\n]*|",
+            r"\b(?:[a-z0-9_-]*api[_-]?key|(?:[a-z0-9]+[_-])*token|password|authorization|cookie|client_secret)",
             r#"["']?[ \t]*[:=][ \t]*(?:(?:bearer|basic)[ \t]+)?(?:"[^"\n]*"|'[^'\n]*'|[^\s,;]+)"#,
         )).expect("constant credential patterns")
     });
@@ -43,7 +44,7 @@ fn timestamp(ms: i64) -> Option<String> {
 // Only generated labels are escaped. Message bodies retain their Markdown.
 fn label(value: &str) -> String {
     let mut result = String::new();
-    for ch in value.chars() {
+    for ch in redact(value).chars() {
         if r#"\`*_{}[]<>#|~"#.contains(ch) {
             result.push('\\')
         }
@@ -109,31 +110,18 @@ pub(super) fn render(
         .unwrap();
     }
     for item in &history.items {
-        let heading = match &item.kind {
-            Kind::UserMessage { .. } => tr("User", "用户"),
-            Kind::AssistantMessage { .. } => "Codex",
-            Kind::Plan { .. } => "Plan",
-            Kind::Reasoning { .. } if opts.reasoning => tr("Reasoning", "思考记录"),
-            Kind::CommandExecution { .. } if opts.tools => tr("Command", "命令"),
-            Kind::McpToolCall { .. }
-            | Kind::DynamicToolCall { .. }
-            | Kind::SubAgentActivity { .. }
-                if opts.tools =>
+        let heading = |out: &mut String, name: &str| {
+            writeln!(out, "## {name}\n").unwrap();
+            if opts.timestamps
+                && item.created_at > 0
+                && let Some(at) = timestamp(item.created_at)
             {
-                tr("Tool call", "工具调用")
+                writeln!(out, "_{at}_\n").unwrap();
             }
-            Kind::FileChange { .. } if opts.file_changes => tr("File changes", "文件变更"),
-            _ => continue,
         };
-        writeln!(out, "## {heading}\n").unwrap();
-        if opts.timestamps
-            && item.created_at > 0
-            && let Some(at) = timestamp(item.created_at)
-        {
-            writeln!(out, "_{at}_\n").unwrap();
-        }
         match &item.kind {
             Kind::UserMessage { text, attachments } => {
+                heading(&mut out, tr("User", "用户"));
                 if !text.is_empty() {
                     body(&mut out, text)
                 }
@@ -144,8 +132,16 @@ pub(super) fn render(
                     out.push('\n')
                 }
             }
-            Kind::AssistantMessage { text } | Kind::Plan { text } => body(&mut out, text),
-            Kind::Reasoning { summary, content } => {
+            Kind::AssistantMessage { text } => {
+                heading(&mut out, "Codex");
+                body(&mut out, text);
+            }
+            Kind::Plan { text } => {
+                heading(&mut out, "Plan");
+                body(&mut out, text);
+            }
+            Kind::Reasoning { summary, content } if opts.reasoning => {
+                heading(&mut out, tr("Reasoning", "思考记录"));
                 if !summary.is_empty() {
                     body(&mut out, summary)
                 }
@@ -154,8 +150,13 @@ pub(super) fn render(
                 }
             }
             Kind::CommandExecution {
-                command, output, ..
-            } => {
+                command,
+                output,
+                status,
+                ..
+            } if opts.tools => {
+                heading(&mut out, tr("Command", "命令"));
+                writeln!(out, "{}\n", label(status)).unwrap();
                 fence(&mut out, "sh", command);
                 if let Some(text) = output {
                     fence(&mut out, "text", text)
@@ -163,10 +164,14 @@ pub(super) fn render(
             }
             Kind::McpToolCall { tool, status, .. }
             | Kind::DynamicToolCall { tool, status, .. }
-            | Kind::SubAgentActivity { tool, status, .. } => {
+            | Kind::SubAgentActivity { tool, status, .. }
+                if opts.tools =>
+            {
+                heading(&mut out, tr("Tool call", "工具调用"));
                 writeln!(out, "{} · {}\n", label(tool), label(status)).unwrap();
             }
-            Kind::FileChange { files, .. } => {
+            Kind::FileChange { files, .. } if opts.file_changes => {
+                heading(&mut out, tr("File changes", "文件变更"));
                 for file in files {
                     writeln!(out, "**{}** · {}\n", label(&file.path), label(&file.kind)).unwrap();
                     fence(&mut out, "diff", &file.diff);

@@ -1529,6 +1529,24 @@ impl ThreadRuntime {
     }
 
     fn upsert_item(&self, state: &mut RuntimeState, mut item: TimelineItem) -> bool {
+        if matches!(item.kind, TimelineItemKind::Plan { .. })
+            && let Some(turn) = item.turn_id.as_ref()
+            && let placeholder = format!("plan-{turn}")
+            && item.id != placeholder
+            && let Some(index) = state.items.iter().position(|existing| {
+                existing.turn_id == item.turn_id
+                    && existing.id == placeholder
+                    && matches!(existing.kind, TimelineItemKind::Plan { .. })
+            })
+        {
+            state.items.remove(index);
+            self.emit_state_event(
+                state,
+                ThreadEvent::TimelineItemRemove {
+                    item_id: placeholder,
+                },
+            );
+        }
         if matches!(item.kind, TimelineItemKind::ContextCompaction)
             && let Some(position) = state.items.iter().position(|existing| {
                 existing.id != item.id
@@ -1827,16 +1845,15 @@ impl ThreadRuntime {
             }
             MappedThreadEvent::PlanUpdated { turn_id, text } => {
                 let mut state = self.state.lock().await;
-                let id = state
-                    .items
-                    .iter()
-                    .rev()
-                    .find(|item| {
-                        item.turn_id.as_deref() == Some(turn_id.as_str())
-                            && matches!(item.kind, TimelineItemKind::Plan { .. })
-                    })
-                    .map(|item| item.id.clone())
-                    .unwrap_or_else(|| format!("plan-{turn_id}"));
+                let id = format!("plan-{turn_id}");
+                // Late progress updates must not overwrite a final plan item.
+                if state.items.iter().rev().any(|item| {
+                    item.turn_id.as_ref() == Some(&turn_id)
+                        && item.id != id
+                        && matches!(item.kind, TimelineItemKind::Plan { .. })
+                }) {
+                    return;
+                }
                 let created_at = state
                     .items
                     .iter()
@@ -2429,7 +2446,9 @@ impl ThreadRuntime {
         };
         let mut state = self.state.lock().await;
         state.items = mapping::map_history(&read.thread);
-        state.history = history::HistoryState::from_thread(&read.thread);
+        let mut history = history::HistoryState::from_thread(&read.thread);
+        history.gap |= state.history.gap && state.busy();
+        state.history = history;
         if read.thread.name.is_some() {
             state.title = read.thread.name.clone();
         }

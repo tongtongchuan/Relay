@@ -12,6 +12,8 @@ Use `RelayCore::read_history(thread_id)` for project and independent sessions, i
 
 Generated the experimental JSON schema in a temporary directory. Probed stdio app-server in isolated Codex homes using synthetic legacy history and a loopback model for paginated history. No real account or user history was used.
 
+A disposable Relay database also exercised the Rust reader against the same CLI. It read 615 items across 205 archived legacy turns, two items in an archived paginated thread, and three in a normal paginated thread. All three Relay session rows were unchanged.
+
 | Probe | Observation |
 | --- | --- |
 | `thread/read` | Metadata-only reads returned empty turns. Including turns on a paginated thread emitted a deprecation notice. |

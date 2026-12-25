@@ -59,8 +59,10 @@ pub(super) fn save(
         path.as_mut_os_string().push(".md");
     }
     let replace = match fs::symlink_metadata(&path) {
-        Ok(meta) if !meta.is_file() => {
-            return Err(io::Error::other("Destination is not a regular file"));
+        Ok(meta) if !meta.is_file() || meta.permissions().readonly() => {
+            return Err(io::Error::other(
+                "Destination is not a writable regular file",
+            ));
         }
         Ok(_) => {
             if !confirm(&path) {

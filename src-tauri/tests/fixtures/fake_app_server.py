@@ -317,12 +317,18 @@ def handle_turn_start(request_id, params):
     respond(request_id, {"turn": turn})
     notify("turn/started", {"threadId": thread["id"], "turn": turn})
 
-    if SCENARIO == "history_stream":
+    if SCENARIO == "history_stream" or (SCENARIO == "history_reopen" and turn_number == 2):
         ref = {"threadId": thread["id"], "turnId": turn_id}
         notify("turn/plan/updated", {**ref, "plan": [{"step": "temporary", "status": "pending"}]})
         notify("item/completed", {**ref, "item": {"type": "plan", "id": "real-plan", "text": "final plan"}})
+        notify("turn/plan/updated", {**ref, "plan": [{"step": "late update", "status": "completed"}]})
         notify("item/started", {**ref, "item": {"type": "agentMessage", "id": "stream", "text": ""}})
         notify("item/agentMessage/delta", {**ref, "itemId": "stream", "delta": "first"})
+        if SCENARIO == "history_reopen":
+            # Storage has an older version of the streamed reply.
+            turn["items"].append({"type": "agentMessage", "id": "stream", "text": "fir"})
+            save_thread(thread)
+            return
         deadline = time.monotonic() + 8
         while not (STATE_DIR / "continue").exists() and time.monotonic() < deadline:
             time.sleep(0.01)
@@ -658,7 +664,7 @@ def handle_request(request_id, method, params):
         requested_roots = params.get("runtimeWorkspaceRoots")
         roots = list(requested_roots) if requested_roots is not None else [cwd]
         thread = new_thread(cwd, params.get("model"), roots)
-        if SCENARIO == "history_stream":
+        if SCENARIO in ("history_stream", "history_reopen"):
             thread["historyMode"] = "paginated"
             save_thread(thread)
         # Windows locks a process's cwd. Let offline-folder tests move it
@@ -806,6 +812,8 @@ def handle_request(request_id, method, params):
             cursor = params["cursor"]
         if start and mode == "missing":
             data = data[1:]
+        if start and mode == "shrinking":
+            data.insert(0, dict(rows[start - 1], items=[]))
         if mode == "slow":
             time.sleep(5)
         page = {"data": data, "nextCursor": cursor}

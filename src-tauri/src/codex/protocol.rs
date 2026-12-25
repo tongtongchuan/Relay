@@ -376,12 +376,33 @@ pub struct TurnInterruptParams {
 // Thread, turn, item response types
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum HistoryMode {
+    #[default]
+    Legacy,
+    Paginated,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ItemsView {
+    #[default]
+    Full,
+    Summary,
+    NotLoaded,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Thread {
     pub id: String,
     #[serde(default)]
-    pub history_mode: Option<String>,
+    pub history_mode: HistoryMode,
     #[serde(default)]
     pub preview: String,
     #[serde(default)]
@@ -444,7 +465,7 @@ impl ThreadStatus {
 pub struct Turn {
     pub id: String,
     #[serde(default)]
-    pub items_view: Option<String>,
+    pub items_view: ItemsView,
     #[serde(default)]
     pub items: Vec<ThreadItem>,
     #[serde(default)]

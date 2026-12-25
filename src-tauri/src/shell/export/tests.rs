@@ -230,3 +230,58 @@ fn suggested_names_are_portable() {
     assert!(suggested_name(&"🧭".repeat(100)).len() <= 203);
     assert!(!suggested_name("../a:b\\c|d?\n").contains(['/', ':', '\\', '|', '?', '\n']));
 }
+
+#[test]
+fn source_offsets_cover_entities_and_multiline_code_without_delimiters() {
+    let mut snapshot = sample();
+    snapshot.items[0].kind = crate::core::model::TimelineItemKind::AssistantMessage {
+        text: "`甲\n乙` &amp; `` `字` ``".into(),
+    };
+    let fragment = &snapshot.fragments()[0];
+    assert_eq!(fragment.display, "甲 乙 & `字`");
+    for (needle, expected) in [("乙", "乙"), ("&", "&amp;"), ("`字`", "`字`")] {
+        let start = fragment.display.find(needle).unwrap();
+        let source = fragment.source_ranges(start..start + needle.len()).unwrap();
+        assert_eq!(&fragment.source[source[0].clone()], expected);
+    }
+}
+
+#[test]
+fn attachment_labels_and_log_credentials_are_safe_before_markdown_escaping() {
+    let mut snapshot = sample();
+    let user=serde_json::from_value(json!({
+        "type":"userMessage","id":"u","content":[
+            {"type":"text","text":"hello\n[Attachment: Meet at noon.txt at /private/Meet at noon.txt]"},
+            {"type":"localImage","path":"/private/客户#42/v#2.png"},
+            {"type":"localImage","path":"/private/API_KEY=dummy.png"},
+        ]
+    })).unwrap();
+    snapshot.items[0] = mapping::map_item("turn", &user, 0);
+    let fragments = snapshot.fragments();
+    assert_eq!(fragments[1].display, "Meet at noon.txt");
+    assert_eq!(fragments[2].display, "v#2.png");
+    snapshot.items.last_mut().unwrap().kind =
+        crate::core::model::TimelineItemKind::AssistantMessage {
+            text: "GITHUB_TOKEN=dummy\nCookie: a=dummy; session=secret\nbasic example".into(),
+        };
+    let md = render(&snapshot, &ExportOptions::default(), En);
+    assert!(md.contains("basic example"));
+    for value in ["客户", "private", "secret", "dummy"] {
+        assert!(!md.contains(value), "{value}");
+    }
+}
+
+#[test]
+fn read_only_destination_is_preserved_even_in_a_writable_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("locked.md");
+    fs::write(&path, "keep").unwrap();
+    let original = fs::metadata(&path).unwrap().permissions();
+    let mut permissions = original.clone();
+    permissions.set_readonly(true);
+    fs::set_permissions(&path, permissions).unwrap();
+    let result = save(Some(path.clone()), |_| true, |f| f.write_all(b"overwrite"));
+    fs::set_permissions(&path, original).unwrap();
+    assert!(result.is_err());
+    assert_eq!(fs::read_to_string(path).unwrap(), "keep");
+}

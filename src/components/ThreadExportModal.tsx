@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { FileDown } from "lucide-react";
 
-import type { ExportTarget } from "../hooks/useThreadExport";
+import { ThreadExportContext, type ExportTarget } from "../hooks/useThreadExport";
 import { useI18n } from "../i18n";
 import { errorMessage, normalizeError } from "../lib/errors";
 import type { ExportOptions } from "../lib/ipc";
@@ -10,7 +10,17 @@ import { useAppStore } from "../stores/appStore";
 import { Button } from "./ui/Button";
 import { Modal } from "./ui/Modal";
 
-export function ThreadExportModal({ target, onClose }: { target: ExportTarget; onClose: () => void }) {
+export function ThreadExportProvider({ children }: { children: ReactNode }) {
+  const [target, setTarget] = useState<ExportTarget | null>(null);
+  return (
+    <ThreadExportContext value={{ request: setTarget, open: !!target }}>
+      {children}
+      {target && <ThreadExportModal target={target} onClose={() => setTarget(null)} />}
+    </ThreadExportContext>
+  );
+}
+
+function ThreadExportModal({ target, onClose }: { target: ExportTarget; onClose: () => void }) {
   const ipc = useIpc();
   const { t } = useI18n();
   const [options, setOptions] = useState<ExportOptions>({

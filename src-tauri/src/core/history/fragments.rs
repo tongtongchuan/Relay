@@ -57,7 +57,7 @@ impl Fragment<'_> {
                 if from >= to {
                     return None;
                 }
-                if self.display[span.display.clone()] != self.source[span.source.clone()] {
+                if span.display.len() != span.source.len() {
                     return Some(span.source.clone());
                 }
                 let offset = span.source.start;
@@ -151,10 +151,22 @@ fn visible_text(source: &str) -> (String, Vec<TextSpan>) {
     let mut separator = None;
     for (event, mut range) in Parser::new_ext(source, options).into_offset_iter() {
         let text = match event {
-            Event::Text(value)
-            | Event::Code(value)
-            | Event::Html(value)
-            | Event::InlineHtml(value) => value,
+            Event::Code(value) => {
+                // Strip exactly the opening/closing runs. The inner text may
+                // itself contain backticks, and line breaks become spaces.
+                let raw = &source[range.clone()];
+                let ticks = raw.bytes().take_while(|b| *b == b'`').count();
+                let inner = &raw[ticks..raw.len() - ticks];
+                let pad = usize::from(
+                    inner.starts_with([' ', '\n', '\r'])
+                        && inner.ends_with([' ', '\n', '\r'])
+                        && !value.trim().is_empty(),
+                );
+                range.start += ticks + pad;
+                range.end -= ticks + pad;
+                value
+            }
+            Event::Text(value) | Event::Html(value) | Event::InlineHtml(value) => value,
             Event::SoftBreak | Event::HardBreak => "\n".into(),
             Event::End(TagEnd::TableCell) => {
                 separator = Some('\t');
@@ -179,11 +191,6 @@ fn visible_text(source: &str) -> (String, Vec<TextSpan>) {
             && !display.ends_with('\n')
         {
             display.push(sep);
-        }
-        // Inline code carries its delimiter in the source range.
-        if let Some(offset) = source[range.clone()].find(text.as_ref()) {
-            range.start += offset;
-            range.end = range.start + text.len();
         }
         let start = display.len();
         display.push_str(&text);

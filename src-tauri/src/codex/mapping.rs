@@ -283,7 +283,7 @@ fn map_item_kind(item: &ThreadItem) -> TimelineItemKind {
                 .and_then(|line| line.strip_prefix("[Attachment: "))
                 .and_then(|line| line.strip_suffix(']'))
             {
-                let Some((name, path)) = marker.split_once(" at ") else {
+                let Some((name, path)) = attachment_marker(marker) else {
                     break;
                 };
                 files.push(Attachment {
@@ -859,6 +859,21 @@ pub fn build_server_response(
     }
 }
 
+fn attachment_marker(marker: &str) -> Option<(&str, &str)> {
+    // Relay writes an absolute path. Both the name and path can contain " at ".
+    for (index, delimiter) in marker.match_indices(" at ") {
+        let path = &marker[index + delimiter.len()..];
+        if path.starts_with(['/', '\\'])
+            || path.as_bytes().get(1) == Some(&b':')
+            || path.starts_with("https://")
+            || path.starts_with("http://")
+        {
+            return Some((&marker[..index], path));
+        }
+    }
+    marker.split_once(" at ")
+}
+
 fn media_attachment(id: &str, index: usize, path: &str, audio: bool) -> Attachment {
     let kind = if audio { "audio" } else { "image" };
     Attachment {
@@ -877,19 +892,14 @@ pub(crate) fn display_name(value: &str) -> Option<String> {
     {
         return None;
     }
-    let path = value.split(['?', '#']).next()?;
-    let name = if let Some((_, url)) = path.split_once("://") {
-        let (_, path) = url.split_once('/')?;
+    let name = if let Some((_, url)) = value.split_once("://") {
+        let (_, path) = url.split(['?', '#']).next()?.split_once('/')?;
         percent_encoding::percent_decode_str(path.rsplit('/').next()?).decode_utf8_lossy()
     } else {
-        std::borrow::Cow::Borrowed(path)
+        // '#' and '?' can be part of a local directory or basename.
+        std::borrow::Cow::Borrowed(value)
     };
-    let name = name
-        .split(['?', '#'])
-        .next()?
-        .rsplit(['/', '\\'])
-        .next()?
-        .trim();
+    let name = name.rsplit(['/', '\\']).next()?.trim();
     (!matches!(name, "" | "." | "..") && !name.chars().any(char::is_control))
         .then(|| name.to_owned())
 }

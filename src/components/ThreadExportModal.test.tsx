@@ -159,3 +159,18 @@ it.each([false, true])("exports only the whole thread from its header and handle
   expect(ipc.threadOpen).toHaveBeenCalledTimes(archived ? 0 : 1);
   expect(ipc.threadUnarchive).not.toHaveBeenCalled();
 });
+
+it("offers the same Markdown action in Chinese with the dark theme", async () => {
+  useAppStore.getState().setSettings({ ...sampleSettings, language: "zhCn", theme: "dark" });
+  const ipc = createMockIpc();
+  renderWithProviders(<Workspace dark />, { ipc });
+  fireEvent.click(await screen.findByRole("button", { name: "会话操作" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "导出对话" }));
+  const modal = within(screen.getByRole("dialog", { name: "导出对话" }));
+  fireEvent.click(modal.getByRole("checkbox", { name: "时间戳" }));
+  fireEvent.click(modal.getByRole("checkbox", { name: "工具调用、命令及输出" }));
+  fireEvent.click(modal.getByRole("button", { name: "保存 Markdown…" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(ipc.threadExport).toHaveBeenCalledWith("thread-1", { ...defaults, timestamps: true, tools: true });
+  expect(useAppStore.getState().toast?.message).toEqual("对话已保存为 Markdown 文件。");
+});

@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use super::engine::{HISTORY_TIMEOUT, ProcessCodexEngine};
 use super::mapping;
-use super::protocol::{ThreadItem, ThreadReadResponse, ThreadStatus, Turn};
+use super::protocol::{HistoryMode, ItemsView, ThreadItem, ThreadReadResponse, ThreadStatus, Turn};
 use super::transport::Transport;
 use crate::core::errors::CoreResult;
 use crate::core::history::{HistorySnapshot, TurnBoundary, incomplete};
@@ -89,7 +89,7 @@ async fn read(transport: &Transport, id: &str) -> CoreResult<HistorySnapshot> {
     }
     // Full pages can omit the revision even on paginated threads. Obtain
     // one before requesting items and check it again on the header walk.
-    let mut revision = if meta.thread.history_mode.as_deref() == Some("paginated") {
+    let mut revision = if meta.thread.history_mode == HistoryMode::Paginated {
         let first: Page = transport
             .request(
                 "thread/turns/list",
@@ -103,6 +103,7 @@ async fn read(transport: &Transport, id: &str) -> CoreResult<HistorySnapshot> {
     };
     let mut turns = Vec::new();
     let mut items = Vec::new();
+    let mut last_turn_start = 0;
     let mut pages = Pages::new(
         transport,
         "thread/turns/list",
@@ -115,21 +116,24 @@ async fn read(transport: &Transport, id: &str) -> CoreResult<HistorySnapshot> {
             let data = take_items(&mut raw)?;
             let turn: Turn = serde_json::from_value(raw)?;
             let header = TurnBoundary::from(&turn);
-            let mut batch = match turn.items_view.as_deref() {
-                None | Some("full") => data
+            let mut batch = match turn.items_view {
+                ItemsView::Full => data
                     .into_iter()
                     .map(|v| map_item(v, &header, None))
                     .collect::<CoreResult<Vec<_>>>()?,
-                Some("summary" | "notLoaded") => read_items(transport, id, &header, &data).await?,
-                _ => return Err(incomplete("Unknown history view")),
+                ItemsView::Summary | ItemsView::NotLoaded => {
+                    read_items(transport, id, &header, &data, &mut revision).await?
+                }
+                ItemsView::Unknown => return Err(incomplete("Unknown history view")),
             };
             if turns.last() == Some(&header) {
-                if !items.ends_with(&batch) {
+                if items[last_turn_start..] != batch {
                     return Err(incomplete("Changed turn at page boundary"));
                 }
                 continue;
             }
             turns.push(header);
+            last_turn_start = items.len();
             items.append(&mut batch);
         }
         if before == turns.len() && !pages.done {
@@ -216,6 +220,7 @@ async fn read_items(
     id: &str,
     turn: &TurnBoundary,
     summary: &[Value],
+    revision: &mut Option<String>,
 ) -> CoreResult<Vec<TimelineItem>> {
     let mut pages = Pages::new(
         transport,
@@ -224,6 +229,7 @@ async fn read_items(
     );
     let mut items = Vec::new();
     while let Some(page) = pages.next().await? {
+        check_revision(revision, page.items_revision)?;
         for mut entry in page.data {
             if entry["turnId"] != turn.id || entry["outputDeferred"] == true {
                 return Err(incomplete("Wrong turn or output deferred"));

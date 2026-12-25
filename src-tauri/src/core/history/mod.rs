@@ -129,4 +129,33 @@ impl HistorySnapshot {
             items: ordered,
         })
     }
+
+    /// Never append a newly persisted version of a streamed item to an
+    /// earlier cut. Storage supplies only the prefix strictly before the cut.
+    pub(crate) fn with_live_turn(mut self, mut live: Self, active: &str) -> CoreResult<Self> {
+        let current = live
+            .turns
+            .pop()
+            .filter(|t| t.id == active)
+            .ok_or_else(|| incomplete("Missing active turn"))?;
+        let index = self
+            .turns
+            .iter()
+            .position(|t| t.id == active)
+            .ok_or_else(|| incomplete("Active turn is not yet persisted"))?;
+        self.turns.truncate(index);
+        let prefix: HashSet<_> = self.turns.iter().map(|t| t.id.as_str()).collect();
+        self.items
+            .retain(|i| i.turn_id.as_deref().is_some_and(|id| prefix.contains(id)));
+        self.turns.push(current);
+        self.items.extend(
+            live.items
+                .into_iter()
+                .filter(|i| i.turn_id.as_deref() == Some(active)),
+        );
+        self.captured_at_ms = live.captured_at_ms;
+        self.running = true;
+        self.title = live.title;
+        Ok(self)
+    }
 }

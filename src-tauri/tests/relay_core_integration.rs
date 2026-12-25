@@ -5175,7 +5175,7 @@ async fn history_pages_without_opening_and_rejects_gaps_and_invisible_sessions()
     assert_eq!(core.read_archived_thread(&id).await.unwrap(), loaded.items);
     thread["archived"] = true.into();
     thread["turns"].as_array_mut().unwrap().truncate(40);
-    for mode in ["missing", "empty", "cycle", "failure"] {
+    for mode in ["missing", "empty", "cycle", "failure", "shrinking"] {
         thread["historyTest"] = mode.into();
         fs::write(&path, thread.to_string()).unwrap();
         assert_eq!(
@@ -5286,5 +5286,56 @@ async fn check_stream_history(independent: bool) {
             ["question", "final plan", expected]
         );
     }
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn history_after_reopening_pages_the_compacted_prefix_and_keeps_only_the_live_version() {
+    let (harness, dir) = harness("history_reopen").await;
+    let core = &harness.core;
+    let project = add_project(core, &dir).await;
+    let mut events = core.subscribe_events();
+    let id = core
+        .start_thread(&ConversationTarget::project(project.id), message("before"))
+        .await
+        .unwrap()
+        .thread_id;
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+    assert!(matches!(
+        core.send_message(&id, "/compact", &[]).await.unwrap(),
+        SendOutcome::Compacted
+    ));
+    core.shutdown().await.unwrap();
+    core.open_thread(&id).await.unwrap();
+    let mut events = core.subscribe_events();
+    core.send_message(&id, "after", &[]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let CoreEvent::Thread { event, .. } = events.recv().await.unwrap()
+                && matches!(*event, ThreadEvent::TimelineItemDelta { .. })
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let cut = core.read_history(&id).await.unwrap();
+    assert!(cut.running);
+    assert_eq!(cut.turns.len(), 3);
+    assert_eq!(cut.turns[1].id, "compact-2");
+    assert_eq!(
+        cut.fragments()
+            .iter()
+            .map(|f| f.display.as_str())
+            .collect::<Vec<_>>(),
+        ["before", "Echo: before", "after", "final plan", "first"]
+    );
+    core.resync_thread(&id).await.unwrap();
+    // A persisted read cannot reconstruct the missing streaming delta.
+    assert_eq!(
+        core.read_history(&id).await.unwrap_err().code,
+        codes::HISTORY_INCOMPLETE
+    );
     core.shutdown().await.unwrap();
 }
