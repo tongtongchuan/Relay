@@ -2,7 +2,7 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { projectTarget, sessionScope } from "../lib/conversations";
-import type { ConversationTarget, SessionSummary, TimelineItem } from "../lib/ipc";
+import type { ConversationTarget, RelayIpc, SessionSummary, TimelineItem } from "../lib/ipc";
 import { useAppStore } from "../stores/appStore";
 import { useThreadStore } from "../stores/threadStore";
 import {
@@ -241,6 +241,86 @@ describe("Workspace", () => {
 
     await waitFor(() => expect(useAppStore.getState().activeThreadId).toBe("thread-1"));
     expect(ipc.subscribeOpenThread).toHaveBeenCalledTimes(1);
+  });
+
+  it("previews an archived notification before the list loads and keeps it read-only on list failure", async () => {
+    const list = gate();
+    let notify!: (threadId: string) => void;
+    const session = makeSession({ archivedAt: 123 });
+    const ipc = createMockIpc({
+      subscribeOpenThread: async (handler) => { notify = handler; return () => undefined; },
+      sessionsGet: async () => session,
+      sessionsList: vi.fn(async () => { await list.wait; throw new Error("List failed"); }),
+    });
+    renderWithProviders(<Workspace />, { ipc });
+    await waitFor(() => expect(ipc.sessionsList).toHaveBeenCalled());
+    act(() => notify(session.threadId));
+    expect(await screen.findByText("Archived · Read only")).toBeVisible();
+    expect(ipc.threadReadArchived).toHaveBeenCalledWith(session.threadId);
+    expect(ipc.threadOpen).not.toHaveBeenCalled();
+    await act(async () => list.release());
+    expect(await screen.findByText("This archive has no messages.")).toBeVisible();
+    expect(ipc.threadOpen).not.toHaveBeenCalled();
+  });
+
+  it("does not reopen an archive when an older live list finishes after the notification", async () => {
+    const older = gate();
+    let notify!: (threadId: string) => void;
+    const session = makeSession({ archivedAt: 123 });
+    const ipc = createMockIpc({
+      subscribeOpenThread: async (handler) => { notify = handler; return () => undefined; },
+      sessionsGet: async () => session,
+      sessionsList: vi.fn<RelayIpc["sessionsList"]>()
+        .mockImplementationOnce(async () => { await older.wait; return [makeSessionSummary()]; })
+        .mockResolvedValue([makeSessionSummary({ session, title: "Now archived" })]),
+    });
+    renderWithProviders(<Workspace />, { ipc });
+    await waitFor(() => expect(ipc.sessionsList).toHaveBeenCalled());
+    act(() => notify(session.threadId));
+    expect(await screen.findByText("Archived · Read only")).toBeVisible();
+    await act(async () => older.release());
+    expect(await screen.findByRole("heading", { name: "Now archived" })).toBeVisible();
+    expect(ipc.threadOpen).not.toHaveBeenCalled();
+  });
+
+  it("uses the notification's archive state even when a cached summary still looks live", async () => {
+    let notify!: (threadId: string) => void;
+    const summary = makeSessionSummary({ title: "Previously live" });
+    const ipc = createMockIpc({
+      subscribeOpenThread: async (handler) => { notify = handler; return () => undefined; },
+      sessionsList: async () => [summary],
+      sessionsGet: async () => ({ ...summary.session, archivedAt: 123 }),
+    });
+    renderWithProviders(<Workspace />, { ipc });
+    await screen.findByText("Previously live");
+    act(() => notify(summary.session.threadId));
+    expect(await screen.findByText("Archived · Read only")).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Previously live" })).toBeVisible();
+    expect(ipc.threadOpen).not.toHaveBeenCalled();
+  });
+
+  it("routes a missing independent notification to cleanup while its title loads", async () => {
+    const list = gate();
+    let notify!: (threadId: string) => void;
+    const session = makeSession({ threadId: "gone", projectId: null, directoryId: 3, missing: true });
+    const ipc = createMockIpc({
+      projectsList: async () => [],
+      subscribeOpenThread: async (handler) => { notify = handler; return () => undefined; },
+      sessionsGet: async () => session,
+      sessionsList: async () => {
+        await list.wait;
+        return [makeSessionSummary({ session, title: "Removed in Codex" })];
+      },
+    });
+    renderWithProviders(<Workspace />, { ipc });
+    await waitFor(() => expect(notify).toBeDefined());
+    act(() => notify(session.threadId));
+    expect(await screen.findByRole("button", { name: "Clean up record" })).toBeVisible();
+    expect(ipc.threadOpen).not.toHaveBeenCalled();
+    await act(async () => list.release());
+    expect(await screen.findByRole("heading", { name: "Removed in Codex" })).toBeVisible();
+    expect(ipc.threadReadArchived).not.toHaveBeenCalled();
+    expect(ipc.threadOpen).not.toHaveBeenCalled();
   });
 
   it("resolves independent notifications by thread id and clears the previous project", async () => {

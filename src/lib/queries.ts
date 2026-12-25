@@ -1,8 +1,9 @@
-import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { useAppStore } from "../stores/appStore";
+import { sessionScope } from "./conversations";
 import { useIpc } from "./ipc/context";
-import type { AppSettings, SettingsUpdate, ConversationTarget, SessionScope } from "./ipc";
+import type { AppSettings, SettingsUpdate, ConversationTarget, Session, SessionScope, SessionSummary } from "./ipc";
 
 export const queryKeys = {
   appInfo: ["app-info"] as const,
@@ -60,6 +61,25 @@ export function useSessionsQuery(scope: SessionScope, enabled = true) {
     queryFn: () => ipc.sessionsList(scope, true),
     enabled,
   });
+}
+
+// Seed routing before navigation can mount ThreadAutoOpen. Keep loaded metadata,
+// but replace a list request that may have captured an older archive state.
+export function cacheNotificationSession(client: QueryClient, session: Session) {
+  const queryKey = queryKeys.sessions(sessionScope(session.projectId));
+  const state = client.getQueryState<SessionSummary[]>(queryKey);
+  const summaries = state?.data ?? [];
+  const index = summaries.findIndex((item) => item.session.threadId === session.threadId);
+  const next = summaries.slice();
+  if (index >= 0) {
+    next[index] = { ...summaries[index], session };
+  } else {
+    next.push({ session, title: "", preview: "", updatedAt: null, codexStatus: null });
+  }
+  client.setQueryData(queryKey, next);
+  if (index < 0 || state?.fetchStatus === "fetching") {
+    void client.invalidateQueries({ queryKey }, { cancelRefetch: true });
+  }
 }
 
 // A historical read must never populate the live store or overwrite a restored thread.

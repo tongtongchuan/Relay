@@ -9,6 +9,7 @@ import { errorMessage } from "../lib/errors";
 import { useIpc } from "../lib/ipc/context";
 import type { Project, SessionSummary } from "../lib/ipc";
 import {
+  cacheNotificationSession,
   queryKeys,
   useCodexDefaultsQuery,
   useCollaborationModesQuery,
@@ -87,12 +88,13 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
 
   const activeProject = projects.find((project) => project.id === activeProjectId) ?? null;
   const activeProjectIndex = projects.findIndex((project) => project.id === activeProjectId);
-  const restoringIndependent = settings?.lastProjectId == null && !!settings?.lastThreadId;
-  const independent = useSessionsQuery(sessionScope(null),
-    activeProjectId == null && (!!activeThreadId || restoringIndependent));
+  const restoringIndependent = activeProjectId == null && settings?.lastProjectId == null && !!settings?.lastThreadId;
+  // A notification can select a project before projectsList has populated the sidebar.
+  const outsideSidebar = useSessionsQuery(sessionScope(activeProjectId),
+    activeProjectIndex < 0 && (!!activeThreadId || restoringIndependent));
   const activeSessions = activeProjectIndex >= 0
     ? sessionQueries[activeProjectIndex]?.data
-    : activeProjectId == null ? independent.data : undefined;
+    : outsideSidebar.data;
   const draftTarget = activeProjectId != null ? projectTarget(activeProjectId) : null;
   const draftQuery = useDraftQuery(draftTarget);
   const defaultsQuery = useCodexDefaultsQuery(activeThreadId == null ? draftTarget : null, activeProject?.folderRevision);
@@ -112,8 +114,8 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
       return;
     }
     if (restoringIndependent) {
-      if (!independent.data && !independent.isError) return;
-      const last = restorableSession(independent.data, settings.lastThreadId);
+      if (!outsideSidebar.data && !outsideSidebar.isError) return;
+      const last = restorableSession(outsideSidebar.data, settings.lastThreadId);
       if (last) {
         restoredRef.current = true;
         restoredThreadRef.current = true;
@@ -130,7 +132,7 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
     useAppStore.getState().setActiveProjectId(selected.id);
     restoreRevisionRef.current = useAppStore.getState().navigationRevision;
     restoredRef.current = true;
-  }, [activeProjectId, activeThreadId, independent.data, independent.isError, openingNotification, projects, projectsQuery.isLoading, restoringIndependent, settings]);
+  }, [activeProjectId, activeThreadId, outsideSidebar.data, outsideSidebar.isError, openingNotification, projects, projectsQuery.isLoading, restoringIndependent, settings]);
 
   useEffect(() => {
     let active = true;
@@ -144,6 +146,7 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
         const { navigationRevision } = useAppStore.getState();
         void ipc.sessionsGet(threadId).then((session) => {
           if (!active || current !== request || useAppStore.getState().navigationRevision !== navigationRevision) return;
+          cacheNotificationSession(queryClient, session);
           actionsRef.current.selectThread(session.projectId, session.threadId);
         }).catch(() => {
           // The session may have been removed since the notification was sent.
@@ -159,7 +162,7 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
       active = false;
       unlisten?.();
     };
-  }, [ipc]);
+  }, [ipc, queryClient]);
 
   useEffect(() => {
     if (openingNotification || restoredThreadRef.current || !settings || activeProjectId == null) return;
