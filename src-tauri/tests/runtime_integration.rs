@@ -11,7 +11,7 @@ use relay_lib::core::errors::{CoreError, codes};
 use relay_lib::core::events::{CoreEvent, CoreEventSink, NotificationKind, ThreadEvent};
 use relay_lib::core::model::{
     ApprovalPreset, CodexProbe, ConversationTarget, DraftInput, DraftOptions, PendingRequestKind,
-    PendingResponse, QuestionAnswer, SendOutcome, SessionScope, SettingsUpdate,
+    PendingResponse, ProjectAddResult, QuestionAnswer, SendOutcome, SessionScope, SettingsUpdate,
     ThreadLifecycleStatus, ThreadOptions, ThreadSnapshot, TimelineItemKind,
 };
 use relay_lib::core::runtime::RuntimeService;
@@ -96,13 +96,17 @@ async fn harness(scenario: &str) -> Harness {
 
     let store = Arc::new(Store::open_in_memory().unwrap());
     let canonical = project_dir.canonicalize().unwrap();
-    let project = store
+    let ProjectAddResult::Added { project } = store
         .add_project(
             canonical.to_str().unwrap(),
             Some("Fixture project"),
+            None,
             now_ms(),
         )
-        .unwrap();
+        .unwrap()
+    else {
+        panic!("expected a unique project")
+    };
 
     let launch = CodexLaunch::custom(
         python_program(),

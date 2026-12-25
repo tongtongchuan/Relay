@@ -7,7 +7,8 @@ use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::{CatalogKind, CoreEvent, CoreEventSink};
 use crate::core::model::{
     CollaborationModeInfo, ConversationTarget, Draft, DraftInput, FileSearchResult, ModelInfo,
-    Project, Session, SessionScope, SessionSummary, SettingsUpdate, ThreadMetadata,
+    Project, ProjectAddResult, Session, SessionScope, SessionSummary, SettingsUpdate,
+    ThreadMetadata,
 };
 use crate::store::Store;
 
@@ -114,13 +115,22 @@ impl CatalogService {
         self.store.list_projects()
     }
 
-    pub fn projects_add(&self, path: &str, display_name: Option<&str>) -> CoreResult<Project> {
-        let project = self.store.add_project(path, display_name, now_ms())?;
-        self.emit_catalog(CatalogKind::Projects);
-        self.events.sessions_changed(SessionScope::Project {
-            project_id: project.id,
-        });
-        Ok(project)
+    pub fn projects_add(
+        &self,
+        path: &str,
+        display_name: Option<&str>,
+        restore_project_id: Option<i64>,
+    ) -> CoreResult<ProjectAddResult> {
+        let result = self
+            .store
+            .add_project(path, display_name, restore_project_id, now_ms())?;
+        if let ProjectAddResult::Added { project } = &result {
+            self.emit_catalog(CatalogKind::Projects);
+            self.events.sessions_changed(SessionScope::Project {
+                project_id: project.id,
+            });
+        }
+        Ok(result)
     }
 
     pub fn projects_rename(&self, project_id: i64, display_name: &str) -> CoreResult<Project> {

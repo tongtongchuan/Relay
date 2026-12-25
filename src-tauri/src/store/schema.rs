@@ -63,7 +63,8 @@ fn definitions(conn: &Connection) -> CoreResult<Vec<String>> {
 mod tests {
     use super::*;
     use crate::core::model::{
-        ConversationTarget, DirectorySource, DraftInput, DraftOptions, Session, ThreadOptions,
+        ConversationTarget, DirectorySource, DraftInput, DraftOptions, ProjectAddResult, Session,
+        ThreadOptions,
     };
     use crate::store::{DATABASE_FILENAME, Store};
     use rusqlite::params;
@@ -107,9 +108,12 @@ mod tests {
         let store = Store::open(&path).unwrap();
         assert_eq!(store.schema_version().unwrap(), VERSION);
         assert!(store.list_projects().unwrap().is_empty());
-        let project = store
-            .add_project(root.path().to_str().unwrap(), Some("Demo"), 1)
-            .unwrap();
+        let ProjectAddResult::Added { project } = store
+            .add_project(root.path().to_str().unwrap(), Some("Demo"), None, 1)
+            .unwrap()
+        else {
+            panic!("expected a unique project")
+        };
         let target = ConversationTarget::project(project.id);
         let location = store.resolve_target(&target).unwrap().unwrap();
         let session = Session::new("fresh".into(), &location, ThreadOptions::default(), 2);
@@ -186,8 +190,16 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().to_str().unwrap();
         let store = Store::open_in_memory().unwrap();
-        let a = store.add_project(path, Some("A"), 1).unwrap();
-        let b = store.add_project(path, Some("B"), 2).unwrap();
+        let ProjectAddResult::Added { project: a } =
+            store.add_project(path, Some("A"), None, 1).unwrap()
+        else {
+            panic!("expected a unique project")
+        };
+        let ProjectAddResult::Added { project: b } =
+            store.add_project(path, Some("B"), None, 2).unwrap()
+        else {
+            panic!("expected a unique project")
+        };
         let d = store
             .register_directory(path, DirectorySource::User)
             .unwrap();

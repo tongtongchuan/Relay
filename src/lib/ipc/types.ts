@@ -35,6 +35,8 @@ export type {
   PendingRequestKind_Serialize as PendingRequestKind,
   PendingResponse_Deserialize as PendingResponse,
   Project_Serialize as Project,
+  ProjectAddResult_Serialize as ProjectAddResult,
+  ProjectRestoreCandidate,
   QuestionAnswer,
   QuestionOption,
   QueuedMessage_Serialize as QueuedMessage,

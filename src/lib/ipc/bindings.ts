@@ -9,7 +9,7 @@ export const commands = {
 	appInfo: (options?: InvokeOptions) => __TAURI_INVOKE<AppInfo>("app_info", undefined, options),
 	codexProbe: (options?: InvokeOptions) => __TAURI_INVOKE<CodexProbe_Serialize>("codex_probe", undefined, options),
 	projectsList: (options?: InvokeOptions) => __TAURI_INVOKE<Project_Serialize[]>("projects_list", undefined, options),
-	projectsAdd: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<Project_Serialize>("projects_add", { path }, options),
+	projectsAdd: (path: string, restoreProjectId: number | null, options?: InvokeOptions) => __TAURI_INVOKE<ProjectAddResult_Serialize>("projects_add", { path, restoreProjectId }, options),
 	projectsRename: (projectId: number, displayName: string, options?: InvokeOptions) => __TAURI_INVOKE<Project_Serialize>("projects_rename", { projectId, displayName }, options),
 	projectsRemove: (projectId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("projects_remove", { projectId }, options),
 	sessionsGet: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<Session_Serialize>("sessions_get", { threadId }, options),
@@ -412,10 +412,22 @@ export type PendingResponse_Serialize = { kind: "approval"; decision: string } |
 
 export type Project = Project_Serialize | Project_Deserialize;
 
+export type ProjectAddResult = ProjectAddResult_Serialize | ProjectAddResult_Deserialize;
+
+export type ProjectAddResult_Deserialize = { kind: "added"; project: Project_Deserialize } | { kind: "chooseRestore"; candidates: ProjectRestoreCandidate[] };
+
+export type ProjectAddResult_Serialize = { kind: "added"; project: Project_Serialize } | { kind: "chooseRestore"; candidates: ProjectRestoreCandidate[] };
+
 export type ProjectFolder = {
 	id: string,
 	projectId: number,
 	path: string,
+};
+
+export type ProjectRestoreCandidate = {
+	id: number,
+	displayName: string,
+	removedAt: number,
 };
 
 export type Project_Deserialize = {

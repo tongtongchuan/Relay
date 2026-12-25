@@ -24,6 +24,25 @@ impl Project {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRestoreCandidate {
+    pub id: i64,
+    pub display_name: String,
+    pub removed_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ProjectAddResult {
+    Added {
+        project: Project,
+    },
+    ChooseRestore {
+        candidates: Vec<ProjectRestoreCandidate>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectFolder {

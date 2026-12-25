@@ -16,8 +16,8 @@ use relay_lib::core::errors::{CoreError, CoreResult, codes};
 use relay_lib::core::events::{CoreEvent, CoreEventSink};
 use relay_lib::core::model::{
     AppSettings, ApprovalPreset, Attachment, CollaborationModeInfo, ConversationTarget, DraftInput,
-    FileSearchResult, Language, ModelInfo, Project, Session, SessionScope, SettingsUpdate, Theme,
-    ThreadMetadata, ThreadOptions,
+    FileSearchResult, Language, ModelInfo, Project, ProjectAddResult, Session, SessionScope,
+    SettingsUpdate, Theme, ThreadMetadata, ThreadOptions,
 };
 use relay_lib::store::Store;
 
@@ -213,9 +213,13 @@ fn new_service(
 }
 
 fn add_project(service: &CatalogService, path: &Path, name: &str) -> Project {
-    service
-        .projects_add(path.to_str().expect("utf-8 path"), Some(name))
+    let ProjectAddResult::Added { project } = service
+        .projects_add(path.to_str().expect("utf-8 path"), Some(name), None)
         .expect("project should be added")
+    else {
+        panic!("unexpected restore choice")
+    };
+    project
 }
 
 fn attachment(name: &str) -> Attachment {
@@ -632,14 +636,14 @@ async fn project_validation_rename_models_and_search_work() {
     let sink = Arc::new(RecordingSink::default());
     let service = new_service(store.clone(), codex.clone(), sink);
 
-    let missing = service.projects_add("", None).unwrap_err();
+    let missing = service.projects_add("", None, None).unwrap_err();
     assert_eq!(missing.code, codes::PROJECT_PATH_INVALID);
     let not_found = service
-        .projects_add(temp.path().join("nope").to_str().unwrap(), None)
+        .projects_add(temp.path().join("nope").to_str().unwrap(), None, None)
         .unwrap_err();
     assert_eq!(not_found.code, codes::PROJECT_PATH_INVALID);
     let not_dir = service
-        .projects_add(file_path.to_str().unwrap(), None)
+        .projects_add(file_path.to_str().unwrap(), None, None)
         .unwrap_err();
     assert_eq!(not_dir.code, codes::PROJECT_PATH_INVALID);
 
@@ -896,17 +900,79 @@ async fn folder_membership_revision_and_visibility_follow_the_project_not_the_pa
 }
 
 #[test]
+fn shared_primary_requires_an_explicit_restore_and_rechecks_the_choice() {
+    let root = tempdir().unwrap();
+    let path = root.path().to_str().unwrap();
+    let other = tempdir().unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let sink = Arc::new(RecordingSink::default());
+    let service = new_service(store.clone(), Arc::new(FakeCodex::default()), sink.clone());
+    let a = add_project(&service, root.path(), "Same name");
+    let b = add_project(&service, root.path(), "Same name");
+    let unrelated = add_project(&service, other.path(), "Unrelated");
+    let a_session = seed_session(&store, a.id, "thread-a");
+    let b_session = seed_session(&store, b.id, "thread-b");
+    let a_target = ConversationTarget::project(a.id);
+    let b_target = ConversationTarget::project(b.id);
+    let a_draft = service.draft_save(&a_target, message("draft A")).unwrap();
+    let b_draft = service.draft_save(&b_target, message("draft B")).unwrap();
+    for id in [a.id, b.id, unrelated.id] {
+        service.projects_remove(id).unwrap();
+    }
+    sink.events.lock().clear();
+
+    let ProjectAddResult::ChooseRestore { candidates } = service
+        .projects_add(root.path().join(".").to_str().unwrap(), None, None)
+        .unwrap()
+    else {
+        panic!("must choose among removed projects")
+    };
+    let ids: HashSet<_> = candidates.iter().map(|item| item.id).collect();
+    assert_eq!(ids, HashSet::from([a.id, b.id]));
+    assert!(
+        service
+            .projects_add(path, None, Some(unrelated.id))
+            .is_err()
+    );
+    assert!(service.projects_list().unwrap().is_empty());
+    assert!(store.list_sessions(None, true).unwrap().is_empty());
+    assert!(sink.events.lock().is_empty());
+
+    let result = service.projects_add(path, None, Some(a.id)).unwrap();
+    assert_eq!(result, ProjectAddResult::Added { project: a.clone() });
+    assert!(sink.changed_project(a.id));
+    assert!(!sink.changed_project(b.id));
+    assert_eq!(store.list_sessions(None, true).unwrap(), vec![a_session]);
+    assert_eq!(service.draft_get(&a_target).unwrap(), Some(a_draft));
+    assert!(service.draft_get(&b_target).is_err());
+
+    // A stale selection must not fall through to the now unique candidate B.
+    assert!(service.projects_add(path, None, Some(a.id)).is_err());
+    assert_eq!(service.projects_list().unwrap(), vec![a]);
+    let restored = service.projects_add(path, None, None).unwrap();
+    assert_eq!(restored, ProjectAddResult::Added { project: b });
+    assert_eq!(store.visible_session("thread-b").unwrap(), b_session);
+    assert_eq!(service.draft_get(&b_target).unwrap(), Some(b_draft));
+}
+
+#[test]
 fn drafts_are_isolated_across_targets_and_snapshots_survive_restart() {
     use relay_lib::core::model::{ItemPosition, ReadingState, ReferenceSnapshot, TextSelection};
     let root = tempdir().unwrap();
     let path = root.path().join(relay_lib::store::DATABASE_FILENAME);
     let store = Store::open(&path).unwrap();
-    let a = store
-        .add_project(root.path().to_str().unwrap(), Some("A"), 1)
-        .unwrap();
-    let b = store
-        .add_project(root.path().to_str().unwrap(), Some("B"), 2)
-        .unwrap();
+    let ProjectAddResult::Added { project: a } = store
+        .add_project(root.path().to_str().unwrap(), Some("A"), None, 1)
+        .unwrap()
+    else {
+        panic!("expected a unique project")
+    };
+    let ProjectAddResult::Added { project: b } = store
+        .add_project(root.path().to_str().unwrap(), Some("B"), None, 2)
+        .unwrap()
+    else {
+        panic!("expected a unique project")
+    };
     seed_session(&store, a.id, "one");
     let position = ItemPosition {
         turn_id: "turn".into(),

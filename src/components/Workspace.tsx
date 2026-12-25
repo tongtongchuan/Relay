@@ -7,7 +7,7 @@ import { useI18n } from "../i18n";
 import { projectTarget, sessionScope } from "../lib/conversations";
 import { errorMessage } from "../lib/errors";
 import { useIpc } from "../lib/ipc/context";
-import type { Project, SessionSummary } from "../lib/ipc";
+import type { Project, ProjectRestoreCandidate, SessionSummary } from "../lib/ipc";
 import {
   cacheNotificationSession,
   queryKeys,
@@ -23,6 +23,7 @@ import { useThreadStore } from "../stores/threadStore";
 import { Sidebar } from "./Sidebar";
 import { ThreadPane } from "./ThreadPane";
 import { Button } from "./ui/Button";
+import { Modal } from "./ui/Modal";
 import { ConfirmModal, TextPromptModal } from "./ui/Dialogs";
 
 type PromptState =
@@ -43,7 +44,7 @@ function restorableSession(sessions: SessionSummary[] | undefined, threadId: str
 }
 
 export function Workspace({ dark = false }: { dark?: boolean }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const ipc = useIpc();
   const queryClient = useQueryClient();
   const actions = useThreadActions();
@@ -59,6 +60,10 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
   const threads = useThreadStore((state) => state.threads);
 
   const [addingProject, setAddingProject] = useState(false);
+  const [restoreChoice, setRestoreChoice] = useState<{
+    path: string;
+    candidates: ProjectRestoreCandidate[];
+  } | null>(null);
   const [prompt, setPrompt] = useState<PromptState>(null);
   const [confirm, setConfirm] = useState<ConfirmState>(null);
   const [openingNotification, setOpeningNotification] = useState(false);
@@ -175,13 +180,16 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
     if (target) actionsRef.current.selectThread(activeProjectId, target.threadId);
   }, [activeProjectId, activeThreadId, activeSessions, openingNotification, settings]);
 
-  const handleAddProject = async () => {
+  const handleAddProject = async (restore?: { path: string; projectId: number }) => {
     if (addingProject) return;
     setAddingProject(true);
     try {
-      const path = await ipc.dialogPickDirectory();
-      if (path) await actions.addProject(path);
+      const path = restore?.path ?? await ipc.dialogPickDirectory();
+      if (!path) return;
+      const result = await actions.addProject(path, restore?.projectId ?? null);
+      setRestoreChoice(result.kind === "chooseRestore" ? { path, candidates: result.candidates } : null);
     } catch (error) {
+      setRestoreChoice(null);
       handleError(error);
     } finally {
       setAddingProject(false);
@@ -318,6 +326,37 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
           }
         />
       </main>
+
+      {restoreChoice ? (
+        <Modal
+          open
+          size="sm"
+          title={t("sidebar.restoreProjectTitle")}
+          description={t("sidebar.restoreProjectBody")}
+          onClose={addingProject ? undefined : () => setRestoreChoice(null)}
+          closeLabel={t("common.cancel")}
+        >
+          <p className="mb-3 break-all text-xs text-muted">{restoreChoice.path}</p>
+          <div className="space-y-2">
+            {restoreChoice.candidates.map(({ id, displayName, removedAt }) => (
+              <Button
+                key={id}
+                disabled={addingProject}
+                className="h-auto w-full flex-col items-start py-2"
+                onClick={() => void handleAddProject({ path: restoreChoice.path, projectId: id })}
+              >
+                <span className="flex w-full gap-1">
+                  <span className="truncate" title={displayName}>{displayName}</span>{" "}
+                  <span className="shrink-0">· #{id}</span>
+                </span>{" "}
+                <span className="text-xs font-normal text-muted">
+                  {t("sidebar.projectRemovedAt", { date: new Date(removedAt).toLocaleString(locale) })}
+                </span>
+              </Button>
+            ))}
+          </div>
+        </Modal>
+      ) : null}
 
       {prompt ? (
         <TextPromptModal

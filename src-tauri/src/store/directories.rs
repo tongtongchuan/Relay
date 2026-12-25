@@ -5,8 +5,8 @@ use super::{Store, now_ms};
 use crate::core::directories::{default_project_name, normalize_directory};
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{
-    ConversationTarget, Directory, DirectorySource, Project, ProjectFolder, SessionLocation,
-    SessionScope,
+    ConversationTarget, Directory, DirectorySource, Project, ProjectAddResult, ProjectFolder,
+    ProjectRestoreCandidate, SessionLocation, SessionScope,
 };
 
 fn missing_project() -> CoreError {
@@ -74,23 +74,42 @@ impl Store {
         project(&self.conn.lock(), id)
     }
 
-    /// Re-adding a removed primary restores its registration. Active projects
-    /// can share any folder, including the primary.
+    /// Only a unique removed primary can be restored implicitly. Recheck an
+    /// explicit choice in the same transaction as restoration, even if the
+    /// other candidates have since disappeared.
     pub fn add_project(
         &self,
         path: &str,
         display_name: Option<&str>,
+        restore_project_id: Option<i64>,
         now: i64,
-    ) -> CoreResult<Project> {
+    ) -> CoreResult<ProjectAddResult> {
         let path = normalize_directory(path)?;
         let display_name = display_name.map(str::trim).filter(|name| !name.is_empty());
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        let removed: Option<i64> = tx.query_row(
-            "SELECT p.id FROM projects p JOIN project_folders f ON f.id = p.primary_folder_id
-             WHERE f.path = ?1 AND p.removed_at IS NOT NULL ORDER BY p.removed_at DESC, p.id DESC LIMIT 1",
-            [&path], |row| row.get(0),
-        ).optional()?;
+        let candidates = tx
+            .prepare(
+                "SELECT p.id, p.display_name, p.removed_at FROM projects p
+             JOIN project_folders f ON f.id = p.primary_folder_id
+             WHERE f.path = ?1 AND p.removed_at IS NOT NULL
+             ORDER BY p.removed_at DESC, p.id DESC",
+            )?
+            .query_map([&path], |row| {
+                Ok(ProjectRestoreCandidate {
+                    id: row.get(0)?,
+                    display_name: row.get(1)?,
+                    removed_at: row.get(2)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let removed = match (restore_project_id, candidates.as_slice()) {
+            (Some(id), matches) if matches.iter().any(|item| item.id == id) => Some(id),
+            (Some(_), _) => return Err(missing_project()),
+            (None, []) => None,
+            (None, [only]) => Some(only.id),
+            (None, _) => return Ok(ProjectAddResult::ChooseRestore { candidates }),
+        };
         let id = if let Some(id) = removed {
             tx.execute(
                 "UPDATE projects SET removed_at = NULL, display_name = COALESCE(?1, display_name) WHERE id = ?2",
@@ -111,9 +130,9 @@ impl Store {
             insert_folder(&tx, id, &primary, &path)?;
             id
         };
-        let result = project(&tx, id)?;
+        let project = project(&tx, id)?;
         tx.commit()?;
-        Ok(result)
+        Ok(ProjectAddResult::Added { project })
     }
 
     pub fn add_project_folder(&self, id: i64, path: &str) -> CoreResult<Project> {

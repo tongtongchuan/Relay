@@ -9,9 +9,9 @@ use crate::core::errors::{CoreError, CoreResult};
 use crate::core::events::{CoreEvent, CoreEventSink, ThreadEvent};
 use crate::core::model::{
     AppSettings, Attachment, CodexDefaults, CodexProbe, CollaborationModeInfo, ConversationTarget,
-    Draft, DraftInput, FileSearchResult, ModelInfo, PendingResponse, Project, QueuedMessage,
-    SendOutcome, Session, SessionLocation, SessionScope, SessionSummary, SettingsUpdate,
-    ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem,
+    Draft, DraftInput, FileSearchResult, ModelInfo, PendingResponse, Project, ProjectAddResult,
+    QueuedMessage, SendOutcome, Session, SessionLocation, SessionScope, SessionSummary,
+    SettingsUpdate, ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem,
 };
 use crate::core::runtime::RuntimeService;
 use crate::store::Store;
@@ -135,8 +135,12 @@ impl RelayCore {
         self.catalog.projects_list()
     }
 
-    pub async fn add_project(&self, path: &str) -> CoreResult<Project> {
-        self.catalog.projects_add(path, None)
+    pub async fn add_project(
+        &self,
+        path: &str,
+        restore_project_id: Option<i64>,
+    ) -> CoreResult<ProjectAddResult> {
+        self.catalog.projects_add(path, None, restore_project_id)
     }
 
     pub async fn rename_project(&self, project_id: i64, display_name: &str) -> CoreResult<Project> {

@@ -20,6 +20,7 @@ import type {
   ModelInfo,
   PendingResponse,
   Project,
+  ProjectAddResult,
   QueuedMessage,
   SendOutcome,
   SessionSummary,
@@ -38,7 +39,7 @@ export interface RelayIpc {
   codexDefaults(target: ConversationTarget): Promise<CodexDefaults>;
 
   projectsList(): Promise<Project[]>;
-  projectsAdd(path: string): Promise<Project>;
+  projectsAdd(path: string, restoreProjectId: number | null): Promise<ProjectAddResult>;
   projectsRename(projectId: number, displayName: string): Promise<Project>;
   projectsRemove(projectId: number): Promise<void>;
 
@@ -104,7 +105,7 @@ export const tauriIpc: RelayIpc = {
   codexDefaults: (target) => commands.codexDefaults(target),
 
   projectsList: () => commands.projectsList(),
-  projectsAdd: (path) => commands.projectsAdd(path),
+  projectsAdd: (path, restoreProjectId) => commands.projectsAdd(path, restoreProjectId),
   projectsRename: (projectId, displayName) =>
     commands.projectsRename(projectId, displayName),
   projectsRemove: (projectId) => voidCommand(commands.projectsRemove(projectId)),

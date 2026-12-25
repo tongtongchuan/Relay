@@ -25,6 +25,46 @@ describe("Workspace", () => {
     useAppStore.getState().setSettings(sampleSettings);
   });
 
+  it("lets the user cancel or restore a specific project with a shared primary folder", async () => {
+    const path = "/shared";
+    const restored = makeProject(2, "Notes", path);
+    const candidates = [
+      { id: 3, displayName: "Notes", removedAt: 2_000 },
+      { id: 2, displayName: "Notes", removedAt: 1_000 },
+    ];
+    const ipc = createMockIpc({
+      dialogPickDirectory: vi.fn(async () => path),
+      projectsList: vi.fn<RelayIpc["projectsList"]>()
+        .mockResolvedValueOnce([sampleProject])
+        .mockResolvedValue([sampleProject, restored]),
+      projectsAdd: vi.fn<RelayIpc["projectsAdd"]>()
+        .mockResolvedValueOnce({ kind: "chooseRestore", candidates })
+        .mockResolvedValueOnce({ kind: "chooseRestore", candidates })
+        .mockResolvedValueOnce({ kind: "added", project: restored }),
+    });
+    renderWithProviders(<Workspace />, { ipc });
+    await screen.findByRole("textbox", { name: "Message Codex…" });
+    const add = screen.getByRole("button", { name: "Add project" });
+    fireEvent.click(add);
+    const dialog = await screen.findByRole("dialog", { name: "Restore a project" });
+    expect(ipc.projectsAdd).toHaveBeenCalledWith(path, null);
+    expect(within(dialog).getByText(path)).toBeVisible();
+    expect(within(dialog).getByRole("button", { name: /Notes · #3/ })).toBeEnabled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(ipc.projectsAdd).toHaveBeenCalledTimes(1);
+    expect(ipc.projectsList).toHaveBeenCalledTimes(1);
+    expect(ipc.settingsUpdate).not.toHaveBeenCalled();
+    expect(useAppStore.getState().activeProjectId).toBe(sampleProject.id);
+
+    fireEvent.click(add);
+    fireEvent.click(await screen.findByRole("button", { name: /Notes · #2/ }));
+    await waitFor(() => expect(useAppStore.getState().activeProjectId).toBe(restored.id));
+    expect(ipc.projectsAdd).toHaveBeenLastCalledWith(path, restored.id);
+    expect(ipc.dialogPickDirectory).toHaveBeenCalledTimes(2);
+    expect(ipc.projectsList).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
   it("does not show another project's defaults or block sending when config cannot be read", async () => {
     const ipc = createMockIpc({
       projectsList: async () => [sampleProject, makeProject(2, "Other")],

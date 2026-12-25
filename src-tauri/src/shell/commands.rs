@@ -12,9 +12,9 @@ use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{
     AppInfo, AppSettings, Attachment, CodexDefaults, CodexProbe, CollaborationModeInfo,
     ConversationTarget, Draft, DraftInput, FileSearchResult, ModelInfo, PendingResponse, Project,
-    QueuedMessage, SendOutcome, Session, SessionLocation, SessionScope, SessionSummary,
-    SettingsUpdate, ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem,
-    UpdateCheckResult,
+    ProjectAddResult, QueuedMessage, SendOutcome, Session, SessionLocation, SessionScope,
+    SessionSummary, SettingsUpdate, ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot,
+    TimelineItem, UpdateCheckResult,
 };
 
 use super::{
@@ -44,8 +44,12 @@ pub async fn projects_list(state: State<'_, AppState>) -> CoreResult<Vec<Project
 }
 
 #[tauri::command]
-pub async fn projects_add(state: State<'_, AppState>, path: String) -> CoreResult<Project> {
-    state.core.add_project(&path).await
+pub async fn projects_add(
+    state: State<'_, AppState>,
+    path: String,
+    restore_project_id: Option<i64>,
+) -> CoreResult<ProjectAddResult> {
+    state.core.add_project(&path, restore_project_id).await
 }
 
 #[tauri::command]
@@ -637,9 +641,12 @@ mod tests {
         use crate::store::Store;
         let root = tempfile::tempdir().unwrap();
         let store = Store::open_in_memory().unwrap();
-        let project = store
-            .add_project(root.path().to_str().unwrap(), Some("Demo"), 0)
-            .unwrap();
+        let ProjectAddResult::Added { project } = store
+            .add_project(root.path().to_str().unwrap(), Some("Demo"), None, 0)
+            .unwrap()
+        else {
+            panic!("expected a unique project")
+        };
         let target = ConversationTarget::project(project.id);
         let mut location = store.resolve_target(&target).unwrap().unwrap();
         assert_eq!(location.checked_cwd().unwrap(), location.cwd);

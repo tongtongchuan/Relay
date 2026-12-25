@@ -1,6 +1,6 @@
 mod common;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,8 +9,9 @@ use relay_lib::codex::{CodexLaunch, ProcessCodexEngine};
 use relay_lib::core::errors::codes;
 use relay_lib::core::events::{CoreEvent, ThreadEvent};
 use relay_lib::core::model::{
-    ApprovalPreset, CodexProbe, ConversationTarget, DraftInput, DraftOptions, SendOutcome,
-    SessionScope, ThreadLifecycleStatus, ThreadOptions, TimelineItemKind,
+    ApprovalPreset, CodexProbe, ConversationTarget, DraftInput, DraftOptions, Project,
+    ProjectAddResult, SendOutcome, SessionScope, ThreadLifecycleStatus, ThreadOptions,
+    TimelineItemKind,
 };
 use relay_lib::core::{RelayCore, RelayCoreConfig};
 use relay_lib::shell::events::{BridgeUpdate, EventBridge};
@@ -109,6 +110,17 @@ async fn harness(scenario: &str) -> (Harness, PathBuf) {
     (Harness { _dir: dir, core }, project_dir)
 }
 
+async fn add_project(core: &RelayCore, path: &Path) -> Project {
+    let ProjectAddResult::Added { project } = core
+        .add_project(path.to_str().unwrap(), None)
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected restore choice")
+    };
+    project
+}
+
 async fn wait_for_rpc(harness: &Harness, method: &str) {
     let log = harness._dir.path().join("fake-codex.jsonl");
     let method = format!("\"{method}\"");
@@ -153,7 +165,7 @@ async fn wait_for_status(
 #[tokio::test]
 async fn project_defaults_are_read_without_creating_a_thread_or_returning_the_full_config() {
     let (h, path) = harness("complete").await;
-    let project = h.core.add_project(path.to_str().unwrap()).await.unwrap();
+    let project = add_project(&h.core, &path).await;
     let defaults = h
         .core
         .codex_defaults(&ConversationTarget::project(project.id))
@@ -183,10 +195,7 @@ async fn facade_covers_draft_start_stream_compact_fork_goal_archive_and_delete()
     let core = &harness.core;
     let mut events = core.subscribe_events();
 
-    let project = core
-        .add_project(project_dir.to_str().unwrap())
-        .await
-        .unwrap();
+    let project = add_project(core, &project_dir).await;
     core.save_draft(&ConversationTarget::project(project.id), message("draft"))
         .await
         .unwrap();
@@ -350,10 +359,7 @@ async fn delete_thread_cleans_session_when_codex_reports_missing() {
     let (harness, project_dir) = harness("complete").await;
     let core = &harness.core;
     let mut events = core.subscribe_events();
-    let project = core
-        .add_project(project_dir.to_str().unwrap())
-        .await
-        .unwrap();
+    let project = add_project(core, &project_dir).await;
     let started = core
         .start_thread(
             &ConversationTarget::project(project.id),
@@ -391,10 +397,7 @@ async fn delete_thread_cleans_session_when_codex_reports_missing() {
 async fn new_session_is_not_marked_missing_before_codex_indexes_it() {
     let (harness, project_dir) = harness("lag_index").await;
     let core = &harness.core;
-    let project = core
-        .add_project(project_dir.to_str().unwrap())
-        .await
-        .unwrap();
+    let project = add_project(core, &project_dir).await;
     let started = core
         .start_thread(
             &ConversationTarget::project(project.id),
@@ -432,10 +435,7 @@ async fn archived_history_reads_all_turns_without_resuming_or_enabling_writes() 
     let (harness, project_dir) = harness("complete").await;
     let core = &harness.core;
     let mut events = core.subscribe_events();
-    let project = core
-        .add_project(project_dir.to_str().unwrap())
-        .await
-        .unwrap();
+    let project = add_project(core, &project_dir).await;
     let id = core
         .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
@@ -513,10 +513,7 @@ async fn archive_stops_runtime_without_draining_queue() {
     let (harness, project_dir) = harness("hold_first").await;
     let core = &harness.core;
     let mut events = core.subscribe_events();
-    let project = core
-        .add_project(project_dir.to_str().unwrap())
-        .await
-        .unwrap();
+    let project = add_project(core, &project_dir).await;
     let started = core
         .start_thread(
             &ConversationTarget::project(project.id),
@@ -571,10 +568,7 @@ async fn cleanup_failure_does_not_resubmit_an_accepted_message() {
     let (harness, project_dir) = harness("approval").await;
     let core = &harness.core;
     let mut events = core.subscribe_events();
-    let project = core
-        .add_project(project_dir.to_str().unwrap())
-        .await
-        .unwrap();
+    let project = add_project(core, &project_dir).await;
     let id = core
         .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
@@ -617,10 +611,7 @@ async fn cleanup_failure_does_not_resubmit_an_accepted_message() {
 async fn compact_leaves_restored_messages_queued() {
     let (harness, project_dir) = harness("hold_first").await;
     let core = &harness.core;
-    let project = core
-        .add_project(project_dir.to_str().unwrap())
-        .await
-        .unwrap();
+    let project = add_project(core, &project_dir).await;
     let id = core
         .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
@@ -654,10 +645,7 @@ async fn compact_leaves_restored_messages_queued() {
 async fn unindexed_fork_remains_openable_after_runtime_closes() {
     let (harness, project_dir) = harness("lag_index").await;
     let core = &harness.core;
-    let project = core
-        .add_project(project_dir.to_str().unwrap())
-        .await
-        .unwrap();
+    let project = add_project(core, &project_dir).await;
     let parent = core
         .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
@@ -693,10 +681,7 @@ async fn late_open_does_not_overwrite_newer_draft_selection() {
     let (harness, project_dir) = harness("slow_open").await;
     let core = &harness.core;
     let mut events = core.subscribe_events();
-    let project = core
-        .add_project(project_dir.to_str().unwrap())
-        .await
-        .unwrap();
+    let project = add_project(core, &project_dir).await;
     let id = core
         .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
@@ -731,10 +716,7 @@ async fn live_session_edits_and_queue_removal_use_the_same_interface_as_the_shel
     use relay_lib::core::model::Attachment;
     let (harness, project_dir) = harness("hold_first").await;
     let core = &harness.core;
-    let project = core
-        .add_project(project_dir.to_str().unwrap())
-        .await
-        .unwrap();
+    let project = add_project(core, &project_dir).await;
     let id = core
         .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
@@ -803,7 +785,7 @@ async fn removing_a_project_cancels_an_inflight_resume_and_keeps_history() {
     let (harness, path) = harness("slow_open").await;
     let core = &harness.core;
     let mut events = core.subscribe_events();
-    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let project = add_project(core, &path).await;
     let id = core
         .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
@@ -819,7 +801,7 @@ async fn removing_a_project_cancels_an_inflight_resume_and_keeps_history() {
     });
     wait_for_rpc(&harness, "thread/resume").await;
     core.remove_project(project.id).await.unwrap();
-    let restored = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let restored = add_project(core, &path).await;
     let result = tokio::time::timeout(Duration::from_secs(2), opening)
         .await
         .expect("removal should cancel the outstanding resume")
@@ -842,7 +824,7 @@ async fn removing_a_project_cancels_an_inflight_resume_and_keeps_history() {
 async fn project_removal_cancels_creation_before_the_first_turn() {
     let (harness, path) = harness("delayed_start").await;
     let core = &harness.core;
-    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let project = add_project(core, &path).await;
     let starting = tokio::spawn({
         let core = core.clone();
         async move {
@@ -858,7 +840,7 @@ async fn project_removal_cancels_creation_before_the_first_turn() {
         .unwrap();
     assert!(core.list_projects().await.unwrap().is_empty());
     // Re-adding the same path must not revive work from the previous registration.
-    let restored = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let restored = add_project(core, &path).await;
     assert_eq!(restored.id, project.id);
     std::fs::write(harness._dir.path().join("state/release-start"), "").unwrap();
     assert_eq!(
@@ -897,7 +879,7 @@ async fn selecting_second_amendment_sends_that_exact_choice() {
     let (harness, path) = harness("approval_choices").await;
     let core = &harness.core;
     let mut events = core.subscribe_events();
-    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let project = add_project(core, &path).await;
     let id = core
         .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
@@ -940,7 +922,7 @@ async fn selecting_second_amendment_sends_that_exact_choice() {
 async fn lost_first_reply_keeps_completed_history_and_draft_without_resending() {
     let (harness, path) = harness("lost_first_reply").await;
     let core = &harness.core;
-    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let project = add_project(core, &path).await;
     let options = DraftOptions {
         approval_preset: Some(ApprovalPreset::WorkspaceWrite),
         ..Default::default()
@@ -1007,7 +989,7 @@ async fn lost_queue_reply_survives_reopen_without_automatic_redelivery() {
     let (harness, path) = harness("lost_queue_reply").await;
     let core = &harness.core;
     let mut events = core.subscribe_events();
-    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let project = add_project(core, &path).await;
     let first = core
         .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
@@ -1049,7 +1031,7 @@ async fn late_completion_and_stale_actions_cannot_affect_the_next_turn() {
     let (harness, path) = harness("duplicate_completion").await;
     let core = &harness.core;
     let mut events = core.subscribe_events();
-    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let project = add_project(core, &path).await;
     let first = core
         .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
@@ -1092,7 +1074,7 @@ async fn closed_thread(scenario: &str) -> (Harness, i64, String) {
     let (h, path) = harness(scenario).await;
     let core = &h.core;
     let mut events = core.subscribe_events();
-    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let project = add_project(core, &path).await;
     let started = core
         .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
@@ -1199,7 +1181,7 @@ async fn check_approval_burst(fail_recovery: bool) {
         std::fs::write(h._dir.path().join("state/fail-recovery"), "").unwrap();
     }
     let core = &h.core;
-    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let project = add_project(core, &path).await;
     let first = core
         .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
@@ -1257,7 +1239,7 @@ async fn changing_options_after_a_crash_updates_the_thread_replica() {
     let (h, path) = harness("crash").await;
     let core = &h.core;
     let mut events = core.subscribe_events();
-    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let project = add_project(core, &path).await;
     let first = core
         .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
@@ -1308,7 +1290,7 @@ async fn queued_open_must_not_join_new_project_registration() {
 
     core.remove_project(project_id).await.unwrap();
     let path = h._dir.path().join("project");
-    let restored = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let restored = add_project(core, &path).await;
     assert_eq!(project_id, restored.id);
     std::fs::write(h._dir.path().join("state/release-lookup"), "").unwrap();
     assert_eq!(
@@ -1335,7 +1317,7 @@ async fn queued_child_open_must_not_join_new_registration() {
 
     core.remove_project(project_id).await.unwrap();
     let path = h._dir.path().join("project");
-    let restored = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let restored = add_project(core, &path).await;
     assert_eq!(project_id, restored.id);
     assert_eq!(first.await.unwrap_err().code, codes::PROJECT_NOT_FOUND);
     let result = queued.await;
@@ -1388,7 +1370,7 @@ async fn plan_validation_must_not_overwrite_later_preset() {
 async fn approval_reaches_a_slow_subscriber_after_another_threads_output_burst() {
     let (h, path) = harness("approval").await;
     let core = &h.core;
-    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let project = add_project(core, &path).await;
     let mut slow = EventBridge::new(core.clone());
     let mut fast = core.subscribe_events();
     let a = core
@@ -1459,7 +1441,7 @@ async fn approval_reaches_a_slow_subscriber_after_another_threads_output_burst()
 async fn exit_delivers_a_buffered_final_turn() {
     let (h, path) = harness("burst_then_exit").await;
     let core = &h.core;
-    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let project = add_project(core, &path).await;
     let a = core
         .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
@@ -1573,7 +1555,7 @@ async fn collect_after_burst(h: &Harness, project: i64, mut slow: EventBridge) -
 async fn recovery_clears_a_pending_approval_after_process_exit() {
     let (h, path) = harness("approval").await;
     let core = &h.core;
-    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let project = add_project(core, &path).await;
     let mut fast = core.subscribe_events();
     let a = core
         .start_thread(
@@ -1601,7 +1583,7 @@ async fn recovery_clears_a_pending_approval_after_process_exit() {
 async fn approval_notification_survives_bridge_lag() {
     let (h, path) = harness("approval").await;
     let core = &h.core;
-    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let project = add_project(core, &path).await;
     let mut fast = core.subscribe_events();
     let slow = EventBridge::new(core.clone());
     let a = core
@@ -1623,7 +1605,7 @@ async fn approval_notification_survives_bridge_lag() {
 async fn bridge_recovery_does_not_repeat_a_delivered_approval() {
     let (h, path) = harness("approval").await;
     let core = &h.core;
-    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let project = add_project(core, &path).await;
     let mut slow = EventBridge::new(core.clone());
     let a = core
         .start_thread(&ConversationTarget::project(project.id), message("first"))
@@ -1686,7 +1668,7 @@ async fn queue_removal_after_completion_is_not_blocked_by_plan_validation() {
 async fn remove_during_plan_validation(complete_first: bool) {
     let (h, path) = harness("slow_plan").await;
     let core = &h.core;
-    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let project = add_project(core, &path).await;
     let first = core
         .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
@@ -1763,7 +1745,7 @@ async fn remove_during_plan_validation(complete_first: bool) {
 async fn paused_delivery_plan_check() -> (Harness, String) {
     let (h, path) = harness("slow_plan").await;
     let core = &h.core;
-    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let project = add_project(core, &path).await;
     let first = core
         .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
@@ -1808,7 +1790,7 @@ async fn paused_delivery_plan_check() -> (Harness, String) {
 async fn recovery_includes_queue_removal_after_exit() {
     let (h, path) = harness("approval").await;
     let core = &h.core;
-    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let project = add_project(core, &path).await;
     let mut fast = core.subscribe_events();
     let first = core
         .start_thread(
@@ -1871,7 +1853,7 @@ async fn child_open_suspended_at_first_lock_cannot_join_a_new_registration() {
     assert_pending(open.as_mut()).await;
     removal.await.unwrap();
     let path = h._dir.path().join("project");
-    let restored = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let restored = add_project(core, &path).await;
     assert_eq!(project, restored.id);
     let outcome = open.await;
     core.shutdown().await.unwrap();
@@ -1882,7 +1864,7 @@ async fn child_open_suspended_at_first_lock_cannot_join_a_new_registration() {
 async fn lag_does_not_suppress_a_buffered_exit_error() {
     let (h, path) = harness("approval").await;
     let core = &h.core;
-    let project = core.add_project(path.to_str().unwrap()).await.unwrap();
+    let project = add_project(core, &path).await;
     let mut fast = core.subscribe_events();
     let first = core
         .start_thread(
@@ -2026,11 +2008,7 @@ async fn unallocated_drafts_never_start_codex_or_borrow_a_project_directory() {
             .unwrap()
             .is_empty()
     );
-    let project = h
-        .core
-        .add_project(project_dir.to_str().unwrap())
-        .await
-        .unwrap();
+    let project = add_project(&h.core, &project_dir).await;
     assert!(
         h.core
             .get_draft(&ConversationTarget::project(project.id))
@@ -2054,7 +2032,7 @@ async fn unallocated_drafts_never_start_codex_or_borrow_a_project_directory() {
 #[tokio::test]
 async fn redirected_directory_blocks_execution_and_search_but_not_draft_or_session_lookup() {
     let (h, path) = harness("complete").await;
-    let project = h.core.add_project(path.to_str().unwrap()).await.unwrap();
+    let project = add_project(&h.core, &path).await;
     let target = ConversationTarget::project(project.id);
     let mut events = h.core.subscribe_events();
     let snapshot = h

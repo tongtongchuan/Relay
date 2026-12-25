@@ -252,12 +252,14 @@ export function useThreadActions() {
   );
 
   const addProject = useCallback(
-    async (path: string) => {
-      const project = await ipc.projectsAdd(path);
-      await queryClient.invalidateQueries({ queryKey: queryKeys.projects });
-      selectProject(project.id);
-      useAppStore.getState().showToast(t("sidebar.projectAdded"), "success");
-      return project;
+    async (path: string, restoreProjectId: number | null) => {
+      const result = await ipc.projectsAdd(path, restoreProjectId);
+      if (result.kind === "added") {
+        await queryClient.invalidateQueries({ queryKey: queryKeys.projects });
+        selectProject(result.project.id);
+        useAppStore.getState().showToast(t("sidebar.projectAdded"), "success");
+      }
+      return result;
     },
     [ipc, queryClient, selectProject, t],
   );
