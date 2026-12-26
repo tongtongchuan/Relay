@@ -17,8 +17,10 @@ impl Store {
     pub fn draft_targets(&self) -> CoreResult<Vec<ConversationTarget>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT project_id, thread_id FROM drafts
-             WHERE (project_id IS NULL OR project_id IN (SELECT id FROM projects WHERE removed_at IS NULL))
+            "SELECT project_id, thread_id FROM (
+                 SELECT project_id, thread_id FROM drafts
+                 UNION SELECT project_id, thread_id FROM held_drafts
+             ) WHERE (project_id IS NULL OR project_id IN (SELECT id FROM projects WHERE removed_at IS NULL))
                AND (thread_id IS NULL OR thread_id IN (SELECT thread_id FROM visible_sessions WHERE missing=0))"
         )?;
         Ok(stmt
@@ -35,6 +37,48 @@ impl Store {
                 )
             })?
             .collect::<Result<_, _>>()?)
+    }
+
+    // Copy only the still-current revision. If acknowledgement wins this race
+    // there is nothing to preserve. Otherwise it consumes both copies.
+    pub fn hold_draft(&self, target: &ConversationTarget, revision: i64) -> CoreResult<()> {
+        let (project, thread) = keys(target);
+        self.conn.lock().execute(
+            "INSERT INTO held_drafts(revision,project_id,thread_id,input_json,updated_at)
+             SELECT revision,project_id,thread_id,input_json,updated_at FROM drafts
+             WHERE project_id IS ?1 AND thread_id IS ?2 AND revision=?3
+             ON CONFLICT(revision) DO NOTHING",
+            params![project, thread, revision],
+        )?;
+        Ok(())
+    }
+
+    pub fn held_drafts(&self, target: &ConversationTarget) -> CoreResult<Vec<Draft>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT revision, input_json, updated_at FROM held_drafts
+             WHERE project_id IS ?1 AND thread_id IS ?2 ORDER BY revision DESC",
+        )?;
+        Ok(stmt
+            .query_map(keys(target), |row| {
+                Ok(Draft {
+                    recovery: None,
+                    target: target.clone(),
+                    revision: row.get(0)?,
+                    input: json_column(row, 1)?,
+                    updated_at: row.get(2)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?)
+    }
+
+    pub fn discard_held_draft(&self, target: &ConversationTarget, revision: i64) -> CoreResult<()> {
+        let (project, thread) = keys(target);
+        self.conn.lock().execute(
+            "DELETE FROM held_drafts WHERE project_id IS ?1 AND thread_id IS ?2 AND revision=?3",
+            params![project, thread, revision],
+        )?;
+        Ok(())
     }
 
     pub fn get_draft(&self, target: &ConversationTarget) -> CoreResult<Option<Draft>> {
@@ -119,12 +163,21 @@ impl Store {
         })
     }
 
+    pub(super) fn consume_revision(
+        tx: &rusqlite::Transaction<'_>,
+        revision: i64,
+    ) -> CoreResult<()> {
+        // Revisions are globally unique, including after a clear and re-save.
+        tx.execute("DELETE FROM drafts WHERE revision=?1", [revision])?;
+        tx.execute("DELETE FROM held_drafts WHERE revision=?1", [revision])?;
+        Ok(())
+    }
+
     pub(crate) fn clear_submitted_draft(&self, draft: &Draft) -> CoreResult<()> {
-        let (project, thread) = keys(&draft.target);
-        self.conn.lock().execute(
-            "DELETE FROM drafts WHERE project_id IS ?1 AND thread_id IS ?2 AND revision = ?3",
-            params![project, thread, draft.revision],
-        )?;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        Self::consume_revision(&tx, draft.revision)?;
+        tx.commit()?;
         Ok(())
     }
 

@@ -1,8 +1,9 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import type { ItemPosition, ReadingState, TimelineItem } from "../lib/ipc";
 import { useIpc } from "../lib/ipc/context";
 import { useAppStore } from "../stores/appStore";
+import { useThreadStore } from "../stores/threadStore";
 import { initialReading, itemPosition, positionIndex, updateReading } from "../stores/reading";
 
 export interface TimelineVisit {
@@ -21,13 +22,16 @@ function nearest(items: TimelineItem[], position: ItemPosition, index: number | 
   return next >= 0 ? next : items.length - 1;
 }
 
-function unreadIndex(items: TimelineItem[], lastRead: ItemPosition | null) {
+function unreadIndex(items: TimelineItem[], { lastRead, firstUnread }: Pick<ReadingState, "lastRead" | "firstUnread">) {
+  if (firstUnread) {
+    const first = positionIndex(items, firstUnread);
+    if (first >= 0) return first;
+  }
   if (lastRead) {
     const read = positionIndex(items, lastRead);
     if (read >= 0) return read + 1;
   }
-  const turn = items.at(-1)?.turnId;
-  return items.findIndex((item) => item.turnId === turn && item.kind.type !== "userMessage");
+  return items.findIndex((item) => item.kind.type !== "userMessage");
 }
 
 function visible(node: HTMLElement) {
@@ -37,7 +41,7 @@ function visible(node: HTMLElement) {
     && !document.querySelector('[role="dialog"]');
 }
 
-// A Timeline mounts once per visit, including jumps within the same thread.
+// Reset positioning for a visit without remounting pending answers and cards.
 export function useTimelinePosition(
   visit: TimelineVisit | undefined, items: TimelineItem[], activeTurnId: string | null,
 ) {
@@ -46,21 +50,28 @@ export function useTimelinePosition(
   const scrollerRef = useRef<HTMLDivElement>(null);
   const threadId = visit?.threadId;
   const archived = visit?.archived;
-  const [initial] = useState(() => {
-    const app = useAppStore.getState();
-    const target = app.destination;
-    const route = target && "threadId" in target && target.threadId === threadId ? target : null;
-    const reading = (threadId && app.readings[threadId]) || visit?.saved || initialReading;
+  const needsResync = useThreadStore((s) => !!threadId && s.threads[threadId]?.needsResync);
+  const route = useAppStore((state) => {
+    const target = state.destination;
+    return target && "threadId" in target && target.threadId === threadId ? target : null;
+  });
+  const [saved] = useState(visit?.saved);
+  const initial = useMemo(() => {
+    const reading = (threadId && useAppStore.getState().readings[threadId]) || saved || initialReading;
     const position = route?.position ?? reading;
     const jump = route?.jump;
     const anchor = jump === "bottom" ? null : jump ?? (position.atBottom ? null : position.anchor);
     return { reading, anchor, jump, offset: jump ? 20 : position.offset, index: jump ? null : position.anchorIndex };
-  });
-  const automatic = useAppStore((s) => threadId ? s.readings[threadId]?.autoUnread : false)
-    ?? initial.reading.autoUnread;
-  const lastRead = useAppStore((s) => threadId && s.readings[threadId] ? s.readings[threadId].lastRead : initial.reading.lastRead);
+  }, [threadId, route, saved]);
+  // Avoid rerendering every message on each pixel of scroll.
+  const readingFor = (state: ReturnType<typeof useAppStore.getState>) =>
+    (threadId && state.readings[threadId]) || initial.reading;
+  const automatic = useAppStore((s) => readingFor(s).autoUnread);
+  const firstUnread = useAppStore((s) => readingFor(s).firstUnread);
+  const lastRead = useAppStore((s) => readingFor(s).lastRead);
   const dialogs = useAppStore((s) => s.settingsOpen || s.quitPromptOpen);
-  const [showLatest, setShowLatest] = useState(!!initial.anchor);
+  const [scroll, setScroll] = useState({ visit: initial, showLatest: !!initial.anchor });
+  const showLatest = scroll.visit === initial ? scroll.showLatest : !!initial.anchor;
   const following = useRef(!initial.anchor);
   const restoring = useRef(!!initial.anchor);
   const corrected = useRef<number | null>(null);
@@ -68,8 +79,20 @@ export function useTimelinePosition(
 
   const target = initial.anchor ? positionIndex(items, initial.anchor) : -1;
   const highlight = initial.jump && initial.jump !== "bottom" ? target : -1;
-  const divider = automatic ? unreadIndex(items, lastRead)
-    : initial.reading.autoUnread ? unreadIndex(items, initial.reading.lastRead) : -1;
+  // Keep only the boundary actually seen in this visit. Manual read and
+  // subsequent replies must never resurrect an old saved divider.
+  const [seen, setSeen] = useState<{ visit: typeof initial; first: ItemPosition; last: ItemPosition }>();
+  const pendingDivider = automatic && !needsResync ? unreadIndex(items, { lastRead, firstUnread }) : -1;
+  const divider = automatic ? pendingDivider
+    : seen?.visit === initial && seen.last.turnId === lastRead?.turnId && seen.last.itemId === lastRead.itemId
+      ? positionIndex(items, seen.first) : -1;
+
+  useLayoutEffect(() => {
+    following.current = !initial.anchor;
+    restoring.current = !!initial.anchor;
+    corrected.current = null;
+    warned.current = false;
+  }, [initial]);
 
   useLayoutEffect(() => {
     const node = scrollerRef.current;
@@ -94,14 +117,19 @@ export function useTimelinePosition(
         }
       }
       const latestVisible = bottom || rows[items.length - 1].getBoundingClientRect().bottom <= top() + node.clientHeight;
+      const replica = useThreadStore.getState().threads[threadId];
       const read = latestVisible && !archived && !activeTurnId && visible(node)
+        && !replica?.needsResync && (!replica || replica.snapshot.items === items)
         && useAppStore.getState().activeThreadId === threadId;
+      const latest = itemPosition(items.at(-1));
+      const first = itemPosition(items[pendingDivider]);
+      if (read && first && latest) setSeen({ visit: initial, first, last: latest });
       updateReading(ipc, threadId, {
         atBottom: bottom,
         anchor: bottom ? null : itemPosition(items[index]),
         anchorIndex: bottom ? null : index,
         offset: bottom ? 0 : Math.round(rows[index].getBoundingClientRect().top - top()),
-        ...(read ? { autoUnread: false, lastRead: itemPosition(items.at(-1)) } : {}),
+        ...(read ? { autoUnread: false, firstUnread: undefined, lastRead: latest } : {}),
       }, initial.reading, !read || !automatic);
     };
 
@@ -127,7 +155,8 @@ export function useTimelinePosition(
       corrected.current = null;
       restoring.current = false;
       following.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48;
-      setShowLatest(!following.current);
+      const showLatest = !following.current;
+      setScroll((prev) => prev.visit === initial && prev.showLatest === showLatest ? prev : { visit: initial, showLatest });
       remember();
     };
     const stopCorrection = () => { restoring.current = false; };
@@ -148,7 +177,7 @@ export function useTimelinePosition(
       window.removeEventListener("focus", remember);
       document.removeEventListener("visibilitychange", remember);
     };
-  }, [items, activeTurnId, threadId, archived, ipc, initial, target, automatic, dialogs, t]);
+  }, [items, activeTurnId, threadId, archived, ipc, initial, target, automatic, pendingDivider, needsResync, dialogs, t]);
 
   const scrollToLatest = () => {
     const node = scrollerRef.current;
@@ -158,7 +187,7 @@ export function useTimelinePosition(
     corrected.current = null;
     node.scrollTop = node.scrollHeight;
     node.dispatchEvent(new Event("scroll"));
-    setShowLatest(false);
+    setScroll({ visit: initial, showLatest: false });
   };
 
   return { scrollerRef, showLatest, scrollToLatest, highlight, divider, automatic };

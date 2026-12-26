@@ -10,7 +10,7 @@ import { useComposerInput } from "./useComposerInput";
 import { useOptionsPending, useThreadActions } from "./useThreadActions";
 
 type Delivery = "send" | "queue" | "steer";
-type Action = Delivery | "compact" | "stop" | "goal" | "options";
+type Action = Delivery | "compact" | "stop" | "goal" | "options" | "restore";
 
 const draftDefaults: DraftOptions = {
   model: null,
@@ -156,6 +156,9 @@ export function useComposerInteraction(
   }
 
   return {
+    held: input.held,
+    restoreHeld: (row: Draft) => run("restore", () => input.restoreHeld(row)),
+    discardHeld: (revision: number) => run("restore", () => input.discardHeld(revision)),
     value: input.value,
     edit: input.edit,
     flush: input.flush,

@@ -2429,7 +2429,7 @@ async fn independent_delayed_thread_start_preserves_a_newer_draft_and_shutdown_r
             submission_id: Some(uuid::Uuid::new_v4()),
             ..message("first")
         };
-        h.store.save_draft(&target, input.clone(), 1).unwrap();
+        let saved = h.store.save_draft(&target, input.clone(), 1).unwrap();
         let runtime = h.runtime.clone();
         let first = input.clone();
         let pending = tokio::spawn(async move {
@@ -2441,6 +2441,7 @@ async fn independent_delayed_thread_start_preserves_a_newer_draft_and_shutdown_r
         if shutdown {
             h.runtime.close_all().await.unwrap();
         } else {
+            h.store.hold_draft(&target, saved.revision).unwrap();
             h.store.save_draft(&target, message("next"), 2).unwrap();
         }
         std::fs::write(h.state_dir.join("release-start"), "").unwrap();
@@ -2453,6 +2454,7 @@ async fn independent_delayed_thread_start_preserves_a_newer_draft_and_shutdown_r
             assert!(restored.directory_id.is_some());
         } else {
             result.unwrap();
+            assert!(h.store.held_drafts(&target).unwrap().is_empty());
             assert_eq!(
                 h.store.get_draft(&target).unwrap().unwrap().input,
                 message("next")
@@ -2602,12 +2604,16 @@ async fn late_turn_ack_keeps_the_newer_session_draft_and_missing_images_are_reco
             .await
     });
     wait_for_requests(&h.log_path, "turn/start", 2).await;
+    h.store.hold_draft(&target, sent.revision).unwrap();
     let newer = h
         .store
         .save_draft(&target, message("still typing"), 3)
         .unwrap();
     std::fs::write(&release, "").unwrap();
     sending.await.unwrap().unwrap();
+    // A late hold request cannot bring an accepted message back.
+    h.store.hold_draft(&target, sent.revision).unwrap();
+    assert!(h.store.held_drafts(&target).unwrap().is_empty());
     assert_eq!(h.store.get_draft(&target).unwrap(), Some(newer));
     h.runtime.close_all().await.unwrap();
 }

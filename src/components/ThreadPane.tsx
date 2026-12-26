@@ -46,10 +46,9 @@ function TimelineLoading() {
 }
 
 function Timeline(props: TimelineProps) {
-  const revision = useAppStore((state) => state.navigationRevision);
   return (
     <Suspense fallback={<TimelineLoading />}>
-      <LazyTimeline key={revision} {...props} />
+      <LazyTimeline {...props} />
     </Suspense>
   );
 }

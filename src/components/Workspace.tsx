@@ -274,7 +274,7 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
             const { threadId, readingState } = session;
             const latest = threads[threadId]?.snapshot.items.at(-1);
             updateReading(ipc, threadId, read
-              ? { manualUnread: false, autoUnread: false, lastRead: itemPosition(latest) }
+              ? { manualUnread: false, autoUnread: false, firstUnread: undefined, lastRead: itemPosition(latest) }
               : { manualUnread: true }, readingState);
           }}
           filterText={filterText}

@@ -166,10 +166,7 @@ impl Store {
         if let Some(revision) = revision {
             // The queue entry and consumption of this specific draft are indivisible.
             // A later edit is a separate revision and must survive.
-            tx.execute(
-                "DELETE FROM drafts WHERE thread_id=?1 AND revision=?2",
-                params![thread_id, revision],
-            )?;
+            Self::consume_revision(&tx, revision)?;
         }
         tx.commit()?;
         Ok(QueuedMessage {
@@ -231,6 +228,7 @@ mod tests {
             ..Default::default()
         };
         let draft = store.save_draft(&target, input, 1).unwrap();
+        store.hold_draft(&target, draft.revision).unwrap();
 
         store.conn.lock().execute_batch(
             "CREATE TEMP TRIGGER fail_clear BEFORE DELETE ON drafts BEGIN SELECT RAISE(ABORT, 'failed clear'); END;"
@@ -244,6 +242,7 @@ mod tests {
         let store = Store::open(&path).unwrap();
         assert!(store.list_queue("one").unwrap().is_empty());
         assert_eq!(store.get_draft(&target).unwrap().as_ref(), Some(&draft));
+        assert_eq!(store.held_drafts(&target).unwrap(), vec![draft.clone()]);
         let item = store
             .enqueue_draft("one", "queued", &[], &[], 2, Some(draft.revision))
             .unwrap();
@@ -251,6 +250,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
         assert!(store.get_draft(&target).unwrap().is_none());
+        assert!(store.held_drafts(&target).unwrap().is_empty());
         assert_eq!(store.list_queue("one").unwrap(), vec![item]);
     }
 }

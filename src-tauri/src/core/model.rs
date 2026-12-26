@@ -150,6 +150,8 @@ pub struct ReadingState {
     pub manual_unread: bool,
     #[serde(default)]
     pub auto_unread: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_unread: Option<ItemPosition>,
     // Fall back near the old position if history was compacted.
     #[serde(default)]
     pub anchor_index: Option<u32>,

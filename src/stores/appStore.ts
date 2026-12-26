@@ -1,7 +1,7 @@
 import { create } from "zustand";
 
 import type { AppInfo, AppSettings, CodexProbe, ReadingState, UpdateCheckResult } from "../lib/ipc";
-import { captureDestination, destinationFor, sameDestination, type Destination, type Direction } from "./navigation";
+import { captureDestination, destinationFor, canReuseVisit, type Destination, type Direction } from "./navigation";
 
 export type ToastTone = "info" | "success" | "error";
 
@@ -115,8 +115,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const current = state.destination && captureDestination(state.destination, state.readings);
     const { back, forward } = state;
     const previous = back.at(-1);
-    const replacingPrevious = mode === "replace" && previous && sameDestination(previous, destination);
-    const push = current && mode === "push" && !sameDestination(current, destination);
+    const replacingPrevious = mode === "replace" && previous && canReuseVisit(previous, destination);
+    const push = current && mode === "push" && !canReuseVisit(current, destination);
     return {
       destination,
       navigationRevision: state.navigationRevision + 1,

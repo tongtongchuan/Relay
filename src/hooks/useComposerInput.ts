@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useSyncExternalStore } from "react";
-import { type QueryClient, useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { useI18n } from "../i18n";
 import { errorMessage, normalizeError } from "../lib/errors";
@@ -9,7 +9,7 @@ import { queryKeys, waitForSettings } from "../lib/queries";
 import { flushReadings } from "../stores/reading";
 import { useAppStore } from "../stores/appStore";
 
-type Write = (input: Input) => Promise<boolean>;
+type Write = (input: Input, displaced: Input[]) => Promise<boolean>;
 const empty: Input = { text: "", attachments: [] };
 
 function hasContent(input: Input) {
@@ -47,6 +47,9 @@ class ComposerInput {
   private dirty = false;
   private failedWrite?: () => Promise<boolean>;
   private submitting: Input | null = null;
+  private displaced = new Set<Input>();
+  private receiptOnly = false;
+  private hasHeld = false;
   private lastAttempt: Input | null = null;
   private revisions = new WeakMap<Input, number>();
   private listeners = new Set<() => void>();
@@ -66,7 +69,7 @@ class ComposerInput {
 
   private publish(input: Input | null, dirty: boolean, inputError = this.state.inputError) {
     this.dirty = dirty;
-    if (input) useAppStore.getState().setDraftPresent(this.key, hasContent(input));
+    if (input) useAppStore.getState().setDraftPresent(this.key, this.hasHeld || hasContent(input));
     const busy = this.submitting ? "send" : this.attaching ? "attach" : this.loading ? "load" : null;
     // A pending attachment still needs the latest text, even if its save
     // finished after the last editor unmounted.
@@ -75,9 +78,19 @@ class ComposerInput {
     for (const listener of this.listeners) listener();
   }
 
+  setHeld(present: boolean, input: Input) {
+    if (this.hasHeld === present) return;
+    this.hasHeld = present;
+    useAppStore.getState().setDraftPresent(this.key, present || hasContent(this.state.value ?? input));
+  }
+
   dismissInputError = () => {
     if (this.state.inputError) this.publish(this.state.value, this.dirty, null);
   };
+
+  revision(input: Input) {
+    return this.revisions.get(input);
+  }
 
   saved(input: Input, revision: number) {
     this.revisions.set(input, revision);
@@ -91,7 +104,10 @@ class ComposerInput {
       || draft.input.submissionId !== value.submissionId) return;
     this.readFailed = false;
     this.saved(draft.input, draft.revision);
-    if (value === this.lastAttempt) this.lastAttempt = draft.input;
+    if (value === this.lastAttempt) {
+      this.lastAttempt = draft.input;
+      this.receiptOnly = false;
+    }
     if (value !== draft.input) this.publish(draft.input, false);
   }
 
@@ -163,8 +179,26 @@ class ComposerInput {
     this.publish(this.state.value, this.dirty, null);
   }
 
-  isSubmitting(input: Input) {
-    return this.submitting === input;
+  // After a lost success reply the editor may only have a receipt. A
+  // selection or option change can stay local until the message changes.
+  editReceipt(previous: Input, patch: Partial<Input>) {
+    if ("text" in patch || "attachments" in patch || "references" in patch) return false;
+    if (previous === this.submitting) return true;
+    if (previous !== this.lastAttempt || !this.receiptOnly || this.loading) return false;
+    const revision = this.revisions.get(previous);
+    if (revision == null) return false;
+    const next = { ...previous, ...patch };
+    this.saved(next, revision);
+    this.lastAttempt = next;
+    this.publish(next, false);
+    return true;
+  }
+
+  changedMessage(input: Input) {
+    const sent = this.lastAttempt;
+    return sent != null && sent.submissionId === input.submissionId &&
+      (sent.text !== input.text || JSON.stringify(sent.attachments) !== JSON.stringify(input.attachments)
+        || JSON.stringify(sent.references) !== JSON.stringify(input.references));
   }
 
   edit(input: Input, write: Write) {
@@ -190,6 +224,11 @@ class ComposerInput {
         return;
       case "clear":
       case "newDraft":
+        if (previous && previous === this.submitting) {
+          // Protect this submission after its own save has finished, even
+          // when that save failed before SQLite allocated a revision.
+          this.writes = this.writes.then(() => { this.displaced.add(previous); });
+        }
         input = {
           text: input.text, attachments: input.attachments,
           selection: input.selection, references: input.references,
@@ -214,7 +253,11 @@ class ComposerInput {
   };
 
   private async persist(input: Input, write: Write) {
-    const saved = await write(input);
+    // Serialize the backup with the first edit that supersedes this send.
+    // A failed backup must block that edit from replacing the only copy.
+    const displaced = [...this.displaced];
+    const saved = await write(input, displaced);
+    if (saved) displaced.forEach((prior) => this.displaced.delete(prior));
     this.failedWrite = saved ? undefined : () => this.persist(input, write);
     return saved;
   }
@@ -282,6 +325,7 @@ class ComposerInput {
       if (independent) this.lastAttempt = input;
       await start(input, revision);
       this.lastAttempt = null;
+      this.displaced.delete(input);
       return this.clearIfCurrent(input);
     } catch (error) {
       if (independent && this.state.value === input) {
@@ -294,6 +338,7 @@ class ComposerInput {
           return undefined;
         });
         if (this.state.value === input) {
+          this.receiptOnly = !restored;
           this.lastAttempt = restored ?? input;
           this.publish(this.lastAttempt, false, error);
           return false;
@@ -358,7 +403,19 @@ export function useComposerInput(
   const key = targetKey(target);
   const editor = useMemo(() => draftEditor(ipc, key), [ipc, key]);
   const state = useSyncExternalStore(editor.subscribe, editor.snapshot);
+  const heldKey = queryKeys.heldDrafts(target);
+  const held = useQuery({
+    queryKey: heldKey, queryFn: () => ipc.draftsHeld(target), enabled: state.busy !== "send",
+  });
+  const refreshHeld = () => {
+    void queryClient.invalidateQueries({ queryKey: heldKey });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.draftTargets });
+  };
   const value = state.value ?? draft?.input ?? empty;
+
+  useEffect(() => {
+    if (held.data) editor.setHeld(held.data.length > 0, value);
+  }, [editor, held.data, value]);
 
   useEffect(() => {
     if (target.kind === "newIndependent") editor.reconcile(draft);
@@ -384,13 +441,23 @@ export function useComposerInput(
     queryClient.setQueryData(queryKey, saved);
   }
 
-  const write: Write = async (input) => {
+  async function save(input: Input) {
+    const saved = await ipc.draftsSave(target, input);
+    if (targetKey(saved.target) !== key) throw { code: "draft.unsaved", message: "Wrong draft target" };
+    editor.saved(input, saved.revision);
+    return saved;
+  }
+
+  const write: Write = async (input, displaced) => {
     try {
+      for (const prior of displaced) {
+        // Retry only persistence. Delivery never runs from an autosave or
+        // shutdown flush, even if the first save never returned a revision.
+        const revision = editor.revision(prior) ?? (await save(prior)).revision;
+        await ipc.draftsHold(target, revision);
+      }
       if (hasContent(input)) {
-        const saved = await ipc.draftsSave(target, input);
-        if (targetKey(saved.target) !== key) throw { code: "draft.unsaved", message: "Wrong draft target" };
-        editor.saved(input, saved.revision);
-        cache(saved);
+        cache(await save(input));
       } else {
         await ipc.draftsClear(target);
         cache(null);
@@ -401,7 +468,7 @@ export function useComposerInput(
       // turn a retry of the original message into a new submission.
       if (input.submissionId && normalizeError(error).code === "thread.already_sent") {
         const current = editor.snapshot();
-        if (current.value === input && current.busy !== "send") {
+        if (current.value === input && current.busy !== "send" && editor.changedMessage(input)) {
           editor.edit({ ...input, submissionId: undefined }, write);
           return true;
         }
@@ -409,6 +476,8 @@ export function useComposerInput(
       // A failed revision stays available when the user returns to the project.
       useAppStore.getState().showToast(errorMessage(error, t), "error");
       return false;
+    } finally {
+      if (displaced.length) refreshHeld();
     }
   };
 
@@ -427,9 +496,7 @@ export function useComposerInput(
     loadInitialDraft();
     const previous = editor.snapshot().value ?? value;
     const patch = typeof change === "function" ? change(previous) : change;
-    // Moving the caret in the submitted text is not a second message.
-    // Once typing has started on a new draft its range belongs to that draft.
-    if (editor.isSubmitting(previous) && "selection" in patch && !("text" in patch)) return;
+    if (editor.editReceipt(previous, patch)) return;
     editor.edit({ ...previous, ...patch }, write);
   }
 
@@ -458,11 +525,27 @@ export function useComposerInput(
       void queryClient.invalidateQueries({ queryKey: queryKeys.codexDefaults });
       if (!cleared) void queryClient.invalidateQueries({ queryKey: queryKeys.draft(target) });
     }
+    if (editor.snapshot().value !== value && !cleared) refreshHeld();
     if (cleared) cache(null);
     return cleared;
   }
 
+  async function discardHeld(revision: number) {
+    await ipc.draftsDiscardHeld(target, revision);
+    refreshHeld();
+  }
+
+  async function restoreHeld(row: Draft) {
+    if (state.busy || hasContent(value) || editor.snapshot() !== state) return;
+    editor.edit(row.input, write);
+    const settled = await editor.settle();
+    if (settled() && editor.snapshot().value === row.input) await discardHeld(row.revision);
+  }
+
   return {
+    held: state.busy === "send" ? [] : (held.data ?? []).filter((row) => row.revision !== draft?.revision),
+    restoreHeld,
+    discardHeld,
     value,
     edit,
     busy: state.busy,

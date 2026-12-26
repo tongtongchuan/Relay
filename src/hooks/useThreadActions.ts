@@ -23,6 +23,7 @@ import { queryKeys, useUpdateSettings } from "../lib/queries";
 import { destinationFor, type Direction, type Destination } from "../stores/navigation";
 import { useAppStore } from "../stores/appStore";
 import { useThreadStore } from "../stores/threadStore";
+import { applySnapshot } from "../stores/threadSync";
 
 // An editor can remount during Plan validation. Order edits by thread across
 // mounts and merge each patch only when the previous reply has been applied.
@@ -94,6 +95,18 @@ export function useThreadActions() {
     });
   }, [persistSettings]);
 
+  const resolveVisit = useCallback((entry: Destination) => {
+    if (!("threadId" in entry)) return { target: entry, unavailable: false };
+    const list = queryClient.getQueryData<SessionSummary[]>(queryKeys.sessions(sessionScope(entry.projectId)));
+    const session = list?.find((row) => row.session.threadId === entry.threadId)?.session;
+    if (!session) {
+      // A newly started thread can appear in the live store before the sidebar.
+      return { target: entry, unavailable: !!list && !useThreadStore.getState().threads[entry.threadId] };
+    }
+    const target: Destination = { ...entry, kind: session.archivedAt == null ? "session" : "archived" };
+    return { target, unavailable: session.missing };
+  }, [queryClient]);
+
   const travel = useCallback((direction: Direction) => {
     const app = useAppStore.getState();
     if (direction === "back" && app.activeSubagent) {
@@ -102,22 +115,15 @@ export function useThreadActions() {
     }
     // A project removal or a missing rollout can invalidate older visits.
     for (const entry of [...app[direction]].reverse()) {
-      if ("threadId" in entry) {
-        const list = queryClient.getQueryData<SessionSummary[]>(queryKeys.sessions(sessionScope(entry.projectId)));
-        const session = list?.find((item) => item.session.threadId === entry.threadId)?.session;
-        if (session?.missing || (list && !session && !useThreadStore.getState().threads[entry.threadId])) {
-          app.forget((candidate) => candidate === entry);
-          continue;
-        }
-        if (session) {
-          navigate({ ...entry, kind: session.archivedAt == null ? "session" : "archived" }, direction);
-          return;
-        }
+      const { target, unavailable } = resolveVisit(entry);
+      if (unavailable) {
+        app.forget((candidate) => candidate === entry);
+        continue;
       }
-      navigate(entry, direction);
+      navigate(target, direction);
       return;
     }
-  }, [navigate, queryClient]);
+  }, [navigate, resolveVisit]);
 
   const newThread = useCallback((projectId: number | null) => {
     navigate(destinationFor(projectId, null));
@@ -127,13 +133,10 @@ export function useThreadActions() {
 
   const selectThread = useCallback(
     (projectId: number | null, threadId: string, jump?: ItemPosition | "bottom", replace = false) => {
-      const list = queryClient.getQueryData<SessionSummary[]>(queryKeys.sessions(sessionScope(projectId)));
-      const session = list?.find((row) => row.session.threadId === threadId)?.session;
-      navigate({
-        kind: session?.archivedAt != null ? "archived" : "session", projectId, threadId, jump,
-      }, replace ? "replace" : "push");
+      const { target } = resolveVisit({ kind: "session", projectId, threadId, jump });
+      navigate(target, replace ? "replace" : "push");
     },
-    [navigate, queryClient],
+    [navigate, resolveVisit],
   );
 
   const openThread = useCallback(
@@ -148,10 +151,10 @@ export function useThreadActions() {
   const resyncThread = useCallback(
     async (threadId: string): Promise<ThreadSnapshot> => {
       const snapshot = await ipc.threadResync(threadId);
-      useThreadStore.getState().upsertSnapshot(snapshot);
+      applySnapshot(ipc, queryClient, snapshot);
       return snapshot;
     },
-    [ipc],
+    [ipc, queryClient],
   );
 
   const publishNewThread = useCallback(
@@ -225,19 +228,23 @@ export function useThreadActions() {
     [ipc, publishNewThread, t],
   );
 
+  const removeFromNavigation = useCallback((threadId: string) => {
+    useThreadStore.getState().removeThread(threadId);
+    const app = useAppStore.getState();
+    if (app.activeThreadId === threadId) {
+      navigate(destinationFor(app.activeProjectId, null), "replace");
+    }
+    app.forget((target) => "threadId" in target && target.threadId === threadId);
+    invalidateSessions(threadId);
+  }, [invalidateSessions, navigate]);
+
   const archiveThread = useCallback(
     async (threadId: string) => {
       await ipc.threadArchive(threadId);
-      useThreadStore.getState().removeThread(threadId);
-      const app = useAppStore.getState();
-      if (app.activeThreadId === threadId) {
-        navigate(destinationFor(app.activeProjectId, null), "replace");
-      }
-      app.forget((target) => "threadId" in target && target.threadId === threadId);
-      invalidateSessions(threadId);
-      app.showToast(t("sidebar.threadArchived"), "success");
+      removeFromNavigation(threadId);
+      useAppStore.getState().showToast(t("sidebar.threadArchived"), "success");
     },
-    [invalidateSessions, ipc, navigate, t],
+    [ipc, removeFromNavigation, t],
   );
 
   const unarchiveThread = useCallback(
@@ -263,18 +270,14 @@ export function useThreadActions() {
       const retainedPath = cleanupOnly
         ? await ipc.threadCleanupMissing(threadId).then(() => null)
         : await ipc.threadDelete(threadId, trashPath);
-      useThreadStore.getState().removeThread(threadId);
-      const app = useAppStore.getState();
-      if (app.activeThreadId === threadId) {
-        navigate(destinationFor(app.activeProjectId, null), "replace");
-      }
-      app.forget((target) => "threadId" in target && target.threadId === threadId);
-      invalidateSessions(threadId);
+      removeFromNavigation(threadId);
       void queryClient.invalidateQueries({ queryKey: queryKeys.draft(independentTarget) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.heldDrafts(independentTarget) });
+      const app = useAppStore.getState();
       if (retainedPath) app.showToast(t("directory.trashFailed", { path: retainedPath }), "error", 8000);
       else app.showToast(t("sidebar.threadDeleted"), "success");
     },
-    [invalidateSessions, ipc, navigate, queryClient, t],
+    [ipc, queryClient, removeFromNavigation, t],
   );
 
   const openSubagent = useCallback(

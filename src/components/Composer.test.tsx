@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { independentTarget, projectTarget, sessionTarget } from "../lib/conversations";
-import type { DraftInput, ThreadSnapshot } from "../lib/ipc";
+import type { DraftInput, RelayIpc, ThreadSnapshot } from "../lib/ipc";
 import { useThreadStore } from "../stores/threadStore";
 import { useAppStore } from "../stores/appStore";
 import { createMockIpc, makeSnapshot, sampleModes, sampleModels, sampleSettings } from "../test/mockIpc";
@@ -652,7 +652,8 @@ describe("Composer", () => {
       const refused = { code: "attachment.images_unsupported_by_turn", message: "The model for this message cannot read images" };
       const ipc = createMockIpc({
         dialogPickImage: vi.fn(async () => "/tmp/one.png"),
-        threadSubmitDraft: vi.fn().mockRejectedValueOnce(refused).mockResolvedValueOnce(null),
+        threadSubmitDraft: vi.fn<RelayIpc["threadSubmitDraft"]>()
+          .mockRejectedValueOnce(refused).mockResolvedValueOnce({ type: "steered" }),
       });
       const running = makeSnapshot({ status: "running", activeTurnId: "turn-1" });
       const { rerender } = renderWithProviders(<Composer {...baseProps({ snapshot: running, models })} />, { ipc });

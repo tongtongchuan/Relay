@@ -182,6 +182,21 @@ impl RelayCore {
         self.store.save_reading_state(thread_id, reading)
     }
 
+    pub fn hold_draft(&self, target: &ConversationTarget, revision: i64) -> CoreResult<()> {
+        self.store.resolve_target(target)?;
+        self.store.hold_draft(target, revision)
+    }
+
+    pub fn held_drafts(&self, target: &ConversationTarget) -> CoreResult<Vec<Draft>> {
+        self.store.resolve_target(target)?;
+        self.store.held_drafts(target)
+    }
+
+    pub fn discard_held_draft(&self, target: &ConversationTarget, revision: i64) -> CoreResult<()> {
+        self.store.resolve_target(target)?;
+        self.store.discard_held_draft(target, revision)
+    }
+
     pub async fn get_draft(&self, target: &ConversationTarget) -> CoreResult<Option<Draft>> {
         self.catalog.draft_get(target)
     }

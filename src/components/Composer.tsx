@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useIsFetching, useQueryClient } from "@tanstack/react-query";
 import {
   ChevronDown,
   CornerDownRight,
@@ -240,6 +240,10 @@ export function Composer({
   const planBlocked = isDraft && planMode && !planAvailable;
   const hasContent = text.trim().length > 0 || attachments.length > 0;
   const controlsDisabled = draftLoading || archived || busyAction !== null;
+  // An existing thread can render its queue before its own draft arrives.
+  const fetchingDraft = useIsFetching({ queryKey: queryKeys.draft(target) });
+  const canRestore = !controlsDisabled && draft !== undefined && !fetchingDraft &&
+    !hasContent && !input.value.references?.length;
   // Codex would drop images for a text-only model without a word.
   const modelPending = !knownModels || (isDraft && !options?.model && defaultsPending);
   const textOnly = !modelPending && supportsImages === false;
@@ -480,6 +484,30 @@ export function Composer({
         </div>
       ) : null}
 
+      {input.held.length > 0 && (
+        <div className="max-h-32 space-y-2 overflow-y-auto text-xs">
+          <p className="text-warning">{t("composer.heldHint")}</p>
+          {input.held.map((row) => (
+            <div key={row.revision} className="flex items-start gap-2 rounded-xl bg-panel-2 px-3 py-2">
+              <div className="min-w-0 flex-1 whitespace-pre-wrap break-words">
+                {row.input.text}
+                {row.input.attachments.map((file) => <div key={file.id} className="text-muted">{file.name}</div>)}
+              </div>
+              <Button size="xs" variant="ghost"
+                disabled={!canRestore}
+                title={hasContent ? t("composer.restoreEmpty") : undefined}
+                onClick={() => void input.restoreHeld(row)}>
+                {t("composer.restoreHeld")}
+              </Button>
+              <Button size="xs" variant="ghost" disabled={controlsDisabled}
+                onClick={() => void input.discardHeld(row.revision)}>
+                {t("composer.discardHeld")}
+              </Button>
+            </div>
+          ))}
+        </div>
+      )}
+
       {snapshot && snapshot.queue.length > 0 ? (
         <div
           className="flex max-h-16 flex-wrap items-center gap-1.5 overflow-y-auto py-1"
@@ -500,10 +528,10 @@ export function Composer({
                   type="button"
                   className="shrink-0 text-warning underline"
                   title={t("composer.uncertainHint")}
-                  disabled={archived || hasContent || busyAction !== null}
+                  disabled={!canRestore}
                   onClick={() => {
                     // Let the user check history and edit before manually resending.
-                    input.edit({ text: item.text, attachments: item.attachments });
+                    input.edit({ text: item.text, attachments: item.attachments, references: item.references, selection: undefined });
                     textareaRef.current?.focus();
                   }}
                 >

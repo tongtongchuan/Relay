@@ -105,6 +105,32 @@ pub async fn reading_save(
 }
 
 #[tauri::command]
+pub async fn drafts_hold(
+    state: State<'_, AppState>,
+    target: ConversationTarget,
+    revision: i64,
+) -> CoreResult<()> {
+    state.core.hold_draft(&target, revision)
+}
+
+#[tauri::command]
+pub async fn drafts_held(
+    state: State<'_, AppState>,
+    target: ConversationTarget,
+) -> CoreResult<Vec<Draft>> {
+    state.core.held_drafts(&target)
+}
+
+#[tauri::command]
+pub async fn drafts_discard_held(
+    state: State<'_, AppState>,
+    target: ConversationTarget,
+    revision: i64,
+) -> CoreResult<()> {
+    state.core.discard_held_draft(&target, revision)
+}
+
+#[tauri::command]
 pub async fn drafts_get(
     state: State<'_, AppState>,
     target: ConversationTarget,

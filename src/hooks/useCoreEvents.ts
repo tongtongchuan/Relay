@@ -5,9 +5,9 @@ import { resolveLanguage, translate } from "../i18n";
 import { errorMessage } from "../lib/errors";
 import { flushWorkspace } from "./useComposerInput";
 import { queryKeys } from "../lib/queries";
-import type { AppNotification, CoreEvent, ReadingState, RelayIpc, SessionScope, SessionSummary } from "../lib/ipc";
+import type { AppNotification, CoreEvent, ReadingState, RelayIpc, SessionScope } from "../lib/ipc";
 import { useAppStore } from "../stores/appStore";
-import { updateReading } from "../stores/reading";
+import { markCompleted, savedReading } from "../stores/reading";
 import { createThreadSync } from "../stores/threadSync";
 import { useIpc } from "../lib/ipc/context";
 
@@ -17,7 +17,7 @@ export function handleNotification(
   // Approval and question badges belong to pendingRequests. The mounted
   // timeline acknowledges completions only after the reply is actually seen.
   if (notification.kind !== "turnCompleted" && notification.kind !== "turnFailed") return;
-  updateReading(ipc, notification.threadId, { autoUnread: true }, saved);
+  markCompleted(notification.threadId, ipc, saved);
 }
 
 export function useCoreEvents() {
@@ -32,7 +32,7 @@ export function useCoreEvents() {
       void queryClient.invalidateQueries({ queryKey: queryKeys.sessions(scope) });
     };
 
-    const threads = createThreadSync(ipc, invalidateSessions);
+    const threads = createThreadSync(ipc, queryClient, invalidateSessions);
 
     const handleCoreEvent = (event: CoreEvent) => {
       if (!active) return;
@@ -64,11 +64,7 @@ export function useCoreEvents() {
           useAppStore.getState().setCodexProbe(event.probe);
           break;
         case "notification": {
-          const id = event.notification.threadId;
-          const stored = queryClient.getQueriesData<SessionSummary[]>({ queryKey: ["sessions"] })
-            .flatMap(([, rows]) => rows ?? [])
-            .find(({ session }) => session.threadId === id)?.session.readingState;
-          handleNotification(event.notification, ipc, stored);
+          handleNotification(event.notification, ipc, savedReading(queryClient, event.notification.threadId));
           break;
         }
       }

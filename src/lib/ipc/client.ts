@@ -49,6 +49,9 @@ export interface RelayIpc {
   sessionsList(scope: SessionScope, includeArchived?: boolean): Promise<SessionSummary[]>;
   draftsListTargets(): Promise<ConversationTarget[]>;
   readingSave(threadId: string, reading: ReadingState): Promise<void>;
+  draftsHold(target: ConversationTarget, revision: number): Promise<void>;
+  draftsHeld(target: ConversationTarget): Promise<Draft[]>;
+  draftsDiscardHeld(target: ConversationTarget, revision: number): Promise<void>;
   draftsGet(target: ConversationTarget): Promise<Draft | null>;
   draftsSave(target: ConversationTarget, input: DraftInput): Promise<Draft>;
   draftsClear(target: ConversationTarget): Promise<void>;
@@ -119,6 +122,9 @@ export const tauriIpc: RelayIpc = {
     commands.sessionsList(scope, includeArchived),
   draftsListTargets: () => commands.draftsListTargets(),
   readingSave: (id, reading) => voidCommand(commands.readingSave(id, reading)),
+  draftsHold: (target, revision) => voidCommand(commands.draftsHold(target, revision)),
+  draftsHeld: (target) => commands.draftsHeld(target),
+  draftsDiscardHeld: (target, revision) => voidCommand(commands.draftsDiscardHeld(target, revision)),
   draftsGet: (target) => commands.draftsGet(target),
   draftsSave: (target, input) => commands.draftsSave(target, input),
   draftsClear: (target) => voidCommand(commands.draftsClear(target)),

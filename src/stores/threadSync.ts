@@ -1,7 +1,10 @@
+import type { QueryClient } from "@tanstack/react-query";
 import { sessionScope } from "../lib/conversations";
 import { normalizeError } from "../lib/errors";
-import type { CoreEvent, RelayIpc, SessionScope } from "../lib/ipc";
-import { useThreadStore } from "./threadStore";
+import type { CoreEvent, RelayIpc, SessionScope, ThreadSnapshot } from "../lib/ipc";
+import { useAppStore } from "./appStore";
+import { markCompleted, savedReading } from "./reading";
+import { isActiveTurnStatus, useThreadStore } from "./threadStore";
 
 type ThreadUpdate = Extract<CoreEvent, { type: "thread" }>;
 
@@ -10,12 +13,39 @@ interface Recovery {
   inFlight: boolean;
 }
 
-export function createThreadSync(ipc: RelayIpc, invalidateSessions: (scope: SessionScope) => void) {
+// A command may refresh metadata at the current sequence. Streamed
+// duplicates are ignored. Only a newer snapshot can complete a turn.
+export function applySnapshot(ipc: RelayIpc, client: QueryClient, snapshot: ThreadSnapshot, eventSeq?: number) {
+  const { threadId } = snapshot;
+  const store = useThreadStore.getState();
+  const previous = store.threads[threadId];
+  if (eventSeq == null) {
+    store.upsertSnapshot(snapshot);
+  } else {
+    const outcome = store.applyEvent(threadId, eventSeq, { type: "snapshot", snapshot });
+    if (outcome !== "applied") return outcome;
+  }
+  if (previous && (eventSeq ?? snapshot.seq) > previous.snapshot.seq && !snapshot.readOnly &&
+      !isActiveTurnStatus(snapshot.status) && !snapshot.activeTurnId) {
+    const pendingNotification = previous.needsResync && useAppStore.getState().readings[threadId]?.autoUnread;
+    if (isActiveTurnStatus(previous.snapshot.status) || pendingNotification) {
+      markCompleted(threadId, ipc, savedReading(client, threadId));
+    }
+  }
+  return "applied" as const;
+}
+
+export function createThreadSync(
+  ipc: RelayIpc,
+  client: QueryClient,
+  invalidateSessions: (scope: SessionScope) => void,
+) {
   // Only deltas that cannot yet be applied wait here. A full snapshot can
   // close a gap immediately, even while the recovery request is in flight.
   const pending = new Map<string, Recovery>();
 
   function apply({ threadId, seq, event }: ThreadUpdate) {
+    if (event.type === "snapshot") return applySnapshot(ipc, client, event.snapshot, seq);
     const outcome = useThreadStore.getState().applyEvent(threadId, seq, event);
     if (
       outcome === "applied" &&
@@ -49,7 +79,7 @@ export function createThreadSync(ipc: RelayIpc, invalidateSessions: (scope: Sess
         pending.delete(threadId);
         return;
       }
-      store.upsertSnapshot(snapshot);
+      applySnapshot(ipc, client, snapshot);
     } catch (error) {
       if (pending.get(threadId) !== recovery) return;
       const store = useThreadStore.getState();

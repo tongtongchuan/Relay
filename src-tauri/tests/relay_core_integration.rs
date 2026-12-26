@@ -3068,10 +3068,12 @@ async fn one_project_draft_revision_cannot_start_two_conversations() {
         .core
         .start_draft(&target, submitted.input, submitted.revision)
         .await;
+    h.core.hold_draft(&target, submitted.revision).unwrap();
     let newer = h.core.save_draft(&target, message("first")).await.unwrap();
     std::fs::write(h._dir.path().join("state/release-ack"), "").unwrap();
     starting.await.unwrap().unwrap();
     assert_eq!(duplicate.unwrap_err().code, codes::THREAD_NOT_READY);
+    assert!(h.core.held_drafts(&target).unwrap().is_empty());
     assert_eq!(h.core.get_draft(&target).await.unwrap(), Some(newer));
     h.core.shutdown().await.unwrap();
 }

@@ -14,6 +14,7 @@ export const queryKeys = {
   sessions: (scope: SessionScope) => ["sessions", scope] as const,
   archivedHistory: (threadId: string, archivedAt: number) => ["archived-history", threadId, archivedAt] as const,
   location: (target: ConversationTarget) => ["location", target] as const,
+  heldDrafts: (target: ConversationTarget) => ["held-drafts", target] as const,
   draftTargets: ["draft-targets"] as const,
   draft: (target: ConversationTarget | null) => ["draft", target] as const,
   models: ["models"] as const,

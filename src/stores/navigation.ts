@@ -19,16 +19,19 @@ export function destinationFor(projectId: number | null, threadId: string | null
   return projectId == null ? { kind: "newIndependent" } : { kind: "newProject", projectId };
 }
 
-export function sameDestination(a: Destination, b: Destination) {
-  if (a.kind !== b.kind) return false;
-  if ("threadId" in a && "threadId" in b) {
-    if (a.threadId !== b.threadId) return false;
-    if (!b.jump || b.jump === a.jump) return true;
-    return !!a.jump && a.jump !== "bottom" && b.jump !== "bottom" &&
-      a.jump.turnId === b.jump.turnId && a.jump.itemId === b.jump.itemId;
+// Directional: a plain selection of this thread reuses the visit. Jumping
+// from a plain visit to a message needs a Back entry for the old viewport.
+export function canReuseVisit(previous: Destination, next: Destination) {
+  if (previous.kind !== next.kind) return false;
+  if ("threadId" in previous && "threadId" in next) {
+    if (previous.threadId !== next.threadId) return false;
+    const { jump } = previous;
+    if (!next.jump || next.jump === jump) return true;
+    return !!jump && jump !== "bottom" && next.jump !== "bottom" &&
+      jump.turnId === next.jump.turnId && jump.itemId === next.jump.itemId;
   }
-  return a.kind === "newIndependent" ||
-    (a.kind === "newProject" && b.kind === "newProject" && a.projectId === b.projectId);
+  return previous.kind === "newIndependent" ||
+    (previous.kind === "newProject" && next.kind === "newProject" && previous.projectId === next.projectId);
 }
 
 export function captureDestination(current: Destination, readings: Record<string, ReadingState>): Destination {

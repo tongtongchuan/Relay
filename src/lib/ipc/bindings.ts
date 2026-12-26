@@ -17,6 +17,9 @@ export const commands = {
 	sessionsList: (scope: SessionScope, includeArchived: boolean, options?: InvokeOptions) => __TAURI_INVOKE<SessionSummary_Serialize[]>("sessions_list", { scope, includeArchived }, options),
 	draftsListTargets: (options?: InvokeOptions) => __TAURI_INVOKE<ConversationTarget[]>("drafts_list_targets", undefined, options),
 	readingSave: (threadId: string, reading: ReadingState_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<null>("reading_save", { threadId, reading }, options),
+	draftsHold: (target: ConversationTarget, revision: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("drafts_hold", { target, revision }, options),
+	draftsHeld: (target: ConversationTarget, options?: InvokeOptions) => __TAURI_INVOKE<Draft_Serialize[]>("drafts_held", { target }, options),
+	draftsDiscardHeld: (target: ConversationTarget, revision: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("drafts_discard_held", { target, revision }, options),
 	draftsGet: (target: ConversationTarget, options?: InvokeOptions) => __TAURI_INVOKE<Draft_Serialize | null>("drafts_get", { target }, options),
 	draftsSave: (target: ConversationTarget, input: DraftInput_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<Draft_Serialize>("drafts_save", { target, input }, options),
 	draftsClear: (target: ConversationTarget, options?: InvokeOptions) => __TAURI_INVOKE<null>("drafts_clear", { target }, options),
@@ -534,6 +537,7 @@ export type ReadingState_Deserialize = {
 	lastRead?: ItemPosition | null,
 	manualUnread: boolean,
 	autoUnread?: boolean,
+	firstUnread?: ItemPosition | null,
 	anchorIndex?: number | null,
 };
 
@@ -544,6 +548,7 @@ export type ReadingState_Serialize = {
 	lastRead: ItemPosition | null,
 	manualUnread: boolean,
 	autoUnread: boolean,
+	firstUnread?: ItemPosition,
 	anchorIndex: number | null,
 };
 

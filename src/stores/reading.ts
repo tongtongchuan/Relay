@@ -1,6 +1,9 @@
+import type { QueryClient } from "@tanstack/react-query";
 import { resolveLanguage, translate } from "../i18n";
-import type { ItemPosition, ReadingState, RelayIpc, TimelineItem } from "../lib/ipc";
+import { normalizeError } from "../lib/errors";
+import type { ItemPosition, ReadingState, RelayIpc, SessionSummary, TimelineItem } from "../lib/ipc";
 import { useAppStore } from "./appStore";
+import { useThreadStore } from "./threadStore";
 
 export const initialReading: ReadingState = {
   anchor: null, anchorIndex: null, offset: 0, atBottom: true,
@@ -19,10 +22,31 @@ export function isUnread(reading?: ReadingState | null) {
   return !!(reading?.manualUnread || reading?.autoUnread);
 }
 
+export function savedReading(client: QueryClient, threadId: string) {
+  return client.getQueriesData<SessionSummary[]>({ queryKey: ["sessions"] })
+    .flatMap(([, rows]) => rows ?? [])
+    .find(({ session }) => session.threadId === threadId)?.session.readingState;
+}
+
+export function markCompleted(threadId: string, ipc: RelayIpc, saved?: ReadingState | null) {
+  const reading = useAppStore.getState().readings[threadId] ?? saved;
+  const replica = useThreadStore.getState().threads[threadId];
+  if (reading?.autoUnread && (reading.firstUnread || replica?.needsResync)) return;
+  // A completion notification can arrive before the missing timeline rows.
+  // Record unread immediately, but only anchor it to synchronized history.
+  const items = replica && !replica.needsResync ? replica.snapshot.items : [];
+  const last = reading?.lastRead ? positionIndex(items, reading.lastRead) : -1;
+  const turn = items.at(-1)?.turnId;
+  const first = last >= 0 ? items[last + 1]
+    : items.find((item) => item.turnId === turn && item.kind.type !== "userMessage");
+  updateReading(ipc, threadId, { autoUnread: true, firstUnread: itemPosition(first) ?? undefined }, saved);
+}
+
 interface PendingReading {
   timer?: ReturnType<typeof setTimeout>;
   writing?: Promise<void>;
   next?: ReadingState;
+  failed?: ReadingState;
 }
 
 const pending = new WeakMap<RelayIpc, Map<string, PendingReading>>();
@@ -34,13 +58,18 @@ function save(ipc: RelayIpc, threadId: string, entry: PendingReading) {
   if (entry.writing || !entry.next) return;
   const reading = entry.next;
   entry.next = undefined;
-  entry.writing = ipc.readingSave(threadId, reading).catch(() => {
+  entry.failed = undefined;
+  entry.writing = ipc.readingSave(threadId, reading).catch((error) => {
+    // A newer pending state already includes this edit. Deleted threads no
+    // longer have a reading position and must not prevent shutdown.
+    if (entry.next || normalizeError(error).code === "thread.not_found") return;
+    entry.failed = reading;
     const app = useAppStore.getState();
     app.showToast(translate(resolveLanguage(app.settings?.language), "timeline.saveError"), "error");
   }).finally(() => {
     entry.writing = undefined;
     if (entry.next) save(ipc, threadId, entry);
-    else pending.get(ipc)?.delete(threadId);
+    else if (!entry.failed) pending.get(ipc)?.delete(threadId);
   });
 }
 
@@ -62,6 +91,7 @@ export function updateReading(
   if (!writes) pending.set(ipc, writes = new Map());
   const entry: PendingReading = writes.get(threadId) ?? {};
   writes.set(threadId, entry);
+  entry.failed = undefined;
   entry.next = reading;
   clearTimeout(entry.timer);
   if (debounce) entry.timer = setTimeout(() => save(ipc, threadId, entry), 200);
@@ -70,8 +100,20 @@ export function updateReading(
 
 export async function flushReadings(ipc: RelayIpc) {
   const writes = pending.get(ipc);
+  // One retry per failed snapshot per flush. Leave persistent failures
+  // available for the next explicit quit, update or background flush.
+  const retried = new Set<ReadingState>();
   while (writes?.size) {
-    for (const [id, entry] of writes) save(ipc, id, entry);
+    for (const [id, entry] of writes) {
+      if (entry.failed) {
+        if (retried.has(entry.failed)) {
+          throw { code: "reading.unsaved", message: "Could not save the reading position" };
+        }
+        retried.add(entry.failed);
+        entry.next = entry.failed;
+      }
+      save(ipc, id, entry);
+    }
     await Promise.all(Array.from(writes.values(), (entry) => entry.writing));
   }
 }
