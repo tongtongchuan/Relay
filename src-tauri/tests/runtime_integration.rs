@@ -10,10 +10,10 @@ use relay_lib::codex::{CodexCatalog, ProcessCodexEngine};
 use relay_lib::core::errors::{CoreError, codes};
 use relay_lib::core::events::{CoreEvent, CoreEventSink, NotificationKind, ThreadEvent};
 use relay_lib::core::model::{
-    ApprovalPreset, Attachment, CodexProbe, ConversationTarget, DraftApproval, DraftInput, DraftOptions,
-    PendingRequestKind, PendingResponse, ProjectAddResult, QuestionAnswer, SendOutcome,
-    SessionScope, SettingsUpdate, ThreadLifecycleStatus, ThreadOptions, ThreadSnapshot,
-    TimelineItemKind,
+    ApprovalPreset, Attachment, CodexProbe, ConversationTarget, DraftApproval, DraftInput,
+    DraftOptions, PendingRequestKind, PendingResponse, ProjectAddResult, QuestionAnswer,
+    SendOutcome, SessionScope, SettingsUpdate, ThreadLifecycleStatus, ThreadOptions,
+    ThreadSnapshot, TimelineItemKind,
 };
 use relay_lib::core::runtime::RuntimeService;
 use relay_lib::store::Store;
