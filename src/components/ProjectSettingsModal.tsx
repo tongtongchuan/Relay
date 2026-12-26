@@ -1,17 +1,12 @@
 import { useRef, useState, type FormEvent } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { FolderOpen, FolderPlus, Trash2 } from "lucide-react";
 
 import { useI18n } from "../i18n";
-import { projectTarget } from "../lib/conversations";
 import { errorMessage } from "../lib/errors";
 import { useIpc } from "../lib/ipc/context";
-import type {
-  Project,
-  ProjectSettingsUpdate,
-  SessionLocation,
-} from "../lib/ipc";
-import { queryKeys } from "../lib/queries";
+import type { Project, ProjectSettingsUpdate } from "../lib/ipc";
+import { invalidateProjects, queryKeys, useProjectLocationQuery } from "../lib/queries";
 import { useAppStore } from "../stores/appStore";
 import { Banner } from "./ui/Banner";
 import { Button } from "./ui/Button";
@@ -35,6 +30,8 @@ export function ProjectSettingsModal({ project, onClose }: ProjectSettingsModalP
   const ipc = useIpc();
   const queryClient = useQueryClient();
   const nextKey = useRef(0);
+  const [expectedFolderRevision] = useState(project.folderRevision);
+  const conflict = project.folderRevision !== expectedFolderRevision;
   const [displayName, setDisplayName] = useState(project.displayName);
   const [folders, setFolders] = useState<FolderDraft[]>(() =>
     project.folders.map((folder) => ({
@@ -47,13 +44,8 @@ export function ProjectSettingsModal({ project, onClose }: ProjectSettingsModalP
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<"save" | "add" | "relocate" | null>(null);
 
-  const locationQuery = useQuery<SessionLocation | null>({
-    queryKey: [...queryKeys.location(projectTarget(project.id)), project.folderRevision],
-    queryFn: () => ipc.resolveTarget(projectTarget(project.id)),
-    staleTime: 0,
-    refetchOnWindowFocus: true,
-  });
-  const location = locationQuery.data ?? null;
+  const location = useProjectLocationQuery(project).data;
+  const saveError = conflict && busy !== "save" ? t("error.projectConflict") : error;
   const unavailable = new Set(location?.unavailableRoots ?? []);
   const primaryUnavailable = location ? unavailable.has(location.cwd) : false;
   const extraUnavailable = (location?.unavailableRoots ?? []).filter(
@@ -124,7 +116,7 @@ export function ProjectSettingsModal({ project, onClose }: ProjectSettingsModalP
 
   const save = async (event?: FormEvent) => {
     event?.preventDefault();
-    if (busy !== null) return;
+    if (busy !== null || conflict) return;
     const name = displayName.trim();
     if (!name || folders.length === 0) return;
     setBusy("save");
@@ -132,7 +124,7 @@ export function ProjectSettingsModal({ project, onClose }: ProjectSettingsModalP
     const update: ProjectSettingsUpdate = {
       projectId: project.id,
       displayName: name,
-      expectedFolderRevision: project.folderRevision,
+      expectedFolderRevision,
       folders: folders.map((folder) => ({
         id: folder.id,
         path: folder.path,
@@ -144,11 +136,7 @@ export function ProjectSettingsModal({ project, onClose }: ProjectSettingsModalP
       queryClient.setQueryData<Project[]>(queryKeys.projects, (current) =>
         current?.map((item) => (item.id === saved.id ? saved : item)),
       );
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: queryKeys.projects }),
-        queryClient.invalidateQueries({ queryKey: ["location"] }),
-        queryClient.invalidateQueries({ queryKey: queryKeys.codexDefaults }),
-      ]);
+      await invalidateProjects(queryClient);
       useAppStore.getState().showToast(t("projectSettings.saved"), "success");
       onClose();
     } catch (cause) {
@@ -175,7 +163,7 @@ export function ProjectSettingsModal({ project, onClose }: ProjectSettingsModalP
             variant="primary"
             type="submit"
             form="project-settings-form"
-            disabled={busy !== null || !displayName.trim() || folders.length === 0}
+            disabled={busy !== null || conflict || !displayName.trim() || folders.length === 0}
           >
             {busy === "save" ? (
               <>
@@ -190,12 +178,12 @@ export function ProjectSettingsModal({ project, onClose }: ProjectSettingsModalP
       }
     >
       <form id="project-settings-form" onSubmit={(event) => void save(event)} className="space-y-5">
-        {error ? (
+        {saveError ? (
           <div
             role="alert"
             className="rounded-lg border border-danger/25 bg-danger-soft px-3 py-2 text-xs text-danger"
           >
-            {error}
+            {saveError}
           </div>
         ) : null}
         {location && primaryUnavailable ? (

@@ -279,7 +279,9 @@ export function Composer({
     if (!mention) return;
     const before = text.slice(0, mention.start);
     const after = text.slice(mention.end);
-    const referencePath = showMentionRoots ? (result.absolutePath || result.path) : result.path;
+    // A project can change its primary while the text is in a draft or queue.
+    const projectMention = target.kind === "newProject" || snapshot?.projectId != null;
+    const referencePath = projectMention ? result.absolutePath : result.path;
     const quotedPath = /[\s"]/u.test(referencePath)
       ? `"${referencePath.replaceAll('"', '\\"')}"`
       : referencePath;

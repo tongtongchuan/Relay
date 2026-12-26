@@ -523,44 +523,54 @@ mod tests {
 
     #[test]
     fn keeps_relative_paths_under_their_own_roots_and_resolves_absolute_paths() {
-        let roots = vec!["/work/report".to_string(), "/work/research".to_string()];
+        let work = tempfile::tempdir().unwrap();
+        let report = work.path().join("report");
+        let research = work.path().join("research");
+        let document = research.join("子目录").join("报告 2026.md");
+        let roots = vec![report.display().to_string(), research.display().to_string()];
         let results = normalize_file_search_results(
             vec![
-                raw("/work/report", "same.md", "same.md"),
-                raw("/work/research", "same.md", "same.md"),
-                raw("/work/research", "/work/research/子目录/报告 2026.md", ""),
-                raw("/work/research", "../outside.md", "outside.md"),
-                raw("/work/other", "same.md", "same.md"),
+                raw(&roots[0], "same.md", "same.md"),
+                raw(&roots[1], "same.md", "same.md"),
+                raw(&roots[1], document.to_str().unwrap(), ""),
+                raw(&roots[1], "../outside.md", "outside.md"),
+                raw(
+                    work.path().join("other").to_str().unwrap(),
+                    "same.md",
+                    "same.md",
+                ),
             ],
             &roots,
         );
         assert_eq!(results.len(), 3);
-        assert_eq!(results[0].root, "/work/report");
+        assert_eq!(results[0].root, roots[0]);
         assert_eq!(results[0].path, "same.md");
-        assert_eq!(results[0].absolute_path, "/work/report/same.md");
-        assert_eq!(results[1].root, "/work/research");
-        assert_eq!(results[1].absolute_path, "/work/research/same.md");
+        assert_eq!(Path::new(&results[0].absolute_path), report.join("same.md"));
+        assert_eq!(results[1].root, roots[1]);
+        assert_eq!(
+            Path::new(&results[1].absolute_path),
+            research.join("same.md")
+        );
         assert_eq!(results[2].path, "子目录/报告 2026.md");
         assert_eq!(results[2].file_name, "报告 2026.md");
-        assert_eq!(
-            results[2].absolute_path,
-            "/work/research/子目录/报告 2026.md"
-        );
+        assert_eq!(Path::new(&results[2].absolute_path), document);
     }
 
     #[test]
     fn collapses_nested_duplicate_hits_to_the_most_specific_root() {
-        let roots = vec!["/work".to_string(), "/work/sub".to_string()];
+        let work = tempfile::tempdir().unwrap();
+        let sub = work.path().join("sub");
+        let roots = vec![work.path().display().to_string(), sub.display().to_string()];
         let results = normalize_file_search_results(
             vec![
-                raw("/work", "sub/same.md", "same.md"),
-                raw("/work/sub", "same.md", "same.md"),
+                raw(&roots[0], "sub/same.md", "same.md"),
+                raw(&roots[1], "same.md", "same.md"),
             ],
             &roots,
         );
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].root, "/work/sub");
+        assert_eq!(results[0].root, roots[1]);
         assert_eq!(results[0].path, "same.md");
-        assert_eq!(results[0].absolute_path, "/work/sub/same.md");
+        assert_eq!(Path::new(&results[0].absolute_path), sub.join("same.md"));
     }
 }

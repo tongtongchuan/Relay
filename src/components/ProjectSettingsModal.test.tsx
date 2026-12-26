@@ -110,6 +110,20 @@ describe("ProjectSettingsModal", () => {
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
   });
 
+  it("cannot submit a stale folder list with a newer revision after a project refresh", () => {
+    const project = { ...twoFolderProject(), folders: [mainFolder], folderRevision: 1 };
+    const onClose = vi.fn();
+    const view = renderWithProviders(<ProjectSettingsModal project={project} onClose={onClose} />);
+    fireEvent.change(screen.getByLabelText("Project name"), { target: { value: "Edited" } });
+    view.rerender(<ProjectSettingsModal project={twoFolderProject()} onClose={onClose} />);
+    expect(screen.getByRole("alert")).toHaveTextContent("Project folders changed while you were editing");
+    expect(screen.getByLabelText("Project name")).toHaveValue("Edited");
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    fireEvent.submit(screen.getByLabelText("Project name").closest("form")!);
+    expect(view.ipc.projectsUpdateSettings).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
   it("discards edits and picker choices on cancel without calling save", async () => {
     const onClose = vi.fn();
     const update = vi.fn();

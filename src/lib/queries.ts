@@ -1,9 +1,9 @@
 import { type QueryClient, skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { useAppStore } from "../stores/appStore";
-import { sessionScope } from "./conversations";
+import { projectTarget, sessionScope } from "./conversations";
 import { useIpc } from "./ipc/context";
-import type { AppSettings, SettingsUpdate, ConversationTarget, Session, SessionScope, SessionSummary } from "./ipc";
+import type { AppSettings, SettingsUpdate, ConversationTarget, Project, Session, SessionScope, SessionSummary } from "./ipc";
 
 export const queryKeys = {
   appInfo: ["app-info"] as const,
@@ -13,7 +13,8 @@ export const queryKeys = {
   projects: ["projects"] as const,
   sessions: (scope: SessionScope) => ["sessions", scope] as const,
   archivedHistory: (threadId: string, archivedAt: number) => ["archived-history", threadId, archivedAt] as const,
-  location: (target: ConversationTarget) => ["location", target] as const,
+  locations: ["location"] as const,
+  location: (target: ConversationTarget | null) => [...queryKeys.locations, target] as const,
   draft: (target: ConversationTarget | null) => ["draft", target] as const,
   models: ["models"] as const,
   collaborationModes: ["collaboration-modes"] as const,
@@ -53,6 +54,32 @@ export function useProjectsQuery(enabled = true) {
     queryFn: () => ipc.projectsList(),
     enabled,
   });
+}
+
+export function useProjectLocationQuery(project: Project | null) {
+  const ipc = useIpc();
+  const target = project ? projectTarget(project.id) : null;
+  return useQuery({
+    queryKey: [...queryKeys.location(target), project?.folderRevision],
+    queryFn: target ? () => ipc.resolveTarget(target) : skipToken,
+    staleTime: 0,
+    refetchOnWindowFocus: true,
+    retry: false,
+  });
+}
+
+export function invalidateLocations(client: QueryClient) {
+  return Promise.all([
+    client.invalidateQueries({ queryKey: queryKeys.locations }),
+    client.invalidateQueries({ queryKey: queryKeys.codexDefaults }),
+  ]);
+}
+
+export function invalidateProjects(client: QueryClient) {
+  return Promise.all([
+    client.invalidateQueries({ queryKey: queryKeys.projects }),
+    invalidateLocations(client),
+  ]);
 }
 
 export function useSessionsQuery(scope: SessionScope, enabled = true) {

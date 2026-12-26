@@ -742,7 +742,7 @@ describe("Composer", () => {
     );
   });
 
-  it("searches @ file references and inserts the selected path without sending", async () => {
+  it("keeps a single-root file selection when the project primary changes before sending", async () => {
     const onSearchFiles = vi.fn(async () => [
       {
         path: "src/main.ts",
@@ -755,14 +755,47 @@ describe("Composer", () => {
       },
     ]);
     const ipc = createMockIpc({ filesSearch: onSearchFiles });
-    renderWithProviders(<Composer {...baseProps()} />, { ipc });
+    const props = baseProps({ folderRevision: 1 });
+    const view = renderWithProviders(<Composer {...props} />, { ipc });
     const input = screen.getByRole("textbox", { name: "Message Codex…" });
     fireEvent.change(input, { target: { value: "@src" } });
     expect(await screen.findByRole("button", { name: /src\/main\.ts/ })).toBeInTheDocument();
     fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(input).toHaveValue("@src/main.ts "));
     expect(onSearchFiles).toHaveBeenCalledWith(sessionTarget("thread-1"), "src");
     expect(ipc.threadSend).not.toHaveBeenCalled();
+    view.rerender(<Composer {...props} multiRoot folderRevision={2} />);
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(ipc.threadSend).toHaveBeenCalledWith("thread-1", "@/repo/src/main.ts", []));
+  });
+
+  it.each(["draft", "queue"])("uses the selected absolute path in a single-root project %s", async (delivery) => {
+    const props = baseProps({
+      snapshot: delivery === "draft" ? null : makeSnapshot({ status: "running", activeTurnId: "turn-1" }),
+    });
+    const ipc = createMockIpc({
+      filesSearch: vi.fn(async () => [{
+        path: "same.md",
+        absolutePath: "/repo one/same.md",
+        root: "/repo one",
+        fileName: "same.md",
+        matchType: "file",
+        score: 1,
+        indices: null,
+      }]),
+    });
+    renderWithProviders(<Composer {...props} />, { ipc });
+    const input = screen.getByRole("textbox", { name: "Message Codex…" });
+    fireEvent.change(input, { target: { value: "@same" } });
+    fireEvent.click(await screen.findByRole("button", { name: /same\.md/ }));
+    const text = '@"/repo one/same.md"';
+    if (delivery === "draft") {
+      fireEvent.blur(window);
+      await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(projectTarget(1), { text: text + " ", attachments: [] }));
+    } else {
+      fireEvent.click(screen.getByRole("button", { name: "Choose how to deliver the message" }));
+      fireEvent.click(screen.getByRole("menuitem", { name: /Queue/ }));
+      await waitFor(() => expect(ipc.threadQueueAdd).toHaveBeenCalledWith("thread-1", text, [], "turn-1"));
+    }
   });
 
   it("does not select a mention when Enter has Shift or scheduling modifiers", async () => {
@@ -792,7 +825,7 @@ describe("Composer", () => {
     await waitFor(() => expect(ipc.threadSteer).toHaveBeenCalledWith("thread-1", "@src", [], "turn-1"));
   });
 
-  it("quotes mention paths that contain whitespace", async () => {
+  it("quotes relative mention paths in independent conversations", async () => {
     const onSearchFiles = vi.fn(async () => [
       {
         path: "docs/My File.md",
@@ -805,7 +838,8 @@ describe("Composer", () => {
       },
     ]);
     const ipc = createMockIpc({ filesSearch: onSearchFiles });
-    renderWithProviders(<Composer {...baseProps()} />, { ipc });
+    const props = baseProps({ snapshot: makeSnapshot({ projectId: null, directoryId: 1 }) });
+    renderWithProviders(<Composer {...props} />, { ipc });
     const input = screen.getByRole("textbox", { name: "Message Codex…" });
     fireEvent.change(input, { target: { value: "@doc" } });
     expect(await screen.findByRole("button", { name: /My File\.md/ })).toBeInTheDocument();

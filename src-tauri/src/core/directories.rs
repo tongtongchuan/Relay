@@ -52,9 +52,8 @@ pub(crate) fn directory_available(path: &str) -> bool {
 /// Normalizes a user-supplied project folder and reports the original value in
 /// the error detail so the settings page can point at the invalid entry.
 pub(crate) fn normalize_project_folder(path: &str) -> CoreResult<String> {
-    let trimmed = path.trim();
-    normalize_directory(trimmed).map_err(|error| {
-        CoreError::new(codes::PROJECT_PATH_INVALID, error.message).with_detail(trimmed.to_string())
+    normalize_directory(path).map_err(|error| {
+        CoreError::new(codes::PROJECT_PATH_INVALID, error.message).with_detail(path)
     })
 }
 

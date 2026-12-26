@@ -3,7 +3,7 @@ mod independent;
 mod location;
 mod open;
 
-use location::{ensure_response_roots, refresh_location, validate_location};
+use location::{ensure_response_roots, validate_location};
 use open::OpenOperation;
 
 use std::collections::HashMap;
@@ -34,7 +34,7 @@ use crate::core::events::{
     AppNotification, CoreEvent, CoreEventSink, NotificationKind, ThreadEvent,
 };
 use crate::core::model::{
-    ApprovalPreset, Attachment, ConversationTarget, Draft, DraftInput, PendingRequest,
+    ApprovalPreset, Attachment, ConversationTarget, Draft, DraftInput, ModelInfo, PendingRequest,
     PendingRequestKind, PendingResponse, QueuedMessage, SendOutcome, Session, SessionLocation,
     SessionScope, ThreadGoal, ThreadLifecycleStatus, ThreadOptions, ThreadOptionsUpdate,
     ThreadSnapshot, TimelineItem, TimelineItemKind, validate_reference_delivery,
@@ -184,6 +184,8 @@ fn shutting_down_error() -> CoreError {
 
 struct RuntimeState {
     options: ThreadOptions,
+    /// A single-root start/resume can succeed on servers that omit the echo.
+    runtime_roots_acknowledged: bool,
     /// What Codex uses when a turn names no model: the model of the last turn.
     thread_model: Option<String>,
     thread_reasoning_effort: Option<String>,
@@ -477,6 +479,7 @@ impl RuntimeService {
             plan_mode_active,
         );
         runtime_state.codex_approval_preset = mapping::thread_approval_hint(&resume.permissions);
+        runtime_state.runtime_roots_acknowledged = !resume.runtime_workspace_roots.is_empty();
 
         runtime_state.permissions_overridden =
             session.options.approval_preset != ApprovalPreset::CodexDefault;
@@ -1271,16 +1274,6 @@ impl ThreadRuntime {
 
     fn directory_id(&self) -> Option<i64> {
         self.location.read().directory_id()
-    }
-
-    async fn refresh_location_locked(&self) -> CoreResult<SessionLocation> {
-        let current = self.location_snapshot();
-        let fresh = refresh_location(&self.store, &self.thread_id, &current)?;
-        validate_location(&fresh)?;
-        if fresh != current {
-            *self.location.write() = fresh.clone();
-        }
-        Ok(fresh)
     }
 
     async fn snapshot(&self) -> ThreadSnapshot {
@@ -2080,6 +2073,14 @@ impl ThreadRuntime {
             .store
             .apply_session_options(&self.thread_id, &options, draft)?;
         state.options = options;
+        let seq = self.emit_options_changed(&mut state);
+        Ok(ThreadOptionsUpdate {
+            options: session.options,
+            seq,
+        })
+    }
+
+    fn emit_options_changed(&self, state: &mut RuntimeState) -> u64 {
         let effective_model = state
             .options
             .model
@@ -2091,18 +2092,14 @@ impl ThreadRuntime {
             .clone()
             .or_else(|| state.thread_reasoning_effort.clone());
         let options_for_event = state.options.clone();
-        let seq = self.emit_state_event(
-            &mut state,
+        self.emit_state_event(
+            state,
             ThreadEvent::OptionsChanged {
                 options: options_for_event,
                 effective_model,
                 effective_reasoning_effort,
             },
-        );
-        Ok(ThreadOptionsUpdate {
-            options: session.options,
-            seq,
-        })
+        )
     }
 
     async fn rename(&self, name: &str) -> CoreResult<()> {
@@ -2466,6 +2463,7 @@ fn new_session_state(
         false,
     );
     state.codex_approval_preset = mapping::thread_approval_hint(&response.permissions);
+    state.runtime_roots_acknowledged = !response.runtime_workspace_roots.is_empty();
     (session, state)
 }
 
@@ -2482,6 +2480,7 @@ fn state_from_thread(
     let lifecycle = terminal_lifecycle(thread.turns.last());
     RuntimeState {
         options,
+        runtime_roots_acknowledged: false,
         thread_model,
         thread_reasoning_effort,
         codex_approval_preset: None,
@@ -2582,14 +2581,7 @@ async fn ensure_plan_mode_available(engine: &ProcessCodexEngine) -> CoreResult<P
     }
 }
 
-async fn resolve_collaboration_model(
-    engine: &ProcessCodexEngine,
-    preferred: Option<String>,
-) -> CoreResult<String> {
-    if let Some(model) = preferred.filter(|model| !model.trim().is_empty()) {
-        return Ok(model);
-    }
-    let models = engine.list_models().await?;
+fn default_model_name(models: &[ModelInfo]) -> CoreResult<String> {
     models
         .iter()
         .find(|model| model.is_default)
@@ -2604,7 +2596,7 @@ async fn resolve_collaboration_model(
         .ok_or_else(|| {
             CoreError::new(
                 codes::CODEX_UNAVAILABLE,
-                "Codex did not advertise a model for collaboration mode",
+                "Codex did not advertise a default model",
             )
         })
 }

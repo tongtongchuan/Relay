@@ -3,9 +3,7 @@ use super::super::errors::{CoreError, CoreResult, codes};
 use super::super::model::{ConversationTarget, SessionLocation};
 use crate::store::Store;
 
-/// Recheck the primary directory and the available roots immediately before
-/// they are handed to Codex. Unavailable extra folders are removed rather than
-/// widening access to another path.
+/// Reject any further redirection or loss of a resolved root before delivery.
 pub(super) fn validate_location(location: &SessionLocation) -> CoreResult<()> {
     let cwd = location.checked_cwd()?;
     if location.available_roots.is_empty()
@@ -22,7 +20,7 @@ pub(super) fn validate_location(location: &SessionLocation) -> CoreResult<()> {
     if location
         .available_roots
         .iter()
-        .any(|root| !directory_available(root) && !is_same_path(root, cwd))
+        .any(|root| !is_same_path(root, cwd) && !directory_available(root))
     {
         return Err(CoreError::new(
             codes::PROJECT_PATH_INVALID,
@@ -40,10 +38,10 @@ pub(super) fn refresh_location(
     store: &Store,
     thread_id: &str,
     current: &SessionLocation,
+    roots_acknowledged: bool,
 ) -> CoreResult<SessionLocation> {
     let target = ConversationTarget::session(thread_id);
-    let _ = store.visible_session(thread_id)?;
-    let mut fresh = store
+    let fresh = store
         .resolve_target(&target)?
         .ok_or_else(|| CoreError::not_found("Thread", thread_id))?;
     if fresh.scope != current.scope || fresh.directory_id() != current.directory_id() {
@@ -52,26 +50,9 @@ pub(super) fn refresh_location(
             "The conversation folder changed. Reopen this conversation to continue.",
         ));
     }
-    if fresh.directory.is_some() {
-        if fresh.checked_cwd().is_ok() && directory_available(&fresh.cwd) {
-            fresh.available_roots = vec![fresh.cwd.clone()];
-            fresh.unavailable_roots.clear();
-        } else {
-            fresh.available_roots.clear();
-            fresh.unavailable_roots = vec![fresh.cwd.clone()];
-            fresh.checked_cwd()?;
-        }
-    } else {
-        let (available, unavailable) = fresh
-            .roots
-            .iter()
-            .cloned()
-            .partition::<Vec<_>, _>(|root| directory_available(root));
-        fresh.available_roots = available;
-        fresh.unavailable_roots = unavailable;
-        fresh.checked_cwd()?;
+    if !roots_acknowledged && fresh.available_roots.len() > 1 {
+        return Err(multi_root_error(&fresh.available_roots, &[]));
     }
-    validate_location(&fresh)?;
     Ok(fresh)
 }
 

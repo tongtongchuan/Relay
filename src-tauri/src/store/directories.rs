@@ -228,10 +228,20 @@ impl Store {
             let path = normalize_project_folder(&edit.path)?;
             let id = match &edit.id {
                 Some(id) => {
-                    if !current.folders.iter().any(|folder| &folder.id == id) {
-                        return Err(CoreError::invalid_request(
-                            "Folder does not belong to this project",
-                        ));
+                    let stored = current
+                        .folders
+                        .iter()
+                        .find(|folder| &folder.id == id)
+                        .ok_or_else(|| {
+                            CoreError::invalid_request("Folder does not belong to this project")
+                        })?;
+                    if is_same_path(&stored.path, &edit.path) && !is_same_path(&stored.path, &path)
+                    {
+                        return Err(CoreError::new(
+                            codes::PROJECT_PATH_INVALID,
+                            "Project folder has changed. Locate the folder to continue.",
+                        )
+                        .with_detail(&stored.path));
                     }
                     if !seen_ids.insert(id.clone()) {
                         return Err(CoreError::invalid_request(

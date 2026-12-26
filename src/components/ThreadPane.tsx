@@ -23,7 +23,7 @@ import type {
   SessionLocation,
   SessionSummary,
 } from "../lib/ipc";
-import { queryKeys, useArchivedHistoryQuery } from "../lib/queries";
+import { invalidateLocations, queryKeys, useArchivedHistoryQuery, useProjectLocationQuery } from "../lib/queries";
 import { useAppStore } from "../stores/appStore";
 import { useThreadStore, type ThreadReplica } from "../stores/threadStore";
 import { Composer } from "./Composer";
@@ -150,25 +150,14 @@ export function ThreadPane({
     enabled: !project && (!!activeThreadId || !!draft?.recovery),
     retry: false,
   });
-  const projectLocation = useQuery({
-    queryKey: [
-      ...queryKeys.location(projectTarget(project?.id ?? -1)),
-      project?.folderRevision ?? null,
-    ],
-    queryFn: () => ipc.resolveTarget(projectTarget(project!.id)),
-    enabled: project !== null,
-    staleTime: 0,
-    refetchOnWindowFocus: true,
-    retry: false,
-  });
+  const projectLocation = useProjectLocationQuery(project);
   const relocate = async () => {
     try {
       const path = await ipc.dialogPickDirectory();
       if (!path) return;
       await ipc.directoryRelocate(directoryTarget, path, activeThreadId ? undefined : draft?.input.submissionId);
       await Promise.all([
-        client.invalidateQueries({ queryKey: ["location"] }),
-        client.invalidateQueries({ queryKey: queryKeys.codexDefaults }),
+        invalidateLocations(client),
         client.invalidateQueries({ queryKey: queryKeys.draft(independentTarget) }),
       ]);
       useAppStore.getState().showToast(t("directory.located"), "success");

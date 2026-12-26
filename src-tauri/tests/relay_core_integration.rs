@@ -1801,11 +1801,17 @@ async fn paused_delivery_plan_check() -> (Harness, String) {
     )
     .await
     .unwrap();
+    release_turn_and_wait_for_plan(&h, id).await;
+    (h, first.thread_id)
+}
+
+async fn release_turn_and_wait_for_plan(h: &Harness, id: &str) {
+    let state = h._dir.path().join("state");
     std::fs::remove_file(state.join("release-plan")).unwrap();
-    let mut events = core.subscribe_events();
+    let mut events = h.core.subscribe_events();
     std::fs::write(state.join("release-turn"), "").unwrap();
     wait_for_status(&mut events, id, ThreadLifecycleStatus::Idle).await;
-    // Separate the option edit's validation from auto-delivery's second lookup.
+    // Separate initial Plan validation from auto-delivery's second lookup.
     let log = h._dir.path().join("fake-codex.jsonl");
     tokio::time::timeout(Duration::from_secs(3), async {
         while std::fs::read_to_string(&log)
@@ -1819,7 +1825,6 @@ async fn paused_delivery_plan_check() -> (Harness, String) {
     })
     .await
     .unwrap();
-    (h, first.thread_id)
 }
 
 #[tokio::test]
@@ -3071,6 +3076,31 @@ async fn independent_retry_honors_an_edit_completed_during_preflight_and_preserv
     }
 }
 
+fn normalized_dir(path: &Path) -> String {
+    relay_lib::core::directories::normalize_directory(path.to_str().unwrap()).unwrap()
+}
+
+async fn add_extra_folder(h: &Harness, project: &Project, make_primary: bool) -> Project {
+    let extra = h._dir.path().join("extra");
+    std::fs::create_dir(&extra).unwrap();
+    h.core
+        .update_project_settings(ProjectSettingsUpdate {
+            project_id: project.id,
+            display_name: project.display_name.clone(),
+            expected_folder_revision: project.folder_revision,
+            folders: vec![
+                folder_edit(
+                    Some(&project.primary_folder_id),
+                    &project.folders[0].path,
+                    !make_primary,
+                ),
+                folder_edit(None, normalized_dir(&extra), make_primary),
+            ],
+        })
+        .await
+        .unwrap()
+}
+
 fn folder_edit(id: Option<&str>, path: impl Into<String>, primary: bool) -> ProjectFolderEdit {
     ProjectFolderEdit {
         id: id.map(str::to_owned),
@@ -3114,6 +3144,70 @@ async fn wait_thread_idle(core: &Arc<RelayCore>, thread_id: &str) {
     .unwrap_or_else(|_| panic!("timed out waiting for {thread_id} to become idle"));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn project_rename_keeps_trailing_spaces_in_folder_paths() {
+    let (h, path) = harness("complete").await;
+    let spaced = path.with_file_name("project ");
+    std::fs::create_dir(&spaced).unwrap();
+    let project = add_project(&h.core, &spaced).await;
+    let saved = h
+        .core
+        .update_project_settings(ProjectSettingsUpdate {
+            project_id: project.id,
+            display_name: "  New name  ".into(),
+            expected_folder_revision: project.folder_revision,
+            folders: vec![folder_edit(
+                Some(&project.primary_folder_id),
+                &project.folders[0].path,
+                true,
+            )],
+        })
+        .await
+        .unwrap();
+    assert_eq!(saved.display_name, "New name");
+    assert_eq!(saved.folders, project.folders);
+    assert_eq!(saved.folder_revision, project.folder_revision);
+    h.core.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn project_rename_rejects_redirected_folder_until_explicit_relocation() {
+    let (h, path) = harness("complete").await;
+    let project = add_project(&h.core, &path).await;
+    let other = h._dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::rename(&path, h._dir.path().join("moved")).unwrap();
+    std::os::unix::fs::symlink(&other, &path).unwrap();
+    let mut update = ProjectSettingsUpdate {
+        project_id: project.id,
+        display_name: "New name".into(),
+        expected_folder_revision: project.folder_revision,
+        folders: vec![folder_edit(
+            Some(&project.primary_folder_id),
+            &project.folders[0].path,
+            true,
+        )],
+    };
+    let error = h
+        .core
+        .update_project_settings(update.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, codes::PROJECT_PATH_INVALID);
+    assert_eq!(error.detail.as_ref(), Some(&project.folders[0].path));
+    assert_eq!(
+        h.core.list_projects().await.unwrap(),
+        std::slice::from_ref(&project)
+    );
+    update.folders[0].path = normalized_dir(&other);
+    let relocated = h.core.update_project_settings(update).await.unwrap();
+    assert_eq!(relocated.primary_folder_id, project.primary_folder_id);
+    assert_eq!(relocated.folders[0].path, normalized_dir(&other));
+    h.core.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn project_settings_validate_atomically_and_allow_shared_folders() {
     use std::fs;
@@ -3124,17 +3218,14 @@ async fn project_settings_validate_atomically_and_allow_shared_folders() {
     assert_eq!(project.folders.len(), 1);
     let primary_id = project.primary_folder_id.clone();
     let primary = project.folders[0].path.clone();
-    assert_eq!(
-        primary,
-        project_dir.canonicalize().unwrap().to_str().unwrap()
-    );
+    assert_eq!(primary, normalized_dir(&project_dir));
 
     let extra = h._dir.path().join("extra");
     let nested = h._dir.path().join("nested");
     fs::create_dir(&extra).unwrap();
     fs::create_dir(&nested).unwrap();
-    let extra = extra.canonicalize().unwrap().to_str().unwrap().to_owned();
-    let nested = nested.canonicalize().unwrap().to_str().unwrap().to_owned();
+    let extra = normalized_dir(&extra);
+    let nested = normalized_dir(&nested);
 
     let saved = core
         .update_project_settings(ProjectSettingsUpdate {
@@ -3399,18 +3490,14 @@ async fn multi_root_search_returns_unique_absolute_paths_and_sends_exact_referen
     let extra = h._dir.path().join("extra");
     let extra_sub = extra.join("sub");
     fs::create_dir_all(&extra_sub).unwrap();
-    let extra = extra.canonicalize().unwrap().to_str().unwrap().to_owned();
-    let extra_sub = extra_sub
-        .canonicalize()
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_owned();
+    let extra = normalized_dir(&extra);
+    let extra_sub = normalized_dir(&extra_sub);
     for dir in [&primary, &extra, &extra_sub] {
         fs::write(Path::new(dir).join("same.md"), "notes").unwrap();
     }
     fs::write(Path::new(&primary).join("报告 2026.md"), "primary report").unwrap();
     fs::write(Path::new(&extra_sub).join("报告 2026.md"), "extra report").unwrap();
+    #[cfg(unix)]
     fs::write(Path::new(&primary).join("quote\"name.txt"), "quote").unwrap();
     core.update_project_settings(ProjectSettingsUpdate {
         project_id: project.id,
@@ -3461,16 +3548,19 @@ async fn multi_root_search_returns_unique_absolute_paths_and_sends_exact_referen
             && file.path == "报告 2026.md"
             && file.absolute_path == Path::new(&extra_sub).join("报告 2026.md").to_str().unwrap()
     }));
-    let quoted = core.search_files(&target, "quote").await.unwrap();
-    assert_eq!(quoted.len(), 1);
-    assert_eq!(quoted[0].file_name, "quote\"name.txt");
-    assert_eq!(
-        quoted[0].absolute_path,
-        Path::new(&primary)
-            .join("quote\"name.txt")
-            .to_str()
-            .unwrap()
-    );
+    #[cfg(unix)]
+    {
+        let quoted = core.search_files(&target, "quote").await.unwrap();
+        assert_eq!(quoted.len(), 1);
+        assert_eq!(quoted[0].file_name, "quote\"name.txt");
+        assert_eq!(
+            quoted[0].absolute_path,
+            Path::new(&primary)
+                .join("quote\"name.txt")
+                .to_str()
+                .unwrap()
+        );
+    }
 
     // A session in the project resolves the same multi-root scope.
     let mut events = core.subscribe_events();
@@ -3526,26 +3616,8 @@ async fn every_permission_preset_uses_all_project_roots_across_lifecycle() {
     let (mut h, project_dir) = harness("complete").await;
     let project = add_project(&h.core, &project_dir).await;
     let primary = project.folders[0].path.clone();
-    let extra_dir = h._dir.path().join("extra");
-    fs::create_dir(&extra_dir).unwrap();
-    let extra = extra_dir
-        .canonicalize()
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_owned();
-    h.core
-        .update_project_settings(ProjectSettingsUpdate {
-            project_id: project.id,
-            display_name: project.display_name.clone(),
-            expected_folder_revision: 1,
-            folders: vec![
-                folder_edit(Some(&project.primary_folder_id), primary.clone(), true),
-                folder_edit(None, extra.clone(), false),
-            ],
-        })
-        .await
-        .unwrap();
+    let saved = add_extra_folder(&h, &project, false).await;
+    let extra = saved.folders[1].path.clone();
     let roots = vec![primary.clone(), extra.clone()];
 
     let presets = [
@@ -3808,26 +3880,8 @@ async fn unavailable_folders_are_excluded_relocated_and_never_widen_access() {
     let core = &h.core;
     let project = add_project(core, &project_dir).await;
     let primary = project.folders[0].path.clone();
-    let extra_dir = h._dir.path().join("extra");
-    fs::create_dir(&extra_dir).unwrap();
-    let extra = extra_dir
-        .canonicalize()
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_owned();
-    let saved = core
-        .update_project_settings(ProjectSettingsUpdate {
-            project_id: project.id,
-            display_name: project.display_name.clone(),
-            expected_folder_revision: 1,
-            folders: vec![
-                folder_edit(Some(&project.primary_folder_id), primary.clone(), true),
-                folder_edit(None, extra.clone(), false),
-            ],
-        })
-        .await
-        .unwrap();
+    let saved = add_extra_folder(&h, &project, false).await;
+    let extra = saved.folders[1].path.clone();
     assert_eq!(saved.folder_revision, 2);
     let extra_id = saved.folders[1].id.clone();
     fs::write(Path::new(&primary).join("README.md"), "readme").unwrap();
@@ -3848,6 +3902,7 @@ async fn unavailable_folders_are_excluded_relocated_and_never_widen_access() {
     let search = h.request_messages("fuzzyFileSearch").pop().unwrap();
     assert_eq!(search["params"]["roots"], serde_json::json!([primary]));
 
+    fs::write(h._dir.path().join("state/release-cwd"), "").unwrap();
     let mut events = core.subscribe_events();
     let snapshot = core
         .start_thread(
@@ -3925,12 +3980,7 @@ async fn unavailable_folders_are_excluded_relocated_and_never_widen_access() {
     // Relocating the primary folder keeps its id and restores availability.
     let replacement_dir = h._dir.path().join("primary-replacement");
     fs::create_dir(&replacement_dir).unwrap();
-    let replacement = replacement_dir
-        .canonicalize()
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_owned();
+    let replacement = normalized_dir(&replacement_dir);
     let recovered = core
         .update_project_settings(ProjectSettingsUpdate {
             project_id: project.id,
@@ -3975,40 +4025,181 @@ async fn unavailable_folders_are_excluded_relocated_and_never_widen_access() {
 }
 
 #[tokio::test]
+async fn project_queue_rechecks_both_root_lists_after_plan_lookup() {
+    let (h, path) = harness("slow_plan").await;
+    let single = add_project(&h.core, &path).await;
+    let project = add_extra_folder(&h, &single, false).await;
+    let primary = &project.folders[0].path;
+    let state = h._dir.path().join("state");
+    std::fs::write(state.join("release-plan"), "").unwrap();
+    let mut input = message("first");
+    input.options.plan_mode = true;
+    input.options.approval_preset = Some(DraftApproval::Preset(ApprovalPreset::WorkspaceWrite));
+    let first = h
+        .core
+        .start_thread(&ConversationTarget::project(project.id), input)
+        .await
+        .unwrap();
+    let id = &first.thread_id;
+    h.core
+        .queue_message(id, "queued", &[], "turn-1")
+        .await
+        .unwrap();
+    release_turn_and_wait_for_plan(&h, id).await;
+    h.core
+        .update_project_settings(ProjectSettingsUpdate {
+            project_id: project.id,
+            display_name: project.display_name.clone(),
+            expected_folder_revision: project.folder_revision,
+            folders: vec![folder_edit(Some(&project.primary_folder_id), primary, true)],
+        })
+        .await
+        .unwrap();
+    assert!(Path::new(&project.folders[1].path).is_dir());
+    std::fs::write(state.join("release-plan"), "").unwrap();
+    let turns = wait_for_turn_requests(&h, id, 2).await;
+    let params = &turns[1]["params"];
+    assert_eq!(params["cwd"], *primary);
+    assert_eq!(
+        params["runtimeWorkspaceRoots"],
+        serde_json::json!([primary])
+    );
+    assert_eq!(
+        params["sandboxPolicy"]["writableRoots"],
+        serde_json::json!([primary])
+    );
+    wait_thread_idle(&h.core, id).await;
+    assert!(h.core.open_thread(id).await.unwrap().queue.is_empty());
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_queue_releases_claim_if_primary_changes_during_plan_lookup() {
+    let (h, id) = paused_delivery_plan_check().await;
+    let project = h.core.list_projects().await.unwrap().pop().unwrap();
+    let changed = add_extra_folder(&h, &project, true).await;
+    let mut events = h.core.subscribe_events();
+    std::fs::write(h._dir.path().join("state/release-plan"), "").unwrap();
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Error).await;
+    assert_eq!(h.count_rpc("turn/start"), 1);
+    let snapshot = h.core.open_thread(&id).await.unwrap();
+    assert_eq!(snapshot.queue.len(), 1);
+    assert_eq!(snapshot.queue[0].text, "keep me");
+    assert!(!snapshot.queue[0].delivery_uncertain);
+
+    h.core.send_message(&id, "retry", &[]).await.unwrap();
+    let turns = wait_for_turn_requests(&h, &id, 3).await;
+    for turn in &turns[1..] {
+        assert_eq!(turn["params"]["cwd"], changed.folders[1].path);
+        assert_eq!(
+            turn["params"]["collaborationMode"]["settings"]["model"],
+            "gpt-5-mini"
+        );
+    }
+    assert_eq!(turns[2]["params"]["input"][0]["text"], "keep me");
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_manual_send_rechecks_primary_after_image_lookup() {
+    let (h, path) = harness("complete").await;
+    let project = add_project(&h.core, &path).await;
+    let first = h
+        .core
+        .start_thread(&ConversationTarget::project(project.id), message("first"))
+        .await
+        .unwrap();
+    let id = first.thread_id;
+    wait_thread_idle(&h.core, &id).await;
+    let state = h._dir.path().join("state");
+    std::fs::write(state.join("pause-models"), "").unwrap();
+    let images = [relay_lib::core::model::Attachment {
+        id: "image".into(),
+        path: path.join("image.png").display().to_string(),
+        ..Default::default()
+    }];
+    std::fs::write(&images[0].path, b"fixture").unwrap();
+    let send = h.core.send_message(&id, "image", &images);
+    let change = async {
+        wait_for_rpc(&h, "model/list").await;
+        let changed = add_extra_folder(&h, &project, true).await;
+        std::fs::write(state.join("release"), "").unwrap();
+        changed
+    };
+    let (result, changed) = tokio::join!(send, change);
+    assert_eq!(result.unwrap_err().code, codes::THREAD_NOT_READY);
+    let error = h
+        .core
+        .send_message(&id, "image", &images)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, codes::IMAGES_UNSUPPORTED);
+    assert_eq!(h.count_rpc("turn/start"), 1);
+    h.core.send_message(&id, "text", &[]).await.unwrap();
+    let turn = h.last_turn_start();
+    let params = &turn["message"]["params"];
+    assert_eq!(params["cwd"], changed.folders[1].path);
+    assert_eq!(params["model"], "gpt-5-mini");
+    assert_eq!(params["effort"], "xhigh");
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_primary_switch_refreshes_inherited_plan_settings_only() {
+    for (model, effort) in [
+        (None, None),
+        (Some("gpt-5"), None),
+        (None, Some("low")),
+        (Some("gpt-5"), Some("high")),
+    ] {
+        let (h, path) = harness("complete").await;
+        let project = add_project(&h.core, &path).await;
+        let mut input = message("first plan");
+        input.options.plan_mode = true;
+        input.options.model = model.map(str::to_owned);
+        input.options.thinking = effort.map(str::to_owned);
+        let first = h
+            .core
+            .start_thread(&ConversationTarget::project(project.id), input)
+            .await
+            .unwrap();
+        let id = &first.thread_id;
+        wait_thread_idle(&h.core, id).await;
+        let changed = add_extra_folder(&h, &project, true).await;
+        h.core.send_message(id, "next plan", &[]).await.unwrap();
+        let turn = h.last_turn_start();
+        let params = &turn["message"]["params"];
+        assert_eq!(params["cwd"], changed.folders[1].path);
+        let settings = &params["collaborationMode"]["settings"];
+        assert_eq!(settings["model"], model.unwrap_or("gpt-5-mini"));
+        assert_eq!(settings["reasoning_effort"], effort.unwrap_or("xhigh"));
+        wait_thread_idle(&h.core, id).await;
+        let snapshot = h.core.open_thread(id).await.unwrap();
+        assert_eq!(snapshot.options, first.options);
+        assert_eq!(
+            snapshot.effective_model.as_deref(),
+            settings["model"].as_str()
+        );
+        assert_eq!(
+            snapshot.effective_reasoning_effort.as_deref(),
+            settings["reasoning_effort"].as_str()
+        );
+        h.core.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn live_project_changes_apply_to_queued_and_next_deliveries_without_touching_active_turn() {
     use std::fs;
     let (h, project_dir) = harness("slow_plan").await;
     let core = &h.core;
     let project = add_project(core, &project_dir).await;
     let primary = project.folders[0].path.clone();
-    let extra_dir = h._dir.path().join("extra");
+    let saved = add_extra_folder(&h, &project, false).await;
+    let extra = saved.folders[1].path.clone();
     let third_dir = h._dir.path().join("third");
-    fs::create_dir(&extra_dir).unwrap();
     fs::create_dir(&third_dir).unwrap();
-    let extra = extra_dir
-        .canonicalize()
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_owned();
-    let third = third_dir
-        .canonicalize()
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_owned();
-    let saved = core
-        .update_project_settings(ProjectSettingsUpdate {
-            project_id: project.id,
-            display_name: project.display_name.clone(),
-            expected_folder_revision: 1,
-            folders: vec![
-                folder_edit(Some(&project.primary_folder_id), primary.clone(), true),
-                folder_edit(None, extra.clone(), false),
-            ],
-        })
-        .await
-        .unwrap();
+    let third = normalized_dir(&third_dir);
     let extra_id = saved.folders[1].id.clone();
 
     let mut events = core.subscribe_events();
@@ -4155,28 +4346,11 @@ async fn missing_primary_blocks_queue_delivery_and_preserves_queue_until_relocat
     let core = &h.core;
     let project = add_project(core, &project_dir).await;
     let primary = project.folders[0].path.clone();
-    let extra_dir = h._dir.path().join("extra");
-    fs::create_dir(&extra_dir).unwrap();
-    let extra = extra_dir
-        .canonicalize()
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_owned();
-    let saved = core
-        .update_project_settings(ProjectSettingsUpdate {
-            project_id: project.id,
-            display_name: project.display_name.clone(),
-            expected_folder_revision: 1,
-            folders: vec![
-                folder_edit(Some(&project.primary_folder_id), primary.clone(), true),
-                folder_edit(None, extra.clone(), false),
-            ],
-        })
-        .await
-        .unwrap();
+    let saved = add_extra_folder(&h, &project, false).await;
+    let extra = saved.folders[1].path.clone();
     let extra_id = saved.folders[1].id.clone();
 
+    fs::write(h._dir.path().join("state/release-cwd"), "").unwrap();
     let mut events = core.subscribe_events();
     let snapshot = core
         .start_thread(
@@ -4212,12 +4386,7 @@ async fn missing_primary_blocks_queue_delivery_and_preserves_queue_until_relocat
     // Relocating the primary recovers execution and later delivers the retained queue.
     let replacement_dir = h._dir.path().join("primary-replacement");
     fs::create_dir(&replacement_dir).unwrap();
-    let replacement = replacement_dir
-        .canonicalize()
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_owned();
+    let replacement = normalized_dir(&replacement_dir);
     core.update_project_settings(ProjectSettingsUpdate {
         project_id: project.id,
         display_name: project.display_name.clone(),
@@ -4275,26 +4444,22 @@ async fn codex_without_multi_root_capability_reports_clear_limit_and_preserves_s
         .unwrap();
     wait_for_status(&mut events, &single.thread_id, ThreadLifecycleStatus::Idle).await;
 
-    let extra_dir = h._dir.path().join("extra");
-    std::fs::create_dir(&extra_dir).unwrap();
-    let extra = extra_dir
-        .canonicalize()
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_owned();
-    h.core
-        .update_project_settings(ProjectSettingsUpdate {
-            project_id: project.id,
-            display_name: project.display_name.clone(),
-            expected_folder_revision: 1,
-            folders: vec![
-                folder_edit(Some(&project.primary_folder_id), primary.clone(), true),
-                folder_edit(None, extra.clone(), false),
-            ],
-        })
+    let saved = add_extra_folder(&h, &project, false).await;
+    let extra = saved.folders[1].path.clone();
+    let target = ConversationTarget::session(&single.thread_id);
+    let input = message("keep my draft");
+    h.core.save_draft(&target, input.clone()).await.unwrap();
+    let error = h
+        .core
+        .send_message(&single.thread_id, &input.text, &[])
         .await
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(error.code, codes::PROJECT_MULTI_ROOT_UNSUPPORTED);
+    assert_eq!(h.count_rpc("turn/start"), 1);
+    assert_eq!(
+        h.core.get_draft(&target).await.unwrap().unwrap().input,
+        input
+    );
     h.restart("drop_runtime_roots").await;
 
     let error = h.core.open_thread(&single.thread_id).await.unwrap_err();

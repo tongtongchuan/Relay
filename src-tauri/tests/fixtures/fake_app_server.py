@@ -639,6 +639,10 @@ def handle_request(request_id, method, params):
         requested_roots = params.get("runtimeWorkspaceRoots")
         roots = list(requested_roots) if requested_roots is not None else [cwd]
         thread = new_thread(cwd, params.get("model"), roots)
+        # Windows locks a process's cwd. Let offline-folder tests move it
+        # while the simulated thread keeps its original working directory.
+        if (STATE_DIR / "release-cwd").exists():
+            os.chdir(STATE_DIR)
         malformed = MALFORMED_ERRORS.get(SCENARIO.removeprefix("start_"))
         if malformed is not None:
             send({"id": request_id, "error": malformed})
