@@ -8,6 +8,8 @@ Run this checklist on macOS, Windows, and Linux before promoting a release.
 - Launch Relay with `codex` missing and with version 0.178.x. Each state shows the blocking onboarding page and a working redetect action.
 - With `codex login status` reporting `Not logged in` (for example when using an API key), confirm Relay still completes the app-server handshake and enters the workspace.
 - Set a custom Codex path in onboarding/settings and confirm detection succeeds with either CLI sign-in or API key/custom-provider configuration.
+- On macOS or Linux, install Codex through npm with Node on the login shell's PATH only. Open Relay from Finder or the desktop menu and check detection and a new conversation. Repeat with a custom path to a shim next to Node.
+- On Windows, open the release build from Explorer. Check detection, redetection and opening a conversation with both `codex.exe` and the npm `codex.cmd` shim. No console window should flash or remain open.
 - Confirm only one Relay instance can run; launching again focuses the existing window.
 
 ## Local database initialization
