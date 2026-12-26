@@ -19,8 +19,9 @@ use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::ThreadEvent;
 use crate::core::model::{
     ApprovalPreset, Attachment, CodexDefaults, ConversationTarget, DeliveryIntent, FirstDelivery,
-    QueuedMessage, SendOutcome, ThreadLifecycleStatus, ThreadOptions, validate_reference_delivery,
+    QueuedMessage, ReferenceSnapshot, SendOutcome, ThreadLifecycleStatus, ThreadOptions,
 };
+use crate::core::references;
 
 pub(super) fn delivery_error(failure: RequestFailure) -> CoreError {
     match failure {
@@ -134,12 +135,29 @@ impl ThreadRuntime {
         &self,
         method: &str,
         params: Value,
+        client_id: Option<uuid::Uuid>,
+        references: &[ReferenceSnapshot],
     ) -> Result<T, RequestFailure> {
-        let value = self
+        // The public clientUserMessageId survives history paging and restart.
+        // Persist first so lost acknowledgements still have a source link.
+        if let Some(id) = client_id {
+            self.store
+                .record_references(&self.thread_id, &id.to_string(), references)
+                .map_err(RequestFailure::Rejected)?;
+        }
+        let result = self
             .transport
             .request_with_outcome(method, params, Some(COMMAND_TIMEOUT))
-            .await?;
-        serde_json::from_value(value).map_err(|error| RequestFailure::Uncertain(error.into()))
+            .await;
+        if matches!(result, Err(RequestFailure::Rejected(_)))
+            && let Some(id) = client_id
+            && let Err(error) = self
+                .store
+                .remove_references(&self.thread_id, &id.to_string())
+        {
+            log::warn!("Could not discard rejected reference links: {error}");
+        }
+        serde_json::from_value(result?).map_err(|error| RequestFailure::Uncertain(error.into()))
     }
 
     /// Codex drops images for a model that reads text only, without telling anybody. Its
@@ -193,18 +211,29 @@ impl ThreadRuntime {
             .ok_or_else(|| CoreError::invalid_request("Draft changed before submission"))?;
         let text = draft.input.text.trim();
         let attachments = &draft.input.attachments;
-        super::validate_message(text, attachments)?;
-        validate_reference_delivery(&draft.input.references)?;
+        let references = &draft.input.references;
+        if references.is_empty() {
+            super::validate_message(text, attachments)?;
+        }
         super::independent::validate_input(&draft.input)?;
         let outcome = match intent {
-            DeliveryIntent::Send => self.send_locked(text, attachments, Some(revision)).await?,
+            DeliveryIntent::Send => {
+                self.send_locked(text, attachments, references, Some(revision))
+                    .await?
+            }
             DeliveryIntent::Queue { expected_turn_id } => SendOutcome::Queued {
                 item: self
-                    .enqueue_locked(text, attachments, Some(&expected_turn_id), Some(revision))
+                    .enqueue_locked(
+                        text,
+                        attachments,
+                        references,
+                        Some(&expected_turn_id),
+                        Some(revision),
+                    )
                     .await?,
             },
             DeliveryIntent::Steer { expected_turn_id } => {
-                self.steer_locked(text, attachments, &expected_turn_id)
+                self.steer_locked(text, attachments, references, &expected_turn_id)
                     .await?;
                 SendOutcome::Steered
             }
@@ -230,28 +259,30 @@ impl ThreadRuntime {
             ));
         }
         let _guard = self.op.lock().await;
-        self.send_locked(text, attachments, None).await
+        self.send_locked(text, attachments, &[], None).await
     }
 
     async fn send_locked(
         &self,
         text: &str,
         attachments: &[Attachment],
+        references: &[ReferenceSnapshot],
         revision: Option<i64>,
     ) -> CoreResult<SendOutcome> {
         self.check_active()?;
-        if is_compact(text, attachments) {
+        if references.is_empty() && is_compact(text, attachments) {
             self.compact_locked().await?;
             return Ok(SendOutcome::Compacted);
         }
         if self.state.lock().await.busy() {
             let item = self
-                .enqueue_locked(text, attachments, None, revision)
+                .enqueue_locked(text, attachments, references, None, revision)
                 .await?;
             return Ok(SendOutcome::Queued { item });
         }
+        let message = references::compose(text, references)?;
         let turn_id = self
-            .start_turn_locked(text, attachments, None)
+            .start_turn_locked(&message, attachments, references, None)
             .await
             .map_err(delivery_error)?;
         Ok(SendOutcome::TurnStarted {
@@ -276,29 +307,39 @@ impl ThreadRuntime {
             ));
         }
         let _guard = self.op.lock().await;
-        self.steer_locked(text, attachments, expected_turn_id).await
+        self.steer_locked(text, attachments, &[], expected_turn_id)
+            .await
     }
 
     async fn steer_locked(
         &self,
         text: &str,
         attachments: &[Attachment],
+        references: &[ReferenceSnapshot],
         expected_turn_id: &str,
     ) -> CoreResult<()> {
-        self.require_conversation(text, attachments, Some(expected_turn_id))
+        let text = references::compose(text, references)?;
+        self.require_conversation(&text, attachments, Some(expected_turn_id))
             .await?;
         // A model chosen meanwhile applies to the next turn only.
         let models = self.state.lock().await.turn_models.clone();
         self.require_images(&models, attachments, codes::TURN_IMAGES_UNSUPPORTED)
             .await?;
         self.location_snapshot().checked_cwd()?;
+        let client_user_message_id = (!references.is_empty()).then(uuid::Uuid::new_v4);
         let params = TurnSteerParams {
+            client_user_message_id,
             thread_id: self.thread_id.clone(),
-            input: presets::build_user_input(text, attachments),
+            input: presets::build_user_input(&text, attachments),
             expected_turn_id: expected_turn_id.to_owned(),
         };
         let response: TurnSteerResponse = self
-            .submit("turn/steer", serde_json::to_value(params)?)
+            .submit(
+                "turn/steer",
+                serde_json::to_value(params)?,
+                client_user_message_id,
+                references,
+            )
             .await
             .map_err(delivery_error)?;
         {
@@ -336,7 +377,7 @@ impl ThreadRuntime {
             ));
         }
         let _guard = self.op.lock().await;
-        self.enqueue_locked(text, attachments, Some(expected_turn_id), None)
+        self.enqueue_locked(text, attachments, &[], Some(expected_turn_id), None)
             .await
     }
 
@@ -386,17 +427,19 @@ impl ThreadRuntime {
         &self,
         text: &str,
         attachments: &[Attachment],
+        references: &[ReferenceSnapshot],
         expected_turn_id: Option<&str>,
         revision: Option<i64>,
     ) -> CoreResult<QueuedMessage> {
-        self.require_conversation(text, attachments, expected_turn_id)
+        let message = references::compose(text, references)?;
+        self.require_conversation(&message, attachments, expected_turn_id)
             .await?;
         let _queue = self.queue.lock().await;
         let item = self.store.enqueue_draft(
             &self.thread_id,
             text,
             attachments,
-            &[],
+            references,
             mapping::now_ms(),
             revision,
         )?;
@@ -543,6 +586,7 @@ impl ThreadRuntime {
         &self,
         text: &str,
         attachments: &[Attachment],
+        references: &[ReferenceSnapshot],
         plan_support: Option<PlanSupport>,
     ) -> Result<String, RequestFailure> {
         let _options = self.gate.options.lock().await;
@@ -555,7 +599,9 @@ impl ThreadRuntime {
             .map_err(RequestFailure::Rejected)?;
         // Queue drains call submit_turn_locked directly. Their send time was
         // committed with the queue entry, even if delivery takes much longer.
-        let id = self.submit_turn_locked(prepared, text, attachments).await?;
+        let id = self
+            .submit_turn_locked(prepared, text, attachments, references)
+            .await?;
         self.record_send().map_err(RequestFailure::Uncertain)?;
         Ok(id)
     }
@@ -565,6 +611,7 @@ impl ThreadRuntime {
         prepared: PreparedTurn,
         text: &str,
         attachments: &[Attachment],
+        references: &[ReferenceSnapshot],
     ) -> Result<String, RequestFailure> {
         let PreparedTurn {
             cwd,
@@ -573,6 +620,7 @@ impl ThreadRuntime {
             model,
             models,
         } = prepared;
+        let client_user_message_id = (!references.is_empty()).then(uuid::Uuid::new_v4);
         let input = presets::build_user_input(text, attachments);
         // Plan, model and queue checks can all yield to a settings save. Resolve
         // both root lists together at delivery, after the last lock acquisition.
@@ -595,6 +643,7 @@ impl ThreadRuntime {
                 )));
             }
             let params = TurnStartParams {
+                client_user_message_id,
                 thread_id: self.thread_id.clone(),
                 input,
                 model: options.model,
@@ -617,7 +666,9 @@ impl ThreadRuntime {
         if self.closing.load(Ordering::SeqCst) {
             return Err(RequestFailure::Rejected(shutting_down_error()));
         }
-        let response: TurnStartResponse = self.submit("turn/start", params).await?;
+        let response: TurnStartResponse = self
+            .submit("turn/start", params, client_user_message_id, references)
+            .await?;
         // Acknowledged work is delivered even if the runtime is closing.
         if !self.closing.load(Ordering::SeqCst) {
             {
@@ -750,7 +801,12 @@ impl ThreadRuntime {
         // Commit the claim before crossing the process seam. A timeout, lost reply
         // or cancellation leaves a visible batch that cannot be auto-sent again.
         let result = match self
-            .submit_turn_locked(prepared, &batch.text, &batch.attachments)
+            .submit_turn_locked(
+                prepared,
+                &batch.input.text,
+                &batch.input.attachments,
+                &batch.input.references,
+            )
             .await
         {
             Ok(_) => self.store.acknowledge_queue(batch),
@@ -822,10 +878,11 @@ impl ThreadRuntime {
             self.set_options(requested, Some(&draft)).await?;
         }
         let prepared = self.prepare_turn_locked(plan).await?;
+        let message = references::compose(input.text.trim(), &input.references)?;
         self.store
             .transition_start(id, FirstDelivery::Created, FirstDelivery::Uncertain)?;
         match self
-            .submit_turn_locked(prepared, input.text.trim(), &input.attachments)
+            .submit_turn_locked(prepared, &message, &input.attachments, &input.references)
             .await
         {
             Ok(_) => self

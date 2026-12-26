@@ -1,16 +1,42 @@
-use rusqlite::{Row, params};
+use rusqlite::{Connection, Row, params};
 use uuid::Uuid;
 
 use super::{Store, decode_attachments, encode_attachments, json_column};
 use crate::core::errors::CoreResult;
-use crate::core::model::{
-    Attachment, QueuedMessage, ReferenceSnapshot, validate_reference_delivery,
-};
+use crate::core::model::{Attachment, DraftInput, QueuedMessage, ReferenceSnapshot};
+use crate::core::references;
 
 pub(crate) struct QueueBatch {
     claim_id: String,
-    pub text: String,
-    pub attachments: Vec<Attachment>,
+    pub input: DraftInput,
+}
+
+// Build each question with its own snapshots before joining questions.
+// The same assembly validates a prospective queue and the final claim.
+fn merged_input(conn: &Connection, thread_id: &str, claim: Option<&str>) -> CoreResult<DraftInput> {
+    let mut input = DraftInput::default();
+    let mut stmt = conn.prepare(
+        "SELECT text, attachments_json, references_json FROM queue_items
+         WHERE thread_id=?1 AND claim_id IS ?2 AND accepted=0 ORDER BY order_index, id",
+    )?;
+    let mut rows = stmt.query(params![thread_id, claim])?;
+    while let Some(row) = rows.next()? {
+        let text: String = row.get(0)?;
+        let references: Vec<ReferenceSnapshot> = json_column(row, 2)?;
+        let body = references::compose(&text, &references)?;
+        if !body.trim().is_empty() {
+            if !input.text.is_empty() {
+                input.text.push_str("\n\n");
+            }
+            input.text.push_str(&body);
+        }
+        input.references.extend(references);
+        input
+            .attachments
+            .extend(decode_attachments(&row.get::<_, String>(1)?)?);
+    }
+    references::check_length(&input.text, &input.attachments)?;
+    Ok(input)
 }
 
 fn queue_from_row(row: &Row<'_>) -> rusqlite::Result<(QueuedMessage, String)> {
@@ -53,47 +79,18 @@ impl Store {
         let claim_id = Uuid::new_v4().to_string();
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        let mut items = {
-            let mut stmt = tx.prepare(
-                "UPDATE queue_items SET claim_id = ?2
-                 WHERE thread_id = ?1 AND claim_id IS NULL AND accepted = 0
-                 AND id NOT IN (SELECT value FROM json_each(?3))
-                 RETURNING order_index, id, text, attachments_json, references_json",
-            )?;
-            stmt.query_map(
-                params![thread_id, claim_id, serde_json::to_string(held)?],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        json_column::<Vec<ReferenceSnapshot>>(row, 4)?,
-                    ))
-                },
-            )?
-            .collect::<Result<Vec<_>, _>>()?
-        };
-        if items.is_empty() {
+        let count = tx.execute(
+            "UPDATE queue_items SET claim_id = ?2
+             WHERE thread_id = ?1 AND claim_id IS NULL AND accepted = 0
+             AND id NOT IN (SELECT value FROM json_each(?3))",
+            params![thread_id, claim_id, serde_json::to_string(held)?],
+        )?;
+        if count == 0 {
             return Ok(None);
         }
-        // SQLite RETURNING does not specify result order.
-        items.sort_unstable_by_key(|(order, id, ..)| (*order, *id));
-        let mut texts = Vec::new();
-        let mut attachments = Vec::new();
-        for (_, _, text, json, references) in items {
-            validate_reference_delivery(&references)?;
-            if !text.trim().is_empty() {
-                texts.push(text);
-            }
-            attachments.extend(decode_attachments(&json)?);
-        }
+        let input = merged_input(&tx, thread_id, Some(&claim_id))?;
         tx.commit()?;
-        Ok(Some(QueueBatch {
-            claim_id,
-            text: texts.join("\n\n"),
-            attachments,
-        }))
+        Ok(Some(QueueBatch { claim_id, input }))
     }
 
     pub(crate) fn acknowledge_queue(&self, batch: QueueBatch) -> CoreResult<()> {
@@ -163,6 +160,11 @@ impl Store {
             params![thread_id, text, json, now, next_order, serde_json::to_string(references)?],
         )?;
         let id = tx.last_insert_rowid();
+        if next_order > 0 && revision.is_some() {
+            // Roll back an over-limit merge before consuming the draft.
+            // Uncertain claims are never part of the next automatic batch.
+            merged_input(&tx, thread_id, None)?;
+        }
         Self::record_send(&tx, thread_id, now)?;
         if let Some(revision) = revision {
             // The queue entry and consumption of this specific draft are indivisible.

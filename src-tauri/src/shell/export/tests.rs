@@ -2,7 +2,6 @@ use super::{
     ExportOptions,
     ShellLanguage::{En, ZhCn},
     file::{save, suggested_name},
-    markdown::render,
 };
 use crate::codex::{mapping, protocol::Turn};
 use crate::core::history::{FragmentKind, HistorySnapshot, Role, TurnBoundary};
@@ -13,6 +12,10 @@ use std::{
 };
 
 const MARKDOWN: &str = "🧭e\u{301} **会议**纪要\n\n| 名称 | 状态 |\n| --- | --- |\n| 中文 | `进行中` |\n\n- [x] 列表\n- [ ] 下一步\n\n> 引用原文\n\n````md\n```rs\nlet 表格 = 1;\n```\n````";
+
+fn render(history: &HistorySnapshot, opts: &ExportOptions, lang: super::ShellLanguage) -> String {
+    super::markdown::render(history, opts, lang, |_, _| Vec::new())
+}
 
 fn sample() -> HistorySnapshot {
     let turn:Turn=serde_json::from_value(json!({
@@ -157,6 +160,7 @@ fn running_export_closes_partial_fences_and_stamps_the_cut_even_without_timestam
     history.running = true;
     history.captured_at_ms = 1700000000000;
     history.items[0].kind = crate::core::model::TimelineItemKind::UserMessage {
+        client_id: None,
         text: "```rs\nlet x =".into(),
         attachments: vec![],
     };
@@ -322,6 +326,7 @@ fn partial_fences_in_quotes_and_lists_leave_the_next_role_visible() {
     ] {
         let mut snapshot = sample();
         snapshot.items[0].kind = crate::core::model::TimelineItemKind::UserMessage {
+            client_id: None,
             text: text.into(),
             attachments: vec![],
         };
@@ -423,6 +428,7 @@ fn duplicate_definitions_and_label_whitespace_stay_local_to_the_message() {
     history.items.truncate(2);
     let code = "```md\n[link]: https://code.example\n```";
     history.items[0].kind = TimelineItemKind::UserMessage {
+        client_id: None,
         text: format!(
             "[doc][ link] [doc][LINK ] [link]\n\n[ link]: https://one.example\n[link]: https://two.example\n\n> [Link]: https://three.example\n\n{code}"
         ),
@@ -487,6 +493,7 @@ fn separate_messages_keep_distinct_reference_links_and_footnotes() {
     };
     history.items.truncate(2);
     history.items[0].kind = TimelineItemKind::UserMessage {
+        client_id: None,
         text: body("first"),
         attachments: vec![],
     };
@@ -714,4 +721,52 @@ fn read_only_destination_is_preserved_even_in_a_writable_directory() {
     fs::set_permissions(&path, original).unwrap();
     assert!(result.is_err());
     assert_eq!(fs::read_to_string(path).unwrap(), "keep");
+}
+
+#[test]
+fn references_are_visible_once_in_history_search_and_export_without_recursing() {
+    use crate::core::model::TimelineItemKind;
+    let source = sample().reference_messages(Some("Project".to_owned()));
+    assert_eq!(
+        source.iter().map(|m| m.author.as_str()).collect::<Vec<_>>(),
+        ["user", "plan", "assistant"]
+    );
+    assert_eq!(
+        source[0].text,
+        "会议纪要\n会议纪要.txt\n封面.png\n图.png\nimage"
+    );
+    assert_eq!(source[0].position.item_id, "u");
+    assert_eq!(source[1].position.item_id, "p");
+    for row in &source {
+        for excluded in [
+            "private", "rawbytes", "hidden", "command", "summary", "obsolete", " diff", " tool",
+        ] {
+            assert!(!row.text.contains(excluded), "{}", row.text);
+        }
+    }
+
+    let mut quoted = source[2].clone();
+    quoted.text = "Only this 选区\n```\n[Attachment: name at /not-a-chip]\n```".into();
+    let first = crate::core::references::compose("one", std::slice::from_ref(&quoted)).unwrap();
+    let second = crate::core::references::compose("two", &source[1..2]).unwrap();
+    let text = format!("{first}\n\n{second}");
+    assert!(!text.contains("Project") && !text.contains("报告"));
+    let mut history = sample();
+    history.items[0].kind = TimelineItemKind::UserMessage {
+        client_id: Some("local-id".into()),
+        text: text.clone(),
+        attachments: vec![],
+    };
+    assert!(history.fragments()[0].display.contains("Only this 选区"));
+    let md = super::markdown::render(&history, &ExportOptions::default(), En, |id, body| {
+        assert_eq!(id, "local-id");
+        assert_eq!(body, text);
+        vec![quoted.clone(), source[1].clone()]
+    });
+    assert_eq!(md.matches("Only this 选区").count(), 1);
+    assert!(md.find("Only this 选区") < md.find("two"));
+    assert!(md.contains("**Reference 1** Project · 报告"));
+    assert!(!md.contains("local-id"));
+    let next = history.reference_messages(None);
+    assert_eq!(next[0].text, "one\ntwo");
 }

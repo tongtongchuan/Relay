@@ -390,24 +390,16 @@ pub struct TextSelection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ReferenceSnapshot {
+    #[serde(default)]
+    pub title: String,
+    pub project_name: Option<String>,
+    /// Rendered selection offset excluding whitespace, as in SearchHit.
+    pub compact_start: Option<u32>,
     pub thread_id: String,
     pub position: ItemPosition,
     pub selection: Option<TextSelection>,
     pub author: String,
     pub text: String,
-}
-
-/// Never acknowledge a message after silently dropping a reference.
-pub(crate) fn validate_reference_delivery(
-    references: &[ReferenceSnapshot],
-) -> super::errors::CoreResult<()> {
-    if references.is_empty() {
-        Ok(())
-    } else {
-        Err(super::errors::CoreError::invalid_request(
-            "Reference delivery is not available",
-        ))
-    }
 }
 
 /// Serialized as a canonical hyphenated UUID in IPC, drafts and receipt keys.
@@ -731,6 +723,8 @@ pub struct SubAgentState {
 #[serde(rename_all_fields = "camelCase")]
 pub enum TimelineItemKind {
     UserMessage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_id: Option<String>,
         text: String,
         attachments: Vec<Attachment>,
     },

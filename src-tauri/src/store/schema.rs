@@ -2,7 +2,16 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use crate::core::errors::{CoreError, CoreResult};
 
-const VERSION: i64 = 3;
+const VERSION: i64 = 4;
+// Only the destination owns the snapshot, never the source or search index.
+const REFERENCE_LINKS: &str = "
+    CREATE TABLE reference_links (
+        thread_id TEXT NOT NULL REFERENCES sessions(thread_id) ON DELETE CASCADE,
+        client_id TEXT NOT NULL,
+        snapshots TEXT NOT NULL,
+        PRIMARY KEY(thread_id, client_id)
+    );
+";
 pub(super) const FRAGMENTS: &str = include_str!("search_fragments.sql");
 const SEARCH: &str = concat!(
     include_str!("search.sql"),
@@ -43,6 +52,7 @@ fn initialize_schema(conn: &mut Connection, schema: &str) -> CoreResult<()> {
             tx.execute_batch(schema)?;
             tx.execute_batch(HELD_DRAFTS)?;
             tx.execute_batch(SEARCH)?;
+            tx.execute_batch(REFERENCE_LINKS)?;
             tx.pragma_update(None, "application_id", APPLICATION_ID)?;
             tx.pragma_update(None, "user_version", VERSION)?;
         }
@@ -57,6 +67,9 @@ fn initialize_schema(conn: &mut Connection, schema: &str) -> CoreResult<()> {
             if version >= 3 {
                 reference.execute_batch(SEARCH)?;
             }
+            if version >= 4 {
+                reference.execute_batch(REFERENCE_LINKS)?;
+            }
             if definitions(&tx)? != definitions(&reference)? {
                 return Err(CoreError::internal("Unexpected Relay database structure"));
             }
@@ -70,6 +83,9 @@ fn initialize_schema(conn: &mut Connection, schema: &str) -> CoreResult<()> {
             }
             if version < 3 {
                 tx.execute_batch(SEARCH)?;
+            }
+            if version < 4 {
+                tx.execute_batch(REFERENCE_LINKS)?;
                 tx.pragma_update(None, "user_version", VERSION)?;
             }
         }
@@ -102,6 +118,40 @@ mod tests {
     use crate::store::{DATABASE_FILENAME, Store};
     use rusqlite::params;
     use std::fs;
+
+    #[test]
+    fn v3_upgrades_without_replacing_drafts_or_the_search_index() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(INITIAL_SCHEMA).unwrap();
+        conn.execute_batch(HELD_DRAFTS).unwrap();
+        conn.execute_batch(SEARCH).unwrap();
+        conn.pragma_update(None, "application_id", APPLICATION_ID)
+            .unwrap();
+        conn.pragma_update(None, "user_version", 3).unwrap();
+        conn.execute(
+            "INSERT INTO drafts(input_json,updated_at) VALUES ('{}',1)",
+            [],
+        )
+        .unwrap();
+        initialize(&mut conn, true).unwrap();
+        initialize(&mut conn, true).unwrap();
+        assert!(
+            conn.prepare("SELECT * FROM reference_links")
+                .unwrap()
+                .query([])
+                .unwrap()
+                .next()
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            conn.prepare("SELECT * FROM drafts")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+        assert!(conn.prepare("SELECT * FROM search_threads").is_ok());
+    }
 
     #[test]
     fn v2_sessions_are_queued_without_importing_missing_threads() {
@@ -428,8 +478,8 @@ mod tests {
         assert_eq!(queue.len(), 2);
         assert!(queue.iter().all(|item| !item.delivery_uncertain));
         let batch = store.claim_queue("thread", &[]).unwrap().unwrap();
-        assert_eq!(batch.text, "first\n\nsecond");
-        assert_eq!(batch.attachments, vec![image]);
+        assert_eq!(batch.input.text, "first\n\nsecond");
+        assert_eq!(batch.input.attachments, vec![image]);
         store.release_queue(batch).unwrap();
         let claimed = store.claim_queue("thread", &[]).unwrap().unwrap();
         drop(store);

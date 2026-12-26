@@ -5,6 +5,7 @@ pub mod errors;
 pub mod events;
 pub mod history;
 pub mod model;
+pub mod references;
 pub mod relay;
 pub mod runtime;
 pub mod search;

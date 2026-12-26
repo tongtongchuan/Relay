@@ -90,7 +90,9 @@ impl HistorySnapshot {
                 continue;
             };
             let (kind, role, text, attachments) = match &item.kind {
-                TimelineItemKind::UserMessage { text, attachments } => (
+                TimelineItemKind::UserMessage {
+                    text, attachments, ..
+                } => (
                     FragmentKind::UserMessage,
                     Role::User,
                     text,

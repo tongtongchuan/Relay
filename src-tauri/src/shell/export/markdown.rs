@@ -6,7 +6,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::{ExportOptions, ShellLanguage};
 use crate::core::history::{HistorySnapshot, fragments::attachment_name};
-use crate::core::model::TimelineItemKind as Kind;
+use crate::core::model::{ReferenceSnapshot, TimelineItemKind as Kind};
 
 pub(super) fn title(history: &HistorySnapshot, lang: ShellLanguage) -> String {
     let title = history.title.trim();
@@ -177,6 +177,7 @@ pub(super) fn render(
     history: &HistorySnapshot,
     opts: &ExportOptions,
     lang: ShellLanguage,
+    sources: impl Fn(&str, &str) -> Vec<ReferenceSnapshot>,
 ) -> String {
     let tr = |en: &'static str, zh: &'static str| if lang == ShellLanguage::ZhCn { zh } else { en };
     let mut out = format!("# {}\n\n", label(&title(history, lang)));
@@ -200,10 +201,31 @@ pub(super) fn render(
             }
         };
         match &item.kind {
-            Kind::UserMessage { text, attachments } => {
+            Kind::UserMessage {
+                text,
+                attachments,
+                client_id,
+            } => {
                 heading(&mut out, tr("User", "用户"));
                 if !text.is_empty() {
                     body(&mut out, text, index + 1)
+                }
+                if let Some(id) = client_id {
+                    for (i, source) in sources(id, text).iter().enumerate() {
+                        let owner = source
+                            .project_name
+                            .as_deref()
+                            .unwrap_or(tr("Independent", "独立对话"));
+                        writeln!(
+                            out,
+                            "- **{} {}** {} · {}",
+                            tr("Reference", "引用"),
+                            i + 1,
+                            label(owner),
+                            label(&source.title)
+                        )
+                        .unwrap();
+                    }
                 }
                 for name in attachments.iter().filter_map(attachment_name) {
                     writeln!(out, "- **{}** {}", tr("Attachment", "附件"), label(&name)).unwrap();

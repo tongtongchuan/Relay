@@ -39,6 +39,7 @@ fn sample(id: &str, text: &str) -> HistorySnapshot {
     use TimelineItemKind::*;
     let items = [
         UserMessage {
+            client_id: None,
             text: text.into(),
             attachments: vec![Attachment {
                 path: "/excluded/会议纪要_A-1.png".into(),

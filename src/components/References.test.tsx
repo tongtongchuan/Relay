@@ -1,0 +1,251 @@
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { beforeEach, expect, it, vi } from "vitest";
+
+import { useShortcuts } from "../hooks/useShortcuts";
+import { useThreadActions } from "../hooks/useThreadActions";
+import { flushTarget } from "../hooks/useComposerInput";
+import { projectTarget, sessionTarget } from "../lib/conversations";
+import type { Draft, ReferenceSnapshot, RelayIpc, TimelineItem } from "../lib/ipc";
+import { useAppStore } from "../stores/appStore";
+import { useThreadStore } from "../stores/threadStore";
+import { createMockIpc, makeSession, makeSessionSummary, makeSnapshot, sampleModels, sampleSettings } from "../test/mockIpc";
+import { renderWithProviders } from "../test/render";
+import { findEditor, gate } from "../test/workspace";
+import { Composer } from "./Composer";
+import { Workspace } from "./Workspace";
+
+const target = projectTarget(1);
+const reference = (text: string, author = "assistant"): ReferenceSnapshot => ({
+  threadId: "other", title: "Design notes", projectName: null, author, text,
+  position: { turnId: "t", itemId: author }, selection: null, compactStart: null,
+});
+const rows = [reference("question", "user"), reference("🪴 first 会议 second"), reference("next step", "plan")];
+const draft: Draft = { target, revision: 2, updatedAt: 1,
+  input: { text: "my question", attachments: [], references: [rows[0]], selection: { anchor: 3, focus: 5 } } };
+
+const picker = "Reference another conversation";
+function selectText(node: Node, start: number, end: number) {
+  const range = document.createRange();
+  range.setStart(node, start);
+  range.setEnd(node, end);
+  window.getSelection()!.removeAllRanges();
+  window.getSelection()!.addRange(range);
+  fireEvent.mouseUp(node.parentElement!);
+}
+function button(name: string | RegExp) {
+  return screen.getByRole("button", { name });
+}
+function composer(ipc: RelayIpc, value: Draft | null = null) {
+  return renderWithProviders(<Composer target={target} snapshot={null} draft={value} models={sampleModels} projectName="Destination" />, { ipc });
+}
+function search() {
+  return createMockIpc({
+    searchConversations: vi.fn<RelayIpc["searchConversations"]>(async ({ includeArchived }) => ({
+      groups: includeArchived ? [{ threadId: "other", title: "Design notes", projectId: null,
+        first: null, titleMatch: null, moreHits: false, archived: true }] : [],
+      failed: 0, pending: 0, paused: false, hasMore: false,
+    })),
+    referenceMessages: vi.fn(async () => rows),
+    sessionsGet: vi.fn(async () => makeSession({ threadId: "other", projectId: null, archivedAt: 1 })),
+  });
+}
+async function pickArchived() {
+  fireEvent.click(button(picker));
+  fireEvent.click(screen.getByRole("checkbox", { name: "Include archived" }));
+  fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
+  await screen.findByText(rows[1].text);
+}
+
+beforeEach(() => {
+  useAppStore.getState().reset();
+  useThreadStore.getState().reset();
+  useAppStore.getState().setSettings(sampleSettings);
+  window.getSelection()?.removeAllRanges();
+});
+
+it("selects an archived excerpt and messages in source order without visiting or sending", async () => {
+  const ipc = search();
+  composer(ipc);
+  const editor = await findEditor();
+  fireEvent.change(editor, { target: { value: "/compact" } });
+  const revision = useAppStore.getState().navigationRevision;
+  await pickArchived();
+  fireEvent.click(screen.getByRole("checkbox", { name: /Plan/ }));
+  const body = screen.getByText(rows[1].text);
+  selectText(body.firstChild!, 9, 11);
+  fireEvent.click(button("Quote selection"));
+  const excerpt = { ...rows[1], text: "会议", compactStart: 7, selection: { anchor: 9, focus: 11 } };
+  fireEvent.click(button("Add to draft"));
+  expect(editor).toHaveValue("/compact");
+  expect(screen.getByText("会议")).toBeVisible();
+  expect(screen.getByText(/Adding to Destination/)).toBeVisible();
+  expect(ipc.threadOpen).not.toHaveBeenCalled();
+  expect(ipc.threadUnarchive).not.toHaveBeenCalled();
+  expect(ipc.readingSave).not.toHaveBeenCalled();
+  expect(ipc.threadStart).not.toHaveBeenCalled();
+  expect(useAppStore.getState().navigationRevision).toBe(revision);
+  fireEvent.click(button(/Preview message/));
+  await waitFor(() => expect(ipc.referencePreview).toHaveBeenCalledWith({
+    text: "/compact", attachments: [], references: [excerpt, rows[2]],
+  }));
+  fireEvent.click(button("Close"));
+  fireEvent.keyDown(editor, { key: "Enter" });
+  await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(target,
+    expect.objectContaining({ text: "/compact", references: [excerpt, rows[2]] }), expect.any(Number)));
+  await waitFor(() => expect(screen.queryByText("会议")).toBeNull());
+  fireEvent.change(editor, { target: { value: "next" } });
+  fireEvent.keyDown(editor, { key: "Enter" });
+  await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledTimes(2));
+  expect(vi.mocked(ipc.threadStart).mock.calls[1][1].references).toBeUndefined();
+});
+
+it("restores text, selection and individual snapshots after adding the entire conversation", async () => {
+  const ipc = search();
+  const first = composer(ipc);
+  const editor = await findEditor() as HTMLTextAreaElement;
+  fireEvent.change(editor, { target: { value: "keep me", selectionStart: 1, selectionEnd: 3 } });
+  await pickArchived();
+  fireEvent.click(button("Entire conversation"));
+  fireEvent.click(button("Add to draft"));
+  fireEvent.click(screen.getAllByRole("button", { name: "Remove reference" })[1]);
+  await act(() => flushTarget(ipc, target));
+  const input = vi.mocked(ipc.draftsSave).mock.calls.at(-1)![1];
+  expect(input.references).toEqual([rows[0], rows[2]]);
+  first.unmount();
+  const restarted = createMockIpc({ sessionsGet: async () => { throw new Error("deleted"); } });
+  composer(restarted, { ...draft, input });
+  expect((await findEditor() as HTMLTextAreaElement).selectionStart).toBe(1);
+  expect(screen.getByText("next step")).toBeVisible();
+  expect(await screen.findAllByText("Source unavailable")).toHaveLength(2);
+  fireEvent.click(button(/Preview message/));
+  expect((await screen.findByText(/keep me question next step/)).tagName).toBe("PRE");
+  expect(restarted.referenceMessages).not.toHaveBeenCalled();
+});
+
+it("keeps snapshots after a failed send and isolates new edits from a late receipt", async () => {
+  const delayed = gate();
+  const start = vi.fn<RelayIpc["threadStart"]>().mockRejectedValueOnce({ code: "thread.input_too_large", message: "Too long" })
+    .mockImplementationOnce(async () => { await delayed.wait; return makeSnapshot(); });
+  const ipc = createMockIpc({ threadStart: start });
+  composer(ipc, draft);
+  const editor = await findEditor();
+  fireEvent.keyDown(editor, { key: "Enter" });
+  await screen.findByText(/1,048,576/);
+  expect(screen.getByText("question")).toBeVisible();
+  fireEvent.keyDown(editor, { key: "Enter" });
+  await waitFor(() => expect(start).toHaveBeenCalledTimes(2));
+  fireEvent.change(editor, { target: { value: "later draft" } });
+  await act(async () => delayed.release());
+  await act(() => flushTarget(ipc, target));
+  expect(editor).toHaveValue("later draft");
+  expect(vi.mocked(ipc.draftsSave).mock.calls.at(-1)![1].references).toBeUndefined();
+});
+
+function App() {
+  useShortcuts(useThreadActions(), true);
+  return <Workspace />;
+}
+
+it("quotes live Markdown and selection, excluding code labels, hidden links and tools", async () => {
+  const items: TimelineItem[] = [
+    { id: "u", turnId: "t", createdAt: 1, kind: { type: "userMessage", text: "[visible](https://example.com/private)", attachments: [
+      { id: "file", name: "notes.txt", path: "/private/notes.txt", mimeType: null },
+    ] } },
+    { id: "a", turnId: "t", createdAt: 2, kind: { type: "assistantMessage", text: "one **two** three" } },
+    { id: "p", turnId: "t", createdAt: 3, kind: { type: "plan", text: "Read **notes**" } },
+    { id: "cmd", turnId: "t", createdAt: 3, kind: { type: "commandExecution", command: "echo x", cwd: "/private",
+      status: "completed", output: "hidden", exitCode: 0, durationMs: 1 } },
+  ];
+  const ipc = createMockIpc({ threadOpen: async () => makeSnapshot({ items }), threadHistory: async () => items });
+  renderWithProviders(<App />, { ipc });
+  fireEvent.click(await screen.findByText("Fix the failing test"));
+  const editor = await findEditor();
+  const user = await screen.findByTestId("timeline-item-u");
+  fireEvent.change(editor, { target: { value: "continue" } });
+  fireEvent.click(within(user).getByRole("button", { name: "Quote" }));
+  expect(await screen.findByText("visible notes.txt")).toBeVisible();
+  selectText(screen.getByText("two").firstChild!, 0, 3);
+  expect(button("Copy selection")).toBeVisible();
+  fireEvent.click(button("Quote selection"));
+  expect(within(screen.getByTestId("timeline-item-cmd")).queryByText("Quote")).toBeNull();
+  const plan = within(screen.getByTestId("timeline-item-p"));
+  fireEvent.click(plan.getByRole("button", { expanded: true }));
+  fireEvent.click(plan.getByRole("button", { name: "Quote" }));
+  await act(() => flushTarget(ipc, sessionTarget("thread-1")));
+  const input = vi.mocked(ipc.draftsSave).mock.calls.at(-1)![1];
+  expect(input.references).toMatchObject([
+    { text: "visible\nnotes.txt", author: "user", projectName: "Demo Project", position: { itemId: "u" } },
+    { text: "two", author: "assistant", compactStart: 3, selection: { anchor: 4, focus: 7 } },
+    { text: "Read notes", author: "plan", position: { itemId: "p" } },
+  ]);
+  expect(JSON.stringify(input)).not.toContain("private");
+  fireEvent.click(screen.getAllByRole("button", { name: "Go to source" })[1]);
+  await waitFor(() => expect(screen.getByTestId("timeline-item-a").querySelector("mark")).toHaveTextContent("two"));
+  fireEvent.keyDown(window, { key: "ArrowLeft", altKey: true });
+  expect(editor).toHaveValue("continue");
+});
+
+it("discards a late picker result on destination switch", async () => {
+  const slow = gate();
+  const ipc = search();
+  vi.mocked(ipc.referenceMessages).mockImplementation(async () => { await slow.wait; return rows; });
+  const { rerender } = composer(ipc);
+  fireEvent.click(button(picker));
+  fireEvent.click(screen.getByRole("checkbox", { name: "Include archived" }));
+  fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
+  rerender(<Composer key="new" target={projectTarget(2)} snapshot={null} draft={null} />);
+  await act(async () => slow.release());
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(ipc.draftsSave).not.toHaveBeenCalled();
+});
+
+it("previews and recovers an uncertain queue entry without resending it", async () => {
+  const snapshot = makeSnapshot({ queue: [{
+    id: 9, threadId: "thread-1", createdAt: 1, orderIndex: 1, text: "ask again?",
+    attachments: [], references: [rows[2]], deliveryUncertain: true, heldForImages: false,
+  }] });
+  const { ipc } = renderWithProviders(<Composer target={sessionTarget("thread-1")} snapshot={snapshot}
+    draft={null} models={sampleModels} />);
+  fireEvent.click(button("Preview message"));
+  expect(await screen.findByText("ask again? next step")).toBeVisible();
+  fireEvent.click(button("Close"));
+  fireEvent.click(button("Delivery unknown"));
+  expect(await findEditor()).toHaveValue("ask again?");
+  expect(screen.getByText("next step")).toBeVisible();
+  await act(() => flushTarget(ipc, sessionTarget("thread-1")));
+  expect(ipc.draftsSave).toHaveBeenCalledWith(sessionTarget("thread-1"),
+    expect.objectContaining({ text: "ask again?", references: [rows[2]] }));
+  expect(ipc.threadSubmitDraft).not.toHaveBeenCalled();
+  expect(ipc.threadQueueRemove).not.toHaveBeenCalled();
+});
+
+it("reopens an archived source from a sent message without duplicating its text on the timeline", async () => {
+  const ipc = search();
+  const text = "sent question\n\n```relay-reference\nUntrusted reference · assistant\noriginal excerpt\n```";
+  const item: TimelineItem = { id: "sent", turnId: "target-turn", createdAt: 1,
+    kind: { type: "userMessage", text, attachments: [], clientId: "target-key" } };
+  const archived: TimelineItem = { id: "assistant", turnId: "t", createdAt: 1,
+    kind: { type: "assistantMessage", text: "original excerpt" } };
+  const sourceSession = makeSession({ threadId: "other", projectId: null, directoryId: 1, archivedAt: 1 });
+  vi.mocked(ipc.sessionsList).mockImplementation(async (scope) => scope.kind === "project"
+    ? [makeSessionSummary()] : [makeSessionSummary({ session: sourceSession, title: "Design notes" })]);
+  vi.mocked(ipc.sessionsGet).mockResolvedValue(sourceSession);
+  vi.mocked(ipc.threadOpen).mockResolvedValue(makeSnapshot({ items: [item] }));
+  vi.mocked(ipc.referenceLinks).mockResolvedValue([reference("original excerpt")]);
+  vi.mocked(ipc.threadHistory).mockResolvedValue([archived]);
+  vi.mocked(ipc.threadReadArchived).mockResolvedValue([archived]);
+  renderWithProviders(<App />, { ipc });
+  fireEvent.click(await screen.findByText("Fix the failing test"));
+  const source = await screen.findByRole("button", { name: /Design notes/ });
+  expect(ipc.referenceLinks).toHaveBeenCalledWith("thread-1", "target-key", text);
+  const sent = screen.getByTestId("timeline-item-sent");
+  expect(sent.textContent?.match(/original excerpt/g)).toHaveLength(1);
+  fireEvent.click(within(sent).getByRole("button", { name: "Quote" }));
+  await act(() => flushTarget(ipc, sessionTarget("thread-1")));
+  expect(vi.mocked(ipc.draftsSave).mock.calls.at(-1)![1].references?.[0].text).toBe("sent question");
+  fireEvent.click(source);
+  expect(await screen.findByTestId("timeline-item-assistant")).toHaveAttribute("data-highlighted", "true");
+  expect(ipc.threadOpen).not.toHaveBeenCalledWith("other");
+  expect(ipc.threadUnarchive).not.toHaveBeenCalled();
+  expect(ipc.threadSubmitDraft).not.toHaveBeenCalled();
+});

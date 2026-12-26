@@ -26,6 +26,7 @@ import type {
   ProjectAddResult,
   DeliveryIntent,
   ReadingState,
+  ReferenceSnapshot,
   ProjectSettingsUpdate,
   SendOutcome,
   SessionSummary,
@@ -62,6 +63,9 @@ export interface RelayIpc {
   draftsClear(target: ConversationTarget): Promise<void>;
 
   threadOpen(threadId: string): Promise<ThreadSnapshot>;
+  referenceMessages(threadId: string): Promise<ReferenceSnapshot[]>;
+  referencePreview(input: DraftInput): Promise<string>;
+  referenceLinks(threadId: string, clientId: string, text: string): Promise<ReferenceSnapshot[]>;
   threadHistory(threadId: string): Promise<TimelineItem[]>;
   threadFind(threadId: string, query: string, offset: number): Promise<FindPage>;
   searchConversations(request: SearchRequest): Promise<SearchPage>;
@@ -142,6 +146,9 @@ export const tauriIpc: RelayIpc = {
   draftsClear: (target) => voidCommand(commands.draftsClear(target)),
 
   threadOpen: (threadId) => commands.threadOpen(threadId),
+  referenceMessages: (threadId) => commands.referenceMessages(threadId),
+  referencePreview: (input) => commands.referencePreview(input),
+  referenceLinks: (threadId, clientId, text) => commands.referenceLinks(threadId, clientId, text),
   threadHistory: (threadId) => commands.threadHistory(threadId),
   threadFind: (threadId, query, offset) => commands.threadFind(threadId, query, offset),
   searchConversations: (request) => commands.searchConversations(request),

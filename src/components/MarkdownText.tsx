@@ -4,7 +4,7 @@ import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 
 import { highlightMatch } from "../lib/highlight";
-import type { SearchHit } from "../lib/ipc";
+import { REFERENCE_LANGUAGE, type SearchHit } from "../lib/ipc";
 import { useI18n } from "../i18n";
 import { CopyButton } from "./ui/CopyButton";
 import "./MarkdownText.css";
@@ -25,9 +25,9 @@ function CodeBlock({ children }: ComponentProps<"pre">) {
   // The Markdown renderer appends a newline even when a fence is still streaming.
   const code = plainCode(children.props.children).replace(/\n$/, "");
   return (
-    <div className="overflow-hidden rounded-lg bg-code-bg">
-      <div className="flex items-center justify-between gap-2 py-1 pr-1.5 pl-3 font-mono text-xs text-muted">
-        <span className="truncate">{language}</span>
+    <div className="overflow-hidden rounded-lg bg-code-bg" data-reference-block={language === REFERENCE_LANGUAGE || undefined}>
+      <div data-quote-ignore className="flex items-center justify-between gap-2 py-1 pr-1.5 pl-3 font-mono text-xs text-muted">
+        <span className="truncate">{language === REFERENCE_LANGUAGE ? t("reference.label") : language}</span>
         <CopyButton label={t("timeline.copyCode")} text={code} />
       </div>
       <pre className="overflow-x-auto px-3 pb-3 font-mono text-[13px] leading-relaxed">

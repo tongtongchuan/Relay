@@ -84,8 +84,8 @@ function Paging({ offset, more, step, change }: {
 }
 
 // Previewing and expanding groups is deliberately independent of navigation.
-export function ConversationPicker({ projects, onSelect, onRequestChange }: {
-  projects: Project[]; onSelect: SelectResult; onRequestChange?: () => void;
+export function ConversationPicker({ projects, onSelect, onRequestChange, pickThread }: {
+  projects: Project[]; onSelect: SelectResult; onRequestChange?: () => void; pickThread?: boolean;
 }) {
   const ipc = useIpc();
   const { t } = useI18n();
@@ -170,7 +170,9 @@ export function ConversationPicker({ projects, onSelect, onRequestChange }: {
           <ResultGroup key={group.threadId ?? "project-" + group.projectId} group={group} query={query}
             owner={!group.threadId ? t("search.project") : group.projectId == null ? t("sidebar.independent")
               : projects.find((project) => project.id === group.projectId)?.displayName ?? ""}
-            onSelect={onSelect} />
+            onSelect={pickThread && !group.threadId && group.projectId != null
+              ? () => update({ scope: sessionScope(group.projectId), category: "conversations", query: "" })
+              : onSelect} />
         ))}
         {page && <Paging offset={request.offset} step={SEARCH_PAGE_SIZE} more={page.hasMore} change={(offset) => update({ offset })} />}
       </div>

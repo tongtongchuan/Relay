@@ -206,6 +206,10 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
     draftsClear: vi.fn(async () => undefined),
     threadOpen: vi.fn(async () => makeSnapshot()),
     threadHistory: vi.fn(async () => []),
+    referenceMessages: vi.fn(async () => []),
+    referenceLinks: vi.fn(async () => []),
+    referencePreview: vi.fn<RelayIpc["referencePreview"]>(async ({ text, references = [] }) =>
+      [text.trim(), ...references.map((row) => row.text)].filter(Boolean).join("\n\n")),
     threadFind: vi.fn(async () => ({ total: 0, hits: [] })),
     searchConversations: vi.fn(async () => ({ groups: [], pending: 0, failed: 0, paused: false, hasMore: false })),
     searchIndex: vi.fn(async () => undefined),
