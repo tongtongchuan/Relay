@@ -3127,21 +3127,21 @@ async fn wait_for_turn_requests(
     .unwrap_or_else(|_| panic!("timed out waiting for {count} turn/start for {thread_id}"))
 }
 
-async fn wait_thread_idle(core: &Arc<RelayCore>, thread_id: &str) {
+// The fixture logs turn/start before replying. The preceding turn may still
+// appear idle while the queued turn is awaiting acknowledgement.
+async fn wait_for_idle_and_empty_queue(core: &Arc<RelayCore>, thread_id: &str) {
     tokio::time::timeout(Duration::from_secs(6), async {
         loop {
-            if core
-                .open_thread(thread_id)
-                .await
-                .is_ok_and(|snapshot| snapshot.status == ThreadLifecycleStatus::Idle)
-            {
+            if core.open_thread(thread_id).await.is_ok_and(|snapshot| {
+                snapshot.status == ThreadLifecycleStatus::Idle && snapshot.queue.is_empty()
+            }) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("timed out waiting for {thread_id} to become idle"));
+    .unwrap_or_else(|_| panic!("timed out waiting for {thread_id} to finish and drain its queue"));
 }
 
 #[cfg(unix)]
@@ -3603,7 +3603,7 @@ async fn multi_root_search_returns_unique_absolute_paths_and_sends_exact_referen
         .await
         .unwrap();
     wait_for_turn_requests(&h, &thread_id, 2).await;
-    wait_thread_idle(core, &thread_id).await;
+    wait_for_idle_and_empty_queue(core, &thread_id).await;
     let turn = h.last_turn_start();
     let input = &turn["message"]["params"]["input"][0]["text"];
     assert_eq!(input.as_str(), Some(format!("read {reference}").as_str()));
@@ -3777,7 +3777,7 @@ async fn every_permission_preset_uses_all_project_roots_across_lifecycle() {
         } else {
             assert!(queued.get("sandboxPolicy").is_none());
         }
-        wait_thread_idle(&h.core, &thread_id).await;
+        wait_for_idle_and_empty_queue(&h.core, &thread_id).await;
 
         // A direct send also carries every root and the selected preset.
         h.core
@@ -3800,7 +3800,7 @@ async fn every_permission_preset_uses_all_project_roots_across_lifecycle() {
         } else {
             assert!(direct.get("sandboxPolicy").is_none());
         }
-        wait_thread_idle(&h.core, &thread_id).await;
+        wait_for_idle_and_empty_queue(&h.core, &thread_id).await;
         threads.push((thread_id, preset));
     }
 
@@ -3949,7 +3949,7 @@ async fn unavailable_folders_are_excluded_relocated_and_never_widen_access() {
         turns[1]["params"]["sandboxPolicy"]["writableRoots"],
         serde_json::json!([primary, extra])
     );
-    wait_thread_idle(core, &thread_id).await;
+    wait_for_idle_and_empty_queue(core, &thread_id).await;
     let turns_before_missing_primary = h.requests_for_thread("turn/start", &thread_id).len();
 
     // Primary going offline blocks execution instead of silently falling back to extra.
@@ -4019,7 +4019,7 @@ async fn unavailable_folders_are_excluded_relocated_and_never_widen_access() {
         moved["sandboxPolicy"]["writableRoots"],
         serde_json::json!([replacement, extra])
     );
-    wait_thread_idle(core, &thread_id).await;
+    wait_for_idle_and_empty_queue(core, &thread_id).await;
     assert!(primary_parked.is_dir());
     core.shutdown().await.unwrap();
 }
@@ -4068,7 +4068,7 @@ async fn project_queue_rechecks_both_root_lists_after_plan_lookup() {
         params["sandboxPolicy"]["writableRoots"],
         serde_json::json!([primary])
     );
-    wait_thread_idle(&h.core, id).await;
+    wait_for_idle_and_empty_queue(&h.core, id).await;
     assert!(h.core.open_thread(id).await.unwrap().queue.is_empty());
     h.core.shutdown().await.unwrap();
 }
@@ -4097,6 +4097,7 @@ async fn project_queue_releases_claim_if_primary_changes_during_plan_lookup() {
         );
     }
     assert_eq!(turns[2]["params"]["input"][0]["text"], "keep me");
+    wait_for_idle_and_empty_queue(&h.core, &id).await;
     h.core.shutdown().await.unwrap();
 }
 
@@ -4110,7 +4111,7 @@ async fn project_manual_send_rechecks_primary_after_image_lookup() {
         .await
         .unwrap();
     let id = first.thread_id;
-    wait_thread_idle(&h.core, &id).await;
+    wait_for_idle_and_empty_queue(&h.core, &id).await;
     let state = h._dir.path().join("state");
     std::fs::write(state.join("pause-models"), "").unwrap();
     let images = [relay_lib::core::model::Attachment {
@@ -4164,7 +4165,7 @@ async fn project_primary_switch_refreshes_inherited_plan_settings_only() {
             .await
             .unwrap();
         let id = &first.thread_id;
-        wait_thread_idle(&h.core, id).await;
+        wait_for_idle_and_empty_queue(&h.core, id).await;
         let changed = add_extra_folder(&h, &project, true).await;
         h.core.send_message(id, "next plan", &[]).await.unwrap();
         let turn = h.last_turn_start();
@@ -4173,7 +4174,7 @@ async fn project_primary_switch_refreshes_inherited_plan_settings_only() {
         let settings = &params["collaborationMode"]["settings"];
         assert_eq!(settings["model"], model.unwrap_or("gpt-5-mini"));
         assert_eq!(settings["reasoning_effort"], effort.unwrap_or("xhigh"));
-        wait_thread_idle(&h.core, id).await;
+        wait_for_idle_and_empty_queue(&h.core, id).await;
         let snapshot = h.core.open_thread(id).await.unwrap();
         assert_eq!(snapshot.options, first.options);
         assert_eq!(
@@ -4191,7 +4192,7 @@ async fn project_primary_switch_refreshes_inherited_plan_settings_only() {
 #[tokio::test]
 async fn live_project_changes_apply_to_queued_and_next_deliveries_without_touching_active_turn() {
     use std::fs;
-    let (h, project_dir) = harness("slow_plan").await;
+    let (h, project_dir) = harness("steer_complete").await;
     let core = &h.core;
     let project = add_project(core, &project_dir).await;
     let primary = project.folders[0].path.clone();
@@ -4257,8 +4258,7 @@ async fn live_project_changes_apply_to_queued_and_next_deliveries_without_touchi
     assert_eq!(steer["params"]["expectedTurnId"], "turn-1");
     assert!(steer["params"].get("runtimeWorkspaceRoots").is_none());
 
-    // Releasing the held turn lets the queued message go out with the new config.
-    fs::write(h._dir.path().join("state").join("release-turn"), "").unwrap();
+    // The fixture completes the held turn after steering, releasing the queue.
     let turns = wait_for_turn_requests(&h, &thread_id, 2).await;
     let queued = &turns[1]["params"];
     assert_eq!(queued["cwd"], extra);
@@ -4276,7 +4276,7 @@ async fn live_project_changes_apply_to_queued_and_next_deliveries_without_touchi
             .unwrap()
             .contains("queued after live change")
     );
-    wait_thread_idle(core, &thread_id).await;
+    wait_for_idle_and_empty_queue(core, &thread_id).await;
     let snapshot = core.open_thread(&thread_id).await.unwrap();
     assert_eq!(snapshot.folder_revision, Some(3));
 
@@ -4306,7 +4306,7 @@ async fn live_project_changes_apply_to_queued_and_next_deliveries_without_touchi
         narrowed["sandboxPolicy"]["writableRoots"],
         serde_json::json!([primary, extra])
     );
-    wait_thread_idle(core, &thread_id).await;
+    wait_for_idle_and_empty_queue(core, &thread_id).await;
 
     // Removing the former primary excludes it too and leaves the disk folder alone.
     let final_project = core
@@ -4333,7 +4333,7 @@ async fn live_project_changes_apply_to_queued_and_next_deliveries_without_touchi
         final_turn["sandboxPolicy"]["writableRoots"],
         serde_json::json!([extra])
     );
-    wait_thread_idle(core, &thread_id).await;
+    wait_for_idle_and_empty_queue(core, &thread_id).await;
     assert!(Path::new(&primary).is_dir());
     assert!(Path::new(&third).is_dir());
     core.shutdown().await.unwrap();
@@ -4375,8 +4375,7 @@ async fn missing_primary_blocks_queue_delivery_and_preserves_queue_until_relocat
     let parked = h._dir.path().join("primary-parked");
     fs::rename(&primary, &parked).unwrap();
     fs::write(h._dir.path().join("state").join("release-turn"), "").unwrap();
-    wait_for_status(&mut events, &thread_id, ThreadLifecycleStatus::Idle).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    wait_for_status(&mut events, &thread_id, ThreadLifecycleStatus::Error).await;
     assert_eq!(h.requests_for_thread("turn/start", &thread_id).len(), 1);
     let snapshot = core.open_thread(&thread_id).await.unwrap();
     assert_eq!(snapshot.queue.len(), 1);
@@ -4424,7 +4423,7 @@ async fn missing_primary_blocks_queue_delivery_and_preserves_queue_until_relocat
             .unwrap()
             .contains("keep this queued")
     );
-    wait_thread_idle(core, &thread_id).await;
+    wait_for_idle_and_empty_queue(core, &thread_id).await;
     core.shutdown().await.unwrap();
 }
 
