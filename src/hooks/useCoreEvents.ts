@@ -3,26 +3,21 @@ import { useQueryClient } from "@tanstack/react-query";
 
 import { resolveLanguage, translate } from "../i18n";
 import { errorMessage } from "../lib/errors";
-import { flushDrafts } from "./useComposerInput";
+import { flushWorkspace } from "./useComposerInput";
 import { invalidateProjects, queryKeys } from "../lib/queries";
-import type { AppNotification, CoreEvent, SessionScope } from "../lib/ipc";
+import type { AppNotification, CoreEvent, ReadingState, RelayIpc, SessionScope } from "../lib/ipc";
 import { useAppStore } from "../stores/appStore";
+import { markCompleted, savedReading } from "../stores/reading";
 import { createThreadSync } from "../stores/threadSync";
 import { useIpc } from "../lib/ipc/context";
 
-function isWindowInForeground(): boolean {
-  if (typeof document === "undefined") return false;
-  if (document.visibilityState === "hidden") return false;
-  if (typeof document.hasFocus === "function" && !document.hasFocus()) return false;
-  return true;
-}
-
-export function handleNotification(notification: AppNotification): void {
-  const app = useAppStore.getState();
-  const isForeground =
-    isWindowInForeground() && notification.threadId === app.activeThreadId;
-  if (isForeground) return;
-  app.markUnread(notification.threadId);
+export function handleNotification(
+  notification: AppNotification, ipc: RelayIpc, saved?: ReadingState | null,
+) {
+  // Approval and question badges belong to pendingRequests. The mounted
+  // timeline acknowledges completions only after the reply is actually seen.
+  if (notification.kind !== "turnCompleted" && notification.kind !== "turnFailed") return;
+  markCompleted(notification.threadId, ipc, saved);
 }
 
 export function useCoreEvents() {
@@ -37,7 +32,7 @@ export function useCoreEvents() {
       void queryClient.invalidateQueries({ queryKey: queryKeys.sessions(scope) });
     };
 
-    const threads = createThreadSync(ipc, invalidateSessions);
+    const threads = createThreadSync(ipc, queryClient, invalidateSessions);
 
     const handleCoreEvent = (event: CoreEvent) => {
       if (!active) return;
@@ -68,21 +63,27 @@ export function useCoreEvents() {
         case "codexStatus":
           useAppStore.getState().setCodexProbe(event.probe);
           break;
-        case "notification":
-          handleNotification(event.notification);
+        case "notification": {
+          handleNotification(event.notification, ipc, savedReading(queryClient, event.notification.threadId));
           break;
+        }
       }
+    };
+
+    const reportFlushFailure = (error: unknown) => {
+      const app = useAppStore.getState();
+      const language = resolveLanguage(app.settings?.language);
+      app.showToast(errorMessage(error, (key) => translate(language, key)), "error");
     };
 
     void Promise.all([
       ipc.subscribe(handleCoreEvent),
+      ipc.subscribeHiding(() => {
+        void flushWorkspace(ipc, queryClient).catch(reportFlushFailure);
+      }),
       ipc.subscribeQuitRequested((running) => {
         if (running === false) {
-          void flushDrafts(ipc).then(() => ipc.appConfirmQuit(false)).catch((error) => {
-            const app = useAppStore.getState();
-            const language = resolveLanguage(app.settings?.language);
-            app.showToast(errorMessage(error, (key) => translate(language, key)), "error");
-          });
+          void flushWorkspace(ipc, queryClient).then(() => ipc.appConfirmQuit(false)).catch(reportFlushFailure);
           return;
         }
         const app = useAppStore.getState();

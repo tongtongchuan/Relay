@@ -20,7 +20,7 @@ describe("thread navigation", () => {
     const pending = new Promise<ThreadSnapshot>((resolve) => { finish = resolve; });
     const ipc = createMockIpc({ threadStart: () => pending, threadOpen: () => pending });
     const { result } = renderHook(useThreadActions, { wrapper: createProviders(ipc) });
-    const starting = result.current.startThread(projectTarget(1), { text: "first", attachments: [] });
+    const starting = result.current.startThread(projectTarget(1), { text: "first", attachments: [] }, 1);
     const opening = result.current.openThread("thread-1");
     act(() => result.current.newThread(2));
     await act(async () => {

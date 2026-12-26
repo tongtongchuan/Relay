@@ -37,13 +37,14 @@ describe("Composer", () => {
 
     fireEvent.change(input, { target: { value: "  hello world  " } });
     fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
-    expect(ipc.threadSend).not.toHaveBeenCalled();
+    expect(ipc.threadSubmitDraft).not.toHaveBeenCalled();
 
     fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
-    expect(ipc.threadSend).not.toHaveBeenCalled();
+    expect(ipc.threadSubmitDraft).not.toHaveBeenCalled();
 
     fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(ipc.threadSend).toHaveBeenCalledWith("thread-1", "hello world", []));
+    await waitFor(() => expect(ipc.threadSubmitDraft).toHaveBeenCalledWith("thread-1", expect.any(Number), { type: "send" }));
+    expect(ipc.draftsSave).toHaveBeenCalledWith(sessionTarget("thread-1"), { text: "  hello world  ", attachments: [] });
     expect(input).toHaveValue("");
   });
 
@@ -54,14 +55,12 @@ describe("Composer", () => {
 
     fireEvent.change(input, { target: { value: "follow up" } });
     fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(ipc.threadSend).toHaveBeenCalledWith("thread-1", "follow up", []));
-    expect(ipc.threadQueueAdd).not.toHaveBeenCalled();
+    await waitFor(() => expect(ipc.threadSubmitDraft).toHaveBeenCalledWith("thread-1", expect.any(Number), { type: "send" }));
     await waitFor(() => expect(input).toHaveValue(""));
 
     fireEvent.change(input, { target: { value: "change course" } });
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
-    await waitFor(() => expect(ipc.threadSteer).toHaveBeenCalledWith("thread-1", "change course", [], "turn-1"));
-    expect(ipc.threadQueueAdd).not.toHaveBeenCalled();
+    await waitFor(() => expect(ipc.threadSubmitDraft).toHaveBeenCalledWith("thread-1", expect.any(Number), { type: "steer", expectedTurnId: "turn-1" }));
   });
 
   it("exposes a keyboard-accessible delivery menu only during a turn", async () => {
@@ -82,8 +81,7 @@ describe("Composer", () => {
     expect(screen.queryByRole("menu")).toBeNull();
     fireEvent.click(trigger);
     fireEvent.click(screen.getByRole("menuitem", { name: /Steer/ }));
-    await waitFor(() => expect(ipc.threadSteer).toHaveBeenCalledWith("thread-1", "adjust", [], "turn-1"));
-    expect(ipc.threadQueueAdd).not.toHaveBeenCalled();
+    await waitFor(() => expect(ipc.threadSubmitDraft).toHaveBeenCalledWith("thread-1", expect.any(Number), { type: "steer", expectedTurnId: "turn-1" }));
   });
 
   it("intercepts exact /compact while idle, running and in a draft", async () => {
@@ -93,8 +91,8 @@ describe("Composer", () => {
     let input = screen.getByRole("textbox", { name: "Message Codex…" });
     fireEvent.change(input, { target: { value: "  /compact  " } });
     fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(ipc.threadCompact).toHaveBeenCalledTimes(1));
-    expect(ipc.threadSend).not.toHaveBeenCalled();
+    await waitFor(() => expect(ipc.threadSubmitDraft).toHaveBeenCalledTimes(1));
+    expect(ipc.draftsSave).toHaveBeenCalledWith(sessionTarget("thread-1"), expect.objectContaining({ text: "  /compact  " }));
 
     const running = baseProps({
       snapshot: makeSnapshot({ status: "running", activeTurnId: "turn-1" }),
@@ -104,8 +102,7 @@ describe("Composer", () => {
     fireEvent.change(input, { target: { value: "/compact" } });
     fireEvent.keyDown(input, { key: "Enter" });
     expect(await screen.findByText("Wait for the current turn to finish before running /compact.")).toBeInTheDocument();
-    expect(ipc.threadQueueAdd).not.toHaveBeenCalled();
-    expect(ipc.threadCompact).toHaveBeenCalledTimes(1);
+    expect(ipc.threadSubmitDraft).toHaveBeenCalledTimes(1);
 
     const draft = baseProps({ snapshot: null });
     view.rerender(<Composer {...draft} />);
@@ -125,11 +122,11 @@ describe("Composer", () => {
     fireEvent.change(input, { target: { value: "/compact" } });
     fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() =>
-      expect(ipc.threadSend).toHaveBeenCalledWith("thread-1", "/compact", [
+      expect(ipc.draftsSave).toHaveBeenCalledWith(sessionTarget("thread-1"), { text: "/compact", attachments: [
         expect.objectContaining({ path: "/tmp/picture.png" }),
-      ]),
+      ] }),
     );
-    expect(ipc.threadCompact).not.toHaveBeenCalled();
+    await waitFor(() => expect(ipc.threadSubmitDraft).toHaveBeenCalledWith("thread-1", 1, { type: "send" }));
   });
 
   it("starts a new thread from a draft and restores saved draft text", async () => {
@@ -142,7 +139,7 @@ describe("Composer", () => {
     expect(input).toHaveValue("saved draft");
     fireEvent.change(input, { target: { value: "first message" } });
     fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(projectTarget(1), { text: "first message", attachments: [] }));
+    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(projectTarget(1), { text: "first message", attachments: [] }, expect.any(Number)));
   });
 
   it("previews project defaults without converting them into draft or first-turn overrides", async () => {
@@ -166,7 +163,7 @@ describe("Composer", () => {
     fireEvent.blur(window);
     await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(projectTarget(1), { text: "first", attachments: [] }));
     fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(projectTarget(1), { text: "first", attachments: [] }));
+    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(projectTarget(1), { text: "first", attachments: [] }, expect.any(Number)));
     const snapshot = makeSnapshot({
       effectiveModel: "configured",
       effectiveReasoningEffort: "xhigh",
@@ -198,7 +195,7 @@ describe("Composer", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(projectTarget(1), { text: "first", attachments: [], options: {
       model: "gpt-5.2", thinking: "high", approvalPreset: "codexDefault", planMode: false,
-    } }));
+    } }, expect.any(Number)));
   });
 
   it("sends the displayed effort when the chosen model cannot use the project effort", async () => {
@@ -214,7 +211,7 @@ describe("Composer", () => {
     await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(projectTarget(1), {
       text: "first", attachments: [],
       options: expect.objectContaining({ model: "gpt-5.2", thinking: "medium" }),
-    }));
+    }, expect.any(Number)));
   });
 
   it("sends the four selections with the first message even before the draft save fires", async () => {
@@ -235,7 +232,7 @@ describe("Composer", () => {
     fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledExactlyOnceWith(projectTarget(1), { text: "first", attachments: [], options: {
       model: "gpt-5.2", thinking: "high", approvalPreset: "workspaceWrite", planMode: true,
-    } }));
+    } }, expect.any(Number)));
     await waitFor(() => expect(input).toHaveValue(""));
     expect(screen.getByRole("button", { name: "Plan mode" })).toHaveAttribute("aria-pressed", "false");
     expect(screen.getByRole("button", { name: "Approval, Codex default" })).toBeEnabled();
@@ -311,7 +308,7 @@ describe("Composer", () => {
     fireEvent.click(screen.getByRole("button", { name: "Plan mode" }));
     expect(screen.getByRole("button", { name: "Plan mode" })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(projectTarget(1), { text: "saved", attachments: [], options: { ...options, planMode: false } }));
+    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(projectTarget(1), { text: "saved", attachments: [], options: { ...options, planMode: false } }, expect.any(Number)));
   });
 
   it("flushes the latest draft when the composer unmounts", async () => {
@@ -336,9 +333,9 @@ describe("Composer", () => {
     const input = screen.getByRole("textbox", { name: "Message Codex…" });
     fireEvent.change(input, { target: { value: "first message" } });
     fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(projectTarget(1), { text: "first message", attachments: [] }));
+    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(projectTarget(1), { text: "first message", attachments: [] }, expect.any(Number)));
     await new Promise((resolve) => setTimeout(resolve, 400));
-    expect(ipc.draftsSave).not.toHaveBeenCalled();
+    expect(ipc.draftsSave).toHaveBeenCalledTimes(1);
   });
 
   it("keeps and persists the draft when starting a thread fails", async () => {
@@ -609,7 +606,7 @@ describe("Composer", () => {
       fireEvent.click(screen.getByRole("button", { name: "Remove attachment" }));
       await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
       await pressEnter();
-      expect(ipc.threadStart).toHaveBeenCalledWith(projectTarget(1), { text: "look", attachments: [], options });
+      expect(ipc.threadStart).toHaveBeenCalledWith(projectTarget(1), { text: "look", attachments: [], options }, expect.any(Number));
     });
 
     // The page cannot judge a model that is not in its list. The backend can.
@@ -655,7 +652,8 @@ describe("Composer", () => {
       const refused = { code: "attachment.images_unsupported_by_turn", message: "The model for this message cannot read images" };
       const ipc = createMockIpc({
         dialogPickImage: vi.fn(async () => "/tmp/one.png"),
-        threadSteer: vi.fn().mockRejectedValueOnce(refused).mockResolvedValueOnce(null),
+        threadSubmitDraft: vi.fn<RelayIpc["threadSubmitDraft"]>()
+          .mockRejectedValueOnce(refused).mockResolvedValueOnce({ type: "steered" }),
       });
       const running = makeSnapshot({ status: "running", activeTurnId: "turn-1" });
       const { rerender } = renderWithProviders(<Composer {...baseProps({ snapshot: running, models })} />, { ipc });
@@ -678,14 +676,14 @@ describe("Composer", () => {
       expect(await screen.findByText("two.png")).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Add image" })).toBeEnabled();
       await pressEnter();
-      expect(ipc.threadSend).not.toHaveBeenCalled();
+      expect(ipc.threadSubmitDraft).toHaveBeenCalledTimes(1);
       fireEvent.click(screen.getByRole("button", { name: "Choose how to deliver the message" }));
       const [queue, steer] = screen.getAllByRole("menuitem");
       expect(queue).toBeDisabled();
       expect(steer).toBeEnabled();
       fireEvent.keyDown(steer, { key: "Escape" });
       fireEvent.keyDown(editor(), { key: "Enter", ctrlKey: true });
-      await waitFor(() => expect(ipc.threadSteer).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(ipc.threadSubmitDraft).toHaveBeenCalledTimes(2));
     });
 
     it("explains a queued image that waits for another model", () => {
@@ -736,10 +734,11 @@ describe("Composer", () => {
       key: "Enter",
     });
     await waitFor(() =>
-      expect(ipc.threadSend).toHaveBeenCalledWith("thread-1", "describe this", [
+      expect(ipc.draftsSave).toHaveBeenCalledWith(sessionTarget("thread-1"), { text: "describe this", attachments: [
         expect.objectContaining({ path: "/tmp/picture.png", name: "picture.png" }),
-      ]),
+      ] }),
     );
+    await waitFor(() => expect(ipc.threadSubmitDraft).toHaveBeenCalledWith("thread-1", 1, { type: "send" }));
   });
 
   it("keeps a single-root file selection when the project primary changes before sending", async () => {
@@ -762,10 +761,13 @@ describe("Composer", () => {
     expect(await screen.findByRole("button", { name: /src\/main\.ts/ })).toBeInTheDocument();
     fireEvent.keyDown(input, { key: "Enter" });
     expect(onSearchFiles).toHaveBeenCalledWith(sessionTarget("thread-1"), "src");
-    expect(ipc.threadSend).not.toHaveBeenCalled();
+    expect(ipc.threadSubmitDraft).not.toHaveBeenCalled();
     view.rerender(<Composer {...props} multiRoot folderRevision={2} />);
     fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(ipc.threadSend).toHaveBeenCalledWith("thread-1", "@/repo/src/main.ts", []));
+    await waitFor(() => expect(ipc.threadSubmitDraft).toHaveBeenCalledWith("thread-1", expect.any(Number), { type: "send" }));
+    expect(ipc.draftsSave).toHaveBeenLastCalledWith(sessionTarget("thread-1"), {
+      text: "@/repo/src/main.ts ", attachments: [],
+    });
   });
 
   it.each(["draft", "queue"])("uses the selected absolute path in a single-root project %s", async (delivery) => {
@@ -794,7 +796,10 @@ describe("Composer", () => {
     } else {
       fireEvent.click(screen.getByRole("button", { name: "Choose how to deliver the message" }));
       fireEvent.click(screen.getByRole("menuitem", { name: /Queue/ }));
-      await waitFor(() => expect(ipc.threadQueueAdd).toHaveBeenCalledWith("thread-1", text, [], "turn-1"));
+      await waitFor(() => expect(ipc.threadSubmitDraft).toHaveBeenCalledWith("thread-1", expect.any(Number), {
+        type: "queue", expectedTurnId: "turn-1",
+      }));
+      expect(ipc.draftsSave).toHaveBeenLastCalledWith(sessionTarget("thread-1"), { text: text + " ", attachments: [] });
     }
   });
 
@@ -820,9 +825,9 @@ describe("Composer", () => {
     expect(await screen.findByRole("button", { name: /src\/main\.ts/ })).toBeInTheDocument();
     fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
     expect(input).toHaveValue("@src");
-    expect(ipc.threadSteer).not.toHaveBeenCalled();
+    expect(ipc.threadSubmitDraft).not.toHaveBeenCalled();
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
-    await waitFor(() => expect(ipc.threadSteer).toHaveBeenCalledWith("thread-1", "@src", [], "turn-1"));
+    await waitFor(() => expect(ipc.threadSubmitDraft).toHaveBeenCalledWith("thread-1", expect.any(Number), { type: "steer", expectedTurnId: "turn-1" }));
   });
 
   it("quotes relative mention paths in independent conversations", async () => {
@@ -851,12 +856,12 @@ describe("Composer", () => {
     let finish!: () => void;
     const pending = new Promise<void>((resolve) => { finish = resolve; });
     const ipc = createMockIpc();
-    vi.mocked(ipc.threadSend).mockReturnValueOnce(pending.then(() => ({ type: "turnStarted", turnId: "turn-1" })));
+    vi.mocked(ipc.threadSubmitDraft).mockReturnValueOnce(pending.then(() => ({ type: "turnStarted", turnId: "turn-1" })));
     renderWithProviders(<Composer {...baseProps()} />, { ipc });
     const input = screen.getByRole("textbox", { name: "Message Codex…" });
     fireEvent.change(input, { target: { value: "first" } });
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(ipc.threadSend).toHaveBeenCalledWith("thread-1", "first", []);
+    await waitFor(() => expect(ipc.threadSubmitDraft).toHaveBeenCalledWith("thread-1", expect.any(Number), { type: "send" }));
 
     fireEvent.change(input, { target: { value: "new unsent text" } });
     expect(input).toHaveValue("new unsent text");
@@ -872,9 +877,7 @@ describe("Composer", () => {
     await act(async () => {
       fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
     });
-    expect(ipc.threadSteer).not.toHaveBeenCalled();
-    expect(ipc.threadQueueAdd).not.toHaveBeenCalled();
-    expect(ipc.threadCompact).not.toHaveBeenCalled();
+    expect(ipc.threadSubmitDraft).not.toHaveBeenCalled();
     expect(input).toHaveValue("  /compact  ");
   });
 
@@ -888,12 +891,12 @@ describe("Composer", () => {
     fireEvent.click(screen.getByRole("menuitemradio", { name: "Full access" }));
     fireEvent.change(input, { target: { value: "first" } });
     fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(projectTarget(1), { text: "first", attachments: [], options: expect.objectContaining({ approvalPreset: "fullAccess" }) }));
+    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(projectTarget(1), { text: "first", attachments: [], options: expect.objectContaining({ approvalPreset: "fullAccess" }) }, expect.any(Number)));
     fireEvent.change(input, { target: { value: "next draft" } });
     view.unmount();
     await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(projectTarget(1), { text: "next draft", attachments: [] }));
     await act(async () => finish());
-    expect(ipc.draftsSave).toHaveBeenCalledTimes(1);
+    expect(ipc.draftsSave).toHaveBeenCalledTimes(2);
     expect(ipc.draftsClear).not.toHaveBeenCalled();
   });
 
@@ -905,9 +908,7 @@ describe("Composer", () => {
     fireEvent.click(screen.getByRole("button", { name: "Choose how to deliver the message" }));
     fireEvent.click(screen.getByRole("menuitem", { name: new RegExp(label) }));
     expect(input).toHaveValue("/compact");
-    expect(ipc.threadQueueAdd).not.toHaveBeenCalled();
-    expect(ipc.threadSteer).not.toHaveBeenCalled();
-    expect(ipc.threadCompact).not.toHaveBeenCalled();
+    expect(ipc.threadSubmitDraft).not.toHaveBeenCalled();
   });
 
   it("offers a manual copy of uncertain work without overwriting input or sending it", () => {
@@ -928,7 +929,7 @@ describe("Composer", () => {
     fireEvent.click(copy);
     expect(input).toHaveValue("check history first");
     expect(ipc.threadQueueRemove).not.toHaveBeenCalled();
-    expect(ipc.threadSend).not.toHaveBeenCalled();
+    expect(ipc.threadSubmitDraft).not.toHaveBeenCalled();
   });
 });
 
@@ -961,7 +962,7 @@ describe("independent first-turn recovery", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledExactlyOnceWith(independentTarget, {
       ...input, options: { ...input.options, ...(reset ? { approvalPreset: "appDefault" } : {}) },
-    }));
+    }, expect.any(Number)));
   });
 
   it("does not replay an applied App default reset after a rejection", async () => {
@@ -986,12 +987,12 @@ describe("independent first-turn recovery", () => {
     expect(await screen.findByText("Rejected by Codex")).toBeInTheDocument();
     expect(ipc.threadStart).toHaveBeenLastCalledWith(independentTarget, {
       ...input, options: { ...input.options, approvalPreset: "appDefault" },
-    });
+    }, expect.any(Number));
     rerender(<Composer {...props} draft={draft} defaultApprovalPreset="fullAccess" />);
     expect(screen.getByRole("button", { name: "Approval, Read only" })).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledTimes(2));
-    expect(ipc.threadStart).toHaveBeenLastCalledWith(independentTarget, input);
+    expect(ipc.threadStart).toHaveBeenLastCalledWith(independentTarget, input, expect.any(Number));
     expect(ipc.draftsSave).toHaveBeenCalledTimes(1);
   });
 

@@ -8,6 +8,8 @@ import {
   FolderOpen,
   FolderPlus,
   GitFork,
+  Mail,
+  MailOpen,
   Moon,
   MoreHorizontal,
   PanelLeftClose,
@@ -23,7 +25,8 @@ import {
   X,
 } from "lucide-react";
 
-import { primaryPath } from "../lib/conversations";
+import { isUnread } from "../stores/reading";
+import { primaryPath, independentTarget, projectTarget, sessionTarget, targetKey } from "../lib/conversations";
 import { cn } from "../lib/cn";
 import { formatRelativeTime, isMacPlatform } from "../lib/format";
 import type { Project, SessionSummary } from "../lib/ipc";
@@ -46,6 +49,9 @@ export interface SidebarProps {
   activeThreadId: string | null;
   threadStates: Record<string, ThreadReplica>;
   unreadThreads: Record<string, boolean>;
+  drafts?: Record<string, boolean>;
+  onMarkRead?: (session: SessionSummary, read: boolean) => void;
+  onJumpToPending?: (projectId: number | null, threadId: string) => void;
   filterText: string;
   collapsedProjects: Record<number, boolean>;
   archivedExpanded: boolean;
@@ -90,6 +96,9 @@ export function Sidebar({
   activeThreadId,
   threadStates,
   unreadThreads,
+  drafts = {},
+  onMarkRead,
+  onJumpToPending,
   filterText,
   collapsedProjects,
   archivedExpanded,
@@ -119,6 +128,7 @@ export function Sidebar({
   onToggleTheme,
 }: SidebarProps) {
   const { t, locale } = useI18n();
+  const draftBadge = <span className="shrink-0 text-[11px] font-medium text-accent-ink">{t("sidebar.draft")}</span>;
   const modifier = isMacPlatform() ? "⌘" : "Ctrl";
   const selectedRow = useRef<HTMLButtonElement>(null);
   const revealSelected = useCallback((row: HTMLButtonElement | null) => {
@@ -174,12 +184,8 @@ export function Sidebar({
     } else if (projectId !== null && collapsedProjects[projectId]) {
       onToggleProjectCollapsed(projectId);
     }
-    onSelectThread(projectId, threadId);
-    requestAnimationFrame(() => {
-      selectedRow.current?.scrollIntoView?.({ block: "nearest" });
-      const timeline = document.getElementById("thread-timeline");
-      if (timeline) timeline.scrollTop = timeline.scrollHeight;
-    });
+    (onJumpToPending ?? onSelectThread)(projectId, threadId);
+    requestAnimationFrame(() => selectedRow.current?.scrollIntoView?.({ block: "nearest" }));
   };
 
   const { projectViews, independent, archived } = useMemo(() => {
@@ -233,6 +239,7 @@ export function Sidebar({
     const replica = threadStates[session.threadId];
     const running = replica ? isActiveTurnStatus(replica.snapshot.status) : false;
     const archived = session.archivedAt != null;
+    const unread = unreadThreads[session.threadId] ?? isUnread(session.readingState);
     return [
       {
         id: "rename",
@@ -246,6 +253,12 @@ export function Sidebar({
         icon: GitFork,
         onSelect: () => onForkThread(projectId, summary),
       },
+      ...(onMarkRead && !archived ? [{
+        id: "mark-read",
+        label: unread ? t("sidebar.markRead") : t("sidebar.markUnread"),
+        icon: unread ? MailOpen : Mail,
+        onSelect: () => onMarkRead(summary, unread),
+      }] : []),
       ...(projectId === null ? [{
         id: "folder",
         label: t("sidebar.menu.openFolder"),
@@ -293,7 +306,7 @@ export function Sidebar({
     const selected = activeThreadId === session.threadId;
     const replica = threadStates[session.threadId];
     const status = replica?.snapshot.status ?? "idle";
-    const unread = Boolean(unreadThreads[session.threadId]);
+    const unread = unreadThreads[session.threadId] ?? isUnread(session.readingState);
     const waiting = replica?.snapshot.pendingRequests.length ?? 0;
     const time = formatRelativeTime(session.archivedAt ?? summary.updatedAt ?? session.createdAt, locale);
     const title = summary.title || t("sidebar.untitled");
@@ -377,6 +390,7 @@ export function Sidebar({
               </span>
             )}
           </span>
+          {drafts[targetKey(sessionTarget(session.threadId))] && draftBadge}
           <span className="row-time min-w-6 shrink-0 text-right text-[11.5px] font-normal tabular-nums text-muted">
             {time}
           </span>
@@ -429,6 +443,7 @@ export function Sidebar({
         >
           <SquarePen className="size-4 text-accent" aria-hidden="true" />
           {t("sidebar.newThread")}
+          {drafts[targetKey(independentTarget)] && draftBadge}
           <kbd aria-hidden="true" className="row-tools ml-auto font-sans text-[11px] font-normal text-muted">{modifier} N</kbd>
         </Button>
 
@@ -576,6 +591,7 @@ export function Sidebar({
                       <span className="truncate text-sm font-semibold">
                         {project.displayName}
                       </span>
+                      {drafts[targetKey(projectTarget(project.id))] && draftBadge}
                     </button>
                     <div className="row-tools flex shrink-0">
                       <Button

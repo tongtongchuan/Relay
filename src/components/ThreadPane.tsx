@@ -30,6 +30,7 @@ import { Composer } from "./Composer";
 import { ThreadHeader } from "./ThreadHeader";
 import type { TimelineProps } from "./Timeline";
 import { Banner } from "./ui/Banner";
+import { NavigationButtons } from "./NavigationButtons";
 import { Button } from "./ui/Button";
 import { RelayMark } from "./ui/Logo";
 import { Spinner } from "./ui/Status";
@@ -117,6 +118,7 @@ export function ThreadPane({
 }: ThreadPaneProps) {
   const { t } = useI18n();
   const activeThreadId = useAppStore((state) => state.activeThreadId);
+  const destination = useAppStore((state) => state.destination);
   const activeSubagent = useAppStore((state) => state.activeSubagent);
   const sidebarVisible = useAppStore((state) => state.sidebarVisible);
   const setSidebarVisible = useAppStore((state) => state.setSidebarVisible);
@@ -246,6 +248,9 @@ export function ThreadPane({
         />
       );
     }
+    // A history visit to an archive must never resume a runtime while the
+    // session list is refreshing or unavailable.
+    if (destination?.kind === "archived" && !currentSession) return <TimelineLoading />;
     if (!targetReplica) {
       return (
         <ThreadAutoOpen
@@ -319,6 +324,7 @@ export function ThreadPane({
 
         <Timeline
           key={snapshot.threadId}
+          visit={{ threadId: snapshot.threadId, saved: session?.session.readingState ?? null }}
           snapshot={snapshot}
           onOpenSubagent={(childThreadId) =>
             void actions.openSubagent(snapshot.threadId, childThreadId).catch(toastError)
@@ -333,6 +339,7 @@ export function ThreadPane({
           <Composer
             key={`thread:${snapshot.threadId}`}
             target={sessionTarget(snapshot.threadId)}
+            draft={draft}
             snapshot={composerSnapshot}
             defaultsPending={Boolean(previewPrimary && preview.isPending)}
             models={models}
@@ -506,6 +513,7 @@ function ThreadLoadingPane({
   return (
     <div className="flex h-full min-h-0 flex-col bg-canvas">
       <header className="flex h-16 shrink-0 items-center gap-2 px-7">
+        <NavigationButtons />
         {!sidebarVisible ? (
           <Button
             variant="ghost"
@@ -586,6 +594,7 @@ function ArchivedThreadPane({
         </div>
       ) : history.data.length ? (
         <Timeline
+          visit={{ threadId: session.session.threadId, saved: session.session.readingState, archived: true }}
           snapshot={{ items: history.data, pendingRequests: [], activeTurnId: null }}
           onOpenUrl={onOpenUrl}
         />
@@ -613,6 +622,7 @@ function MissingThreadPane({
   return (
     <div className="flex h-full min-h-0 flex-col bg-canvas">
       <header className="flex h-16 shrink-0 items-center gap-2 px-7">
+        <NavigationButtons />
         {!sidebarVisible ? (
           <Button
             variant="ghost"

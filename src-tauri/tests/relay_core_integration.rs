@@ -232,7 +232,8 @@ async fn facade_covers_draft_start_stream_compact_fork_goal_archive_and_delete()
     let mut events = core.subscribe_events();
 
     let project = add_project(core, &project_dir).await;
-    core.save_draft(&ConversationTarget::project(project.id), message("draft"))
+    let old = core
+        .save_draft(&ConversationTarget::project(project.id), message("draft"))
         .await
         .unwrap();
     assert_eq!(
@@ -245,11 +246,22 @@ async fn facade_covers_draft_start_stream_compact_fork_goal_archive_and_delete()
         "draft"
     );
 
+    let target = ConversationTarget::project(project.id);
+    let draft = core
+        .save_draft(&target, message("hello from Relay"))
+        .await
+        .unwrap();
+    assert!(
+        core.start_draft(&target, draft.input.clone(), old.revision)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        core.get_draft(&target).await.unwrap().as_ref(),
+        Some(&draft)
+    );
     let started = core
-        .start_thread(
-            &ConversationTarget::project(project.id),
-            message("hello from Relay"),
-        )
+        .start_draft(&target, draft.input, draft.revision)
         .await
         .unwrap();
     let thread_id = started.thread_id.clone();
@@ -3074,6 +3086,33 @@ async fn independent_retry_honors_an_edit_completed_during_preflight_and_preserv
         assert_eq!(h.count_rpc("turn/start"), 2);
         h.core.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn one_project_draft_revision_cannot_start_two_conversations() {
+    let (h, path) = harness("pending_first_ack").await;
+    let project = add_project(&h.core, &path).await;
+    let target = ConversationTarget::project(project.id);
+    let submitted = h.core.save_draft(&target, message("first")).await.unwrap();
+    let core = h.core.clone();
+    let first = submitted.clone();
+    let starting = tokio::spawn(async move {
+        core.start_draft(&first.target, first.input, first.revision)
+            .await
+    });
+    wait_for_rpc(&h, "turn/start").await;
+    let duplicate = h
+        .core
+        .start_draft(&target, submitted.input, submitted.revision)
+        .await;
+    h.core.hold_draft(&target, submitted.revision).unwrap();
+    let newer = h.core.save_draft(&target, message("first")).await.unwrap();
+    std::fs::write(h._dir.path().join("state/release-ack"), "").unwrap();
+    starting.await.unwrap().unwrap();
+    assert_eq!(duplicate.unwrap_err().code, codes::THREAD_NOT_READY);
+    assert!(h.core.held_drafts(&target).unwrap().is_empty());
+    assert_eq!(h.core.get_draft(&target).await.unwrap(), Some(newer));
+    h.core.shutdown().await.unwrap();
 }
 
 fn normalized_dir(path: &Path) -> String {

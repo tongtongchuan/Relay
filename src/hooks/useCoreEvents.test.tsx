@@ -245,31 +245,15 @@ describe("useCoreEvents", () => {
     });
   });
 
-  it("marks the active thread unread when the window has lost focus", () => {
+  it("keeps a focused thread unread until its timeline acknowledges the reply", () => {
+    const ipc = createMockIpc();
     useAppStore.getState().setActiveThreadId("thread-1");
-    const focus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
-    try {
-      handleNotification({
-        kind: "turnCompleted",
-        threadId: "thread-1",
-        title: "Done",
-        body: "Finished",
-        requestId: null,
-      });
-      expect(useAppStore.getState().unreadThreads["thread-1"]).toBe(true);
-
-      useAppStore.getState().clearUnread("thread-1");
-      focus.mockReturnValue(true);
-      handleNotification({
-        kind: "turnCompleted",
-        threadId: "thread-1",
-        title: "Done",
-        body: "Finished",
-        requestId: null,
-      });
-      expect(useAppStore.getState().unreadThreads["thread-1"]).toBe(false);
-    } finally {
-      focus.mockRestore();
-    }
+    const event = { threadId: "thread-1", title: "Done", body: "Finished", requestId: null };
+    handleNotification({ ...event, kind: "approval" }, ipc);
+    handleNotification({ ...event, kind: "userInput" }, ipc);
+    expect(ipc.readingSave).not.toHaveBeenCalled();
+    handleNotification({ ...event, kind: "turnCompleted" }, ipc);
+    expect(useAppStore.getState().unreadThreads["thread-1"]).toBe(true);
+    expect(ipc.readingSave).toHaveBeenCalledWith("thread-1", expect.objectContaining({ autoUnread: true }));
   });
 });

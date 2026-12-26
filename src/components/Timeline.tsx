@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import {
   ArrowDown,
   ArrowUpRight,
@@ -18,6 +18,7 @@ import {
   Wrench,
 } from "lucide-react";
 
+import { useTimelinePosition, type TimelineVisit } from "../hooks/useTimelinePosition";
 import { useI18n } from "../i18n";
 import { cn } from "../lib/cn";
 import { formatDuration, prettyJson, timestampToMs } from "../lib/format";
@@ -34,6 +35,7 @@ import { CopyButton } from "./ui/CopyButton";
 import { Badge, type StatusTone } from "./ui/Status";
 
 export interface TimelineProps {
+  visit?: TimelineVisit;
   snapshot: Pick<ThreadSnapshot, "items" | "pendingRequests" | "activeTurnId">;
   onOpenSubagent?: (childThreadId: string) => void;
   onRespond?: (requestId: string, response: PendingResponse) => Promise<void>;
@@ -451,34 +453,11 @@ const messageTime = new Intl.DateTimeFormat(undefined, {
   hourCycle: "h23",
 });
 
-export function Timeline({ snapshot, onOpenSubagent, onRespond, onOpenUrl }: TimelineProps) {
+export function Timeline({ snapshot, visit, onOpenSubagent, onRespond, onOpenUrl }: TimelineProps) {
   const { t } = useI18n();
-  const scrollerRef = useRef<HTMLDivElement>(null);
-  const stickToBottom = useRef(true);
-  const [showLatest, setShowLatest] = useState(false);
-
-  const scrollToLatest = () => {
-    const node = scrollerRef.current;
-    if (node) node.scrollTop = node.scrollHeight;
-    stickToBottom.current = true;
-    setShowLatest(false);
-  };
-
-  useEffect(() => {
-    const node = scrollerRef.current;
-    if (!node || !stickToBottom.current) return;
-    node.scrollTop = node.scrollHeight;
-  }, [snapshot.items, snapshot.pendingRequests, snapshot.activeTurnId]);
-
-  useEffect(() => {
-    const node = scrollerRef.current;
-    if (!node || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => {
-      if (stickToBottom.current) node.scrollTop = node.scrollHeight;
-    });
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, []);
+  const { scrollerRef, showLatest, scrollToLatest, highlight, divider, automatic } =
+    useTimelinePosition(visit, snapshot.items, snapshot.activeTurnId);
+  const latest = t(automatic ? "timeline.newMessages" : "timeline.latest");
 
   const respond =
     onRespond ??
@@ -490,11 +469,6 @@ export function Timeline({ snapshot, onOpenSubagent, onRespond, onOpenUrl }: Tim
     <div className="relative min-h-0 flex-1">
       <div
         ref={scrollerRef}
-        onScroll={(event) => {
-          const node = event.currentTarget;
-          stickToBottom.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48;
-          setShowLatest(!stickToBottom.current);
-        }}
         className="h-full overflow-y-auto py-7"
         id="thread-timeline"
         data-testid="timeline-scroller"
@@ -524,15 +498,23 @@ export function Timeline({ snapshot, onOpenSubagent, onRespond, onOpenUrl }: Tim
             return (
               <article
                 key={item.id}
+                data-timeline-index={index}
+                data-highlighted={index === highlight || undefined}
                 data-testid={`timeline-item-${item.id}`}
                 aria-label={user ? t("timeline.userMessage") : undefined}
                 title={user && item.createdAt > 0 ? messageTime.format(timestampToMs(item.createdAt)) : undefined}
                 className={cn(
                   "reveal-row min-w-0",
+                  index === highlight && "rounded-lg bg-accent-soft outline-2 outline-offset-4 outline-accent",
                   (item.kind.type === "assistantMessage" || item.kind.type === "plan") && "text-[15px] leading-[1.8]",
                   previous && (user || start) && "mt-5",
                 )}
               >
+                {index === divider && (
+                  <div className="mb-3 flex items-center gap-3 text-xs font-medium text-accent-ink">
+                    <span className="h-px flex-1 bg-accent/40" />{t("timeline.unread")}<span className="h-px flex-1 bg-accent/40" />
+                  </div>
+                )}
                 {start ? (
                   <div className="mb-2 flex items-baseline gap-2">
                     <span className="text-sm font-semibold">{t("timeline.assistant")}</span>
@@ -566,12 +548,12 @@ export function Timeline({ snapshot, onOpenSubagent, onRespond, onOpenUrl }: Tim
       {showLatest ? (
         <button
           type="button"
-          title={t("timeline.latest")}
-          aria-label={t("timeline.latest")}
+          title={latest}
+          aria-label={latest}
           onClick={scrollToLatest}
-          className="absolute bottom-4 left-1/2 flex size-9 -translate-x-1/2 items-center justify-center rounded-full border border-line bg-panel text-ink-soft shadow-md hover:bg-panel-2"
+          className="absolute bottom-4 left-1/2 flex h-9 min-w-9 -translate-x-1/2 items-center justify-center gap-1 rounded-full border border-line bg-panel px-2.5 text-xs text-ink-soft shadow-md hover:bg-panel-2"
         >
-          <ArrowDown className="size-4" aria-hidden="true" />
+          <ArrowDown className="size-4" aria-hidden="true" />{automatic && latest}
         </button>
       ) : null}
     </div>

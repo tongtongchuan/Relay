@@ -1,6 +1,7 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 
-import { flushDrafts } from "../hooks/useComposerInput";
+import { flushWorkspace } from "../hooks/useComposerInput";
 import { useI18n } from "../i18n";
 import { errorMessage } from "../lib/errors";
 import { useIpc } from "../lib/ipc/context";
@@ -12,6 +13,7 @@ import { Modal } from "./ui/Modal";
 export function QuitConfirmModal({ runningCount }: { runningCount?: number } = {}) {
   const { t } = useI18n();
   const ipc = useIpc();
+  const queryClient = useQueryClient();
   const open = useAppStore((state) => state.quitPromptOpen);
   const action = useAppStore((state) => state.quitPromptAction);
   const setOpen = useAppStore((state) => state.setQuitPromptOpen);
@@ -34,7 +36,7 @@ export function QuitConfirmModal({ runningCount }: { runningCount?: number } = {
     setBusy(true);
     setError(null);
     try {
-      await flushDrafts(ipc);
+      await flushWorkspace(ipc, queryClient);
       if (isUpdate) await ipc.updaterInstall(true);
       else await ipc.appConfirmQuit();
       setBusy(false);

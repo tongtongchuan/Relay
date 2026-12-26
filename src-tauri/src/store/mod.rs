@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{
-    AppSettings, ApprovalPreset, Attachment, Draft, Language, Session, SessionScope,
+    AppSettings, ApprovalPreset, Attachment, Draft, Language, ReadingState, Session, SessionScope,
     SettingsUpdate, Theme, ThreadOptions,
 };
 
@@ -250,6 +250,18 @@ impl Store {
         Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
     }
 
+    pub fn save_reading_state(&self, thread_id: &str, reading: &ReadingState) -> CoreResult<()> {
+        let changed = self.conn.lock().execute(
+            "UPDATE sessions SET reading_state_json=?2 WHERE thread_id=?1
+             AND thread_id IN (SELECT thread_id FROM visible_sessions WHERE missing=0)",
+            params![thread_id, serde_json::to_string(reading)?],
+        )?;
+        if changed == 0 {
+            return Err(CoreError::not_found("Thread", thread_id));
+        }
+        Ok(())
+    }
+
     pub fn insert_session(&self, session: &Session) -> CoreResult<()> {
         Self::insert_session_in(&self.conn.lock(), session)
     }
@@ -438,15 +450,17 @@ impl Store {
         // thread. Accepted and ambiguous receipts must survive deletion.
         // Keep the effective session policy if deleting the empty thread
         // severs inheritance. A newer explicit selection wins.
-        tx.execute(
-            "UPDATE drafts SET input_json=json_set(input_json, '$.options.approvalPreset', s.approval_preset)
-             FROM independent_starts i JOIN sessions s ON i.thread_id=s.thread_id
-             WHERE i.thread_id=?1 AND i.phase='created'
-               AND drafts.project_id IS NULL AND drafts.thread_id IS NULL
-               AND json_extract(input_json,'$.submissionId')=i.submission_id
-               AND json_extract(input_json,'$.options.approvalPreset') IS NULL",
-            [thread_id],
-        )?;
+        for table in ["drafts", "held_drafts"] {
+            tx.execute(
+                &format!("UPDATE {table} SET input_json=json_set(input_json, '$.options.approvalPreset', s.approval_preset)
+                 FROM independent_starts i JOIN sessions s ON i.thread_id=s.thread_id
+                 WHERE i.thread_id=?1 AND i.phase='created'
+                   AND {table}.project_id IS NULL AND {table}.thread_id IS NULL
+                   AND json_extract(input_json,'$.submissionId')=i.submission_id
+                   AND json_extract(input_json,'$.options.approvalPreset') IS NULL"),
+                [thread_id],
+            )?;
+        }
         tx.execute(
             "UPDATE independent_starts SET phase='allocated',thread_id=NULL
              WHERE thread_id=?1 AND phase='created'",

@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { sessionScope } from "../lib/conversations";
@@ -10,13 +10,32 @@ import { isActiveTurnStatus, useThreadStore } from "../stores/threadStore";
 
 export function useShortcuts(actions: ReturnType<typeof useThreadActions>, enabled: boolean) {
   const queryClient = useQueryClient();
+  const composing = useRef<EventTarget | null>(null);
 
   useEffect(() => {
     if (!enabled) return;
+    const onCompositionStart = (event: CompositionEvent) => { composing.current = event.target; };
+    const onCompositionEnd = () => { composing.current = null; };
+    const blocked = () => {
+      if (composing.current instanceof Element && composing.current.isConnected) return true;
+      const app = useAppStore.getState();
+      return app.settingsOpen || app.quitPromptOpen || !!document.querySelector('[role="dialog"], [role="menu"]');
+    };
+    const onSideButton = (event: MouseEvent) => {
+      if (event.button !== 3 && event.button !== 4) return;
+      event.preventDefault();
+      if (event.type === "mousedown" && !blocked()) actions.travel(event.button === 3 ? "back" : "forward");
+    };
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || blocked() || event.isComposing || event.keyCode === 229) return;
+      if (event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey &&
+          (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+        event.preventDefault();
+        actions.travel(event.key === "ArrowLeft" ? "back" : "forward");
+        return;
+      }
       if (!event.metaKey && !event.ctrlKey) return;
       const app = useAppStore.getState();
-      if (app.settingsOpen || app.quitPromptOpen || event.isComposing || document.querySelector('[role="dialog"], [role="menu"]')) return;
 
       const key = event.key.toLowerCase();
       if (key === "n") {
@@ -70,7 +89,17 @@ export function useShortcuts(actions: ReturnType<typeof useThreadActions>, enabl
         if (target) actions.selectThread(target.projectId, target.summary.session.threadId);
       }
     };
+    window.addEventListener("compositionstart", onCompositionStart, true);
+    window.addEventListener("compositionend", onCompositionEnd, true);
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("mousedown", onSideButton);
+    window.addEventListener("auxclick", onSideButton);
+    return () => {
+      window.removeEventListener("compositionstart", onCompositionStart, true);
+      window.removeEventListener("compositionend", onCompositionEnd, true);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("mousedown", onSideButton);
+      window.removeEventListener("auxclick", onSideButton);
+    };
   }, [actions, enabled, queryClient]);
 }

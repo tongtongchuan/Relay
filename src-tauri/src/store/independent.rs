@@ -281,12 +281,15 @@ impl Store {
         draft: &Draft,
     ) -> CoreResult<()> {
         if draft.input.options.approval_preset.is_some() {
-            tx.execute(
-                "UPDATE drafts SET input_json=json_set(input_json, '$.options.approvalPreset', NULL)
-                 WHERE revision=?1 AND project_id IS NULL AND thread_id IS NULL
-                   AND json_extract(input_json,'$.submissionId')=?2",
-                params![draft.revision, draft.input.required_submission_id()?.to_string()],
-            )?;
+            let id = draft.input.required_submission_id()?.to_string();
+            for table in ["drafts", "held_drafts"] {
+                tx.execute(
+                    &format!("UPDATE {table} SET input_json=json_set(input_json, '$.options.approvalPreset', NULL)
+                     WHERE revision=?1 AND project_id IS NULL AND thread_id IS NULL
+                       AND json_extract(input_json,'$.submissionId')=?2"),
+                    params![draft.revision, id],
+                )?;
+            }
         }
         Ok(())
     }
@@ -322,6 +325,7 @@ impl Store {
             "DELETE FROM sessions WHERE thread_id=?1 AND directory_id=?2 AND archived_at IS NULL
              AND last_sent_at IS NULL AND forked_from IS NULL
              AND NOT EXISTS(SELECT 1 FROM drafts WHERE thread_id=?1)
+             AND NOT EXISTS(SELECT 1 FROM held_drafts WHERE thread_id=?1)
              AND NOT EXISTS(SELECT 1 FROM queue_items WHERE thread_id=?1)
              AND NOT EXISTS(SELECT 1 FROM sessions WHERE forked_from=?1)",
             params![session.thread_id, session.directory_id],
@@ -362,10 +366,7 @@ impl Store {
         )? != 1 {
             return Err(CoreError::invalid_request("Submission changed"));
         }
-        tx.execute(
-            "DELETE FROM drafts WHERE revision=?1 AND project_id IS NULL AND thread_id IS NULL",
-            [revision],
-        )?;
+        Self::consume_revision(&tx, revision)?;
         tx.commit()?;
         Ok(())
     }

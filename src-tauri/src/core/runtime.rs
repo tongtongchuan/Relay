@@ -6,7 +6,7 @@ mod open;
 use location::{ensure_response_roots, validate_location};
 use open::OpenOperation;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -34,10 +34,10 @@ use crate::core::events::{
     AppNotification, CoreEvent, CoreEventSink, NotificationKind, ThreadEvent,
 };
 use crate::core::model::{
-    ApprovalPreset, Attachment, CodexDefaults, ConversationTarget, Draft, DraftInput, ModelInfo,
-    PendingRequest, PendingRequestKind, PendingResponse, QueuedMessage, SendOutcome, Session,
-    SessionLocation, SessionScope, ThreadGoal, ThreadLifecycleStatus, ThreadOptions,
-    ThreadOptionsUpdate, ThreadSnapshot, TimelineItem, TimelineItemKind,
+    ApprovalPreset, Attachment, CodexDefaults, ConversationTarget, DeliveryIntent, Draft,
+    DraftInput, ModelInfo, PendingRequest, PendingRequestKind, PendingResponse, QueuedMessage,
+    SendOutcome, Session, SessionLocation, SessionScope, ThreadGoal, ThreadLifecycleStatus,
+    ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem, TimelineItemKind,
     validate_reference_delivery,
 };
 use crate::store::Store;
@@ -60,10 +60,24 @@ struct RuntimeInner {
     projects: SyncMutex<ProjectRegistrations>,
     open_gates: SyncMutex<HashMap<String, Arc<OpenGate>>>,
     independent: AsyncMutex<()>,
+    starting_drafts: SyncMutex<HashSet<i64>>,
     shutdown_lock: AsyncMutex<()>,
     shutdown_in_progress: AtomicBool,
     shutdown_epoch: AtomicU64,
     shutdown_cancel: watch::Sender<u64>,
+}
+
+// Project first sends have no thread operation lock yet. SQLite revisions
+// are unique across draft targets. Release the guard on cancellation too.
+struct StartingDraft<'a> {
+    pending: &'a SyncMutex<HashSet<i64>>,
+    revision: i64,
+}
+
+impl Drop for StartingDraft<'_> {
+    fn drop(&mut self) {
+        self.pending.lock().remove(&self.revision);
+    }
 }
 
 // A nested agent's project is unknown until we can read its ancestry.
@@ -268,6 +282,7 @@ impl RuntimeService {
                 projects: SyncMutex::new(ProjectRegistrations::default()),
                 open_gates: SyncMutex::new(HashMap::new()),
                 independent: AsyncMutex::new(()),
+                starting_drafts: SyncMutex::default(),
                 shutdown_lock: AsyncMutex::new(()),
                 shutdown_in_progress: AtomicBool::new(false),
                 shutdown_epoch: AtomicU64::new(0),
@@ -521,7 +536,16 @@ impl RuntimeService {
         target: &ConversationTarget,
         input: DraftInput,
     ) -> CoreResult<ThreadSnapshot> {
-        let text = input.text.as_str();
+        self.start_draft(target, input, None).await
+    }
+
+    pub(crate) async fn start_draft(
+        &self,
+        target: &ConversationTarget,
+        input: DraftInput,
+        revision: Option<i64>,
+    ) -> CoreResult<ThreadSnapshot> {
+        let text = input.text.trim();
         let attachments = input.attachments.as_slice();
         validate_message(text, attachments)?;
         if self.inner.shutdown_in_progress.load(Ordering::SeqCst) {
@@ -541,12 +565,39 @@ impl RuntimeService {
         }
         validate_reference_delivery(&input.references)?;
         if matches!(target, ConversationTarget::NewIndependent) {
-            return self.start_independent(input, shutdown_epoch).await;
+            return self
+                .start_independent(input, shutdown_epoch, revision)
+                .await;
         }
+        let _starting = if let Some(revision) = revision {
+            let pending = &self.inner.starting_drafts;
+            if !pending.lock().insert(revision) {
+                return Err(CoreError::new(
+                    codes::THREAD_NOT_READY,
+                    "Draft submission already in progress",
+                ));
+            }
+            Some(StartingDraft { pending, revision })
+        } else {
+            None
+        };
         let lifetime = self.target_lifetime(target)?;
         let location = &lifetime.location;
         validate_location(location)?;
-        let submitted_draft = self.inner.store.get_draft(target)?;
+        let submitted_draft = self.inner.store.get_draft(target)?.filter(|draft| {
+            draft.input.text.trim() == text
+                && draft.input.attachments == attachments
+                && draft.input.references == input.references
+                && revision.is_none_or(|rev| rev == draft.revision)
+        });
+        if revision.is_some() {
+            if submitted_draft.is_none() {
+                return Err(CoreError::invalid_request(
+                    "Draft changed before submission",
+                ));
+            }
+            independent::validate_input(&input)?;
+        }
         let settings = self.inner.store.get_settings()?;
         let options = input
             .options
@@ -642,12 +693,13 @@ impl RuntimeService {
             .await
         {
             Ok(_) => {
-                if let Some(draft) = submitted_draft
-                    && let Err(error) = self.inner.store.clear_submitted_draft(&draft)
-                {
-                    log::warn!("Failed to clear submitted draft: {error}");
-                }
                 self.inner.event_sink.sessions_changed(location.scope);
+                if let Some(draft) = submitted_draft {
+                    self.inner
+                        .store
+                        .clear_submitted_draft(&draft)
+                        .map_err(delivery::receipt_error)?;
+                }
                 Ok(runtime.snapshot().await)
             }
             Err(RequestFailure::Rejected(error)) => {
@@ -678,6 +730,16 @@ impl RuntimeService {
                 Err(error)
             }
         }
+    }
+
+    pub async fn submit_draft(
+        &self,
+        thread_id: &str,
+        revision: i64,
+        intent: DeliveryIntent,
+    ) -> CoreResult<SendOutcome> {
+        let runtime = self.ensure_runtime(thread_id).await?;
+        runtime.submit_draft(revision, intent).await
     }
 
     pub async fn send(

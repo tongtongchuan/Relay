@@ -9,10 +9,10 @@ use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::{CoreEvent, CoreEventSink, ThreadEvent};
 use crate::core::model::{
     AppSettings, Attachment, CodexDefaults, CodexProbe, CollaborationModeInfo, ConversationTarget,
-    Draft, DraftInput, FileSearchResult, ModelInfo, PendingResponse, Project, ProjectAddResult,
-    ProjectSettingsUpdate, QueuedMessage, SendOutcome, Session, SessionLocation, SessionScope,
-    SessionSummary, SettingsUpdate, SubmissionId, ThreadGoal, ThreadOptions, ThreadOptionsUpdate,
-    ThreadSnapshot, TimelineItem,
+    DeliveryIntent, Draft, DraftInput, FileSearchResult, ModelInfo, PendingResponse, Project,
+    ProjectAddResult, ProjectSettingsUpdate, QueuedMessage, ReadingState, SendOutcome, Session,
+    SessionLocation, SessionScope, SessionSummary, SettingsUpdate, SubmissionId, ThreadGoal,
+    ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem,
 };
 use crate::core::runtime::RuntimeService;
 use crate::store::Store;
@@ -181,6 +181,29 @@ impl RelayCore {
             .await
     }
 
+    pub fn draft_targets(&self) -> CoreResult<Vec<ConversationTarget>> {
+        self.store.draft_targets()
+    }
+
+    pub fn save_reading_state(&self, thread_id: &str, reading: &ReadingState) -> CoreResult<()> {
+        self.store.save_reading_state(thread_id, reading)
+    }
+
+    pub fn hold_draft(&self, target: &ConversationTarget, revision: i64) -> CoreResult<()> {
+        self.store.resolve_target(target)?;
+        self.store.hold_draft(target, revision)
+    }
+
+    pub fn held_drafts(&self, target: &ConversationTarget) -> CoreResult<Vec<Draft>> {
+        self.store.resolve_target(target)?;
+        self.store.held_drafts(target)
+    }
+
+    pub fn discard_held_draft(&self, target: &ConversationTarget, revision: i64) -> CoreResult<()> {
+        self.store.resolve_target(target)?;
+        self.store.discard_held_draft(target, revision)
+    }
+
     pub async fn get_draft(&self, target: &ConversationTarget) -> CoreResult<Option<Draft>> {
         self.catalog.draft_get(target)
     }
@@ -337,6 +360,26 @@ impl RelayCore {
 
     pub async fn open_thread(&self, thread_id: &str) -> CoreResult<ThreadSnapshot> {
         self.runtime.open_thread(thread_id).await
+    }
+
+    pub async fn start_draft(
+        &self,
+        target: &ConversationTarget,
+        input: DraftInput,
+        revision: i64,
+    ) -> CoreResult<ThreadSnapshot> {
+        self.runtime
+            .start_draft(target, input, Some(revision))
+            .await
+    }
+
+    pub async fn submit_draft(
+        &self,
+        thread_id: &str,
+        revision: i64,
+        intent: DeliveryIntent,
+    ) -> CoreResult<SendOutcome> {
+        self.runtime.submit_draft(thread_id, revision, intent).await
     }
 
     pub async fn start_thread(

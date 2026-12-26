@@ -57,6 +57,7 @@ const CODE_TO_KEY: Record<string, string> = {
   "thread.input_too_large": "error.inputTooLarge",
   "thread.permissions_reset": "error.permissionsReset",
   "thread.options_invalid": "error.invalidOptions",
+  "reading.unsaved": "timeline.saveError",
   "draft.unsaved": "error.saveDraft",
   "thread.already_sent": "error.alreadySent",
   "thread.start_uncertain": "error.startUncertain",

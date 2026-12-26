@@ -17,8 +17,8 @@ use crate::codex::{CodexCatalog, engine, mapping, presets};
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::ThreadEvent;
 use crate::core::model::{
-    ApprovalPreset, Attachment, CodexDefaults, FirstDelivery, QueuedMessage, SendOutcome,
-    ThreadLifecycleStatus, ThreadOptions,
+    ApprovalPreset, Attachment, CodexDefaults, ConversationTarget, DeliveryIntent, FirstDelivery,
+    QueuedMessage, SendOutcome, ThreadLifecycleStatus, ThreadOptions, validate_reference_delivery,
 };
 
 pub(super) fn delivery_error(failure: RequestFailure) -> CoreError {
@@ -30,6 +30,14 @@ pub(super) fn delivery_error(failure: RequestFailure) -> CoreError {
         )
         .with_detail(error.to_string()),
     }
+}
+
+pub(super) fn receipt_error(error: CoreError) -> CoreError {
+    CoreError::new(
+        codes::DELIVERY_UNCERTAIN,
+        "Check the conversation before resending",
+    )
+    .with_detail(error.to_string())
 }
 
 fn has_images(attachments: &[Attachment]) -> bool {
@@ -150,6 +158,52 @@ impl ThreadRuntime {
         ))
     }
 
+    // Resolve the revision under the same operation lock as completion and
+    // queueing. A second request cannot deliver an already consumed revision.
+    pub(super) async fn submit_draft(
+        &self,
+        revision: i64,
+        intent: DeliveryIntent,
+    ) -> CoreResult<SendOutcome> {
+        if self.read_only {
+            return Err(CoreError::new(
+                codes::THREAD_READ_ONLY,
+                "Sub-agent timelines are read-only",
+            ));
+        }
+        let _guard = self.op.lock().await;
+        let draft = self
+            .store
+            .get_draft(&ConversationTarget::session(&self.thread_id))?
+            .filter(|draft| draft.revision == revision)
+            .ok_or_else(|| CoreError::invalid_request("Draft changed before submission"))?;
+        let text = draft.input.text.trim();
+        let attachments = &draft.input.attachments;
+        super::validate_message(text, attachments)?;
+        validate_reference_delivery(&draft.input.references)?;
+        super::independent::validate_input(&draft.input)?;
+        let outcome = match intent {
+            DeliveryIntent::Send => self.send_locked(text, attachments, Some(revision)).await?,
+            DeliveryIntent::Queue { expected_turn_id } => SendOutcome::Queued {
+                item: self
+                    .enqueue_locked(text, attachments, Some(&expected_turn_id), Some(revision))
+                    .await?,
+            },
+            DeliveryIntent::Steer { expected_turn_id } => {
+                self.steer_locked(text, attachments, &expected_turn_id)
+                    .await?;
+                SendOutcome::Steered
+            }
+        };
+        if !matches!(outcome, SendOutcome::Queued { .. }) {
+            // The turn was accepted. Never report a storage failure as a rejection.
+            self.store
+                .clear_submitted_draft(&draft)
+                .map_err(receipt_error)?;
+        }
+        Ok(outcome)
+    }
+
     pub(super) async fn send(
         &self,
         text: &str,
@@ -162,12 +216,23 @@ impl ThreadRuntime {
             ));
         }
         let _guard = self.op.lock().await;
+        self.send_locked(text, attachments, None).await
+    }
+
+    async fn send_locked(
+        &self,
+        text: &str,
+        attachments: &[Attachment],
+        revision: Option<i64>,
+    ) -> CoreResult<SendOutcome> {
         if is_compact(text, attachments) {
             self.compact_locked().await?;
             return Ok(SendOutcome::Compacted);
         }
         if self.state.lock().await.busy() {
-            let item = self.enqueue_locked(text, attachments, None).await?;
+            let item = self
+                .enqueue_locked(text, attachments, None, revision)
+                .await?;
             return Ok(SendOutcome::Queued { item });
         }
         let turn_id = self
@@ -196,6 +261,15 @@ impl ThreadRuntime {
             ));
         }
         let _guard = self.op.lock().await;
+        self.steer_locked(text, attachments, expected_turn_id).await
+    }
+
+    async fn steer_locked(
+        &self,
+        text: &str,
+        attachments: &[Attachment],
+        expected_turn_id: &str,
+    ) -> CoreResult<()> {
         self.require_conversation(text, attachments, Some(expected_turn_id))
             .await?;
         // A model chosen meanwhile applies to the next turn only.
@@ -228,7 +302,7 @@ impl ThreadRuntime {
             ));
         }
         let _guard = self.op.lock().await;
-        self.enqueue_locked(text, attachments, Some(expected_turn_id))
+        self.enqueue_locked(text, attachments, Some(expected_turn_id), None)
             .await
     }
 
@@ -278,18 +352,23 @@ impl ThreadRuntime {
         text: &str,
         attachments: &[Attachment],
         expected_turn_id: Option<&str>,
+        revision: Option<i64>,
     ) -> CoreResult<QueuedMessage> {
         self.require_conversation(text, attachments, expected_turn_id)
             .await?;
         let _queue = self.queue.lock().await;
-        let item = self.store.enqueue_message(
+        let item = self.store.enqueue_draft(
             &self.thread_id,
             text,
             attachments,
             &[],
             mapping::now_ms(),
+            revision,
         )?;
-        self.refresh_queue_locked().await?;
+        // A refresh failure after commit must not invite duplicate delivery.
+        if let Err(error) = self.refresh_queue_locked().await {
+            self.mark_error(&error).await;
+        }
         Ok(item)
     }
 

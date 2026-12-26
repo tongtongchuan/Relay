@@ -49,7 +49,7 @@ pub(super) fn unknown_turn() -> CoreError {
     )
 }
 
-fn validate_input(input: &DraftInput) -> CoreResult<()> {
+pub(super) fn validate_input(input: &DraftInput) -> CoreResult<()> {
     // Codex counts Unicode characters, including file references appended
     // to the outgoing text. Local images are separate input items.
     const MAX_CHARS: usize = 1_048_576;
@@ -149,6 +149,7 @@ impl RuntimeService {
         &self,
         input: DraftInput,
         epoch: u64,
+        revision: Option<i64>,
     ) -> CoreResult<ThreadSnapshot> {
         let id = input.required_submission_id()?;
         let _serial = self.inner.independent.lock().await;
@@ -173,7 +174,7 @@ impl RuntimeService {
 
         let mut draft = store
             .get_draft(&ConversationTarget::NewIndependent)?
-            .filter(|d| d.input == input)
+            .filter(|d| d.input == input && revision.is_none_or(|rev| rev == d.revision))
             .ok_or_else(|| {
                 CoreError::invalid_request("Save the current independent draft before sending")
             })?;

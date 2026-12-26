@@ -10,10 +10,10 @@ use relay_lib::codex::{CodexCatalog, ProcessCodexEngine};
 use relay_lib::core::errors::{CoreError, codes};
 use relay_lib::core::events::{CoreEvent, CoreEventSink, NotificationKind, ThreadEvent};
 use relay_lib::core::model::{
-    ApprovalPreset, Attachment, CodexProbe, ConversationTarget, DraftApproval, DraftInput,
-    DraftOptions, PendingRequestKind, PendingResponse, ProjectAddResult, QuestionAnswer,
-    SendOutcome, SessionScope, SettingsUpdate, ThreadLifecycleStatus, ThreadOptions,
-    ThreadSnapshot, TimelineItemKind,
+    ApprovalPreset, Attachment, CodexProbe, ConversationTarget, DeliveryIntent, DraftApproval,
+    DraftInput, DraftOptions, PendingRequestKind, PendingResponse, ProjectAddResult,
+    QuestionAnswer, SendOutcome, SessionScope, SettingsUpdate, ThreadLifecycleStatus,
+    ThreadOptions, ThreadSnapshot, TimelineItemKind,
 };
 use relay_lib::core::runtime::RuntimeService;
 use relay_lib::store::Store;
@@ -2368,7 +2368,13 @@ async fn independent_resume_send_and_whole_thread_fork_share_the_registered_dire
     let opened = h.runtime.open_thread("solo").await.unwrap();
     assert_eq!(opened.project_id, None);
     assert_eq!(opened.directory_id, Some(directory.id));
-    h.runtime.send("solo", "hello", &[]).await.unwrap();
+    let target = ConversationTarget::session("solo");
+    let draft = h.store.save_draft(&target, message("hello"), 1).unwrap();
+    h.runtime
+        .submit_draft("solo", draft.revision, DeliveryIntent::Send)
+        .await
+        .unwrap();
+    assert!(h.store.get_draft(&target).unwrap().is_none());
     wait_snapshot(&h.runtime, "solo", "independent turn", |snapshot| {
         snapshot.status == ThreadLifecycleStatus::Idle
             && assistant_texts(snapshot)
@@ -2431,7 +2437,7 @@ async fn independent_delayed_thread_start_preserves_a_newer_draft_and_shutdown_r
             submission_id: Some(uuid::Uuid::new_v4()),
             ..message("first")
         };
-        h.store.save_draft(&target, input.clone(), 1).unwrap();
+        let saved = h.store.save_draft(&target, input.clone(), 1).unwrap();
         let runtime = h.runtime.clone();
         let first = input.clone();
         let pending = tokio::spawn(async move {
@@ -2443,6 +2449,7 @@ async fn independent_delayed_thread_start_preserves_a_newer_draft_and_shutdown_r
         if shutdown {
             h.runtime.close_all().await.unwrap();
         } else {
+            h.store.hold_draft(&target, saved.revision).unwrap();
             h.store.save_draft(&target, message("next"), 2).unwrap();
         }
         std::fs::write(h.state_dir.join("release-start"), "").unwrap();
@@ -2455,6 +2462,7 @@ async fn independent_delayed_thread_start_preserves_a_newer_draft_and_shutdown_r
             assert!(restored.directory_id.is_some());
         } else {
             result.unwrap();
+            assert!(h.store.held_drafts(&target).unwrap().is_empty());
             assert_eq!(
                 h.store.get_draft(&target).unwrap().unwrap().input,
                 message("next")
@@ -2465,4 +2473,155 @@ async fn independent_delayed_thread_start_preserves_a_newer_draft_and_shutdown_r
         assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
         h.runtime.close_all().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn submitted_revisions_are_checked_before_queue_and_steer() {
+    let h = harness("hold_first").await;
+    let first = h
+        .runtime
+        .start_thread(&ConversationTarget::project(h.project_id), message("first"))
+        .await
+        .unwrap();
+    let id = &first.thread_id;
+    let target = ConversationTarget::session(id);
+    let save = |text| {
+        h.store
+            .save_draft(&target, message(text), now_ms())
+            .unwrap()
+    };
+    let stale = save("same text");
+    let next = save("same text");
+    assert!(
+        h.runtime
+            .submit_draft(id, stale.revision, DeliveryIntent::Send)
+            .await
+            .is_err()
+    );
+    assert!(h.store.list_queue(id).unwrap().is_empty());
+    let wrong_turn = DeliveryIntent::Queue {
+        expected_turn_id: "old".into(),
+    };
+    assert!(
+        h.runtime
+            .submit_draft(id, next.revision, wrong_turn)
+            .await
+            .is_err()
+    );
+    assert_eq!(h.store.get_draft(&target).unwrap().unwrap(), next);
+    let queue = DeliveryIntent::Queue {
+        expected_turn_id: "turn-1".into(),
+    };
+    h.runtime
+        .submit_draft(id, next.revision, queue)
+        .await
+        .unwrap();
+    assert!(h.store.get_draft(&target).unwrap().is_none());
+    assert!(
+        h.runtime
+            .submit_draft(id, next.revision, DeliveryIntent::Send)
+            .await
+            .is_err()
+    );
+
+    let auto = save("also queued");
+    h.runtime
+        .submit_draft(id, auto.revision, DeliveryIntent::Send)
+        .await
+        .unwrap();
+    assert!(h.store.get_draft(&target).unwrap().is_none());
+    let steer = save("adjust");
+    let intent = DeliveryIntent::Steer {
+        expected_turn_id: "turn-1".into(),
+    };
+    assert_eq!(
+        h.runtime
+            .submit_draft(id, steer.revision, intent)
+            .await
+            .unwrap(),
+        SendOutcome::Steered
+    );
+    assert!(h.store.get_draft(&target).unwrap().is_none());
+    assert_eq!(requests(&h.log_path, "turn/steer").len(), 1);
+    let editing = save("after steer");
+    h.runtime.close_thread(id).await.unwrap();
+    let reopened = h.runtime.open_thread(id).await.unwrap();
+    assert_eq!(
+        reopened
+            .queue
+            .iter()
+            .map(|q| q.text.as_str())
+            .collect::<Vec<_>>(),
+        ["same text", "also queued"]
+    );
+    assert_eq!(h.store.get_draft(&target).unwrap(), Some(editing));
+    assert_eq!(requests(&h.log_path, "turn/start").len(), 1);
+    h.runtime.close_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn late_turn_ack_keeps_the_newer_session_draft_and_missing_images_are_recoverable() {
+    let h = harness("pending_first_ack").await;
+    let release = h.state_dir.join("release-ack");
+    std::fs::write(&release, "").unwrap();
+    let first = h
+        .runtime
+        .start_thread(&ConversationTarget::project(h.project_id), message("first"))
+        .await
+        .unwrap();
+    let id = first.thread_id;
+    wait_snapshot(&h.runtime, &id, "idle first turn", |s| {
+        s.status == ThreadLifecycleStatus::Idle
+    })
+    .await;
+    std::fs::remove_file(&release).unwrap();
+    let target = ConversationTarget::session(&id);
+    let invalid = h
+        .store
+        .save_draft(
+            &target,
+            DraftInput {
+                attachments: vec![Attachment {
+                    id: "gone".into(),
+                    path: h.state_dir.join("gone.png").display().to_string(),
+                    ..Default::default()
+                }],
+                ..message("keep text")
+            },
+            1,
+        )
+        .unwrap();
+    assert_eq!(
+        h.runtime
+            .submit_draft(&id, invalid.revision, DeliveryIntent::Send)
+            .await
+            .unwrap_err()
+            .code,
+        codes::ATTACHMENT_INVALID
+    );
+    assert_eq!(h.store.get_draft(&target).unwrap(), Some(invalid));
+    let sent = h
+        .store
+        .save_draft(&target, message("keep text"), 2)
+        .unwrap();
+    let runtime = h.runtime.clone();
+    let thread_id = id.clone();
+    let sending = tokio::spawn(async move {
+        runtime
+            .submit_draft(&thread_id, sent.revision, DeliveryIntent::Send)
+            .await
+    });
+    wait_for_requests(&h.log_path, "turn/start", 2).await;
+    h.store.hold_draft(&target, sent.revision).unwrap();
+    let newer = h
+        .store
+        .save_draft(&target, message("still typing"), 3)
+        .unwrap();
+    std::fs::write(&release, "").unwrap();
+    sending.await.unwrap().unwrap();
+    // A late hold request cannot bring an accepted message back.
+    h.store.hold_draft(&target, sent.revision).unwrap();
+    assert!(h.store.held_drafts(&target).unwrap().is_empty());
+    assert_eq!(h.store.get_draft(&target).unwrap(), Some(newer));
+    h.runtime.close_all().await.unwrap();
 }

@@ -10,7 +10,7 @@ import { useComposerInput } from "./useComposerInput";
 import { useOptionsPending, useThreadActions } from "./useThreadActions";
 
 type Delivery = "send" | "queue" | "steer";
-type Action = Delivery | "compact" | "stop" | "goal" | "options";
+type Action = Delivery | "compact" | "stop" | "goal" | "options" | "restore";
 
 const draftDefaults: DraftOptions = {
   model: null,
@@ -82,8 +82,8 @@ export function useComposerInteraction(
     const trimmed = text.trim();
     if (archived || (!trimmed && !attachments.length)) return false;
 
-    let sent: boolean;
-    if (trimmed === "/compact" && !attachments.length) {
+    const compact = trimmed === "/compact" && !attachments.length && !input.value.references?.length;
+    if (compact) {
       if (!snapshot || running) {
         setInlineError(t(snapshot ? "composer.compactRunningError" : "composer.compactDraftError"));
         return false;
@@ -92,32 +92,27 @@ export function useComposerInteraction(
         setInlineError(t("composer.compactBusyError"));
         return false;
       }
-      sent = await run("compact", () => ipc.threadCompact(snapshot.threadId));
-    } else if (!snapshot) {
-      if (busyAction) return false;
-      setInlineError(null);
-      // A queued draft write can outlive this editor before IPC even starts.
+    }
+    if (busyAction) return false;
+    setInlineError(null);
+    if (!snapshot) {
       const { navigationRevision } = useAppStore.getState();
-      return input.startThread({ ...input.value, text: trimmed, options },
-        (message) => actions.startThread(target, message, navigationRevision),
+      return input.submit({ ...input.value, text: target.kind === "newIndependent" ? text : trimmed, options },
+        (message, revision) => actions.startThread(target, message, revision, navigationRevision),
       );
-    } else if (optionsPending) {
+    }
+    if (optionsPending) {
       setInlineError(t("composer.optionsPending"));
       return false;
-    } else if (intent === "send") {
-      // The runtime decides whether to queue under the same lock as completion.
-      sent = await run("send", () => ipc.threadSend(snapshot.threadId, trimmed, attachments));
-    } else {
-      const { threadId, activeTurnId } = snapshot;
-      if (!running || !activeTurnId) {
-        setInlineError(t("composer.deliveryUnavailable"));
-        return false;
-      }
-      sent = await run(intent, () => intent === "queue"
-        ? ipc.threadQueueAdd(threadId, trimmed, attachments, activeTurnId)
-        : ipc.threadSteer(threadId, trimmed, attachments, activeTurnId));
     }
-    return sent && input.clearIfCurrent();
+    const { threadId, activeTurnId } = snapshot;
+    if (intent !== "send" && (!running || !activeTurnId)) {
+      setInlineError(t("composer.deliveryUnavailable"));
+      return false;
+    }
+    return input.submit(input.value, (_, revision) => ipc.threadSubmitDraft(threadId, revision,
+      intent === "send" ? { type: "send" } : { type: intent, expectedTurnId: activeTurnId! },
+    ));
   }
 
   function dismissError() {
@@ -161,8 +156,12 @@ export function useComposerInteraction(
   }
 
   return {
+    held: input.held,
+    restoreHeld: (row: Draft) => run("restore", () => input.restoreHeld(row)),
+    discardHeld: (revision: number) => run("restore", () => input.discardHeld(revision)),
     value: input.value,
     edit: input.edit,
+    flush: input.flush,
     running,
     busyAction,
     deliveryBusy,

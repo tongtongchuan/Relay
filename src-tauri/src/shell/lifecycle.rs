@@ -26,6 +26,7 @@ pub fn install_close_handler<R: Runtime>(app: &AppHandle<R>) {
             && !state.quitting.load(Ordering::SeqCst)
         {
             api.prevent_close();
+            let _ = window_handle.emit("app://hiding", ());
             let _ = window_handle.hide();
         }
     });

@@ -1,9 +1,10 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 
+import { flushTarget } from "../hooks/useComposerInput";
 import { useThreadActions } from "../hooks/useThreadActions";
 import { useI18n } from "../i18n";
-import { independentTarget, projectTarget, sessionTarget, sessionScope } from "../lib/conversations";
+import { independentTarget, projectTarget, sessionTarget, sessionScope, targetKey } from "../lib/conversations";
 import { errorMessage } from "../lib/errors";
 import { useIpc } from "../lib/ipc/context";
 import type { Project, ProjectRestoreCandidate, SessionSummary } from "../lib/ipc";
@@ -18,6 +19,7 @@ import {
   useSessionsQuery,
 } from "../lib/queries";
 import { useAppStore } from "../stores/appStore";
+import { itemPosition, updateReading } from "../stores/reading";
 import { useThreadStore } from "../stores/threadStore";
 import { Sidebar } from "./Sidebar";
 import { ThreadPane } from "./ThreadPane";
@@ -39,7 +41,7 @@ type ConfirmState =
 
 function restorableSession(sessions: SessionSummary[] | undefined, threadId: string | null) {
   return sessions?.find(({ session }) =>
-    session.threadId === threadId && !session.missing && session.archivedAt == null,
+    session.threadId === threadId && !session.missing,
   )?.session;
 }
 
@@ -56,6 +58,16 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
   const filterText = useAppStore((state) => state.filterText);
   const collapsedProjects = useAppStore((state) => state.collapsedProjects);
   const archivedExpanded = useAppStore((state) => state.archivedExpanded);
+  const draftKeys = useQuery({
+    queryKey: queryKeys.draftTargets,
+    queryFn: () => ipc.draftsListTargets(),
+    staleTime: Infinity,
+  });
+  const edits = useAppStore((state) => state.drafts);
+  const drafts = useMemo(() => ({
+    ...Object.fromEntries((draftKeys.data ?? []).map((target) => [targetKey(target), true])),
+    ...edits,
+  }), [draftKeys.data, edits]);
   const unreadThreads = useAppStore((state) => state.unreadThreads);
   const threads = useThreadStore((state) => state.threads);
 
@@ -115,9 +127,11 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
   const activeSessions = activeProjectIndex >= 0
     ? sessionQueries[activeProjectIndex]?.data
     : activeProjectId == null ? independent.data : outsideSidebar.data;
-  const draftTarget = activeProjectId != null ? projectTarget(activeProjectId)
-    : navigationRevision > 0 && !activeThreadId ? independentTarget : null;
-  const draftQuery = useDraftQuery(draftTarget);
+  const draftTarget = activeThreadId ? sessionTarget(activeThreadId) : activeProjectId != null ? projectTarget(activeProjectId)
+    : navigationRevision > 0 ? independentTarget : null;
+  const destination = useAppStore((state) => state.destination);
+  const selected = activeSessions?.find(({ session }) => session.threadId === activeThreadId)?.session;
+  const draftQuery = useDraftQuery(destination?.kind === "archived" || selected?.archivedAt != null || selected?.missing ? null : draftTarget);
   const defaultsQuery = useCodexDefaultsQuery(activeThreadId == null ? draftTarget : null, activeProject?.folderRevision);
 
   useLayoutEffect(() => {
@@ -194,7 +208,7 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
     if (activeThreadId != null || useAppStore.getState().navigationRevision !== restoreRevisionRef.current) return;
     if (settings.lastProjectId !== activeProjectId || !settings.lastThreadId) return;
     const target = restorableSession(activeSessions, settings.lastThreadId);
-    if (target) actionsRef.current.selectThread(activeProjectId, target.threadId);
+    if (target) actionsRef.current.selectThread(activeProjectId, target.threadId, undefined, true);
   }, [activeProjectId, activeThreadId, activeSessions, openingNotification, settings]);
 
   const handleAddProject = async (restore?: { path: string; projectId: number }) => {
@@ -225,6 +239,10 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
 
   const handleRemoveProject = async (project: Project) => {
     const removedSessions = sessionsByProject[project.id] ?? [];
+    await Promise.all([
+      flushTarget(ipc, projectTarget(project.id)),
+      ...removedSessions.map(({ session }) => flushTarget(ipc, sessionTarget(session.threadId))),
+    ]);
     await ipc.projectsRemove(project.id);
     if (settingsProjectId === project.id) setSettingsProjectId(null);
     for (const summary of removedSessions) {
@@ -240,6 +258,7 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
         actions.persistSettings({ clearLastProject: true, clearLastThread: true });
       }
     }
+    useAppStore.getState().forget((target) => "projectId" in target && target.projectId === project.id);
     useAppStore.getState().showToast(t("sidebar.projectRemoved"), "success");
   };
 
@@ -255,6 +274,15 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
           activeThreadId={activeThreadId}
           threadStates={threads}
           unreadThreads={unreadThreads}
+          drafts={drafts}
+          onJumpToPending={(projectId, id) => actions.selectThread(projectId, id, "bottom")}
+          onMarkRead={({ session }, read) => {
+            const { threadId, readingState } = session;
+            const latest = threads[threadId]?.snapshot.items.at(-1);
+            updateReading(ipc, threadId, read
+              ? { manualUnread: false, autoUnread: false, firstUnread: undefined, lastRead: itemPosition(latest) }
+              : { manualUnread: true }, readingState);
+          }}
           filterText={filterText}
           collapsedProjects={collapsedProjects}
           archivedExpanded={archivedExpanded}

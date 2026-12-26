@@ -16,6 +16,7 @@ export type {
   ConversationTarget,
   SessionScope,
   SessionLocation_Serialize as SessionLocation,
+  DeliveryIntent,
   Directory,
   DirectorySource,
   ProjectFolder,

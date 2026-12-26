@@ -2,9 +2,22 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use crate::core::errors::{CoreError, CoreResult};
 
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 const APPLICATION_ID: i64 = 0x524C4159; // RLAY
 const INITIAL_SCHEMA: &str = include_str!("schema.sql");
+// A newer edit can replace a draft before its delivery is acknowledged.
+// Keep the original revision outside the send queue, including across restart.
+const HELD_DRAFTS: &str = "
+    CREATE TABLE held_drafts (
+        revision INTEGER PRIMARY KEY,
+        project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE,
+        thread_id TEXT REFERENCES sessions(thread_id) ON DELETE CASCADE,
+        input_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        CHECK (project_id IS NULL OR thread_id IS NULL)
+    );
+    CREATE INDEX idx_held_target ON held_drafts(project_id, thread_id);
+";
 
 pub(super) fn initialize(conn: &mut Connection, in_memory: bool) -> CoreResult<()> {
     conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
@@ -23,14 +36,18 @@ fn initialize_schema(conn: &mut Connection, schema: &str) -> CoreResult<()> {
     match (app_id, version) {
         (0, 0) if !tx.prepare("SELECT 1 FROM sqlite_schema")?.exists([])? => {
             tx.execute_batch(schema)?;
+            tx.execute_batch(HELD_DRAFTS)?;
             tx.pragma_update(None, "application_id", APPLICATION_ID)?;
             tx.pragma_update(None, "user_version", VERSION)?;
         }
-        (APPLICATION_ID, VERSION) => {
+        (APPLICATION_ID, 1 | VERSION) => {
             // SQLite's integrity checks do not detect a missing column, index
             // or constraint. Let SQLite parse the DDL, without touching user data.
             let reference = Connection::open_in_memory()?;
             reference.execute_batch(INITIAL_SCHEMA)?;
+            if version == VERSION {
+                reference.execute_batch(HELD_DRAFTS)?;
+            }
             if definitions(&tx)? != definitions(&reference)? {
                 return Err(CoreError::internal("Unexpected Relay database structure"));
             }
@@ -38,6 +55,10 @@ fn initialize_schema(conn: &mut Connection, schema: &str) -> CoreResult<()> {
                 || tx.prepare("PRAGMA foreign_key_check")?.exists([])?
             {
                 return Err(CoreError::internal("Relay database integrity check failed"));
+            }
+            if version == 1 {
+                tx.execute_batch(HELD_DRAFTS)?;
+                tx.pragma_update(None, "user_version", VERSION)?;
             }
         }
         _ => {
@@ -69,6 +90,59 @@ mod tests {
     use crate::store::{DATABASE_FILENAME, Store};
     use rusqlite::params;
     use std::fs;
+
+    #[test]
+    fn opening_v1_keeps_the_editor_and_adds_recovery_without_queueing() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(DATABASE_FILENAME);
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(INITIAL_SCHEMA).unwrap();
+        old.pragma_update(None, "application_id", APPLICATION_ID)
+            .unwrap();
+        old.pragma_update(None, "user_version", 1).unwrap();
+        let original = DraftInput {
+            text: "first".into(),
+            ..Default::default()
+        };
+        old.execute(
+            "INSERT INTO drafts(input_json, updated_at) VALUES (?1, 1)",
+            [serde_json::to_string(&original).unwrap()],
+        )
+        .unwrap();
+        drop(old);
+
+        let target = ConversationTarget::NewIndependent;
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), VERSION);
+        let first = store.get_draft(&target).unwrap().unwrap();
+        assert_eq!(first.input, original);
+        store.hold_draft(&target, first.revision).unwrap();
+        store.hold_draft(&target, first.revision).unwrap();
+        let second = store
+            .save_draft(
+                &target,
+                DraftInput {
+                    text: "second".into(),
+                    ..Default::default()
+                },
+                2,
+            )
+            .unwrap();
+        drop(store);
+
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.held_drafts(&target).unwrap(), vec![first.clone()]);
+        assert_eq!(store.get_draft(&target).unwrap(), Some(second));
+        assert_eq!(store.draft_targets().unwrap(), vec![target.clone()]);
+        store.clear_draft(&target).unwrap();
+        assert_eq!(store.draft_targets().unwrap(), vec![target.clone()]);
+        store
+            .discard_held_draft(&ConversationTarget::project(5), first.revision)
+            .unwrap();
+        assert_eq!(store.held_drafts(&target).unwrap(), vec![first.clone()]);
+        store.discard_held_draft(&target, first.revision).unwrap();
+        assert!(store.draft_targets().unwrap().is_empty());
+    }
 
     #[test]
     fn interruption_rolls_back_schema_and_retry_leaves_other_files_alone() {

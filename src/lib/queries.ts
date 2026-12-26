@@ -16,6 +16,8 @@ export const queryKeys = {
   archivedHistory: (threadId: string, archivedAt: number) => ["archived-history", threadId, archivedAt] as const,
   locations: ["location"] as const,
   location: (target: ConversationTarget | null) => [...queryKeys.locations, target] as const,
+  heldDrafts: (target: ConversationTarget) => ["held-drafts", target] as const,
+  draftTargets: ["draft-targets"] as const,
   draft: (target: ConversationTarget | null) => ["draft", target] as const,
   models: ["models"] as const,
   collaborationModes: ["collaboration-modes"] as const,
@@ -139,6 +141,7 @@ export function useDraftQuery(target: ConversationTarget | null) {
   return useQuery({
     queryKey: queryKeys.draft(target),
     queryFn: target ? () => ipc.draftsGet(target) : skipToken,
+    networkMode: "always",
   });
 }
 
@@ -174,12 +177,28 @@ export function useCollaborationModesQuery(enabled = true) {
   });
 }
 
+// A fast switch followed by Quit can leave a later navigation mutation
+// paused behind an earlier one in the same React Query scope.
+export function waitForSettings(client: QueryClient) {
+  const pending = () => client.isMutating({ mutationKey: queryKeys.settings }) > 0;
+  if (!pending()) return;
+  return new Promise<void>((resolve) => {
+    const unsubscribe = client.getMutationCache().subscribe(() => {
+      if (pending()) return;
+      unsubscribe();
+      resolve();
+    });
+  });
+}
+
 export function useUpdateSettings() {
   const ipc = useIpc();
   const queryClient = useQueryClient();
   return useMutation<AppSettings, unknown, SettingsUpdate>({
     // Navigation and settings dialogs share a single persisted settings record.
     scope: { id: "settings" },
+    mutationKey: queryKeys.settings,
+    networkMode: "always",
     mutationFn: (update) => ipc.settingsUpdate(update),
     onSuccess: (settings) => {
       queryClient.setQueryData(queryKeys.settings, settings);

@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useIsFetching, useQueryClient } from "@tanstack/react-query";
 import {
   ChevronDown,
   CornerDownRight,
@@ -34,6 +34,7 @@ import type {
   FileSearchResult,
   ModelInfo,
   QueuedMessage,
+  TextSelection,
   ThreadSnapshot,
 } from "../lib/ipc";
 import { useIpc } from "../lib/ipc/context";
@@ -98,6 +99,13 @@ function detectMention(value: string, caret: number): MentionState | null {
   return { query, start: atIndex, end: caret };
 }
 
+// Textarea offsets are UTF-16 code units. An omitted range means the end.
+function selectionOf(node: HTMLTextAreaElement): TextSelection | undefined {
+  const { selectionStart: start, selectionEnd: end, selectionDirection } = node;
+  if (start === node.value.length) return undefined;
+  return selectionDirection === "backward" ? { anchor: end, focus: start } : { anchor: start, focus: end };
+}
+
 export function Composer({
   target,
   snapshot,
@@ -137,6 +145,29 @@ export function Composer({
   const [mentionIndex, setMentionIndex] = useState(0);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const composing = useRef(false);
+  const selection = input.value.selection;
+  const conversationKey = targetKey(target);
+  useLayoutEffect(() => {
+    const node = textareaRef.current;
+    if (!node || composing.current || node.value !== text) return;
+    const { anchor, focus } = selection ?? { anchor: text.length, focus: text.length };
+    const start = Math.min(anchor, focus);
+    const end = Math.max(anchor, focus);
+    const backwards = anchor > focus;
+    if (node.selectionStart !== start || node.selectionEnd !== end ||
+        (start !== end && (node.selectionDirection === "backward") !== backwards)) {
+      node.setSelectionRange(start, end, backwards ? "backward" : "forward");
+    }
+  }, [conversationKey, text, selection]);
+
+  const rememberSelection = (node: HTMLTextAreaElement) => {
+    if (composing.current || node.value !== text || !text) return;
+    const next = selectionOf(node);
+    if (selection?.anchor !== next?.anchor || selection?.focus !== next?.focus) {
+      input.edit({ selection: next });
+    }
+  };
   const selectedMentionRef = useRef<HTMLButtonElement>(null);
   const mentionSeq = useRef(0);
 
@@ -147,7 +178,6 @@ export function Composer({
     node.style.height = `${Math.max(46, Math.min(node.scrollHeight || 46, 224))}px`;
   }, [text]);
 
-  const conversationKey = targetKey(target);
   const recovery = target.kind === "newIndependent" && input.value.submissionId
     && draft?.input.submissionId === input.value.submissionId ? draft.recovery : undefined;
   const canSearch = target.kind !== "newIndependent" || (!!recovery && recovery.phase !== "reserved");
@@ -221,6 +251,10 @@ export function Composer({
   const planBlocked = isDraft && planMode && !planAvailable;
   const hasContent = text.trim().length > 0 || attachments.length > 0;
   const controlsDisabled = draftLoading || archived || busyAction !== null;
+  // An existing thread can render its queue before its own draft arrives.
+  const fetchingDraft = useIsFetching({ queryKey: queryKeys.draft(target) });
+  const canRestore = !controlsDisabled && draft !== undefined && !fetchingDraft &&
+    !hasContent && !input.value.references?.length;
   // Codex would drop images for a text-only model without a word.
   const modelPending = !knownModels || (!options?.model && defaultsPending);
   const textOnly = !modelPending && supportsImages === false;
@@ -287,11 +321,11 @@ export function Composer({
       : referencePath;
     const insertion = `@${quotedPath}${after.startsWith(" ") ? "" : " "}`;
     const next = before + insertion + after;
-    input.edit({ text: next });
+    const caret = before.length + insertion.length;
+    input.edit({ text: next, selection: caret === next.length ? undefined : { anchor: caret, focus: caret } });
     setMention(null);
     setMentionData({ key: "", results: [] });
     setMentionLoadingKey(null);
-    const caret = before.length + insertion.length;
     queueMicrotask(() => {
       textareaRef.current?.focus();
       textareaRef.current?.setSelectionRange(caret, caret);
@@ -300,7 +334,7 @@ export function Composer({
 
   const onTextareaKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     const native = event.nativeEvent as unknown as { isComposing?: boolean; keyCode?: number };
-    if (native.isComposing || event.keyCode === 229) return;
+    if (composing.current || native.isComposing || event.keyCode === 229) return;
 
     if (mention && event.key === "Escape") {
       event.preventDefault();
@@ -466,6 +500,30 @@ export function Composer({
         </div>
       ) : null}
 
+      {input.held.length > 0 && (
+        <div className="max-h-32 space-y-2 overflow-y-auto text-xs">
+          <p className="text-warning">{t("composer.heldHint")}</p>
+          {input.held.map((row) => (
+            <div key={row.revision} className="flex items-start gap-2 rounded-xl bg-panel-2 px-3 py-2">
+              <div className="min-w-0 flex-1 whitespace-pre-wrap break-words">
+                {row.input.text}
+                {row.input.attachments.map((file) => <div key={file.id} className="text-muted">{file.name}</div>)}
+              </div>
+              <Button size="xs" variant="ghost"
+                disabled={!canRestore}
+                title={hasContent ? t("composer.restoreEmpty") : undefined}
+                onClick={() => void input.restoreHeld(row)}>
+                {t("composer.restoreHeld")}
+              </Button>
+              <Button size="xs" variant="ghost" disabled={controlsDisabled}
+                onClick={() => void input.discardHeld(row.revision)}>
+                {t("composer.discardHeld")}
+              </Button>
+            </div>
+          ))}
+        </div>
+      )}
+
       {snapshot && snapshot.queue.length > 0 ? (
         <div
           className="flex max-h-16 flex-wrap items-center gap-1.5 overflow-y-auto py-1"
@@ -486,10 +544,10 @@ export function Composer({
                   type="button"
                   className="shrink-0 text-warning underline"
                   title={t("composer.uncertainHint")}
-                  disabled={archived || hasContent || busyAction !== null}
+                  disabled={!canRestore}
                   onClick={() => {
                     // Let the user check history and edit before manually resending.
-                    input.edit({ text: item.text, attachments: item.attachments });
+                    input.edit({ text: item.text, attachments: item.attachments, references: item.references, selection: undefined });
                     textareaRef.current?.focus();
                   }}
                 >
@@ -597,9 +655,19 @@ export function Composer({
           ref={textareaRef}
           autoFocus={isDraft}
           value={text}
+          onCompositionStart={() => { composing.current = true; }}
+          onCompositionEnd={(event) => {
+            composing.current = false;
+            rememberSelection(event.currentTarget);
+          }}
+          onSelect={(event) => rememberSelection(event.currentTarget)}
+          onBlur={(event) => {
+            rememberSelection(event.currentTarget);
+            input.flush();
+          }}
           onChange={(event) => {
             const next = event.target.value;
-            input.edit({ text: next });
+            input.edit({ text: next, selection: selectionOf(event.currentTarget) });
             dismissError();
             updateMentionFromCaret(next, event.target.selectionStart ?? next.length);
           }}

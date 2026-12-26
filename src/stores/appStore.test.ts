@@ -13,15 +13,31 @@ describe("app store", () => {
     vi.useRealTimers();
   });
 
-  it("syncs sidebar visibility from settings and clears unread on selection", () => {
+  it("syncs sidebar visibility from settings and preserves unread until content is seen", () => {
     const store = useAppStore.getState();
     store.setSettings({ ...sampleSettings, sidebarVisible: false });
     expect(useAppStore.getState().sidebarVisible).toBe(false);
-    store.markUnread("thread-1");
+    useAppStore.setState({ unreadThreads: { "thread-1": true } });
     expect(useAppStore.getState().unreadThreads["thread-1"]).toBe(true);
     store.selectThread("thread-1");
     expect(useAppStore.getState().activeThreadId).toBe("thread-1");
-    expect(useAppStore.getState().unreadThreads["thread-1"]).toBe(false);
+    expect(useAppStore.getState().unreadThreads["thread-1"]).toBe(true);
+  });
+
+  it("records an explicit jump but reuses that visit on plain re-selection", () => {
+    const { navigate } = useAppStore.getState();
+    const plain = { kind: "session", threadId: "one", projectId: 1 } as const;
+    const jump = { turnId: "turn", itemId: "answer" };
+    navigate(plain);
+    navigate({ ...plain, jump });
+    expect(useAppStore.getState().back).toEqual([plain]);
+    navigate({ ...plain, jump: { ...jump } });
+    navigate(plain);
+    expect(useAppStore.getState().back).toEqual([plain]);
+    navigate({ ...plain, jump: "bottom" });
+    expect(useAppStore.getState().back).toHaveLength(2);
+    navigate(plain);
+    expect(useAppStore.getState().back).toHaveLength(2);
   });
 
   it("maintains a nested subagent back stack", () => {

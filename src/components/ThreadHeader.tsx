@@ -4,6 +4,7 @@ import { primaryPath } from "../lib/conversations";
 import { useI18n } from "../i18n";
 import type { Project, SessionSummary, ThreadSnapshot } from "../lib/ipc";
 import { useAppStore } from "../stores/appStore";
+import { NavigationButtons } from "./NavigationButtons";
 import { Button } from "./ui/Button";
 import { DropdownMenu } from "./ui/Menu";
 import { Badge, StatusDot } from "./ui/Status";
@@ -58,6 +59,7 @@ export function ThreadHeader({
       className="flex h-16 shrink-0 items-center gap-3 px-7"
       data-testid="thread-header"
     >
+      <NavigationButtons />
       {!sidebarVisible ? (
         <Button
           variant="ghost"
