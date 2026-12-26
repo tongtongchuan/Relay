@@ -5688,3 +5688,89 @@ async fn history_after_reopening_pages_the_compacted_prefix_and_keeps_only_the_l
     );
     core.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn search_indexes_completed_turns_and_rebuilds_archives_without_opening_them() {
+    use relay_lib::core::search::{SearchAction, SearchCategory, SearchRequest};
+    use serde_json::json;
+    use std::fs;
+
+    let (h, path) = harness("complete").await;
+    let core = &h.core;
+    let project = add_project(core, &path).await;
+    let mut events = core.subscribe_events();
+    let id = core
+        .start_thread(
+            &ConversationTarget::project(project.id),
+            message("会议纪要"),
+        )
+        .await
+        .unwrap()
+        .thread_id;
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+    let worker = tokio::spawn({
+        let core = core.clone();
+        async move { core.run_search_index().await }
+    });
+    let search = |archived| {
+        core.search_conversations(&SearchRequest {
+            query: "会议".into(),
+            scope: None,
+            include_archived: archived,
+            category: SearchCategory::Messages,
+            offset: 0,
+        })
+        .unwrap()
+    };
+    let settle = || async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while search(true).pending > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        search(true)
+    };
+    assert_eq!(settle().await.groups.len(), 1);
+    core.change_search_index(SearchAction::Pause).unwrap();
+    core.send_message(&id, "会议纪要（二）", &[]).await.unwrap();
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+    assert!(search(false).paused);
+    assert_eq!(search(false).pending, 1);
+    core.change_search_index(SearchAction::Resume).unwrap();
+    assert!(settle().await.groups[0].more_hits);
+    core.archive_thread(&id).await.unwrap();
+    assert!(search(false).groups.is_empty());
+    let before = core.visible_session(&id).unwrap();
+    let path = h._dir.path().join("state").join(format!("{id}.json"));
+    let mut thread: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    thread["turns"] = json!(
+        (0..65)
+            .map(|n| json!({
+                "id":format!("turn-{n}"),"status":"completed","items":[
+                    {"type":"agentMessage","id":format!("a{n}"),"text":"会议纪要"}
+                ]
+            }))
+            .collect::<Vec<_>>()
+    );
+    thread["historyTest"] = json!("failure");
+    fs::write(&path, thread.to_string()).unwrap();
+    core.change_search_index(SearchAction::Rebuild).unwrap();
+    let failed = settle().await;
+    assert_eq!(failed.failed, 1);
+    assert!(failed.groups.is_empty());
+    thread["historyTest"] = json!(null);
+    fs::write(&path, thread.to_string()).unwrap();
+    core.change_search_index(SearchAction::Retry).unwrap();
+    assert_eq!(settle().await.groups.len(), 1);
+    let page = core.find_in_thread(&id, "会议", 50).await.unwrap();
+    assert_eq!(page.total, 65);
+    assert_eq!(page.hits.last().unwrap().item_id, "a64");
+    assert_eq!(core.visible_session(&id).unwrap(), before);
+    assert!(h.request_messages("thread/resume").is_empty());
+    assert!(core.find_in_thread("other-cli", "会议", 0).await.is_err());
+    core.delete_thread(&id).await.unwrap();
+    assert!(search(true).groups.is_empty());
+    worker.abort();
+}

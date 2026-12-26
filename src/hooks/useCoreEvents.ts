@@ -36,6 +36,13 @@ export function useCoreEvents() {
 
     const handleCoreEvent = (event: CoreEvent) => {
       if (!active) return;
+      const { searchOpen, findRequest } = useAppStore.getState();
+      if ((searchOpen || findRequest) && (
+        event.type === "sessionsChanged" || (event.type === "catalogChanged" && event.catalog === "projects") ||
+        (event.type === "thread" && (event.event.type === "snapshot" || event.event.type === "titleChanged"))
+      )) {
+        void queryClient.invalidateQueries({ queryKey: ["search"] });
+      }
       switch (event.type) {
         case "thread":
           threads.receive(event);

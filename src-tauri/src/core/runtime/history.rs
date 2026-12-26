@@ -145,6 +145,13 @@ fn covers_inputs(items: &[TimelineItem], expected: &HashMap<String, usize>) -> b
 }
 
 impl RuntimeService {
+    pub(crate) async fn search_is_running(&self, id: &str) -> bool {
+        if let Some(runtime) = self.live_runtime(id).await {
+            return runtime.state.lock().await.busy();
+        }
+        false
+    }
+
     pub(crate) async fn history_snapshot(
         &self,
         id: &str,

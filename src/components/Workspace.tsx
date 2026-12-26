@@ -22,6 +22,7 @@ import { matchesSidebarFilter, revealThread } from "../lib/sidebar";
 import { useAppStore } from "../stores/appStore";
 import { itemPosition, updateReading } from "../stores/reading";
 import { useThreadStore } from "../stores/threadStore";
+import { ConversationSearch } from "./ConversationSearch";
 import { Sidebar } from "./Sidebar";
 import { ThreadExportProvider } from "./ThreadExportModal";
 import { ThreadPane } from "./ThreadPane";
@@ -65,6 +66,7 @@ function WorkspaceContent({ dark }: { dark: boolean }) {
   const activeProjectId = useAppStore((state) => state.activeProjectId);
   const activeThreadId = useAppStore((state) => state.activeThreadId);
   const sidebarVisible = useAppStore((state) => state.sidebarVisible);
+  const searchOpen = useAppStore((state) => state.searchOpen);
   const filterText = useAppStore((state) => state.filterText);
   const layout = useAppStore((state) => state.sidebarLayout);
   const draftKeys = useQuery({
@@ -313,6 +315,7 @@ function WorkspaceContent({ dark }: { dark: boolean }) {
 
   return (
     <div className="relative flex h-full min-h-0 overflow-hidden bg-canvas">
+      {searchOpen && <ConversationSearch projects={projects} />}
       <Activity mode={sidebarVisible ? "visible" : "hidden"}>
         <Sidebar
           projects={projects}

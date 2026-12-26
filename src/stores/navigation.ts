@@ -1,4 +1,4 @@
-import type { ItemPosition, ReadingState } from "../lib/ipc";
+import type { ItemPosition, ReadingState, SearchHit } from "../lib/ipc";
 
 export type Viewport = Pick<ReadingState, "anchor" | "anchorIndex" | "atBottom" | "offset">;
 export type Destination =
@@ -8,7 +8,7 @@ export type Destination =
     kind: "session" | "archived";
     projectId: number | null;
     threadId: string;
-    jump?: ItemPosition | "bottom";
+    jump?: ItemPosition | SearchHit | "bottom";
     position?: Viewport;
   };
 
@@ -28,7 +28,9 @@ export function canReuseVisit(previous: Destination, next: Destination) {
     const { jump } = previous;
     if (!next.jump || next.jump === jump) return true;
     return !!jump && jump !== "bottom" && next.jump !== "bottom" &&
-      jump.turnId === next.jump.turnId && jump.itemId === next.jump.itemId;
+      jump.turnId === next.jump.turnId && jump.itemId === next.jump.itemId &&
+      (!("start" in next.jump) || ("start" in jump && jump.start === next.jump.start &&
+        jump.attachmentIndex === next.jump.attachmentIndex));
   }
   return previous.kind === "newIndependent" ||
     (previous.kind === "newProject" && next.kind === "newProject" && previous.projectId === next.projectId);

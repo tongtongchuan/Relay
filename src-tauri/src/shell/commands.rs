@@ -18,6 +18,7 @@ use crate::core::model::{
     SubmissionId, ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem,
     UpdateCheckResult,
 };
+use crate::core::search::{FindPage, SearchAction, SearchPage, SearchRequest};
 
 use super::{
     lifecycle::{finish_quit, set_active_thread},
@@ -170,6 +171,43 @@ pub async fn thread_open(
     thread_id: String,
 ) -> CoreResult<ThreadSnapshot> {
     state.core.open_thread(&thread_id).await
+}
+
+#[tauri::command]
+pub async fn search_conversations(
+    state: State<'_, AppState>,
+    request: SearchRequest,
+) -> CoreResult<SearchPage> {
+    let core = state.core.clone();
+    tokio::task::spawn_blocking(move || core.search_conversations(&request))
+        .await
+        .map_err(|_| CoreError::internal("Search interrupted"))?
+}
+
+#[tauri::command]
+pub async fn search_index(state: State<'_, AppState>, action: SearchAction) -> CoreResult<()> {
+    let core = state.core.clone();
+    tokio::task::spawn_blocking(move || core.change_search_index(action))
+        .await
+        .map_err(|_| CoreError::internal("Index operation interrupted"))?
+}
+
+#[tauri::command]
+pub async fn thread_find(
+    state: State<'_, AppState>,
+    thread_id: String,
+    query: String,
+    offset: u32,
+) -> CoreResult<FindPage> {
+    state.core.find_in_thread(&thread_id, &query, offset).await
+}
+
+#[tauri::command]
+pub async fn thread_history(
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> CoreResult<Vec<TimelineItem>> {
+    Ok(state.core.read_history(&thread_id).await?.items)
 }
 
 #[tauri::command]

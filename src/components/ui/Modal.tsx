@@ -62,6 +62,7 @@ export function Modal({
       );
     };
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
       if (event.key === "Escape" && onCloseRef.current) {
         event.stopPropagation();
         onCloseRef.current();
@@ -89,7 +90,7 @@ export function Modal({
     };
     window.addEventListener("keydown", onKeyDown);
     const previouslyFocused = document.activeElement as HTMLElement | null;
-    queueMicrotask(() => dialogRef.current?.focus());
+    queueMicrotask(() => (dialogRef.current?.querySelector<HTMLElement>("[data-autofocus]") ?? dialogRef.current)?.focus());
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       previouslyFocused?.focus?.();

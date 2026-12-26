@@ -16,6 +16,7 @@ use crate::core::model::{
     ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem,
 };
 use crate::core::runtime::RuntimeService;
+use crate::core::search::Indexer;
 use crate::store::Store;
 
 #[derive(Debug, Clone)]
@@ -26,11 +27,14 @@ pub struct RelayCoreConfig {
 }
 
 struct BroadcastEventSink {
+    indexer: Arc<Indexer>,
+    store: Arc<Store>,
     sender: broadcast::Sender<CoreEvent>,
 }
 
 impl CoreEventSink for BroadcastEventSink {
     fn emit(&self, event: CoreEvent) {
+        self.indexer.observe(&self.store, &event);
         let _ = self.sender.send(event);
     }
 }
@@ -38,10 +42,11 @@ impl CoreEventSink for BroadcastEventSink {
 /// Deep module exposed to the Tauri shell. Codex protocol details, process management,
 /// persistence, and event sequencing stay behind this interface.
 pub struct RelayCore {
-    store: Arc<Store>,
+    pub(super) indexer: Arc<Indexer>,
+    pub(super) store: Arc<Store>,
     engine: Arc<ProcessCodexEngine>,
     catalog: Arc<CatalogService>,
-    runtime: Arc<RuntimeService>,
+    pub(super) runtime: Arc<RuntimeService>,
     events_tx: broadcast::Sender<CoreEvent>,
 }
 
@@ -72,13 +77,17 @@ impl RelayCore {
         }
 
         let (events_tx, _) = broadcast::channel(4096);
+        let indexer = Arc::new(Indexer::default());
         let sink = Arc::new(BroadcastEventSink {
+            indexer: indexer.clone(),
+            store: store.clone(),
             sender: events_tx.clone(),
         });
         let runtime = Arc::new(RuntimeService::new(store.clone(), engine.clone(), sink));
         let catalog = runtime.catalog.clone();
 
         Ok(Self {
+            indexer,
             store,
             engine,
             catalog,
@@ -180,10 +189,26 @@ impl RelayCore {
         scope: SessionScope,
         include_archived: bool,
     ) -> CoreResult<Vec<SessionSummary>> {
+        let tickets = self.store.search_tickets(scope).unwrap_or_default();
         let live = self.runtime.live_summaries(scope).await;
-        self.catalog
+        let rows = self
+            .catalog
             .sessions_list(scope, include_archived, &live)
-            .await
+            .await?;
+        let inactive = rows
+            .iter()
+            .filter(|row| !live.contains_key(&row.session.thread_id))
+            .filter_map(|row| {
+                tickets
+                    .get(&row.session.thread_id)
+                    .map(|ticket| (row, ticket))
+            });
+        match self.store.observe_metadata(inactive) {
+            Ok(true) => self.indexer.wake.notify_one(),
+            Err(error) => log::warn!("Could not refresh search metadata: {error}"),
+            _ => {}
+        }
+        Ok(rows)
     }
 
     pub fn draft_targets(&self) -> CoreResult<Vec<ConversationTarget>> {
@@ -356,7 +381,12 @@ impl RelayCore {
     }
 
     pub async fn rename_thread(&self, thread_id: &str, name: &str) -> CoreResult<()> {
-        self.runtime.rename(thread_id, name).await
+        self.runtime.rename(thread_id, name).await?;
+        if let Err(error) = self.store.invalidate_search(thread_id, Some(name.trim())) {
+            log::warn!("Could not index new title: {error}");
+        }
+        self.indexer.wake.notify_one();
+        Ok(())
     }
 
     fn history_archive_state(&self, thread_id: &str) -> CoreResult<bool> {

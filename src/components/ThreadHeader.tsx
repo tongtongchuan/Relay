@@ -1,4 +1,4 @@
-import { ArchiveRestore, ArrowLeft, Copy, FolderOpen, MoreHorizontal, PanelLeftOpen, Trash2 } from "lucide-react";
+import { Search, ArchiveRestore, ArrowLeft, Copy, FolderOpen, MoreHorizontal, PanelLeftOpen, Trash2 } from "lucide-react";
 
 import { primaryPath } from "../lib/conversations";
 import { useI18n } from "../i18n";
@@ -107,6 +107,12 @@ export function ThreadHeader({
           {snapshot.status === "idle" ? t("app.ready") : t(`sidebar.status.${snapshot.status}`)}
         </span>
       ) : null}
+      {threadId && !snapshot?.readOnly && (
+        <Button variant="ghost" size="icon" title={t("search.find")} aria-label={t("search.find")}
+          aria-keyshortcuts="Control+F Meta+F" onClick={() => useAppStore.getState().setFindOpen(true)}>
+          <Search className="size-4" aria-hidden="true" />
+        </Button>
+      )}
       {directoryPath && onOpenFolder && (
         <Button
           variant="ghost"
