@@ -41,17 +41,24 @@ pub(super) fn fallback_title(preview: &str) -> String {
 fn summary_from_metadata(session: Session, metadata: Option<&ThreadMetadata>) -> SessionSummary {
     match metadata {
         Some(metadata) => {
+            // Catalog previews can flatten or truncate Relay's trailing file
+            // markers. Drop them before clipping a fallback to 80 characters.
+            let preview = metadata
+                .preview
+                .split_once("[Attachment: ")
+                .map_or(metadata.preview.as_str(), |(prose, _)| prose)
+                .trim();
             let title = metadata
                 .title
                 .as_deref()
                 .map(str::trim)
                 .filter(|title| !title.is_empty())
                 .map(str::to_string)
-                .unwrap_or_else(|| fallback_title(&metadata.preview));
+                .unwrap_or_else(|| fallback_title(preview));
             SessionSummary {
                 session,
                 title,
-                preview: metadata.preview.trim().to_string(),
+                preview: preview.to_owned(),
                 updated_at: Some(metadata.updated_at),
                 codex_status: (!metadata.status.trim().is_empty()).then(|| metadata.status.clone()),
             }

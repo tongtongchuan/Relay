@@ -19,6 +19,12 @@ use crate::shell::state::AppState;
 pub fn specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new()
         .dangerously_cast_bigints_to_number()
+        .constant("SEARCH_PAGE_SIZE", core::search::SEARCH_PAGE_SIZE)
+        .constant("FIND_PAGE_SIZE", core::search::FIND_PAGE_SIZE)
+        .constant(
+            "TEMPORARY_PLAN_PREFIX",
+            core::history::TEMPORARY_PLAN_PREFIX,
+        )
         .commands(collect_commands![
             shell::commands::app_info,
             shell::commands::codex_probe,
@@ -40,6 +46,10 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             shell::commands::drafts_clear,
             shell::commands::thread_open,
             shell::commands::thread_read_archived,
+            shell::commands::search_conversations,
+            shell::commands::search_index,
+            shell::commands::thread_find,
+            shell::commands::thread_history,
             shell::export::thread_export,
             shell::commands::thread_start,
             shell::commands::thread_resync,
@@ -146,6 +156,7 @@ pub fn run() {
             let bootstrap_core = core.clone();
             tauri::async_runtime::spawn(async move {
                 bootstrap_core.bootstrap().await;
+                bootstrap_core.run_search_index().await;
             });
             Ok(())
         })

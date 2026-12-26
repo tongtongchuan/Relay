@@ -7,5 +7,6 @@ pub mod history;
 pub mod model;
 pub mod relay;
 pub mod runtime;
+pub mod search;
 
 pub use relay::{RelayCore, RelayCoreConfig};

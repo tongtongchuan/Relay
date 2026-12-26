@@ -19,6 +19,7 @@ import type {
   DraftInput,
   ExportOptions,
   FileSearchResult,
+  FindPage, SearchAction, SearchRequest, SearchPage,
   ForkPoint,
   ModelInfo,
   PendingResponse,
@@ -62,6 +63,10 @@ export interface RelayIpc {
   draftsClear(target: ConversationTarget): Promise<void>;
 
   threadOpen(threadId: string): Promise<ThreadSnapshot>;
+  threadHistory(threadId: string): Promise<TimelineItem[]>;
+  threadFind(threadId: string, query: string, offset: number): Promise<FindPage>;
+  searchConversations(request: SearchRequest): Promise<SearchPage>;
+  searchIndex(action: SearchAction): Promise<void>;
   threadReadArchived(threadId: string): Promise<TimelineItem[]>;
   threadExport(threadId: string, options: ExportOptions): Promise<boolean>;
   threadStart(target: ConversationTarget, input: DraftInput, revision: number): Promise<ThreadSnapshot>;
@@ -138,6 +143,10 @@ export const tauriIpc: RelayIpc = {
   draftsClear: (target) => voidCommand(commands.draftsClear(target)),
 
   threadOpen: (threadId) => commands.threadOpen(threadId),
+  threadHistory: (threadId) => commands.threadHistory(threadId),
+  threadFind: (threadId, query, offset) => commands.threadFind(threadId, query, offset),
+  searchConversations: (request) => commands.searchConversations(request),
+  searchIndex: (action) => voidCommand(commands.searchIndex(action)),
   threadReadArchived: (threadId) => commands.threadReadArchived(threadId),
   threadExport: (threadId, options) => commands.threadExport(threadId, options),
   threadStart: (target, input, revision) => commands.threadStart(target, input, revision),

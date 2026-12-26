@@ -39,6 +39,12 @@ export function useShortcuts(actions: ReturnType<typeof useThreadActions>, enabl
       const app = useAppStore.getState();
 
       const key = event.key.toLowerCase();
+      if (!event.altKey && !event.shiftKey && (key === "k" || key === "f")) {
+        event.preventDefault();
+        if (key === "k") app.setSearchOpen(true);
+        else if (app.activeThreadId && !app.activeSubagent) app.setFindOpen(true);
+        return;
+      }
       if (key === "n") {
         event.preventDefault();
         actions.newThread(null);
