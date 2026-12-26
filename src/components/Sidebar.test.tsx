@@ -26,6 +26,7 @@ function makeProps(overrides: Partial<SidebarProps> = {}): SidebarProps {
     onOpenThreadFolder: vi.fn(),
     onNewThread: vi.fn(),
     onRenameProject: vi.fn(),
+    onOpenProjectSettings: vi.fn(),
     onRemoveProject: vi.fn(),
     onOpenProjectFolder: vi.fn(),
     onRenameThread: vi.fn(),
@@ -223,5 +224,13 @@ describe("Sidebar", () => {
     expect(screen.getByRole("img", { name: /Waiting for approval.*1 waiting/ })).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "1 waiting" }));
     expect(props.onSelectThread).toHaveBeenCalledWith(1, summary.session.threadId);
+  });
+
+  it("opens project settings from the project actions menu", () => {
+    const props = makeProps();
+    renderWithProviders(<Sidebar {...props} />);
+    fireEvent.click(screen.getByRole("button", { name: "Project actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Project settings" }));
+    expect(props.onOpenProjectSettings).toHaveBeenCalledWith(sampleProject);
   });
 });

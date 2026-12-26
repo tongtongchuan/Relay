@@ -1,11 +1,12 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
 use serde_json::{Value, json};
 
+use crate::core::directories::{is_same_path, path_key};
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{
     CodexDefaults, CodexProbe, CodexProbeStatus, CollaborationModeInfo, FileSearchResult,
@@ -120,11 +121,20 @@ impl ProcessCodexEngine {
     }
 
     pub(crate) async fn read_defaults(&self, cwd: &str) -> CoreResult<CodexDefaults> {
+        let transport = self.spawn_initialized(Some(PathBuf::from(cwd))).await?;
+        let result = Self::read_defaults_from(&transport, cwd).await;
+        transport.close().await;
+        result
+    }
+
+    pub(crate) async fn read_defaults_from(
+        transport: &Transport,
+        cwd: &str,
+    ) -> CoreResult<CodexDefaults> {
         // Use the same project and executable as thread/start. The full config can
         // contain unrelated private settings and must never reach the WebView.
-        let response = self
-            .request_one_shot(
-                Some(PathBuf::from(cwd)),
+        let response = transport
+            .request_value(
                 "config/read",
                 json!({ "cwd": cwd, "includeLayers": false }),
                 Some(CATALOG_TIMEOUT),
@@ -137,6 +147,7 @@ impl ProcessCodexEngine {
         &self,
         thread_id: &str,
         cwd: &str,
+        roots: &[String],
         sandbox: Option<SandboxMode>,
     ) -> CoreResult<ThreadForkResponse> {
         let transport = self.spawn_initialized(Some(PathBuf::from(cwd))).await?;
@@ -146,6 +157,7 @@ impl ProcessCodexEngine {
                 serde_json::to_value(ThreadForkParams {
                     thread_id: thread_id.to_string(),
                     cwd: Some(cwd.to_string()),
+                    runtime_workspace_roots: Some(roots.to_vec()),
                     sandbox,
                     // The new runtime immediately performs the authoritative read.
                     exclude_turns: Some(true),
@@ -186,6 +198,97 @@ impl ProcessCodexEngine {
         let _ = transport.close().await;
         result
     }
+}
+
+/// Codex reports `fuzzyFileSearch` paths relative to each requested root.
+/// Resolve them against the requested roots, reject results outside them and
+/// collapse duplicate hits from overlapping roots into one unambiguous target.
+fn normalize_file_search_results(
+    raw: Vec<super::protocol::FuzzyFileSearchResult>,
+    roots: &[String],
+) -> Vec<FileSearchResult> {
+    let mut results: Vec<FileSearchResult> = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for result in raw {
+        let Some(root) = matching_root(&result, roots) else {
+            continue;
+        };
+        let Some(relative) = relative_path(&result.path, &root) else {
+            continue;
+        };
+        let absolute = Path::new(&root).join(&relative);
+        let Some(absolute_path) = absolute.to_str().map(str::to_owned) else {
+            continue;
+        };
+        let key = path_key(&absolute_path).into_owned();
+        let display_path = if std::path::MAIN_SEPARATOR == '\\' {
+            relative.to_string_lossy().replace('\\', "/")
+        } else {
+            relative.to_string_lossy().into_owned()
+        };
+        let file_name = if result.file_name.trim().is_empty() {
+            Path::new(&relative)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                .to_string()
+        } else {
+            result.file_name.clone()
+        };
+        if let Some(&index) = seen.get(&key) {
+            // Overlapping roots can report the same file twice. Keep the
+            // most specific root so the displayed folder is useful.
+            if root.len() > results[index].root.len() {
+                let mut mapped =
+                    mapping::map_file_search_result(result, root, display_path, absolute_path);
+                mapped.file_name = file_name;
+                results[index] = mapped;
+            }
+            continue;
+        }
+        seen.insert(key, results.len());
+        let mut mapped = mapping::map_file_search_result(result, root, display_path, absolute_path);
+        mapped.file_name = file_name;
+        results.push(mapped);
+    }
+    results
+}
+
+fn matching_root(
+    result: &super::protocol::FuzzyFileSearchResult,
+    roots: &[String],
+) -> Option<String> {
+    if !result.root.is_empty()
+        && let Some(root) = roots.iter().find(|root| is_same_path(root, &result.root))
+    {
+        return Some(root.clone());
+    }
+    let raw = Path::new(&result.path);
+    if raw.is_absolute() {
+        return roots
+            .iter()
+            .find(|root| raw.starts_with(Path::new(root.as_str())))
+            .cloned();
+    }
+    None
+}
+
+fn relative_path(raw: &str, root: &str) -> Option<PathBuf> {
+    let raw = Path::new(raw);
+    let relative = if raw.is_absolute() {
+        raw.strip_prefix(Path::new(root)).ok()?.to_path_buf()
+    } else {
+        raw.to_path_buf()
+    };
+    let mut cleaned = PathBuf::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => cleaned.push(part),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    (!cleaned.as_os_str().is_empty()).then_some(cleaned)
 }
 
 /// Lists the models on a running app-server.
@@ -314,24 +417,28 @@ impl CodexCatalog for ProcessCodexEngine {
             .collect())
     }
 
-    async fn fuzzy_file_search(&self, cwd: &str, query: &str) -> CoreResult<Vec<FileSearchResult>> {
+    async fn fuzzy_file_search(
+        &self,
+        cwd: &str,
+        roots: &[String],
+        query: &str,
+    ) -> CoreResult<Vec<FileSearchResult>> {
+        if roots.is_empty() {
+            return Ok(Vec::new());
+        }
         let value = self
             .request_one_shot(
                 Some(PathBuf::from(cwd)),
                 "fuzzyFileSearch",
                 serde_json::to_value(FuzzyFileSearchParams {
                     query: query.to_string(),
-                    roots: vec![cwd.to_string()],
+                    roots: roots.to_vec(),
                 })?,
                 Some(Duration::from_secs(10)),
             )
             .await?;
         let response: FuzzyFileSearchResponse = serde_json::from_value(value)?;
-        Ok(response
-            .files
-            .into_iter()
-            .map(mapping::map_file_search_result)
-            .collect())
+        Ok(normalize_file_search_results(response.files, roots))
     }
 
     async fn archive_thread(&self, thread_id: &str) -> CoreResult<()> {
@@ -397,5 +504,75 @@ pub fn goal_set_params(thread_id: &str, objective: &str) -> ThreadGoalSetParams 
         objective: Some(objective.to_string()),
         status: None,
         token_budget: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codex::protocol::FuzzyFileSearchResult;
+
+    fn raw(root: &str, path: &str, file_name: &str) -> FuzzyFileSearchResult {
+        FuzzyFileSearchResult {
+            file_name: file_name.to_string(),
+            path: path.to_string(),
+            root: root.to_string(),
+            match_type: "file".to_string(),
+            score: 10,
+            indices: None,
+        }
+    }
+
+    #[test]
+    fn keeps_relative_paths_under_their_own_roots_and_resolves_absolute_paths() {
+        let work = tempfile::tempdir().unwrap();
+        let report = work.path().join("report");
+        let research = work.path().join("research");
+        let document = research.join("子目录").join("报告 2026.md");
+        let roots = vec![report.display().to_string(), research.display().to_string()];
+        let results = normalize_file_search_results(
+            vec![
+                raw(&roots[0], "same.md", "same.md"),
+                raw(&roots[1], "same.md", "same.md"),
+                raw(&roots[1], document.to_str().unwrap(), ""),
+                raw(&roots[1], "../outside.md", "outside.md"),
+                raw(
+                    work.path().join("other").to_str().unwrap(),
+                    "same.md",
+                    "same.md",
+                ),
+            ],
+            &roots,
+        );
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].root, roots[0]);
+        assert_eq!(results[0].path, "same.md");
+        assert_eq!(Path::new(&results[0].absolute_path), report.join("same.md"));
+        assert_eq!(results[1].root, roots[1]);
+        assert_eq!(
+            Path::new(&results[1].absolute_path),
+            research.join("same.md")
+        );
+        assert_eq!(results[2].path, "子目录/报告 2026.md");
+        assert_eq!(results[2].file_name, "报告 2026.md");
+        assert_eq!(Path::new(&results[2].absolute_path), document);
+    }
+
+    #[test]
+    fn collapses_nested_duplicate_hits_to_the_most_specific_root() {
+        let work = tempfile::tempdir().unwrap();
+        let sub = work.path().join("sub");
+        let roots = vec![work.path().display().to_string(), sub.display().to_string()];
+        let results = normalize_file_search_results(
+            vec![
+                raw(&roots[0], "sub/same.md", "same.md"),
+                raw(&roots[1], "same.md", "same.md"),
+            ],
+            &roots,
+        );
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].root, roots[1]);
+        assert_eq!(results[0].path, "same.md");
+        assert_eq!(Path::new(&results[0].absolute_path), sub.join("same.md"));
     }
 }

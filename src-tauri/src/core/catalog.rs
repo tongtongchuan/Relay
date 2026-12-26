@@ -7,8 +7,8 @@ use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::{CatalogKind, CoreEvent, CoreEventSink};
 use crate::core::model::{
     CollaborationModeInfo, ConversationTarget, Draft, DraftInput, FileSearchResult, ModelInfo,
-    Project, ProjectAddResult, Session, SessionScope, SessionSummary, SettingsUpdate,
-    ThreadMetadata,
+    Project, ProjectAddResult, ProjectSettingsUpdate, Session, SessionScope, SessionSummary,
+    SettingsUpdate, ThreadMetadata,
 };
 use crate::store::Store;
 
@@ -131,6 +131,15 @@ impl CatalogService {
             });
         }
         Ok(result)
+    }
+
+    pub fn projects_update_settings(&self, update: &ProjectSettingsUpdate) -> CoreResult<Project> {
+        let project = self.store.update_project_settings(update)?;
+        self.emit_catalog(CatalogKind::Projects);
+        self.events.sessions_changed(SessionScope::Project {
+            project_id: project.id,
+        });
+        Ok(project)
     }
 
     pub fn projects_rename(&self, project_id: i64, display_name: &str) -> CoreResult<Project> {
@@ -419,8 +428,12 @@ impl CatalogService {
         if query.is_empty() {
             return Ok(Vec::new());
         }
+        let cwd = location.checked_cwd()?;
+        if location.available_roots.is_empty() {
+            return Ok(Vec::new());
+        }
         self.codex
-            .fuzzy_file_search(location.checked_cwd()?, query)
+            .fuzzy_file_search(cwd, &location.available_roots, query)
             .await
     }
 

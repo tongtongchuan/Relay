@@ -25,7 +25,12 @@ pub trait CodexCatalog: Send + Sync {
     async fn list_thread_metadata(&self, thread_ids: &[String]) -> CoreResult<Vec<ThreadMetadata>>;
     async fn list_models(&self) -> CoreResult<Vec<ModelInfo>>;
     async fn list_collaboration_modes(&self) -> CoreResult<Vec<CollaborationModeInfo>>;
-    async fn fuzzy_file_search(&self, cwd: &str, query: &str) -> CoreResult<Vec<FileSearchResult>>;
+    async fn fuzzy_file_search(
+        &self,
+        cwd: &str,
+        roots: &[String],
+        query: &str,
+    ) -> CoreResult<Vec<FileSearchResult>>;
     async fn archive_thread(&self, thread_id: &str) -> CoreResult<()>;
     async fn unarchive_thread(&self, thread_id: &str) -> CoreResult<()>;
     async fn delete_thread(&self, thread_id: &str) -> CoreResult<()>;

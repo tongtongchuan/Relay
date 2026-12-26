@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { independentTarget, projectTarget, sessionTarget } from "../lib/conversations";
-import type { DraftInput, ThreadSnapshot } from "../lib/ipc";
+import type { DraftInput, FileSearchResult, RelayIpc, ThreadSnapshot } from "../lib/ipc";
 import { useThreadStore } from "../stores/threadStore";
 import { useAppStore } from "../stores/appStore";
 import { createMockIpc, makeSnapshot, sampleModes, sampleModels, sampleSettings } from "../test/mockIpc";
@@ -742,10 +742,11 @@ describe("Composer", () => {
     );
   });
 
-  it("searches @ file references and inserts the selected path without sending", async () => {
+  it("keeps a single-root file selection when the project primary changes before sending", async () => {
     const onSearchFiles = vi.fn(async () => [
       {
         path: "src/main.ts",
+        absolutePath: "/repo/src/main.ts",
         fileName: "main.ts",
         root: "/repo",
         matchType: "file",
@@ -754,20 +755,54 @@ describe("Composer", () => {
       },
     ]);
     const ipc = createMockIpc({ filesSearch: onSearchFiles });
-    renderWithProviders(<Composer {...baseProps()} />, { ipc });
+    const props = baseProps({ folderRevision: 1 });
+    const view = renderWithProviders(<Composer {...props} />, { ipc });
     const input = screen.getByRole("textbox", { name: "Message Codex…" });
     fireEvent.change(input, { target: { value: "@src" } });
     expect(await screen.findByRole("button", { name: /src\/main\.ts/ })).toBeInTheDocument();
     fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(input).toHaveValue("@src/main.ts "));
     expect(onSearchFiles).toHaveBeenCalledWith(sessionTarget("thread-1"), "src");
     expect(ipc.threadSend).not.toHaveBeenCalled();
+    view.rerender(<Composer {...props} multiRoot folderRevision={2} />);
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(ipc.threadSend).toHaveBeenCalledWith("thread-1", "@/repo/src/main.ts", []));
+  });
+
+  it.each(["draft", "queue"])("uses the selected absolute path in a single-root project %s", async (delivery) => {
+    const props = baseProps({
+      snapshot: delivery === "draft" ? null : makeSnapshot({ status: "running", activeTurnId: "turn-1" }),
+    });
+    const ipc = createMockIpc({
+      filesSearch: vi.fn(async () => [{
+        path: "same.md",
+        absolutePath: "/repo one/same.md",
+        root: "/repo one",
+        fileName: "same.md",
+        matchType: "file",
+        score: 1,
+        indices: null,
+      }]),
+    });
+    renderWithProviders(<Composer {...props} />, { ipc });
+    const input = screen.getByRole("textbox", { name: "Message Codex…" });
+    fireEvent.change(input, { target: { value: "@same" } });
+    fireEvent.click(await screen.findByRole("button", { name: /same\.md/ }));
+    const text = '@"/repo one/same.md"';
+    if (delivery === "draft") {
+      fireEvent.blur(window);
+      await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(projectTarget(1), { text: text + " ", attachments: [] }));
+    } else {
+      fireEvent.click(screen.getByRole("button", { name: "Choose how to deliver the message" }));
+      fireEvent.click(screen.getByRole("menuitem", { name: /Queue/ }));
+      await waitFor(() => expect(ipc.threadQueueAdd).toHaveBeenCalledWith("thread-1", text, [], "turn-1"));
+    }
   });
 
   it("does not select a mention when Enter has Shift or scheduling modifiers", async () => {
     const onSearchFiles = vi.fn(async () => [
       {
         path: "src/main.ts",
+        absolutePath: "/repo/src/main.ts",
         fileName: "main.ts",
         root: "/repo",
         matchType: "file",
@@ -790,10 +825,11 @@ describe("Composer", () => {
     await waitFor(() => expect(ipc.threadSteer).toHaveBeenCalledWith("thread-1", "@src", [], "turn-1"));
   });
 
-  it("quotes mention paths that contain whitespace", async () => {
+  it("quotes relative mention paths in independent conversations", async () => {
     const onSearchFiles = vi.fn(async () => [
       {
         path: "docs/My File.md",
+        absolutePath: "/repo/docs/My File.md",
         fileName: "My File.md",
         root: "/repo",
         matchType: "file",
@@ -802,7 +838,8 @@ describe("Composer", () => {
       },
     ]);
     const ipc = createMockIpc({ filesSearch: onSearchFiles });
-    renderWithProviders(<Composer {...baseProps()} />, { ipc });
+    const props = baseProps({ snapshot: makeSnapshot({ projectId: null, directoryId: 1 }) });
+    renderWithProviders(<Composer {...props} />, { ipc });
     const input = screen.getByRole("textbox", { name: "Message Codex…" });
     fireEvent.change(input, { target: { value: "@doc" } });
     expect(await screen.findByRole("button", { name: /My File\.md/ })).toBeInTheDocument();
@@ -971,5 +1008,144 @@ describe("independent first-turn recovery", () => {
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
     fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
     expect(ipc.threadStart).not.toHaveBeenCalled();
+  });
+
+  it("distinguishes same-named files across roots and inserts the chosen absolute path", async () => {
+    const onSearchFiles = vi.fn(async () => [
+      {
+        path: "src/main.ts",
+        absolutePath: "/repo/one/src/main.ts",
+        fileName: "main.ts",
+        root: "/repo/one",
+        matchType: "file",
+        score: 1,
+        indices: null,
+      },
+      {
+        path: "src/main.ts",
+        absolutePath: "/repo/two/src/main.ts",
+        fileName: "main.ts",
+        root: "/repo/two",
+        matchType: "file",
+        score: 1,
+        indices: null,
+      },
+    ]);
+    const ipc = createMockIpc({ filesSearch: onSearchFiles });
+    renderWithProviders(<Composer {...baseProps({ multiRoot: true })} />, { ipc });
+    const input = screen.getByRole("textbox", { name: "Message Codex…" });
+    fireEvent.change(input, { target: { value: "@main" } });
+    const rows = await screen.findAllByRole("button", { name: /src\/main\.ts/ });
+    expect(rows).toHaveLength(2);
+    expect(screen.getByText("/repo/one")).toBeVisible();
+    expect(screen.getByText("/repo/two")).toBeVisible();
+    fireEvent.click(rows[1]);
+    await waitFor(() => expect(input).toHaveValue("@/repo/two/src/main.ts "));
+  });
+
+  it("quotes multi-root paths with spaces and quotes", async () => {
+    const onSearchFiles = vi.fn(async () => [
+      {
+        path: 'notes/"quoted" file.md',
+        absolutePath: '/work/a b/notes/"quoted" file.md',
+        fileName: '"quoted" file.md',
+        root: "/work/a b",
+        matchType: "file",
+        score: 1,
+        indices: null,
+      },
+    ]);
+    const ipc = createMockIpc({ filesSearch: onSearchFiles });
+    renderWithProviders(<Composer {...baseProps({ multiRoot: true })} />, { ipc });
+    const input = screen.getByRole("textbox", { name: "Message Codex…" });
+    fireEvent.change(input, { target: { value: "@file" } });
+    fireEvent.click(await screen.findByRole("button", { name: /quoted/ }));
+    await waitFor(() =>
+      expect(input).toHaveValue('@"/work/a b/notes/\\"quoted\\" file.md" '),
+    );
+  });
+
+  it("formats cross-drive Windows paths as unambiguous quoted references", async () => {
+    const onSearchFiles = vi.fn(async () => [
+      {
+        path: "src\\main.ts",
+        absolutePath: "C:\\work\\my repo\\src\\main.ts",
+        fileName: "main.ts",
+        root: "C:\\work\\my repo",
+        matchType: "file",
+        score: 1,
+        indices: null,
+      },
+    ]);
+    const ipc = createMockIpc({ filesSearch: onSearchFiles });
+    renderWithProviders(<Composer {...baseProps({ multiRoot: true })} />, { ipc });
+    const input = screen.getByRole("textbox", { name: "Message Codex…" });
+    fireEvent.change(input, { target: { value: "@main" } });
+    expect(await screen.findByText("C:\\work\\my repo")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: /main\.ts/ }));
+    await waitFor(() => expect(input).toHaveValue('@"C:\\work\\my repo\\src\\main.ts" '));
+  });
+
+  it("clears stale mentions and ignores older results after the folder revision changes", async () => {
+    let resolveOld!: (files: FileSearchResult[]) => void;
+    let resolveNew!: (files: FileSearchResult[]) => void;
+    const oldSearch = new Promise<FileSearchResult[]>((resolve) => { resolveOld = resolve; });
+    const newSearch = new Promise<FileSearchResult[]>((resolve) => { resolveNew = resolve; });
+    const onSearchFiles = vi.fn<RelayIpc["filesSearch"]>()
+      .mockReturnValueOnce(oldSearch)
+      .mockReturnValueOnce(newSearch);
+    const ipc = createMockIpc({ filesSearch: onSearchFiles });
+    const props = baseProps({ multiRoot: true, folderRevision: 1 });
+    const view = renderWithProviders(<Composer {...props} />, { ipc });
+    const input = screen.getByRole("textbox", { name: "Message Codex…" });
+    fireEvent.change(input, { target: { value: "@same" } });
+    await waitFor(() => expect(onSearchFiles).toHaveBeenCalledTimes(1));
+    view.rerender(<Composer {...props} folderRevision={2} />);
+    await waitFor(() => expect(onSearchFiles).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      resolveOld([{
+        path: "same.md",
+        absolutePath: "/repo/old/same.md",
+        fileName: "same.md",
+        root: "/repo/old",
+        matchType: "file",
+        score: 1,
+        indices: null,
+      }]);
+    });
+    expect(screen.queryByText("same.md")).toBeNull();
+    await act(async () => {
+      resolveNew([{
+        path: "same.md",
+        absolutePath: "/repo/new/same.md",
+        fileName: "same.md",
+        root: "/repo/new",
+        matchType: "file",
+        score: 1,
+        indices: null,
+      }]);
+    });
+    expect(await screen.findByText("/repo/new")).toBeVisible();
+  });
+
+  it("applies newly read Codex defaults to a draft with no explicit selection", async () => {
+    const baseModel = sampleModels[0];
+    const models = [
+      { ...baseModel, id: "model-a", model: "model-a", displayName: "Model A", defaultReasoningEffort: "low", isDefault: true },
+      { ...baseModel, id: "model-b", model: "model-b", displayName: "Model B", defaultReasoningEffort: "high", isDefault: false },
+    ];
+    const props = baseProps({
+      snapshot: null,
+      target: projectTarget(1),
+      models,
+      defaults: { model: "model-a", thinking: "low", approvalPreset: "readOnly" },
+    });
+    const view = renderWithProviders(<Composer {...props} />);
+    expect(await screen.findByRole("button", { name: "Model, Model A" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Thinking level, Low" })).toBeEnabled();
+    view.rerender(<Composer {...props} defaults={{ model: "model-b", thinking: "high", approvalPreset: "fullAccess" }} />);
+    expect(await screen.findByRole("button", { name: "Model, Model B" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Thinking level, High" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Approval, Full access · Codex default" })).toBeEnabled();
   });
 });

@@ -4,7 +4,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { resolveLanguage, translate } from "../i18n";
 import { errorMessage } from "../lib/errors";
 import { flushDrafts } from "./useComposerInput";
-import { queryKeys } from "../lib/queries";
+import { invalidateProjects, queryKeys } from "../lib/queries";
 import type { AppNotification, CoreEvent, SessionScope } from "../lib/ipc";
 import { useAppStore } from "../stores/appStore";
 import { createThreadSync } from "../stores/threadSync";
@@ -51,7 +51,7 @@ export function useCoreEvents() {
         case "catalogChanged": {
           switch (event.catalog) {
             case "projects":
-              void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
+              void invalidateProjects(queryClient);
               break;
             case "models":
               void queryClient.invalidateQueries({ queryKey: queryKeys.models });
