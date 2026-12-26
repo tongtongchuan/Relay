@@ -780,11 +780,14 @@ impl RuntimeService {
         let lifetime = self.target_lifetime(&ConversationTarget::session(thread_id))?;
         let session = self.inner.store.visible_session(thread_id)?;
         let location = &lifetime.location;
+        let sandbox = presets::thread_overrides(&session.options)
+            .approval
+            .map(|approval| approval.sandbox);
         let response = lifetime
             .run(
                 self.inner
                     .engine
-                    .fork_thread(thread_id, location.checked_cwd()?),
+                    .fork_thread(thread_id, location.checked_cwd()?, sandbox),
             )
             .await?;
         let new_thread_id = response.thread.id.clone();

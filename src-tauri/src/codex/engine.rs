@@ -17,8 +17,8 @@ use super::mapping;
 use super::process::CodexLaunch;
 use super::protocol::{
     CollaborationModeListResponse, FuzzyFileSearchParams, FuzzyFileSearchResponse, ModelListParams,
-    ModelListResponse, ThreadForkParams, ThreadForkResponse, ThreadGoalSetParams, ThreadIdParams,
-    ThreadListParams, ThreadListResponse, ThreadNameSetParams, ThreadReadParams,
+    ModelListResponse, SandboxMode, ThreadForkParams, ThreadForkResponse, ThreadGoalSetParams,
+    ThreadIdParams, ThreadListParams, ThreadListResponse, ThreadNameSetParams, ThreadReadParams,
     ThreadReadResponse,
 };
 use super::resolver;
@@ -133,7 +133,12 @@ impl ProcessCodexEngine {
         Ok(mapping::map_defaults(&response["config"]))
     }
 
-    pub async fn fork_thread(&self, thread_id: &str, cwd: &str) -> CoreResult<ThreadForkResponse> {
+    pub async fn fork_thread(
+        &self,
+        thread_id: &str,
+        cwd: &str,
+        sandbox: Option<SandboxMode>,
+    ) -> CoreResult<ThreadForkResponse> {
         let transport = self.spawn_initialized(Some(PathBuf::from(cwd))).await?;
         let result = transport
             .request::<ThreadForkResponse>(
@@ -141,6 +146,7 @@ impl ProcessCodexEngine {
                 serde_json::to_value(ThreadForkParams {
                     thread_id: thread_id.to_string(),
                     cwd: Some(cwd.to_string()),
+                    sandbox,
                     // The new runtime immediately performs the authoritative read.
                     exclude_turns: Some(true),
                 })?,

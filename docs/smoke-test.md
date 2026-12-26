@@ -55,5 +55,6 @@ Run this checklist on macOS, Windows, and Linux before promoting a release.
 
 - Verify light, dark, and system themes; Simplified Chinese, English, and system language; and fixed keyboard shortcuts.
 - Verify default approval preset only affects newly created sessions.
+- Add a folder that Codex does not know yet and whose `.codex/config.toml` defines an MCP server with a harmless command, for example one that creates a file. Start a session there with "Workspace write" and another with "Full access". Confirm the command does not run and Codex's own `config.toml` gets no `trust_level` for that folder.
 - Check the updater panel reports the current version and handles both up-to-date and update-available responses.
 - With a turn running, install an available update and confirm Relay warns, stops all Codex processes, installs, and relaunches without auto-resuming the turn.

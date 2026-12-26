@@ -831,6 +831,44 @@ async fn goal_fork_and_plan_mode_round_trip() {
     harness.runtime.close_all().await.unwrap();
 }
 
+// A fork is a new thread, see `presets::thread_overrides`.
+#[tokio::test]
+async fn forks_start_read_only_unless_codex_decides() {
+    let harness = harness("complete").await;
+    for (preset, sandbox) in [
+        (ApprovalPreset::CodexDefault, None),
+        (ApprovalPreset::WorkspaceWrite, Some("read-only")),
+        (ApprovalPreset::FullAccess, Some("read-only")),
+    ] {
+        let options = DraftOptions {
+            approval_preset: Some(preset),
+            ..Default::default()
+        };
+        let draft = DraftInput {
+            options,
+            ..message("original")
+        };
+        let original = harness
+            .runtime
+            .start_thread(&ConversationTarget::project(harness.project_id), draft)
+            .await
+            .unwrap();
+        wait_snapshot(
+            &harness.runtime,
+            &original.thread_id,
+            "original idle",
+            |s| s.status == ThreadLifecycleStatus::Idle,
+        )
+        .await;
+        let forked = harness.runtime.fork(&original.thread_id).await.unwrap();
+        assert_eq!(forked.options.approval_preset, preset);
+        let forks = requests(&harness.log_path, "thread/fork");
+        let params = &forks.last().unwrap()["params"];
+        assert_eq!(params.get("sandbox").and_then(Value::as_str), sandbox);
+    }
+    harness.runtime.close_all().await.unwrap();
+}
+
 #[tokio::test]
 async fn first_turn_uses_submitted_options_and_reopening_keeps_them() {
     let harness = harness("complete").await;
@@ -876,7 +914,8 @@ async fn first_turn_uses_submitted_options_and_reopening_keeps_them() {
         starts[0]["params"]["config"]["model_reasoning_effort"],
         "high"
     );
-    assert_eq!(starts[0]["params"]["sandbox"], "workspace-write");
+    // The chosen sandbox goes with every turn, see `presets::thread_overrides`.
+    assert_eq!(starts[0]["params"]["sandbox"], "read-only");
     assert_eq!(
         requests(&harness.log_path, "collaborationMode/list").len(),
         1
@@ -992,8 +1031,8 @@ async fn only_an_explicit_approval_selection_overrides_the_app_default() {
         })
         .unwrap();
     for (preset, expected) in [
-        (Some(ApprovalPreset::ReadOnly), "read-only"),
-        (None, "workspace-write"),
+        (Some(ApprovalPreset::ReadOnly), "readOnly"),
+        (None, "workspaceWrite"),
     ] {
         let options = DraftOptions {
             thinking: Some("high".into()),
@@ -1015,8 +1054,13 @@ async fn only_an_explicit_approval_selection_overrides_the_app_default() {
             snapshot.options.approval_preset,
             preset.unwrap_or(ApprovalPreset::WorkspaceWrite)
         );
-        let starts = requests(&harness.log_path, "thread/start");
-        assert_eq!(starts.last().unwrap()["params"]["sandbox"], expected);
+        wait_snapshot(&harness.runtime, &snapshot.thread_id, "first turn", |s| {
+            s.status == ThreadLifecycleStatus::Idle
+        })
+        .await;
+        let turns = requests(&harness.log_path, "turn/start");
+        let policy = &turns.last().unwrap()["params"]["sandboxPolicy"];
+        assert_eq!(policy["type"], expected);
     }
     harness.runtime.close_all().await.unwrap();
 }
