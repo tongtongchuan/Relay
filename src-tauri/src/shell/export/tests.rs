@@ -272,6 +272,127 @@ fn attachment_labels_and_log_credentials_are_safe_before_markdown_escaping() {
 }
 
 #[test]
+fn cookie_labels_keep_table_cells_while_credentials_are_masked() {
+    let mut snapshot = sample();
+    let table = "| Item | Cost |\n| --- | --- |\n| Cookie: oatmeal | $3 |";
+    snapshot.items[0].kind = crate::core::model::TimelineItemKind::AssistantMessage {
+        text: format!(
+            "{table}\n| Cookie: a=private; b=hidden | $4 |\n| Authorization: Basic hidden | $5 |\n| short |\n\ncookie=private\n\"cookie\": \"hidden\"\nSet-Cookie: session=private; Secure\n\n```text\nCookie: auth=private|hidden\n```"
+        ),
+    };
+    let md = render(&snapshot, &ExportOptions::default(), En);
+    assert!(md.contains(table));
+    assert!(md.contains("| $4 |") && md.contains("| $5 |"));
+    assert!(!md.contains("private") && !md.contains("hidden"), "{md}");
+}
+
+#[test]
+fn paginated_cut_cannot_discard_a_persisted_user_message() {
+    let saved = sample();
+    let mut live = sample();
+    live.items.remove(0);
+    live.running = true;
+    live.turns[0].status = "inProgress".into();
+    assert_eq!(
+        saved.with_live_turn(live, "turn").unwrap_err().code,
+        crate::core::errors::codes::HISTORY_INCOMPLETE
+    );
+}
+
+#[test]
+fn partial_fences_in_quotes_and_lists_leave_the_next_role_visible() {
+    use pulldown_cmark::{Event, HeadingLevel, Parser, Tag};
+    for text in [
+        "> ```rust\n> let x = 1;",
+        "> > ~~~\n> > partial",
+        "- ```rust\n  partial",
+        "    ```\n    code",
+        "  ```\n  partial",
+        "```\n",
+        "~~~\npartial",
+        "```rust\n> ```",
+        "> ```\n> complete\n> ```",
+        "````md\n```\ninner\n```\n````",
+    ] {
+        let mut snapshot = sample();
+        snapshot.items[0].kind = crate::core::model::TimelineItemKind::UserMessage {
+            text: text.into(),
+            attachments: vec![],
+        };
+        let md = render(&snapshot, &ExportOptions::default(), En);
+        let headings: Vec<_> = Parser::new(&md)
+            .into_offset_iter()
+            .filter_map(|(event, range)| {
+                matches!(
+                    event,
+                    Event::Start(Tag::Heading {
+                        level: HeadingLevel::H2,
+                        ..
+                    })
+                )
+                .then(|| md[range].trim())
+            })
+            .collect();
+        assert_eq!(headings, ["## User", "## Plan", "## Codex"], "{md}");
+    }
+}
+
+#[test]
+fn fragments_keep_literal_single_tildes_and_locate_following_text() {
+    let mut snapshot = sample();
+    snapshot.items[0].kind = crate::core::model::TimelineItemKind::AssistantMessage {
+        text: "~abc~ next 🧭 ~~删除~~ ~中文~".into(),
+    };
+    let fragment = &snapshot.fragments()[0];
+    assert_eq!(fragment.display, "~abc~ next 🧭 删除 ~中文~");
+    assert_eq!(fragment.display_utf16(6..10), Some(6..10));
+    for needle in ["~", "next", "删除", "中文"] {
+        let start = fragment.display.find(needle).unwrap();
+        let spans = fragment.source_ranges(start..start + needle.len()).unwrap();
+        assert_eq!(&fragment.source[spans[0].clone()], needle);
+    }
+    let last = fragment.display.len() - 1;
+    let closing = fragment.source_ranges(last..last + 1).unwrap();
+    assert_eq!(closing.len(), 1);
+    assert_eq!(closing[0], fragment.source.len() - 1..fragment.source.len());
+}
+
+#[test]
+fn only_trailing_markers_with_absolute_locations_become_attachments() {
+    let mut snapshot = sample();
+    for line in [
+        "[Attachment: Meet at noon]",
+        "[Attachment: notes at 9:30]",
+        "[Attachment: a at C:relative]",
+    ] {
+        let user = serde_json::from_value(json!({
+            "type":"userMessage","id":"u","content":[{"type":"text","text":line}]
+        }))
+        .unwrap();
+        snapshot.items[0] = mapping::map_item("turn", &user, 0);
+        let fragments = snapshot.fragments();
+        assert_eq!(fragments[0].display, line);
+        assert_eq!(fragments[1].kind, FragmentKind::Plan);
+        assert!(render(&snapshot, &ExportOptions::default(), En).contains(line));
+    }
+    let user = serde_json::from_value(json!({
+        "type":"userMessage","id":"u","content":[{"type":"text","text":
+            "hello\r\n[Attachment: a.txt at C:\\private\\a.txt]\r\n[Attachment: b.txt at /private/b.txt]\n"}]
+    })).unwrap();
+    snapshot.items[0] = mapping::map_item("turn", &user, 0);
+    assert_eq!(
+        snapshot
+            .fragments()
+            .iter()
+            .take(3)
+            .map(|f| f.display.as_str())
+            .collect::<Vec<_>>(),
+        ["hello", "a.txt", "b.txt"]
+    );
+    assert!(!render(&snapshot, &ExportOptions::default(), En).contains("private"));
+}
+
+#[test]
 fn read_only_destination_is_preserved_even_in_a_writable_directory() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("locked.md");

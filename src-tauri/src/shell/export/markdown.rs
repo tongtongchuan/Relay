@@ -1,6 +1,6 @@
-use std::{fmt::Write, sync::LazyLock};
+use std::{borrow::Cow, fmt::Write, sync::LazyLock};
 
-use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
 use regex::Regex;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -17,21 +17,48 @@ pub(super) fn title(history: &HistorySnapshot, lang: ShellLanguage) -> String {
         }
         .to_owned();
     }
-    redact(title)
+    redact(title).into_owned()
 }
 
 // Only mapped timeline fields reach this serializer. Also mask recognizable
 // credentials pasted into text or printed by a selected command.
-fn redact(text: &str) -> String {
-    static CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
+static CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
             r"(?i)\bbearer[ \t]+[a-z0-9._~+/=-]{6,}|\bsk-[a-z0-9_-]{16,}|",
-            r"\b(?:set-cookie|cookie|authorization)[ \t]*:[^\r\n]*|",
-            r"\b(?:[a-z0-9_-]*api[_-]?key|(?:[a-z0-9]+[_-])*token|password|authorization|cookie|client_secret)",
-            r#"["']?[ \t]*[:=][ \t]*(?:(?:bearer|basic)[ \t]+)?(?:"[^"\n]*"|'[^'\n]*'|[^\s,;]+)"#,
+            // A cookie header contains a name=value pair. A label like
+            // "Cookie: oatmeal" is ordinary prose, including in tables.
+            r"\b(?:set-cookie|cookie)[ \t]*:[ \t]*[^=;\s]+[ \t]*=[^\r\n]*|",
+            r"\bauthorization[ \t]*:[^\r\n]*|",
+            r#"\b(?:cookie(?:[ \t]*=|["'][ \t]*:)|"#,
+            r#"(?:[a-z0-9_-]*api[_-]?key|(?:[a-z0-9]+[_-])*token|password|authorization|client_secret)["']?[ \t]*[:=])"#,
+            r#"[ \t]*(?:(?:bearer|basic)[ \t]+)?(?:"[^"\n]*"|'[^'\n]*'|[^\s,;]+)"#,
         )).expect("constant credential patterns")
-    });
-    CREDENTIAL.replace_all(text, "[redacted]").into_owned()
+});
+
+fn redact(text: &str) -> Cow<'_, str> {
+    CREDENTIAL.replace_all(text, "[redacted]")
+}
+
+fn redact_markdown(text: String) -> String {
+    if !CREDENTIAL.is_match(&text) {
+        return text;
+    }
+    if !text.contains('|') {
+        return redact(&text).into_owned();
+    }
+    // Only real cell boundaries stop header redaction. Pipes inside a log
+    // or an escaped cell can be part of the credential itself.
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0;
+    for (event, range) in Parser::new_ext(&text, Options::ENABLE_TABLES).into_offset_iter() {
+        if matches!(event, Event::Start(Tag::TableCell)) {
+            out.push_str(&redact(&text[start..range.start]));
+            start = range.end;
+            out.push_str(&redact(&text[range]));
+        }
+    }
+    out.push_str(&redact(&text[start..]));
+    out
 }
 
 fn timestamp(ms: i64) -> Option<String> {
@@ -69,24 +96,21 @@ fn body(out: &mut String, value: &str) {
     if !value.ends_with('\n') {
         out.push('\n')
     }
-    // A streaming message may stop mid-fence. Close it before the next role.
-    for (event, range) in Parser::new(value).into_offset_iter() {
-        if let Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) = event {
-            if range.end < value.trim_end().len() {
-                continue;
-            }
-            let block = &value[range];
-            let marker = block.chars().next().unwrap_or('`');
-            let count = block.chars().take_while(|&ch| ch == marker).count();
-            let last = block
-                .lines()
-                .next_back()
-                .unwrap_or("")
-                .trim_start_matches([' ', '>', '\t'])
-                .trim_end();
-            if !block.contains('\n') || last.len() < count || !last.chars().all(|c| c == marker) {
-                out.extend(std::iter::repeat_n(marker, count));
+    // A list or quote can end its own fenced block. Only close a fence
+    // that would actually consume the following top-level role heading.
+    if value.contains("```") || value.contains("~~~") {
+        let probe = format!("{value}\n\n## next");
+        for (event, range) in Parser::new(&probe).into_offset_iter() {
+            if matches!(
+                event,
+                Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_)))
+            ) && range.end > value.len() + 2
+            {
+                let opening = probe[range].trim_start();
+                let marker = if opening.starts_with('~') { '~' } else { '`' };
+                out.extend(opening.chars().take_while(|&ch| ch == marker));
                 out.push('\n');
+                break;
             }
         }
     }
@@ -180,5 +204,5 @@ pub(super) fn render(
             _ => {}
         }
     }
-    redact(&out)
+    redact_markdown(out)
 }

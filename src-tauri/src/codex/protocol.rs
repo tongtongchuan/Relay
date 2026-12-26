@@ -430,7 +430,13 @@ pub struct Thread {
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
-    pub turns: Vec<Turn>,
+    pub turns: Option<Vec<Turn>>,
+}
+
+impl Thread {
+    pub fn turns(&self) -> &[Turn] {
+        self.turns.as_deref().unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -467,7 +473,7 @@ pub struct Turn {
     #[serde(default)]
     pub items_view: ItemsView,
     #[serde(default)]
-    pub items: Vec<ThreadItem>,
+    pub items: Option<Vec<ThreadItem>>,
     #[serde(default)]
     pub status: String,
     #[serde(default)]
@@ -545,7 +551,7 @@ pub enum ThreadItem {
     UserMessage {
         id: String,
         #[serde(default)]
-        content: Vec<UserInput>,
+        content: Option<Vec<UserInput>>,
         #[serde(default)]
         client_id: Option<String>,
     },
@@ -553,7 +559,7 @@ pub enum ThreadItem {
     AgentMessage {
         id: String,
         #[serde(default)]
-        text: String,
+        text: Option<String>,
         #[serde(default)]
         phase: Option<String>,
     },
@@ -583,7 +589,7 @@ pub enum ThreadItem {
     FileChange {
         id: String,
         #[serde(default)]
-        changes: Vec<FileUpdateChange>,
+        changes: Option<Vec<FileUpdateChange>>,
         status: String,
     },
     #[serde(rename = "mcpToolCall")]
@@ -619,7 +625,7 @@ pub enum ThreadItem {
     Plan {
         id: String,
         #[serde(default)]
-        text: String,
+        text: Option<String>,
     },
     #[serde(rename = "contextCompaction")]
     ContextCompaction { id: String },
@@ -674,6 +680,17 @@ pub enum ThreadItem {
 }
 
 impl ThreadItem {
+    // A present, empty body is valid (notably on item/started). Keep
+    // omitted bodies distinguishable even when the UI can show a placeholder.
+    pub fn has_body(&self) -> bool {
+        match self {
+            Self::UserMessage { content, .. } => content.is_some(),
+            Self::AgentMessage { text, .. } | Self::Plan { text, .. } => text.is_some(),
+            Self::FileChange { changes, .. } => changes.is_some(),
+            _ => true,
+        }
+    }
+
     pub fn id(&self) -> &str {
         match self {
             Self::UserMessage { id, .. }

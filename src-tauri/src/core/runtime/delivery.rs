@@ -109,6 +109,7 @@ impl RuntimeState {
         {
             return false;
         }
+        self.history.gap |= self.missing_submitted_input();
         self.conversation_turn = None;
         true
     }

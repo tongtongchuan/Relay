@@ -5186,7 +5186,16 @@ async fn history_pages_without_opening_and_rejects_gaps_and_invisible_sessions()
     }
     thread["turns"].as_array_mut().unwrap().truncate(1);
     thread["historyMode"] = "paginated".into();
-    for mode in ["deferred", "unsupported", "partial", "changed", "slow"] {
+    for mode in [
+        "deferred",
+        "unsupported",
+        "partial",
+        "changed",
+        "wrong_probe",
+        "empty_probe",
+        "wrong_anchor",
+        "slow",
+    ] {
         thread["historyTest"] = mode.into();
         fs::write(&path, thread.to_string()).unwrap();
         match mode {
@@ -5212,7 +5221,8 @@ async fn history_pages_without_opening_and_rejects_gaps_and_invisible_sessions()
             }
             _ => assert_eq!(
                 core.read_history(&id).await.unwrap_err().code,
-                codes::HISTORY_INCOMPLETE
+                codes::HISTORY_INCOMPLETE,
+                "{mode}"
             ),
         }
     }
@@ -5221,6 +5231,127 @@ async fn history_pages_without_opening_and_rejects_gaps_and_invisible_sessions()
         core.read_history(&id).await.unwrap_err().code,
         codes::SESSION_NOT_FOUND
     );
+}
+
+async fn wait_for_history_delta(events: &mut broadcast::Receiver<CoreEvent>, id: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let CoreEvent::Thread {
+                thread_id, event, ..
+            } = events.recv().await.unwrap()
+                && thread_id == id
+                && matches!(*event, ThreadEvent::TimelineItemDelta { .. })
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn history_rejects_orphan_deltas_until_storage_recovers_the_reply() {
+    let (h, dir) = harness("history_orphan").await;
+    let project = add_project(&h.core, &dir).await;
+    let mut events = h.core.subscribe_events();
+    let id = h
+        .core
+        .start_thread(&ConversationTarget::project(project.id), message("prompt"))
+        .await
+        .unwrap()
+        .thread_id;
+    wait_for_history_delta(&mut events, &id).await;
+    assert_eq!(
+        h.core.read_history(&id).await.unwrap_err().code,
+        codes::HISTORY_INCOMPLETE
+    );
+    std::fs::write(h._dir.path().join("state/continue"), "").unwrap();
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+    let cut = h.core.read_history(&id).await.unwrap();
+    assert_eq!(
+        cut.fragments()
+            .iter()
+            .map(|f| f.display.as_str())
+            .collect::<Vec<_>>(),
+        ["prompt", "lost", "next"]
+    );
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn history_waits_for_the_acknowledged_user_item_before_exporting() {
+    let (h, dir) = harness("history_unloaded_input").await;
+    let project = add_project(&h.core, &dir).await;
+    let mut events = h.core.subscribe_events();
+    let id = h
+        .core
+        .start_thread(&ConversationTarget::project(project.id), message("prompt"))
+        .await
+        .unwrap()
+        .thread_id;
+    assert_eq!(
+        h.core.read_history(&id).await.unwrap_err().code,
+        codes::HISTORY_INCOMPLETE
+    );
+    std::fs::write(h._dir.path().join("state/continue"), "").unwrap();
+    wait_for_history_delta(&mut events, &id).await;
+    let cut = h.core.read_history(&id).await.unwrap();
+    assert!(cut.running);
+    assert_eq!(
+        cut.fragments()
+            .iter()
+            .map(|f| f.display.as_str())
+            .collect::<Vec<_>>(),
+        ["prompt", "next"]
+    );
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn history_checks_cached_legacy_bodies_as_strictly_as_unopened_threads() {
+    use serde_json::json;
+    use std::fs;
+    let (h, dir) = harness("complete").await;
+    let project = add_project(&h.core, &dir).await;
+    let mut events = h.core.subscribe_events();
+    let id = h
+        .core
+        .start_thread(&ConversationTarget::project(project.id), message("prompt"))
+        .await
+        .unwrap()
+        .thread_id;
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+    h.core.shutdown().await.unwrap();
+    let path = h._dir.path().join("state").join(format!("{id}.json"));
+    let mut thread: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for invalid in [
+        json!({"id":"t","status":"completed"}),
+        json!({"id":"t","status":"completed","items":[{"type":"agentMessage","id":"a"}]}),
+        json!({"id":"t","status":"completed","items":[{"type":"userMessage","id":"u"}]}),
+        json!({"id":"t","status":"completed","items":[{"type":"plan","id":"p"}]}),
+        json!({"id":"t","status":"completed","items":[{"type":"fileChange","id":"f","status":"completed"}]}),
+    ] {
+        thread["turns"][0] = invalid;
+        fs::write(&path, thread.to_string()).unwrap();
+        assert_eq!(
+            h.core.read_history(&id).await.unwrap_err().code,
+            codes::HISTORY_INCOMPLETE
+        );
+        h.core.open_thread(&id).await.unwrap();
+        assert_eq!(
+            h.core.read_history(&id).await.unwrap_err().code,
+            codes::HISTORY_INCOMPLETE
+        );
+        h.core.shutdown().await.unwrap();
+    }
+    thread["turns"][0] = json!({"id":"t","status":"completed","items":[]});
+    fs::write(&path, thread.to_string()).unwrap();
+    h.core.open_thread(&id).await.unwrap();
+    let empty = h.core.read_history(&id).await.unwrap();
+    assert_eq!(empty.turns.len(), 1);
+    assert!(empty.items.is_empty());
+    h.core.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -5249,17 +5380,7 @@ async fn check_stream_history(independent: bool) {
     };
     let mut events = core.subscribe_events();
     let id = core.start_thread(&target, input).await.unwrap().thread_id;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let CoreEvent::Thread { event, .. } = events.recv().await.unwrap()
-                && matches!(*event, ThreadEvent::TimelineItemDelta { .. })
-            {
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_history_delta(&mut events, &id).await;
     let queued = core
         .queue_message(&id, "unsent", &[], "turn-1")
         .await
@@ -5309,17 +5430,7 @@ async fn history_after_reopening_pages_the_compacted_prefix_and_keeps_only_the_l
     core.open_thread(&id).await.unwrap();
     let mut events = core.subscribe_events();
     core.send_message(&id, "after", &[]).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let CoreEvent::Thread { event, .. } = events.recv().await.unwrap()
-                && matches!(*event, ThreadEvent::TimelineItemDelta { .. })
-            {
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_history_delta(&mut events, &id).await;
     let cut = core.read_history(&id).await.unwrap();
     assert!(cut.running);
     assert_eq!(cut.turns.len(), 3);

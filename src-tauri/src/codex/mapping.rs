@@ -30,10 +30,19 @@ pub enum ReasoningPart {
 }
 
 #[derive(Debug, Clone)]
+pub enum DeltaKind {
+    Reply,
+    Plan,
+    Command,
+}
+
+#[derive(Debug, Clone)]
 pub enum MappedThreadEvent {
     None,
     ItemUpsert(TimelineItem),
     ItemDelta {
+        kind: DeltaKind,
+        turn_id: String,
         item_id: String,
         delta: String,
     },
@@ -218,7 +227,7 @@ pub fn map_goal(goal: Goal) -> ThreadGoal {
 
 pub fn map_history(thread: &Thread) -> Vec<TimelineItem> {
     let mut items = Vec::new();
-    for turn in &thread.turns {
+    for turn in thread.turns() {
         items.extend(map_turn_items(turn));
     }
     items
@@ -227,6 +236,8 @@ pub fn map_history(thread: &Thread) -> Vec<TimelineItem> {
 pub fn map_turn_items(turn: &Turn) -> Vec<TimelineItem> {
     let created_at = turn.started_at.unwrap_or(0).saturating_mul(1000);
     turn.items
+        .as_deref()
+        .unwrap_or_default()
         .iter()
         .map(|item| map_item(&turn.id, item, created_at))
         .collect()
@@ -246,7 +257,7 @@ fn map_item_kind(item: &ThreadItem) -> TimelineItemKind {
         ThreadItem::UserMessage { id, content, .. } => {
             let mut text_parts = Vec::new();
             let mut attachments = Vec::new();
-            for (index, input) in content.iter().enumerate() {
+            for (index, input) in content.iter().flatten().enumerate() {
                 match input {
                     UserInput::Text { text, .. } => text_parts.push(text.clone()),
                     UserInput::LocalImage { path, .. } | UserInput::LocalAudio { path } => {
@@ -278,6 +289,7 @@ fn map_item_kind(item: &ThreadItem) -> TimelineItemKind {
             // Restore them as chips, keeping their filesystem paths out of prose.
             let mut files = Vec::new();
             while let Some(marker) = text
+                .trim_end_matches(['\r', '\n'])
                 .lines()
                 .next_back()
                 .and_then(|line| line.strip_prefix("[Attachment: "))
@@ -292,7 +304,11 @@ fn map_item_kind(item: &ThreadItem) -> TimelineItemKind {
                     name: Some(display_name(name).unwrap_or_else(|| "file".into())),
                     mime_type: None,
                 });
-                text.truncate(text.rfind('\n').unwrap_or(0));
+                let prefix = text
+                    .trim_end_matches(['\r', '\n'])
+                    .rsplit_once('\n')
+                    .map_or("", |(prefix, _)| prefix.trim_end_matches('\r'));
+                text.truncate(prefix.len());
             }
             files.reverse();
             files.append(&mut attachments);
@@ -301,9 +317,9 @@ fn map_item_kind(item: &ThreadItem) -> TimelineItemKind {
                 attachments: files,
             }
         }
-        ThreadItem::AgentMessage { text, .. } => {
-            TimelineItemKind::AssistantMessage { text: text.clone() }
-        }
+        ThreadItem::AgentMessage { text, .. } => TimelineItemKind::AssistantMessage {
+            text: text.clone().unwrap_or_default(),
+        },
         ThreadItem::Reasoning {
             summary, content, ..
         } => TimelineItemKind::Reasoning {
@@ -329,7 +345,7 @@ fn map_item_kind(item: &ThreadItem) -> TimelineItemKind {
         ThreadItem::FileChange {
             changes, status, ..
         } => TimelineItemKind::FileChange {
-            files: map_changes(changes),
+            files: map_changes(changes.as_deref().unwrap_or_default()),
             status: status.clone(),
         },
         ThreadItem::McpToolCall {
@@ -368,7 +384,9 @@ fn map_item_kind(item: &ThreadItem) -> TimelineItemKind {
                 .and_then(|value| serde_json::to_string(value).ok()),
             success: *success,
         },
-        ThreadItem::Plan { text, .. } => TimelineItemKind::Plan { text: text.clone() },
+        ThreadItem::Plan { text, .. } => TimelineItemKind::Plan {
+            text: text.clone().unwrap_or_default(),
+        },
         ThreadItem::ContextCompaction { .. } => TimelineItemKind::ContextCompaction,
         ThreadItem::CollabAgentToolCall {
             tool,
@@ -466,7 +484,7 @@ pub fn map_changes(changes: &[FileUpdateChange]) -> Vec<FileDiff> {
 pub(crate) enum HistoryUpdate {
     ItemStarted,
     ItemCompleted,
-    ItemDelta,
+    ItemDelta(DeltaKind),
     ReasoningDelta(ReasoningPart),
     FilePatch,
     PlanUpdated,
@@ -476,9 +494,9 @@ pub(crate) fn history_update(method: &str) -> Option<HistoryUpdate> {
     Some(match method {
         "item/started" => HistoryUpdate::ItemStarted,
         "item/completed" => HistoryUpdate::ItemCompleted,
-        "item/agentMessage/delta" | "item/plan/delta" | "item/commandExecution/outputDelta" => {
-            HistoryUpdate::ItemDelta
-        }
+        "item/agentMessage/delta" => HistoryUpdate::ItemDelta(DeltaKind::Reply),
+        "item/plan/delta" => HistoryUpdate::ItemDelta(DeltaKind::Plan),
+        "item/commandExecution/outputDelta" => HistoryUpdate::ItemDelta(DeltaKind::Command),
         "item/reasoning/summaryTextDelta" => HistoryUpdate::ReasoningDelta(ReasoningPart::Summary),
         "item/reasoning/textDelta" => HistoryUpdate::ReasoningDelta(ReasoningPart::Content),
         "item/fileChange/patchUpdated" => HistoryUpdate::FilePatch,
@@ -489,27 +507,30 @@ pub(crate) fn history_update(method: &str) -> Option<HistoryUpdate> {
 
 fn map_history_update(update: HistoryUpdate, params: &Value) -> CoreResult<MappedThreadEvent> {
     Ok(match update {
-        HistoryUpdate::ItemStarted => {
+        HistoryUpdate::ItemStarted | HistoryUpdate::ItemCompleted => {
             let notification: ItemNotification = serde_json::from_value(params.clone())?;
-            let created_at = notification.started_at_ms.unwrap_or_else(now_ms);
+            if !notification.item.has_body() {
+                return Err(crate::core::history::incomplete(
+                    "Missing notified item body",
+                ));
+            }
+            let created_at = if matches!(update, HistoryUpdate::ItemStarted) {
+                notification.started_at_ms
+            } else {
+                notification.completed_at_ms
+            }
+            .unwrap_or_else(now_ms);
             MappedThreadEvent::ItemUpsert(map_item(
                 &notification.turn_id,
                 &notification.item,
                 created_at,
             ))
         }
-        HistoryUpdate::ItemCompleted => {
-            let notification: ItemNotification = serde_json::from_value(params.clone())?;
-            let created_at = notification.completed_at_ms.unwrap_or_else(now_ms);
-            MappedThreadEvent::ItemUpsert(map_item(
-                &notification.turn_id,
-                &notification.item,
-                created_at,
-            ))
-        }
-        HistoryUpdate::ItemDelta => {
+        HistoryUpdate::ItemDelta(kind) => {
             let notification: protocol::DeltaNotification = serde_json::from_value(params.clone())?;
             MappedThreadEvent::ItemDelta {
+                kind,
+                turn_id: notification.turn_id,
                 item_id: notification.item_id,
                 delta: notification.delta,
             }
@@ -863,15 +884,19 @@ fn attachment_marker(marker: &str) -> Option<(&str, &str)> {
     // Relay writes an absolute path. Both the name and path can contain " at ".
     for (index, delimiter) in marker.match_indices(" at ") {
         let path = &marker[index + delimiter.len()..];
-        if path.starts_with(['/', '\\'])
-            || path.as_bytes().get(1) == Some(&b':')
+        if marker[..index].trim().is_empty() {
+            continue;
+        }
+        if path.starts_with('/')
+            || path.starts_with(r"\\")
+            || matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
             || path.starts_with("https://")
             || path.starts_with("http://")
         {
             return Some((&marker[..index], path));
         }
     }
-    marker.split_once(" at ")
+    None
 }
 
 fn media_attachment(id: &str, index: usize, path: &str, audio: bool) -> Attachment {

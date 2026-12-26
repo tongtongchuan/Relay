@@ -89,7 +89,7 @@ async fn read(transport: &Transport, id: &str) -> CoreResult<HistorySnapshot> {
     }
     // Full pages can omit the revision even on paginated threads. Obtain
     // one before requesting items and check it again on the header walk.
-    let mut revision = if meta.thread.history_mode == HistoryMode::Paginated {
+    let (mut revision, probe) = if meta.thread.history_mode == HistoryMode::Paginated {
         let first: Page = transport
             .request(
                 "thread/turns/list",
@@ -97,9 +97,23 @@ async fn read(transport: &Transport, id: &str) -> CoreResult<HistorySnapshot> {
                 Some(HISTORY_TIMEOUT),
             )
             .await?;
-        first.items_revision
+        if first.data.len() > 1 || first.next_cursor.as_deref() == Some("") {
+            return Err(incomplete("Invalid first turn probe"));
+        }
+        let header = first
+            .data
+            .into_iter()
+            .next()
+            .map(serde_json::from_value::<Turn>)
+            .transpose()?
+            .as_ref()
+            .map(TurnBoundary::from);
+        (
+            first.items_revision,
+            Some((header, first.next_cursor.is_some())),
+        )
     } else {
-        None
+        (None, None)
     };
     let mut turns = Vec::new();
     let mut items = Vec::new();
@@ -139,6 +153,11 @@ async fn read(transport: &Transport, id: &str) -> CoreResult<HistorySnapshot> {
         if before == turns.len() && !pages.done {
             return Err(incomplete("No new turns"));
         }
+    }
+    if let Some((first, more)) = probe
+        && (first.as_ref() != turns.first() || more != (turns.len() > 1))
+    {
+        return Err(incomplete("First turn changed since probe"));
     }
     // The CLI can return null revisions. An independent, cheap reverse walk
     // checks missing pages, order and terminal states without decoding cursors.
@@ -191,13 +210,7 @@ fn take_items(raw: &mut Value) -> CoreResult<Vec<Value>> {
 }
 
 fn map_item(raw: Value, turn: &TurnBoundary, time: Option<i64>) -> CoreResult<TimelineItem> {
-    let missing = match raw["type"].as_str() {
-        Some("agentMessage" | "plan") => !raw["text"].is_string(),
-        Some("userMessage") => !raw["content"].is_array(),
-        Some("fileChange") => !raw["changes"].is_array(),
-        _ => false,
-    };
-    if missing || raw["outputDeferred"] == true || raw["id"].as_str().is_none_or(str::is_empty) {
+    if raw["outputDeferred"] == true || raw["id"].as_str().is_none_or(str::is_empty) {
         return Err(incomplete("Incomplete item"));
     }
     let created = time
@@ -205,11 +218,11 @@ fn map_item(raw: Value, turn: &TurnBoundary, time: Option<i64>) -> CoreResult<Ti
         .or(turn.started_at_ms)
         .unwrap_or_default();
     let id = raw["id"].as_str().unwrap_or_default().to_owned();
-    let mut item = mapping::map_item(
-        &turn.id,
-        &serde_json::from_value::<ThreadItem>(raw)?,
-        created,
-    );
+    let body = serde_json::from_value::<ThreadItem>(raw)?;
+    if !body.has_body() {
+        return Err(incomplete("Missing item body"));
+    }
+    let mut item = mapping::map_item(&turn.id, &body, created);
     // Unknown kinds are never searched/exported. Preserve their actual ID for boundaries.
     item.id = id;
     Ok(item)
@@ -228,27 +241,32 @@ async fn read_items(
         json!({"threadId":id,"turnId":turn.id,"sortDirection":"asc","limit":128,"deferImages":true}),
     );
     let mut items = Vec::new();
+    let mut anchors = summary.iter().peekable();
     while let Some(page) = pages.next().await? {
         check_revision(revision, page.items_revision)?;
         for mut entry in page.data {
             if entry["turnId"] != turn.id || entry["outputDeferred"] == true {
                 return Err(incomplete("Wrong turn or output deferred"));
             }
-            items.push(map_item(
-                entry["item"].take(),
-                turn,
-                entry["startedAtMs"].as_i64(),
-            )?);
+            // Summaries may omit or shorten text. Identity, type and order
+            // must still agree with the original protocol items.
+            let raw = entry["item"].take();
+            if let Some(anchor) = anchors.peek()
+                && anchor["id"] == raw["id"]
+            {
+                if anchor["type"] != raw["type"] {
+                    return Err(incomplete("Summary item changed type"));
+                }
+                anchors.next();
+            }
+            items.push(map_item(raw, turn, entry["startedAtMs"].as_i64())?);
         }
     }
     if items.is_empty() {
         return Err(incomplete("No items for partial turn"));
     }
-    let mut ordered = items.iter();
-    for anchor in summary {
-        if !ordered.any(|item| anchor["id"] == item.id) {
-            return Err(incomplete("Item page missing a summary anchor"));
-        }
+    if anchors.next().is_some() {
+        return Err(incomplete("Item page missing a summary anchor"));
     }
     Ok(items)
 }

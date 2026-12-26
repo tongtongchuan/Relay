@@ -19,10 +19,12 @@ A disposable Relay database also exercised the Rust reader against the same CLI.
 | `thread/read` | Metadata-only reads returned empty turns. Including turns on a paginated thread emitted a deprecation notice. |
 | `thread/turns/list` | Defaults to descending summaries. The sample summary omitted reasoning. Explicit ascending `full` returned 205 legacy turns in seven pages of up to 32, before and after archiving. |
 | `thread/items/list` | Legacy history returned -32601. Paginated history returned item envelopes in ascending order. With limit 1, passing the opaque next cursor retrieved the reply after the input. Archive reads preserved the unread position and revision. |
-| Output deferral | A synthetic successful command returned null output and `outputDeferred: true` when deferral was requested. Omitting deferral and requesting full turns both returned the saved output. |
+| Output deferral | With command deferral requested, `thread/items/list` set `outputDeferred: true` on the outer `ThreadListEntry` and returned null output. The nested `commandExecution` item has no such field in 0.179.0. Omitting deferral and requesting full turns both returned the saved output. |
 | Running turn | A streamed reply delta was visible to the runtime while all three read APIs still returned only the persisted user input. After completion the reply appeared once. |
 
-The adapter requests full turns and uses per-turn item pages for incomplete views. It checks the reverse turn order with `notLoaded` pages and compares item revisions when supplied. Legacy threads can lack a revision. No API can reconstruct output that Codex never persisted, nor detect a record silently omitted by every view. Unexpected deferred output, inconsistent views and broken cursor chains fail closed.
+The adapter requests full turns and uses per-turn item pages for incomplete views. It checks the initial paginated turn header, reverse turn order, summary item IDs and types, and item revisions when supplied. Legacy threads can lack a revision. No API can reconstruct output that Codex never persisted, nor detect a record silently omitted by every view. Unexpected deferred output, inconsistent views and broken cursor chains fail closed.
+
+An acknowledged user submission must appear in the frozen turn before export. A delayed input notification can make the next attempt succeed. An unassignable reply, plan or command delta invalidates the live cut until the gap can be resolved from storage. Empty historical turns and Codex-initiated compactions do not require a user message.
 
 ## Markdown example
 

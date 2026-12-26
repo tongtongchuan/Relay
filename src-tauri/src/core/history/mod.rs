@@ -9,6 +9,10 @@ use super::model::{TimelineItem, TimelineItemKind};
 use crate::codex::{mapping, protocol};
 use std::collections::{HashMap, HashSet};
 
+pub(crate) fn temporary_plan_id(turn_id: &str) -> String {
+    format!("plan-{turn_id}")
+}
+
 pub(crate) fn incomplete(reason: &str) -> CoreError {
     CoreError::new(
         codes::HISTORY_INCOMPLETE,
@@ -85,7 +89,7 @@ impl HistorySnapshot {
             }
             last = position;
             if matches!(item.kind, TimelineItemKind::Plan { .. })
-                && item.id != format!("plan-{turn_id}")
+                && item.id != temporary_plan_id(turn_id)
             {
                 final_plans.insert(turn_id.clone());
             }
@@ -109,7 +113,7 @@ impl HistorySnapshot {
                 || !item
                     .turn_id
                     .as_ref()
-                    .is_some_and(|id| final_plans.contains(id) && item.id == format!("plan-{id}"))
+                    .is_some_and(|id| final_plans.contains(id) && item.id == temporary_plan_id(id))
         });
         let title = title.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| {
             ordered
@@ -143,6 +147,15 @@ impl HistorySnapshot {
             .iter()
             .position(|t| t.id == active)
             .ok_or_else(|| incomplete("Active turn is not yet persisted"))?;
+        // Never drop a persisted prompt while replacing the active turn with
+        // the frozen version. A later storage read cannot date it to this cut.
+        let input = |item: &TimelineItem| {
+            item.turn_id.as_deref() == Some(active)
+                && matches!(item.kind, TimelineItemKind::UserMessage { .. })
+        };
+        if self.items.iter().any(input) && !live.items.iter().any(input) {
+            return Err(incomplete("Active turn is missing its input"));
+        }
         self.turns.truncate(index);
         let prefix: HashSet<_> = self.turns.iter().map(|t| t.id.as_str()).collect();
         self.items

@@ -2,6 +2,13 @@ use super::{RuntimeService, RuntimeState};
 use crate::codex::protocol::{HistoryMode, ItemsView, Thread, Turn};
 use crate::core::errors::CoreResult;
 use crate::core::history::{HistorySnapshot, TurnBoundary, incomplete};
+use crate::core::model::TimelineItemKind;
+
+fn has_item_bodies(turn: &Turn) -> bool {
+    turn.items
+        .as_ref()
+        .is_some_and(|items| items.iter().all(|item| item.has_body()))
+}
 
 // The UI replica flattens turns. Keep just their headers, including empty
 // turns, so a read never has to infer completion from the last message.
@@ -22,13 +29,17 @@ impl HistoryState {
 
     pub(super) fn from_thread(thread: &Thread) -> Self {
         Self {
-            turns: thread.turns.iter().map(TurnBoundary::from).collect(),
+            turns: thread.turns().iter().map(TurnBoundary::from).collect(),
             complete: thread.history_mode == HistoryMode::Legacy
-                && thread.turns.iter().all(|t| t.items_view == ItemsView::Full),
+                && thread.turns.is_some()
+                && thread
+                    .turns()
+                    .iter()
+                    .all(|t| t.items_view == ItemsView::Full && has_item_bodies(t)),
             // Even a full persisted read can omit deltas already shown in
             // an active turn. Re-check storage once that turn has ended.
             gap: thread
-                .turns
+                .turns()
                 .last()
                 .is_some_and(|t| t.status == "inProgress"),
         }
@@ -47,7 +58,9 @@ impl HistoryState {
         }
         // A start acknowledgement can use notLoaded before item/started.
         // A display summary, however, cannot stand in for earlier events.
-        if matches!(turn.items_view, ItemsView::Summary | ItemsView::Unknown) {
+        if !has_item_bodies(turn)
+            || matches!(turn.items_view, ItemsView::Summary | ItemsView::Unknown)
+        {
             self.gap = true;
         }
         let header = TurnBoundary::from(turn);
@@ -62,7 +75,21 @@ impl HistoryState {
 }
 
 impl RuntimeState {
+    // Only a Relay-acknowledged turn/start promises a user item. A Codex
+    // compaction or an empty historical turn has no such requirement.
+    pub(super) fn missing_submitted_input(&self) -> bool {
+        self.conversation_turn.as_ref().is_some_and(|turn| {
+            !self.items.iter().rev().any(|item| {
+                item.turn_id.as_ref() == Some(turn)
+                    && matches!(item.kind, TimelineItemKind::UserMessage { .. })
+            })
+        })
+    }
+
     fn capture(&self, id: &str) -> CoreResult<HistorySnapshot> {
+        if self.missing_submitted_input() {
+            return Err(incomplete("Waiting for acknowledged user input"));
+        }
         HistorySnapshot::new(
             id,
             self.title.clone(),

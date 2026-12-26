@@ -1,4 +1,4 @@
-use pulldown_cmark::{Event, Options, Parser, TagEnd};
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use std::ops::Range;
 
 use super::HistorySnapshot;
@@ -151,6 +151,19 @@ fn visible_text(source: &str) -> (String, Vec<TextSpan>) {
     let mut separator = None;
     for (event, mut range) in Parser::new_ext(source, options).into_offset_iter() {
         let text = match event {
+            // Match remark-gfm's singleTilde: false. pulldown-cmark reports
+            // both delimiters with the range of the whole struck passage.
+            Event::Start(Tag::Strikethrough) | Event::End(TagEnd::Strikethrough) => {
+                if source[range.clone()].starts_with("~~") {
+                    continue;
+                }
+                if matches!(event, Event::Start(_)) {
+                    range.end = range.start + 1;
+                } else {
+                    range.start = range.end - 1;
+                }
+                "~".into()
+            }
             Event::Code(value) => {
                 // Strip exactly the opening/closing runs. The inner text may
                 // itself contain backticks, and line breaks become spaces.

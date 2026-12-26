@@ -314,6 +314,30 @@ def handle_turn_start(request_id, params):
         while not (STATE_DIR / "release-ack").exists() and time.monotonic() < deadline:
             time.sleep(0.01)
 
+    if SCENARIO in ("history_unloaded_input", "history_orphan"):
+        ref = {"threadId": thread["id"], "turnId": turn_id}
+        unloaded = SCENARIO == "history_unloaded_input"
+        shown = dict(turn, itemsView="notLoaded", items=[]) if unloaded else turn
+        respond(request_id, {"turn": shown})
+        notify("turn/started", {"threadId": thread["id"], "turn": shown})
+        if not unloaded:
+            notify("item/agentMessage/delta", {**ref, "itemId": "missing", "delta": "lost"})
+            # A subsequent observable update lets the test wait for the orphan.
+            emit_assistant_stream(thread["id"], turn_id, "next")
+        deadline = time.monotonic() + 10
+        while not (STATE_DIR / "continue").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if unloaded:
+            notify("item/started", {**ref, "item": turn["items"][0]})
+            emit_assistant_stream(thread["id"], turn_id, "next")
+        else:
+            turn["items"].extend([
+                {"type": "agentMessage", "id": "missing", "text": "lost"},
+                {"type": "agentMessage", "id": "assistant-" + turn_id, "text": "next"},
+            ])
+            complete_turn(thread, turn)
+        return
+
     respond(request_id, {"turn": turn})
     notify("turn/started", {"threadId": thread["id"], "turn": turn})
 
@@ -796,9 +820,23 @@ def handle_request(request_id, method, params):
             if params["sortDirection"] == "desc":
                 rows.reverse()
             view = params.get("itemsView", "summary")
-            if view == "full" and mode in ("partial", "deferred", "unsupported"):
+            if view == "full" and mode in ("partial", "deferred", "unsupported", "wrong_anchor"):
                 view = "summary"
-            rows = [dict(t, itemsView=view, items=t["items"] if view == "full" else []) for t in rows]
+            if view == "summary":
+                rows = [dict(t, itemsView=view, items=[{
+                    "id": t["items"][1]["id"],
+                    "type": "plan" if mode == "wrong_anchor" else "agentMessage",
+                    "text": "short",
+                }]) for t in rows]
+            elif view == "notLoaded":
+                rows = [dict(t, itemsView=view, items=[]) for t in rows]
+                if params["sortDirection"] == "asc":
+                    if mode == "wrong_probe":
+                        rows[0]["id"] = "different-first-turn"
+                    elif mode == "empty_probe":
+                        rows = []
+            else:
+                rows = [dict(t, itemsView=view) for t in rows]
             limit = params["limit"]
         end = start + limit
         data = rows[start:end]
