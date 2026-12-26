@@ -12,6 +12,7 @@ import type {
   CoreEvent,
   ConversationTarget,
   SessionScope,
+  SidebarChange,
   Session,
   SessionLocation,
   Draft,
@@ -67,8 +68,9 @@ export interface RelayIpc {
   threadInterrupt(threadId: string): Promise<void>;
   threadSetOptions(threadId: string, options: ThreadOptions): Promise<ThreadOptionsUpdate>;
   threadRename(threadId: string, name: string): Promise<void>;
-  threadArchive(threadId: string): Promise<void>;
-  threadUnarchive(threadId: string): Promise<void>;
+  sidebarChange(change: SidebarChange): Promise<void>;
+  threadArchive(threadId: string): Promise<Session>;
+  threadUnarchive(threadId: string): Promise<Session>;
   threadCleanupMissing(threadId: string): Promise<void>;
   threadDelete(threadId: string, trashPath?: string): Promise<string | null>;
   trashCandidate(threadId: string): Promise<string | null>;
@@ -143,8 +145,9 @@ export const tauriIpc: RelayIpc = {
   threadSetOptions: (threadId, options) =>
     commands.threadSetOptions(threadId, options),
   threadRename: (threadId, name) => voidCommand(commands.threadRename(threadId, name)),
-  threadArchive: (threadId) => voidCommand(commands.threadArchive(threadId)),
-  threadUnarchive: (threadId) => voidCommand(commands.threadUnarchive(threadId)),
+  sidebarChange: (change) => voidCommand(commands.sidebarChange(change)),
+  threadArchive: (threadId) => commands.threadArchive(threadId),
+  threadUnarchive: (threadId) => commands.threadUnarchive(threadId),
   threadCleanupMissing: (threadId) => voidCommand(commands.threadCleanupMissing(threadId)),
   threadDelete: (threadId, path) => commands.threadDelete(threadId, path ?? null),
   trashCandidate: (threadId) => commands.trashCandidate(threadId),

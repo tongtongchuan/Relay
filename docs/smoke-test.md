@@ -93,8 +93,17 @@ Use three disposable sibling folders A, B and C and a scripted app-server that l
 
 - Trigger command, file, permissions, user-input, and MCP elicitation requests. Confirm choices come from Codex and responses unblock the turn.
 - With another thread selected or the app backgrounded, confirm OS notifications and sidebar unread/badge states appear.
-- Open a multi-turn thread from Archived. Check the first and last messages, expand a command or diff, and confirm the composer is absent. Reopen the archive and verify it stayed archived. Unarchive it and confirm the composer returns.
-- Rename, fork, archive, unarchive, delete, and clean up a missing thread. Confirm archive converges after an external Codex archive/unarchive change.
+- Pin a project conversation and an independent conversation. Verify the project entry and its pin share selection, unread, draft, interrupt and pending state. The independent conversation appears once. Check Ctrl/Cmd + 1–9 and the waiting counter count each thread once. Open a notification with the owning group collapsed.
+- Drag pins and projects into a new order. Repeat with the Move up and Move down actions and the grip arrow keys. Cancel a drag with Escape. Resize the rail by pointer and keyboard, expand a project with more than five conversations, collapse other groups, hide the rail and restart. Check each saved setting and the fixed actions above and below the shared scroll area.
+- Alternate replies, approvals, renames, reading and draft edits in two conversations. Order changes only on an accepted first message, send, Steer or durable enqueue. A later queue drain leaves the same order. Select an older conversation and collapse Show more. The selected entry remains visible.
+- Open **Archived** in the footer. Search by title and filter by project or independent conversations. Check newest archive first, owner and date. Open a multi-turn preview, check both ends of the timeline, expand a command or diff, and confirm the composer is absent. Use Back and check the previous draft. Unarchive the preview to continue.
+- Use **Select conversations** to archive several entries including an active turn and a pending approval. Confirm each blocked request stays actionable and no interrupt is sent. Simulate a Codex archive failure and verify the pending sync label, then reconnect and restart to check convergence. Confirm live external archive and restore events update the list.
+- Bulk restore several archives and check drafts, queues and working folders survive. Check no pin returns and no message is sent. Cancel a bulk delete, then confirm a smaller selection. Verify only those Codex threads and Relay records are removed, and working files remain. Check missing-thread cleanup separately.
+
+The scripted app-server tests exercise `thread/archive`, `thread/unarchive`, `thread/archived` and `thread/unarchived` with the 0.179.0 protocol fixture. They check that refused archives send no interrupt, a read-only preview uses `thread/read`, and a queue drain does not advance the last user send time.
+
+## Tray and shutdown
+
 - Confirm closing the window hides Relay to the tray while a turn continues. Tray Show returns to the window.
 - On Ubuntu, check that the tray menu shows both labels on startup and after switching between English and Chinese, including when the saved language differs from the desktop language.
 - Quit with a running turn and confirm the warning, clean shutdown, and no automatic continuation after restart.

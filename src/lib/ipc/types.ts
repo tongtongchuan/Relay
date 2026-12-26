@@ -15,6 +15,8 @@ export type {
   CoreEvent_Serialize as CoreEvent,
   ConversationTarget,
   SessionScope,
+  SidebarChange,
+  SidebarLayout,
   SessionLocation_Serialize as SessionLocation,
   DeliveryIntent,
   Directory,

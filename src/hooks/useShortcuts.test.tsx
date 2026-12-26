@@ -36,11 +36,15 @@ describe("useShortcuts", () => {
         updatedAt: 100,
       }),
       makeSessionSummary({
-        session: { ...makeSessionSummary().session, threadId: "recent-thread" },
+        session: { ...makeSessionSummary().session, threadId: "recent-thread", lastSentAt: 1_900_000_000_000 },
         title: "Recent",
         updatedAt: 200,
       }),
     ]);
+    const solo = makeSessionSummary({ session: {
+      ...makeSessionSummary().session, projectId: null, threadId: "solo", pinOrder: 1,
+    } });
+    queryClient.setQueryData(queryKeys.sessions(sessionScope(null)), [solo, solo]);
     const actions = {
       newThread: vi.fn(),
       persistSettings: vi.fn(),
@@ -75,7 +79,11 @@ describe("useShortcuts", () => {
     useAppStore.getState().setSettingsOpen(false);
 
     fireEvent.keyDown(window, { key: "1", metaKey: true });
-    expect(actions.selectThread).toHaveBeenCalledWith(1, "recent-thread");
+    expect(actions.selectThread).toHaveBeenCalledWith(null, "solo");
+    fireEvent.keyDown(window, { key: "2", metaKey: true });
+    expect(actions.selectThread).toHaveBeenLastCalledWith(1, "recent-thread");
+    fireEvent.keyDown(window, { key: "3", metaKey: true });
+    expect(actions.selectThread).toHaveBeenLastCalledWith(1, "old-thread");
 
     fireEvent.keyDown(window, { key: ".", ctrlKey: true });
     await waitFor(() => expect(actions.interrupt).toHaveBeenCalledWith("thread-1"));

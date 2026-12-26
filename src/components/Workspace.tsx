@@ -9,7 +9,7 @@ import { errorMessage } from "../lib/errors";
 import { useIpc } from "../lib/ipc/context";
 import type { Project, ProjectRestoreCandidate, SessionSummary } from "../lib/ipc";
 import {
-  cacheNotificationSession,
+  cacheSession,
   queryKeys,
   useCodexDefaultsQuery,
   useCollaborationModesQuery,
@@ -56,8 +56,7 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
   const activeThreadId = useAppStore((state) => state.activeThreadId);
   const sidebarVisible = useAppStore((state) => state.sidebarVisible);
   const filterText = useAppStore((state) => state.filterText);
-  const collapsedProjects = useAppStore((state) => state.collapsedProjects);
-  const archivedExpanded = useAppStore((state) => state.archivedExpanded);
+  const layout = useAppStore((state) => state.sidebarLayout);
   const draftKeys = useQuery({
     queryKey: queryKeys.draftTargets,
     queryFn: () => ipc.draftsListTargets(),
@@ -154,7 +153,7 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
       if (last) {
         restoredRef.current = true;
         restoredThreadRef.current = true;
-        actionsRef.current.selectThread(null, last.threadId);
+        actionsRef.current.selectThread(null, last.threadId, undefined, true);
         return;
       }
     }
@@ -182,7 +181,9 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
         const { navigationRevision } = useAppStore.getState();
         void ipc.sessionsGet(threadId).then((session) => {
           if (!active || current !== request || useAppStore.getState().navigationRevision !== navigationRevision) return;
-          cacheNotificationSession(queryClient, session);
+          if (session.threadId !== threadId) return;
+          useAppStore.getState().setFilterText("");
+          cacheSession(queryClient, session);
           actionsRef.current.selectThread(session.projectId, session.threadId);
         }).catch(() => {
           // The session may have been removed since the notification was sent.
@@ -284,8 +285,33 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
               : { manualUnread: true }, readingState);
           }}
           filterText={filterText}
-          collapsedProjects={collapsedProjects}
-          archivedExpanded={archivedExpanded}
+          layout={layout}
+          onLayout={actions.updateLayout}
+          onChangeOrder={async (change) => {
+            try {
+              await ipc.sidebarChange(change);
+              if (change.kind === "moveProject") {
+                await queryClient.invalidateQueries({ queryKey: queryKeys.projects });
+              } else {
+                await queryClient.invalidateQueries({
+                  queryKey: ["sessions"],
+                  predicate: (query) => queryClient.getQueryData<SessionSummary[]>(query.queryKey)
+                    ?.some(({ session }) => session.threadId === change.threadId ||
+                      (change.kind === "movePin" && session.pinOrder != null)) ?? false,
+                }, { cancelRefetch: false });
+              }
+              return true;
+            } catch (error) {
+              handleError(error);
+              return false;
+            }
+          }}
+          onBatch={async (action, threadId) => {
+            if (action === "archive") return actions.archiveThread(threadId, true);
+            if (action === "restore") return actions.unarchiveThread(threadId, true);
+            await actions.deleteThread(threadId, false, undefined, true);
+            return false;
+          }}
           projectsLoading={projectsQuery.isLoading}
           addingProject={addingProject}
           onFilterTextChange={useAppStore.getState().setFilterText}
@@ -310,9 +336,6 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
           onArchiveThread={(_, session) =>
             void actions.archiveThread(session.session.threadId).catch(handleError)
           }
-          onUnarchiveThread={(_, session) =>
-            void actions.unarchiveThread(session.session.threadId).catch(handleError)
-          }
           onDeleteThread={(_, session) =>
             setConfirm({
               kind: "deleteThread",
@@ -330,8 +353,6 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
               title: session.title,
             })
           }
-          onToggleProjectCollapsed={useAppStore.getState().toggleProjectCollapsed}
-          onToggleArchived={useAppStore.getState().toggleArchived}
           dark={dark}
           onToggleTheme={() => actions.persistSettings({ theme: dark ? "light" : "dark" })}
           onHideSidebar={() => {

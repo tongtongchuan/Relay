@@ -14,8 +14,8 @@ use crate::core::model::{
     AppInfo, AppSettings, Attachment, CodexDefaults, CodexProbe, CollaborationModeInfo,
     ConversationTarget, DeliveryIntent, Draft, DraftInput, FileSearchResult, ModelInfo,
     PendingResponse, Project, ProjectAddResult, ProjectSettingsUpdate, ReadingState, SendOutcome,
-    Session, SessionLocation, SessionScope, SessionSummary, SettingsUpdate, SubmissionId,
-    ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem,
+    Session, SessionLocation, SessionScope, SessionSummary, SettingsUpdate, SidebarChange,
+    SubmissionId, ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem,
     UpdateCheckResult,
 };
 
@@ -241,12 +241,20 @@ pub async fn thread_rename(
 }
 
 #[tauri::command]
-pub async fn thread_archive(state: State<'_, AppState>, thread_id: String) -> CoreResult<()> {
+pub fn sidebar_change(state: State<'_, AppState>, change: SidebarChange) -> CoreResult<()> {
+    state.core.change_sidebar(&change)
+}
+
+#[tauri::command]
+pub async fn thread_archive(state: State<'_, AppState>, thread_id: String) -> CoreResult<Session> {
     state.core.archive_thread(&thread_id).await
 }
 
 #[tauri::command]
-pub async fn thread_unarchive(state: State<'_, AppState>, thread_id: String) -> CoreResult<()> {
+pub async fn thread_unarchive(
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> CoreResult<Session> {
     state.core.unarchive_thread(&thread_id).await
 }
 

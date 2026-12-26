@@ -33,8 +33,9 @@ export const commands = {
 	threadInterrupt: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_interrupt", { threadId }, options),
 	threadSetOptions: (threadId: string, options: ThreadOptions_Deserialize, _options?: InvokeOptions) => __TAURI_INVOKE<ThreadOptionsUpdate_Serialize>("thread_set_options", { threadId, options }, _options),
 	threadRename: (threadId: string, name: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_rename", { threadId, name }, options),
-	threadArchive: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_archive", { threadId }, options),
-	threadUnarchive: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_unarchive", { threadId }, options),
+	sidebarChange: (change: SidebarChange, options?: InvokeOptions) => __TAURI_INVOKE<null>("sidebar_change", { change }, options),
+	threadArchive: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<Session_Serialize>("thread_archive", { threadId }, options),
+	threadUnarchive: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<Session_Serialize>("thread_unarchive", { threadId }, options),
 	threadDelete: (threadId: string, trashPath: string | null, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("thread_delete", { threadId, trashPath }, options),
 	trashCandidate: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("trash_candidate", { threadId }, options),
 	directoryRelocate: (target: ConversationTarget, path: string, submissionId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("directory_relocate", { target, path, submissionId }, options),
@@ -138,6 +139,7 @@ export type AppSettings_Deserialize = {
 	lastProjectId?: number | null,
 	lastThreadId?: string | null,
 	sidebarVisible: boolean,
+	sidebarLayout: SidebarLayout,
 };
 
 export type AppSettings_Serialize = {
@@ -150,6 +152,7 @@ export type AppSettings_Serialize = {
 	lastProjectId: number | null,
 	lastThreadId: string | null,
 	sidebarVisible: boolean,
+	sidebarLayout: SidebarLayout,
 };
 
 /**
@@ -750,6 +753,7 @@ export type SettingsUpdate_Deserialize = {
 	lastThreadId?: string | null,
 	clearLastThread?: boolean,
 	sidebarVisible?: boolean | null,
+	sidebarLayout?: SidebarLayout | null,
 };
 
 export type SettingsUpdate_Serialize = {
@@ -765,6 +769,18 @@ export type SettingsUpdate_Serialize = {
 	lastThreadId: string | null,
 	clearLastThread: boolean,
 	sidebarVisible: boolean | null,
+	sidebarLayout: SidebarLayout | null,
+};
+
+export type SidebarChange = { kind: "pin"; threadId: string; pinned: boolean } | { kind: "movePin"; threadId: string; targetId: string } | { kind: "moveProject"; projectId: number; targetId: number };
+
+export type SidebarLayout = {
+	width: number,
+	pinnedCollapsed: boolean,
+	projectsCollapsed: boolean,
+	independentCollapsed: boolean,
+	collapsedProjects: number[],
+	expandedProjects: number[],
 };
 
 export type SubAgentState = SubAgentState_Serialize | SubAgentState_Deserialize;

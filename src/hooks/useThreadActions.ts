@@ -9,6 +9,7 @@ import { errorMessage } from "../lib/errors";
 import type {
   ConversationTarget,
   SessionScope,
+  SidebarLayout,
   DraftInput,
   ItemPosition,
   PendingResponse,
@@ -19,7 +20,7 @@ import type {
   UpdateCheckResult,
 } from "../lib/ipc";
 import { useIpc } from "../lib/ipc/context";
-import { queryKeys, useUpdateSettings } from "../lib/queries";
+import { cacheSession, queryKeys, useUpdateSettings } from "../lib/queries";
 import { destinationFor, type Direction, type Destination } from "../stores/navigation";
 import { useAppStore } from "../stores/appStore";
 import { useThreadStore } from "../stores/threadStore";
@@ -73,6 +74,13 @@ export function useThreadActions() {
 
   const { mutate: persistSettings } = useUpdateSettings();
 
+  const updateLayout = useCallback((patch: Partial<SidebarLayout>) => {
+    const app = useAppStore.getState();
+    const sidebarLayout = { ...app.sidebarLayout, ...patch };
+    app.setSidebarLayout(sidebarLayout);
+    persistSettings({ sidebarLayout }, { onError: (error) => app.showToast(errorMessage(error, t), "error") });
+  }, [persistSettings, t]);
+
   const invalidateSessions = useCallback((target: SessionScope | string) => {
     if (typeof target !== "string") {
       void queryClient.invalidateQueries({ queryKey: queryKeys.sessions(target) }, { cancelRefetch: false });
@@ -89,11 +97,29 @@ export function useThreadActions() {
     const app = useAppStore.getState();
     app.navigate(target, mode);
     const projectId = "projectId" in target ? target.projectId : null;
+    // Explicit visits (including shortcuts and notifications) reveal a hidden
+    // destination. Startup restoration keeps the saved disclosures intact.
+    let layout: SidebarLayout | undefined;
+    if (mode !== "replace" && target.kind === "session") {
+      const { sidebarLayout: current } = app;
+      const rows = queryClient.getQueryData<SessionSummary[]>(queryKeys.sessions(sessionScope(projectId)));
+      const pinned = rows?.find(({ session }) => session.threadId === target.threadId)?.session.pinOrder != null;
+      const projectVisible = projectId !== null && !current.projectsCollapsed && !current.collapsedProjects.includes(projectId);
+      if (pinned && current.pinnedCollapsed && !projectVisible) {
+        layout = { ...current, pinnedCollapsed: false };
+      } else if (!pinned && projectId === null && current.independentCollapsed) {
+        layout = { ...current, independentCollapsed: false };
+      } else if (!pinned && projectId !== null && !projectVisible) {
+        layout = { ...current, projectsCollapsed: false, collapsedProjects: current.collapsedProjects.filter((id) => id !== projectId) };
+      }
+      if (layout) app.setSidebarLayout(layout);
+    }
     persistSettings({
+      ...(layout ? { sidebarLayout: layout } : {}),
       ...(projectId === null ? { clearLastProject: true } : { lastProjectId: projectId }),
       ...("threadId" in target ? { lastThreadId: target.threadId } : { clearLastThread: true }),
     });
-  }, [persistSettings]);
+  }, [persistSettings, queryClient]);
 
   const resolveVisit = useCallback((entry: Destination) => {
     if (!("threadId" in entry)) return { target: entry, unavailable: false };
@@ -239,33 +265,40 @@ export function useThreadActions() {
   }, [invalidateSessions, navigate]);
 
   const archiveThread = useCallback(
-    async (threadId: string) => {
-      await ipc.threadArchive(threadId);
+    async (threadId: string, quiet = false) => {
+      await flushTarget(ipc, sessionTarget(threadId));
+      const session = await ipc.threadArchive(threadId);
+      cacheSession(queryClient, session);
       removeFromNavigation(threadId);
-      useAppStore.getState().showToast(t("sidebar.threadArchived"), "success");
+      if (!quiet) useAppStore.getState().showToast(session.codexArchivePending
+        ? t("sidebar.pendingSync") : t("sidebar.threadArchived"), session.codexArchivePending ? "info" : "success");
+      return session.codexArchivePending;
     },
-    [ipc, removeFromNavigation, t],
+    [ipc, queryClient, removeFromNavigation, t],
   );
 
   const unarchiveThread = useCallback(
-    async (threadId: string) => {
-      await ipc.threadUnarchive(threadId);
+    async (threadId: string, quiet = false) => {
+      const session = await ipc.threadUnarchive(threadId);
+      cacheSession(queryClient, session);
       const app = useAppStore.getState();
-      const projectId = app.activeProjectId;
-      if (app.activeThreadId === threadId && projectId != null && app.collapsedProjects[projectId]) {
-        app.toggleProjectCollapsed(projectId);
-      }
       if (app.activeThreadId === threadId) {
+        const { projectId } = session;
+        if (projectId !== null) {
+          updateLayout({ projectsCollapsed: false, collapsedProjects: app.sidebarLayout.collapsedProjects.filter((id) => id !== projectId) });
+        } else updateLayout({ independentCollapsed: false });
         app.navigate({ kind: "session", projectId, threadId }, "replace");
       }
       invalidateSessions(threadId);
-      app.showToast(t("sidebar.threadUnarchived"), "success");
+      if (!quiet) app.showToast(session.codexArchivePending
+        ? t("sidebar.pendingSync") : t("sidebar.threadUnarchived"), session.codexArchivePending ? "info" : "success");
+      return session.codexArchivePending;
     },
-    [invalidateSessions, ipc, t],
+    [invalidateSessions, ipc, queryClient, t, updateLayout],
   );
 
   const deleteThread = useCallback(
-    async (threadId: string, cleanupOnly = false, trashPath?: string) => {
+    async (threadId: string, cleanupOnly = false, trashPath?: string, quiet = false) => {
       if (!cleanupOnly) await flushTarget(ipc, sessionTarget(threadId));
       const retainedPath = cleanupOnly
         ? await ipc.threadCleanupMissing(threadId).then(() => null)
@@ -275,7 +308,7 @@ export function useThreadActions() {
       void queryClient.invalidateQueries({ queryKey: queryKeys.heldDrafts(independentTarget) });
       const app = useAppStore.getState();
       if (retainedPath) app.showToast(t("directory.trashFailed", { path: retainedPath }), "error", 8000);
-      else app.showToast(t("sidebar.threadDeleted"), "success");
+      else if (!quiet) app.showToast(t("sidebar.threadDeleted"), "success");
     },
     [ipc, queryClient, removeFromNavigation, t],
   );
@@ -333,6 +366,7 @@ export function useThreadActions() {
     () => ({
       ipc,
       persistSettings,
+      updateLayout,
       navigate,
       travel,
       selectProject,
@@ -370,6 +404,7 @@ export function useThreadActions() {
       openSubagent,
       openThread,
       persistSettings,
+      updateLayout,
       renameThread,
       respondPending,
       resyncThread,

@@ -557,7 +557,7 @@ async fn archived_history_reads_all_turns_without_resuming_or_enabling_writes() 
 }
 
 #[tokio::test]
-async fn archive_stops_runtime_without_draining_queue() {
+async fn archive_leaves_active_runtime_and_queue_untouched() {
     let (harness, project_dir) = harness("hold_first").await;
     let core = &harness.core;
     let mut events = core.subscribe_events();
@@ -579,21 +579,19 @@ async fn archive_stops_runtime_without_draining_queue() {
         .await
         .unwrap();
 
-    core.archive_thread(&started.thread_id).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
-    let log_path = harness._dir.path().join("fake-codex.jsonl");
-    let content = std::fs::read_to_string(log_path).unwrap_or_default();
-    let turn_starts = content
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter_map(|entry| entry.get("message").cloned())
-        .filter(|entry| {
-            entry.get("method").and_then(serde_json::Value::as_str) == Some("turn/start")
-                && entry.get("id").is_some()
-        })
-        .count();
-    assert_eq!(turn_starts, 1);
+    assert_eq!(
+        core.archive_thread(&started.thread_id)
+            .await
+            .unwrap_err()
+            .code,
+        codes::ARCHIVE_RUNNING
+    );
+    assert!(harness.request_messages("turn/interrupt").is_empty());
+    assert!(harness.request_messages("thread/archive").is_empty());
+    assert_eq!(harness.request_messages("turn/start").len(), 1);
+    let live = core.open_thread(&started.thread_id).await.unwrap();
+    assert_eq!(live.active_turn_id.as_deref(), Some("turn-1"));
+    assert_eq!(live.queue[0].text, "must stay queued");
 
     let archived = core
         .list_sessions(
@@ -607,7 +605,7 @@ async fn archive_stops_runtime_without_draining_queue() {
         .into_iter()
         .find(|summary| summary.session.thread_id == started.thread_id)
         .unwrap();
-    assert!(archived.session.archived_at.is_some());
+    assert!(archived.session.archived_at.is_none());
     core.shutdown().await.unwrap();
 }
 
@@ -669,6 +667,8 @@ async fn compact_leaves_restored_messages_queued() {
         .queue_message(&id, "must stay queued", &[], "turn-1")
         .await
         .unwrap();
+    // A shutdown is allowed to interrupt. Only archive the closed thread.
+    core.shutdown().await.unwrap();
     core.archive_thread(&id).await.unwrap();
     core.unarchive_thread(&id).await.unwrap();
     let before = core.open_thread(&id).await.unwrap();
@@ -934,6 +934,11 @@ async fn selecting_second_amendment_sends_that_exact_choice() {
         .unwrap()
         .thread_id;
     wait_for_status(&mut events, &id, ThreadLifecycleStatus::WaitingApproval).await;
+    assert_eq!(
+        core.archive_thread(&id).await.unwrap_err().code,
+        codes::ARCHIVE_WAITING
+    );
+    assert!(harness.request_messages("turn/interrupt").is_empty());
     let snapshot = core.open_thread(&id).await.unwrap();
     let request = &snapshot.pending_requests[0];
     let PendingRequestKind::CommandApproval { decisions, .. } = &request.kind else {
@@ -1188,13 +1193,18 @@ async fn shutdown_cancels_a_thread_open_still_reading_the_catalog() {
 }
 
 #[tokio::test]
-async fn an_earlier_lookup_cannot_undo_archive_in_codex() {
+async fn archive_during_open_is_rejected_without_cancelling_the_lookup() {
     let (h, project_id, id) = closed_thread("paused_lookup").await;
     let opening = begin_open(&h, &id);
     wait_for_rpc(&h, "thread/list").await;
-    h.core.archive_thread(&id).await.unwrap();
+    assert_eq!(
+        h.core.archive_thread(&id).await.unwrap_err().code,
+        codes::ARCHIVE_STARTING
+    );
+    assert!(h.request_messages("thread/archive").is_empty());
     std::fs::write(h._dir.path().join("state/release-lookup"), "").unwrap();
-    let result = opening.await.unwrap();
+    opening.await.unwrap().unwrap();
+    h.core.archive_thread(&id).await.unwrap();
     let list = h
         .core
         .list_sessions(SessionScope::Project { project_id }, true)
@@ -1202,7 +1212,6 @@ async fn an_earlier_lookup_cannot_undo_archive_in_codex() {
         .unwrap();
     h.core.shutdown().await.unwrap();
 
-    assert!(result.is_err());
     assert!(list[0].session.is_archived());
     assert!(!list[0].session.codex_archive_pending);
     let state = h._dir.path().join("state").join(format!("{id}.json"));
@@ -1983,8 +1992,11 @@ async fn closed_drain_must_not_publish_errors_into_a_reopened_thread() {
     let core = &h.core;
     let id = &id;
     let state = h._dir.path().join("state");
-    core.archive_thread(id).await.unwrap();
-    core.unarchive_thread(id).await.unwrap();
+    assert_eq!(
+        core.archive_thread(id).await.unwrap_err().code,
+        codes::ARCHIVE_STARTING
+    );
+    core.shutdown().await.unwrap();
     let reopened = core.open_thread(id).await.unwrap();
     assert_eq!(reopened.status, ThreadLifecycleStatus::Idle);
     assert_eq!(reopened.queue.len(), 1);
@@ -2657,6 +2669,13 @@ async fn quit_and_update_require_confirmation_before_the_first_turn_acknowledgem
         .expect("fixture must be active with no reply or notification");
         assert!(!pending.is_finished());
         assert!(h.core.has_running_threads().await);
+        let request = h.last_turn_start();
+        let id = request["message"]["params"]["threadId"].as_str().unwrap();
+        assert_eq!(
+            h.core.archive_thread(id).await.unwrap_err().code,
+            codes::ARCHIVE_STARTING
+        );
+        assert!(h.request_messages("turn/interrupt").is_empty());
         std::fs::write(state.join("release-ack"), "").unwrap();
         let snapshot = pending.await.unwrap().unwrap();
         wait_for_status(
@@ -2666,6 +2685,7 @@ async fn quit_and_update_require_confirmation_before_the_first_turn_acknowledgem
         )
         .await;
         assert!(!h.core.has_running_threads().await);
+        assert!(h.core.visible_session(id).unwrap().last_sent_at.is_some());
         h.core.shutdown().await.unwrap();
     }
 }
@@ -3101,6 +3121,13 @@ async fn one_project_draft_revision_cannot_start_two_conversations() {
             .await
     });
     wait_for_rpc(&h, "turn/start").await;
+    let request = h.last_turn_start();
+    let id = request["message"]["params"]["threadId"].as_str().unwrap();
+    assert_eq!(
+        h.core.archive_thread(id).await.unwrap_err().code,
+        codes::ARCHIVE_STARTING
+    );
+    assert!(h.core.visible_session(id).unwrap().last_sent_at.is_none());
     let duplicate = h
         .core
         .start_draft(&target, submitted.input, submitted.revision)
@@ -4711,4 +4738,109 @@ async fn codex_without_multi_root_capability_reports_clear_limit_and_preserves_s
         .unwrap();
     assert_eq!(draft.input.text, "new multi-root draft");
     h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn only_accepted_user_submissions_change_send_time() {
+    let (h, path) = harness("hold_first").await;
+    let core = &h.core;
+    let project = add_project(core, &path).await;
+    let id = core
+        .start_thread(&ConversationTarget::project(project.id), message("first"))
+        .await
+        .unwrap()
+        .thread_id;
+    let sent = || core.visible_session(&id).unwrap().last_sent_at.unwrap();
+    let first = sent();
+    core.rename_thread(&id, "New title").await.unwrap();
+    core.open_thread(&id).await.unwrap();
+    assert!(
+        core.steer_message(&id, "stale", &[], "old-turn")
+            .await
+            .is_err()
+    );
+    assert_eq!(sent(), first);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    core.steer_message(&id, "new direction", &[], "turn-1")
+        .await
+        .unwrap();
+    let steered = sent();
+    assert!(steered > first);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let queued = core
+        .queue_message(&id, "later", &[], "turn-1")
+        .await
+        .unwrap();
+    assert!(queued.created_at > steered);
+    assert_eq!(sent(), queued.created_at);
+    let mut events = core.subscribe_events();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    core.interrupt_thread(&id).await.unwrap();
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+    assert_eq!(h.request_messages("turn/start").len(), 2);
+    assert_eq!(sent(), queued.created_at);
+    core.send_message(&id, "last", &[]).await.unwrap();
+    let last = sent();
+    assert!(last > queued.created_at);
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+    assert_eq!(sent(), last);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_external_archive_notifications_change_visibility_and_prevent_delivery() {
+    use relay_lib::core::model::SidebarChange;
+    let (h, path) = harness("archive_events").await;
+    let core = &h.core;
+    let mut events = core.subscribe_events();
+    let project = add_project(core, &path).await;
+    let id = core
+        .start_thread(&ConversationTarget::project(project.id), message("first"))
+        .await
+        .unwrap()
+        .thread_id;
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+    core.change_sidebar(&SidebarChange::Pin {
+        thread_id: id.clone(),
+        pinned: true,
+    })
+    .unwrap();
+    for archived in [true, false] {
+        // In this scenario a name request triggers an external app-server event.
+        core.rename_thread(&id, if archived { "archive" } else { "restore" })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let CoreEvent::Thread { event, .. } = events.recv().await.unwrap()
+                    && matches!(*event, ThreadEvent::ArchivedChanged { archived: value } if value == archived) {
+                    break;
+                }
+            }
+        }).await.unwrap();
+        let session = core.visible_session(&id).unwrap();
+        assert_eq!(session.is_archived(), archived);
+        assert!(!session.codex_archive_pending);
+        assert!(session.pin_order.is_none());
+        assert_eq!(
+            core.list_sessions(session.scope(), false)
+                .await
+                .unwrap()
+                .is_empty(),
+            archived
+        );
+        if archived {
+            assert_eq!(
+                core.send_message(&id, "blocked", &[])
+                    .await
+                    .unwrap_err()
+                    .code,
+                codes::THREAD_NOT_READY
+            );
+            assert_eq!(h.request_messages("turn/start").len(), 1);
+        }
+    }
+    assert!(h.request_messages("thread/archive").is_empty());
+    assert!(h.request_messages("thread/unarchive").is_empty());
+    core.shutdown().await.unwrap();
 }
