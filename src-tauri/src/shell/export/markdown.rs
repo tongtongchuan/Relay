@@ -1,6 +1,6 @@
-use std::{borrow::Cow, fmt::Write, sync::LazyLock};
+use std::{borrow::Cow, fmt::Write, ops::Range, sync::LazyLock};
 
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
 use regex::Regex;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -39,66 +39,79 @@ fn redact(text: &str) -> Cow<'_, str> {
     CREDENTIAL.replace_all(text, "[redacted]")
 }
 
-fn redact_typescript(text: &str) -> Cow<'_, str> {
-    static ANNOTATION: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^[\w$]+[ \t]*:[ \t]*(?:string|number|boolean|unknown|any|never|bigint|symbol)(?:\[\])?[})]?$")
-            .expect("primitive type annotation")
-    });
-    CREDENTIAL.replace_all(text, |capture: &regex::Captures<'_>| {
-        let matched = &capture[0];
-        if ANNOTATION.is_match(matched) {
-            matched.to_owned()
-        } else {
-            "[redacted]".to_owned()
-        }
-    })
-}
-
 fn redact_markdown(text: String) -> String {
     if !CREDENTIAL.is_match(&text) {
         return text;
     }
-    // Only real cell boundaries stop header redaction. Pipes inside a log
-    // or an escaped cell can be part of the credential itself.
-    let mut out = String::with_capacity(text.len());
-    let mut start = 0;
+    static ANNOTATION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[\w$]+[ \t]*:[ \t]*(?:string|number|boolean|unknown|any|never|bigint|symbol|str|int|float|bool|bytes)(?:\[\])?[}):]*$")
+            .expect("primitive type annotation")
+    });
+    // A header starting outside inline code may include the entire code
+    // span and more cookies after it. Only constrain a match by its own
+    // enclosing cell and code span. Literal pipes in logs are not cells.
+    let mut cells = Vec::new();
+    let mut code = Vec::new();
     for (event, range) in Parser::new_ext(&text, Options::ENABLE_TABLES).into_offset_iter() {
         match event {
-            Event::Start(Tag::TableCell) | Event::End(TagEnd::TableCell) => {
-                let boundary = if matches!(event, Event::Start(_)) {
-                    range.start
-                } else {
-                    range.end
-                };
-                out.push_str(&redact(&text[start..boundary]));
-                start = boundary;
-            }
-            Event::Code(_) if CREDENTIAL.is_match(&text[range.clone()]) => {
+            Event::Start(Tag::TableCell) if !range.is_empty() => cells.push(range),
+            Event::Code(_) => {
                 let ticks = text[range.clone()]
                     .bytes()
                     .take_while(|&b| b == b'`')
                     .count();
-                let inside = range.start + ticks..range.end - ticks;
-                out.push_str(&redact(&text[start..range.start]));
-                out.push_str(&text[range.start..inside.start]);
-                out.push_str(&redact(&text[inside.clone()]));
-                out.push_str(&text[inside.end..range.end]);
-                start = range.end;
+                code.push(range.start + ticks..range.end - ticks);
             }
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(language)))
                 if matches!(
                     language.split_whitespace().next(),
-                    Some("ts" | "tsx" | "typescript")
+                    Some("ts" | "tsx" | "typescript" | "py" | "python")
                 ) =>
             {
-                out.push_str(&redact(&text[start..range.start]));
-                start = range.end;
-                out.push_str(&redact_typescript(&text[range]));
+                code.push(range);
             }
             _ => {}
         }
     }
-    out.push_str(&redact(&text[start..]));
+    let containing = |ranges: &[Range<usize>], offset: usize| {
+        ranges
+            .get(ranges.partition_point(|r| r.end <= offset))
+            .filter(|r| r.contains(&offset))
+            .map(|r| r.end)
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while let Some(found) = CREDENTIAL.find_at(&text, cursor) {
+        let start = found.start();
+        let code_end = containing(&code, start);
+        let mut end = found.end();
+        for limit in [code_end, containing(&cells, start)].into_iter().flatten() {
+            end = end.min(limit);
+        }
+        let value = &text[start..end];
+        out.push_str(&text[cursor..start]);
+        if code_end.is_some() && ANNOTATION.is_match(value) {
+            out.push_str(value);
+        } else if text[..start].ends_with(['?', '&'])
+            && let Some((key, param)) = value.split_once('=')
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            // Redact the parameter value without losing later parameters
+            // or consuming the closing delimiter of a Markdown link.
+            if !param.starts_with(['"', '\''])
+                && let Some(stop) = param.find(['&', '#', ')', '>', ']'])
+            {
+                end = start + key.len() + 1 + stop;
+            }
+            write!(out, "{key}=REDACTED").unwrap();
+        } else {
+            out.push_str("[redacted]");
+        }
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
     out
 }
 

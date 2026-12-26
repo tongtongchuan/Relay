@@ -151,6 +151,8 @@ impl LocationLifetime {
 }
 
 struct OpenGate {
+    // Acknowledgements outlive a runtime when the rollout is still lagging.
+    acknowledged_inputs: SyncMutex<HashMap<String, usize>>,
     // Independent starts publish a session before registering its runtime.
     first_delivery: independent::PendingDelivery,
     lock: RwLock<()>,
@@ -169,6 +171,7 @@ impl OpenGate {
     fn new() -> Self {
         let (cancel, _) = watch::channel(0);
         Self {
+            acknowledged_inputs: SyncMutex::default(),
             first_delivery: independent::PendingDelivery::default(),
             lock: RwLock::new(()),
             publication: AsyncMutex::new(()),
@@ -233,8 +236,6 @@ struct RuntimeState {
     status: ThreadLifecycleStatus,
     active_turn_id: Option<String>,
     conversation_turn: Option<String>,
-    // One user item per accepted turn/start or turn/steer. Kept across resync.
-    acknowledged_inputs: usize,
     last_interrupted: bool,
     last_error: Option<String>,
     plan_mode_active: bool,
@@ -1576,7 +1577,9 @@ impl ThreadRuntime {
             .iter_mut()
             .find(|existing| existing.id == item.id)
         {
-            if existing.created_at != 0 && existing.created_at != turn_start {
+            if let Some(start) = state.history.envelope_starts.get(&item.id) {
+                item.created_at = *start;
+            } else if existing.created_at != 0 && existing.created_at != turn_start {
                 item.created_at = existing.created_at;
             }
             if existing.kind == item.kind && existing.created_at == item.created_at {
@@ -1758,8 +1761,14 @@ impl ThreadRuntime {
                     Ok(false) => {}
                 }
             }
-            MappedThreadEvent::ItemUpsert(item) => {
+            MappedThreadEvent::ItemUpsert {
+                item,
+                envelope_start,
+            } => {
                 let mut state = self.state.lock().await;
+                if let Some(start) = envelope_start {
+                    state.history.envelope_starts.insert(item.id.clone(), start);
+                }
                 self.upsert_item(&mut state, item);
             }
             MappedThreadEvent::ItemDelta {
@@ -1874,16 +1883,10 @@ impl ThreadRuntime {
                 }) {
                     return;
                 }
-                let created_at = state
-                    .items
-                    .iter()
-                    .find(|item| item.id == id)
-                    .map(|item| item.created_at)
-                    .unwrap_or_else(mapping::now_ms);
                 let item = TimelineItem {
                     id,
+                    created_at: state.history.turn_start(&turn_id),
                     turn_id: Some(turn_id),
-                    created_at,
                     kind: TimelineItemKind::Plan { text },
                 };
                 self.upsert_item(&mut state, item);
@@ -2018,10 +2021,21 @@ impl ThreadRuntime {
                 return;
             }
             state.history.record(&turn);
-            for item in final_items {
+            let mut order = HashMap::new();
+            for (rank, item) in final_items.into_iter().enumerate() {
+                order.insert(item.id.clone(), rank);
                 self.upsert_item(&mut state, item);
             }
-            let release_queue = state.finish_conversation(&turn) || !state.held_images.is_empty();
+            state.history.envelope_starts.clear();
+            if turn.items_view == protocol::ItemsView::Full
+                && state.reconcile_order(&turn.id, &order)
+            {
+                let seq = self.gate.seq.fetch_add(1, Ordering::SeqCst) + 1;
+                state.seq = seq;
+                self.emit_thread(seq, ThreadEvent::snapshot(self.build_snapshot(&state)));
+            }
+            let release_queue =
+                state.finish_conversation(&turn, &self.gate) || !state.held_images.is_empty();
             let had_pending = !state.pending.is_empty();
             if had_pending {
                 self.pending_raw.lock().clear();
@@ -2505,7 +2519,7 @@ impl ThreadRuntime {
                 .thread
                 .turns()
                 .last()
-                .is_some_and(|turn| state.finish_conversation(turn))
+                .is_some_and(|turn| state.finish_conversation(turn, &self.gate))
                 || !state.held_images.is_empty());
         if turn_ended {
             self.pending_raw.lock().clear();
@@ -2757,7 +2771,6 @@ fn state_from_thread(
         status: lifecycle.status,
         active_turn_id: None,
         conversation_turn: None,
-        acknowledged_inputs: 0,
         last_interrupted: lifecycle.last_interrupted,
         last_error: lifecycle.last_error,
         plan_mode_active,

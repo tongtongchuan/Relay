@@ -303,6 +303,12 @@ fn paginated_cut_cannot_discard_a_persisted_user_message() {
 fn partial_fences_in_quotes_and_lists_leave_the_next_role_visible() {
     use pulldown_cmark::{Event, HeadingLevel, Parser, Tag};
     for text in [
+        "<!-- hidden",
+        "payload\n\n<!-- pending",
+        "<pre>\npartial",
+        "<script>unfinished",
+        "<textarea>unfinished",
+        "<style>unfinished",
         "> ```rust\n> let x = 1;",
         "> > ~~~\n> > partial",
         "- ```rust\n  partial",
@@ -390,6 +396,82 @@ fn only_trailing_markers_with_absolute_locations_become_attachments() {
         ["hello", "a.txt", "b.txt"]
     );
     assert!(!render(&snapshot, &ExportOptions::default(), En).contains("private"));
+}
+
+#[test]
+fn raw_html_cannot_hide_later_messages_or_change_html_inside_code() {
+    use pulldown_cmark::{Event, Parser};
+    let mut history = sample();
+    let fenced = "```html\n<pre><!-- pending\n```";
+    history.items[0].kind = crate::core::model::TimelineItemKind::AssistantMessage {
+        text: format!("{fenced}\n\n`<pre>` <span>ok</span>\n\n<!-- pending"),
+    };
+    let md = render(&history, &ExportOptions::default(), En);
+    assert!(md.contains(fenced) && md.contains("`<pre>`"));
+    assert!(
+        !Parser::new(&md).any(|e| matches!(e, Event::Html(_) | Event::InlineHtml(_))),
+        "{md}"
+    );
+    assert!(Parser::new(&md).any(|e| matches!(e, Event::Text(s) if s.contains("纪要 plan"))));
+}
+
+#[test]
+fn duplicate_definitions_and_label_whitespace_stay_local_to_the_message() {
+    use crate::core::model::TimelineItemKind;
+    use pulldown_cmark::{Event, Parser, Tag};
+    let mut history = sample();
+    history.items.truncate(2);
+    let code = "```md\n[link]: https://code.example\n```";
+    history.items[0].kind = TimelineItemKind::UserMessage {
+        text: format!(
+            "[doc][ link] [doc][LINK ] [link]\n\n[ link]: https://one.example\n[link]: https://two.example\n\n> [Link]: https://three.example\n\n{code}"
+        ),
+        attachments: vec![],
+    };
+    history.items[1].kind = TimelineItemKind::AssistantMessage {
+        text: "Unlinked [link]".into(),
+    };
+    let md = render(&history, &ExportOptions::default(), En);
+    assert!(md.contains(code), "{md}");
+    let urls: Vec<_> = Parser::new(&md)
+        .filter_map(|e| match e {
+            Event::Start(Tag::Link { dest_url, .. }) => Some(dest_url.into_string()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(urls, ["https://one.example"; 3], "{md}");
+}
+
+#[test]
+fn redaction_covers_complete_headers_and_preserves_types_and_link_destinations() {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    let mut history = sample();
+    let code =
+        "```python\ndef decode(token: str):\n    pass\n```\n\nUse `type Input = { token: string }`";
+    history.items[0].kind = crate::core::model::TimelineItemKind::AssistantMessage {
+        text: format!(
+            "{code}\n\nCookie: sid=abc; `token=foo`; session=secret\n\n|Field|Next|\n|---|---|\n|Cookie: sid=abc; `token=foo`; session=private | $3 |\n\n`Cookie: sid=hidden` after\n\n[here](https://example.com/?token=secret) and [there](https://example.org/?token=other&name=x)\n\n`?token=\"secret\"`"
+        ),
+    };
+    let md = render(&history, &ExportOptions::default(), En);
+    for leak in ["sid=", "foo", "secret", "private", "hidden", "other"] {
+        assert!(!md.contains(leak), "{leak}: {md}");
+    }
+    assert!(
+        md.contains(code) && md.contains("| $3 |") && md.contains("`[redacted]` after"),
+        "{md}"
+    );
+    let urls: Vec<_> = Parser::new_ext(&md, Options::ENABLE_TABLES)
+        .filter_map(|event| match event {
+            Event::Start(Tag::Link { dest_url, .. }) => Some(dest_url.into_string()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(urls.len(), 2, "{md}");
+    assert!(
+        urls[0].starts_with("https://example.com/?token=") && urls[1].ends_with("&name=x"),
+        "{md}"
+    );
 }
 
 #[test]
@@ -485,11 +567,59 @@ fn item_notifications_prefer_envelope_then_item_start_over_completion() {
             }),
         )
         .unwrap();
-        let mapping::MappedThreadEvent::ItemUpsert(item) = event else {
+        let mapping::MappedThreadEvent::ItemUpsert {
+            item,
+            envelope_start,
+        } = event
+        else {
             panic!()
         };
+        assert_eq!(envelope_start, outer);
         assert_eq!(item.created_at, expected);
     }
+}
+
+#[test]
+fn multiline_inline_code_maps_only_the_visible_bytes_in_containers() {
+    for text in [
+        "> `ab\n> cd`",
+        "`ab\r\ncd`",
+        "- `ab\r\n  cd`",
+        "> > `ab\r\n> > cd`",
+        "`\r\nab\r\ncd\r\n`",
+        "> ` ab\n> cd `",
+        "` ab\ncd `",
+    ] {
+        let mut history = sample();
+        history.items[0].kind =
+            crate::core::model::TimelineItemKind::AssistantMessage { text: text.into() };
+        let f = &history.fragments()[0];
+        assert_eq!(f.display, "ab cd", "{text:?}");
+        for (hit, expected) in [(0..2, "ab"), (3..5, "cd")] {
+            let ranges = f.source_ranges(hit).unwrap();
+            assert_eq!(ranges.len(), 1);
+            assert_eq!(&f.source[ranges[0].clone()], expected);
+        }
+    }
+}
+
+#[test]
+fn fragments_number_referenced_footnotes_in_reading_order_and_skip_hidden_notes() {
+    let mut history = sample();
+    history.items[0].kind = crate::core::model::TimelineItemKind::AssistantMessage {
+        text: "a[^z]b[^1] 🧭[^Z]\n\n[^1]: second\n\n[^unused]: hidden\n\n[^z]: first".into(),
+    };
+    let f = &history.fragments()[0];
+    assert_eq!(f.display, "a1b2 🧭1\nfirst\nsecond");
+    assert_eq!(f.display_utf16(2..3).unwrap(), 2..3);
+    for (hit, raw) in [(1..2, "[^z]"), (2..3, "b"), (3..4, "[^1]")] {
+        let ranges = f.source_ranges(hit).unwrap();
+        assert_eq!(&f.source[ranges[0].clone()], raw);
+    }
+    history.items[0].kind = crate::core::model::TimelineItemKind::AssistantMessage {
+        text: "Public text.\n\n[^1]: not rendered".into(),
+    };
+    assert_eq!(history.fragments()[0].display, "Public text.");
 }
 
 #[test]

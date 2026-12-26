@@ -27,6 +27,10 @@ The adapter requests full turns and uses per-turn item pages for incomplete view
 
 Every acknowledged start and Steer must have its own user item in the frozen turn. The persisted inputs must agree with the frozen input sequence before the stored prefix is attached. If a notification is delayed or storage has advanced past the snapshot, retry the export. An unassignable reply, plan or command delta invalidates the live cut until the gap can be resolved from storage. Empty historical turns and Codex-initiated compactions do not require a user message.
 
+If completion arrives before all acknowledged inputs, Relay keeps the minimum user item count for that turn in memory across resync, runtime closure and archiving. A read still fails if the saved turn falls short. This check cannot survive an application restart. When a full completion supplies a previously missing item, its position in that turn takes precedence over notification arrival order.
+
+Search fragments number footnotes in first-reference order and include only referenced definitions. Inline code maps each visible run separately across line breaks, quote prefixes and escaped table pipes. The export escapes raw HTML outside code so an unfinished HTML block cannot hide later speakers.
+
 ## Markdown example
 
 ````md

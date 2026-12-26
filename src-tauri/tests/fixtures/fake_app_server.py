@@ -280,6 +280,9 @@ def handle_turn_start(request_id, params):
         "completedAt": None,
         "durationMs": None,
     }
+    if SCENARIO == "history_timing":
+        turn["startedAt"] = 1700000000
+        turn["items"][0]["startedAtMs"] = turn["startedAt"] * 1000 + 123
     thread.setdefault("turns", []).append(turn)
     thread["status"] = {"type": "active", "activeFlags": []}
     if params.get("model"):
@@ -563,6 +566,17 @@ def handle_turn_steer(request_id, params):
     turn["items"].append(user_item)
     save_thread(thread)
     respond(request_id, {"turnId": current["turnId"]})
+    if SCENARIO in ("history_lagging_completion", "history_full_completion"):
+        if SCENARIO == "history_lagging_completion":
+            (STATE_DIR / "delayed-input").write_text(json.dumps(turn["items"].pop()))
+        # Stream the reply before the completed turn supplies the item order.
+        complete_turn(thread, turn, assistant_text="reply")
+        return
+    if SCENARIO == "history_timing":
+        original = turn["items"][0]
+        notify("item/started", {**current, "item": original, "startedAtMs": turn["startedAt"] * 1000 + 456})
+        notify("item/completed", {**current, "item": original, "completedAtMs": now_ms()})
+        notify("turn/plan/updated", {**current, "plan": [{"step": "temporary", "status": "pending"}]})
     if SCENARIO in ("history_steer", "history_steer_paginated"):
         if len(turn["items"]) == 2:
             return  # The first steer is persisted but has not been delivered to the UI.

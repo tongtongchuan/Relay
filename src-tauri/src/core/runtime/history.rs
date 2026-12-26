@@ -1,8 +1,10 @@
+use std::collections::HashMap;
+
 use super::{RuntimeService, RuntimeState};
 use crate::codex::protocol::{HistoryMode, ItemsView, Thread, Turn};
 use crate::core::errors::CoreResult;
 use crate::core::history::{HistorySnapshot, TurnBoundary, incomplete};
-use crate::core::model::TimelineItemKind;
+use crate::core::model::{TimelineItem, TimelineItemKind};
 
 fn has_item_bodies(turn: &Turn) -> bool {
     turn.items
@@ -13,6 +15,7 @@ fn has_item_bodies(turn: &Turn) -> bool {
 // The UI replica flattens turns. Keep just their headers, including empty
 // turns, so a read never has to infer completion from the last message.
 pub(super) struct HistoryState {
+    pub(super) envelope_starts: HashMap<String, i64>,
     turns: Vec<TurnBoundary>,
     complete: bool,
     pub(super) gap: bool,
@@ -30,6 +33,7 @@ impl HistoryState {
 
     pub(super) fn fresh() -> Self {
         Self {
+            envelope_starts: HashMap::new(),
             turns: Vec::new(),
             complete: true,
             gap: false,
@@ -38,6 +42,7 @@ impl HistoryState {
 
     pub(super) fn from_thread(thread: &Thread) -> Self {
         Self {
+            envelope_starts: HashMap::new(),
             turns: thread.turns().iter().map(TurnBoundary::from).collect(),
             complete: thread.history_mode == HistoryMode::Legacy
                 && thread.turns.is_some()
@@ -84,30 +89,32 @@ impl HistoryState {
 }
 
 impl RuntimeState {
-    pub(super) fn observed_inputs(&self, turn: &str) -> usize {
-        self.items
+    // Upserts preserve arrival order. A full turn may supply a missing
+    // input before a reply that has already streamed. Reorder only the
+    // matching slots, keeping local items and their timestamps intact.
+    pub(super) fn reconcile_order(&mut self, turn: &str, order: &HashMap<String, usize>) -> bool {
+        let slots: Vec<_> = self
+            .items
             .iter()
-            .filter(|item| {
-                item.turn_id.as_deref() == Some(turn)
-                    && matches!(item.kind, TimelineItemKind::UserMessage { .. })
-            })
-            .map(|item| item.id.as_str())
-            .collect::<std::collections::HashSet<_>>()
-            .len()
-    }
-
-    // Each acknowledged start and steer promises a distinct user item.
-    // Codex compactions and empty historical turns have no such requirement.
-    pub(super) fn missing_submitted_input(&self) -> bool {
-        self.conversation_turn
-            .as_ref()
-            .is_some_and(|turn| self.observed_inputs(turn) < self.acknowledged_inputs)
+            .enumerate()
+            .filter(|(_, item)| item.turn_id.as_deref() == Some(turn))
+            .filter_map(|(index, item)| order.get(&item.id).map(|&rank| (index, rank)))
+            .collect();
+        if slots.is_sorted_by_key(|&(_, rank)| rank) {
+            return false;
+        }
+        let mut sorted: Vec<_> = slots
+            .iter()
+            .map(|&(index, rank)| (rank, self.items[index].clone()))
+            .collect();
+        sorted.sort_unstable_by_key(|(rank, _)| *rank);
+        for ((index, _), (_, item)) in slots.into_iter().zip(sorted) {
+            self.items[index] = item;
+        }
+        true
     }
 
     fn capture(&self, id: &str) -> CoreResult<HistorySnapshot> {
-        if self.missing_submitted_input() {
-            return Err(incomplete("Waiting for acknowledged user input"));
-        }
         HistorySnapshot::new(
             id,
             self.title.clone(),
@@ -118,38 +125,94 @@ impl RuntimeState {
     }
 }
 
+// Repeated notifications or overlapping pages cannot satisfy two sends.
+pub(super) fn observed_inputs(items: &[TimelineItem], turn: &str) -> usize {
+    items
+        .iter()
+        .filter(|item| {
+            item.turn_id.as_deref() == Some(turn)
+                && matches!(item.kind, TimelineItemKind::UserMessage { .. })
+        })
+        .map(|item| item.id.as_str())
+        .collect::<std::collections::HashSet<_>>()
+        .len()
+}
+
+fn covers_inputs(items: &[TimelineItem], expected: &HashMap<String, usize>) -> bool {
+    expected
+        .iter()
+        .all(|(turn, &n)| observed_inputs(items, turn) >= n)
+}
+
 impl RuntimeService {
-    pub(crate) async fn history_snapshot(&self, id: &str) -> CoreResult<Option<HistorySnapshot>> {
-        let Some(runtime) = self.live_runtime(id).await else {
-            return Ok(None);
+    pub(crate) async fn history_snapshot(
+        &self,
+        id: &str,
+        archived: bool,
+    ) -> CoreResult<HistorySnapshot> {
+        let runtime = if archived {
+            None
+        } else {
+            self.live_runtime(id).await
         };
-        let (live, active) = {
+        // Freeze the input requirements under the same lock as the replica.
+        // A steer acknowledged during paging belongs to a later snapshot.
+        let (live, expected) = if let Some(runtime) = runtime {
             let state = runtime.state.lock().await;
-            if !state.history.gap && state.history.complete {
-                return state.capture(id).map(Some);
+            let expected = runtime.gate.acknowledged_inputs.lock().clone();
+            // A reopened cache can still predate a missing steer. Try
+            // storage again, preserving any newer turn frozen below.
+            if !state.history.gap
+                && state.history.complete
+                && covers_inputs(&state.items, &expected)
+            {
+                return state.capture(id);
             }
             if !state.busy() {
-                return Ok(None);
+                (None, expected)
+            } else {
+                let active = state
+                    .active_turn_id
+                    .clone()
+                    .ok_or_else(|| incomplete("No stable active turn"))?;
+                if expected
+                    .get(&active)
+                    .is_some_and(|&n| observed_inputs(&state.items, &active) < n)
+                {
+                    return Err(incomplete("Waiting for acknowledged user input"));
+                }
+                if state.history.gap
+                    || state
+                        .history
+                        .turns
+                        .last()
+                        .is_none_or(|turn| turn.id != active)
+                {
+                    return Err(incomplete("Incomplete live turn"));
+                }
+                (Some((state.capture(id)?, active)), expected)
             }
-            let active = state
-                .active_turn_id
-                .clone()
-                .ok_or_else(|| incomplete("No stable active turn"))?;
-            if state.history.gap
-                || state
-                    .history
-                    .turns
-                    .last()
-                    .is_none_or(|turn| turn.id != active)
-            {
-                return Err(incomplete("Incomplete live turn"));
-            }
-            (state.capture(id)?, active)
+        } else {
+            let expected = self
+                .inner
+                .open_gates
+                .lock()
+                .get(id)
+                .map(|gate| gate.acknowledged_inputs.lock().clone())
+                .unwrap_or_default();
+            (None, expected)
         };
 
-        // A paginated runtime can have an unloaded prefix. Freeze the active
-        // turn first, then use only persisted turns strictly before it.
         let saved = self.inner.engine.read_history(id).await?;
-        saved.with_live_turn(live, &active).map(Some)
+        let snapshot = match live {
+            Some((cut, active)) => saved.with_live_turn(cut, &active)?,
+            None => saved,
+        };
+        if !covers_inputs(&snapshot.items, &expected) {
+            return Err(incomplete(
+                "Missing acknowledged user input in saved history",
+            ));
+        }
+        Ok(snapshot)
     }
 }

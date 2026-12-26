@@ -378,15 +378,7 @@ impl RelayCore {
         thread_id: &str,
         archived: bool,
     ) -> CoreResult<HistorySnapshot> {
-        let live = if archived {
-            None
-        } else {
-            self.runtime.history_snapshot(thread_id).await?
-        };
-        let history = match live {
-            Some(snapshot) => snapshot,
-            None => self.engine.read_history(thread_id).await?,
-        };
+        let history = self.runtime.history_snapshot(thread_id, archived).await?;
         if self.history_archive_state(thread_id)? != archived {
             return Err(crate::core::history::incomplete(
                 "Archive state changed during read",

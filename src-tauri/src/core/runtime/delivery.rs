@@ -3,6 +3,7 @@ use std::sync::atomic::Ordering;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use super::history::observed_inputs;
 use super::independent::{FirstSubmission, unknown_turn};
 use super::location::{refresh_location, validate_location};
 use super::{
@@ -103,15 +104,26 @@ impl RuntimeState {
 
     // Only turn/start acknowledgements arm delivery. Compaction and restored
     // history cannot arm it. Live completion and resync consume the same id.
-    pub(super) fn finish_conversation(&mut self, turn: &protocol::Turn) -> bool {
+    pub(super) fn finish_conversation(
+        &mut self,
+        turn: &protocol::Turn,
+        gate: &super::OpenGate,
+    ) -> bool {
         if self.conversation_turn.as_deref() != Some(turn.id.as_str())
             || !matches!(turn.status.as_str(), "completed" | "interrupted" | "failed")
         {
             return false;
         }
-        self.history.gap |= self.missing_submitted_input();
+        let mut inputs = gate.acknowledged_inputs.lock();
+        if inputs
+            .get(&turn.id)
+            .is_some_and(|&n| observed_inputs(&self.items, &turn.id) < n)
+        {
+            self.history.gap = true;
+        } else {
+            inputs.remove(&turn.id);
+        }
         self.conversation_turn = None;
-        self.acknowledged_inputs = 0;
         true
     }
 }
@@ -293,10 +305,9 @@ impl ThreadRuntime {
             // The op lock orders notifications after this acknowledgement.
             // Several steers may be accepted before the first user item arrives.
             let mut state = self.state.lock().await;
-            state.acknowledged_inputs = state
-                .acknowledged_inputs
-                .max(state.observed_inputs(expected_turn_id))
-                + 1;
+            let mut inputs = self.gate.acknowledged_inputs.lock();
+            let expected = inputs.entry(expected_turn_id.to_owned()).or_default();
+            *expected = (*expected).max(observed_inputs(&state.items, expected_turn_id)) + 1;
             if response.turn_id != expected_turn_id {
                 state.history.gap = true;
             }
@@ -655,7 +666,10 @@ impl ThreadRuntime {
         if let Some(plan_mode) = submitted_plan_mode {
             state.plan_mode_active = plan_mode;
             state.conversation_turn = id.clone();
-            state.acknowledged_inputs = 1;
+            self.gate
+                .acknowledged_inputs
+                .lock()
+                .insert(turn.id.clone(), 1);
         } else if state.active_turn_id.is_some() && state.active_turn_id != id {
             return;
         }

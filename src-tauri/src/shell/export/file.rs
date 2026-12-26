@@ -6,19 +6,7 @@ use std::{
 use tempfile::NamedTempFile;
 
 pub(super) fn suggested_name(title: &str) -> String {
-    let safe: String = title
-        .chars()
-        .map(|ch| {
-            if ch.is_control()
-                || r#"<>:"/\|?*"#.contains(ch)
-                || matches!(ch,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
-            {
-                '_'
-            } else {
-                ch
-            }
-        })
-        .collect();
+    let safe = crate::shell::portable_file_name(title);
     // Limit bytes as well as characters (e.g. CJK and emoji on ext4).
     let stem = safe[..safe.floor_char_boundary(200)].trim_matches([' ', '.']);
     let device = stem

@@ -446,19 +446,7 @@ fn sanitize_file_name(file_name: &str) -> String {
     // localImage stores only the path. Keep the portable Unicode basename
     // so that the same display name survives a Codex history round trip.
     let base = file_name.rsplit(['/', '\\']).next().unwrap_or_default();
-    let sanitized: String = base
-        .chars()
-        .map(|ch| {
-            if ch.is_control()
-                || r#"<>:"/\|?*"#.contains(ch)
-                || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-            {
-                '_'
-            } else {
-                ch
-            }
-        })
-        .collect();
+    let sanitized = super::portable_file_name(base);
     let trimmed = sanitized.trim_matches([' ', '.']);
     if trimmed.is_empty() {
         "attachment.bin".to_string()

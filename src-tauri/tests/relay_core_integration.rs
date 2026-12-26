@@ -5325,6 +5325,112 @@ async fn history_waits_for_every_acknowledged_steer_in_cached_and_paged_turns() 
 }
 
 #[tokio::test]
+async fn history_completion_requires_all_acknowledged_inputs_in_turn_order() {
+    use std::fs;
+    for delayed in [true, false] {
+        let (h, dir) = harness(if delayed {
+            "history_lagging_completion"
+        } else {
+            "history_full_completion"
+        })
+        .await;
+        let project = add_project(&h.core, &dir).await;
+        let mut events = h.core.subscribe_events();
+        let state = h._dir.path().join("state");
+        fs::write(state.join("hold"), "").unwrap();
+        let id = h
+            .core
+            .start_thread(
+                &ConversationTarget::project(project.id),
+                message("original"),
+            )
+            .await
+            .unwrap()
+            .thread_id;
+        h.core
+            .steer_message(&id, "accepted steer", &[], "turn-1")
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+        if delayed {
+            assert_eq!(
+                h.core.read_history(&id).await.unwrap_err().code,
+                codes::HISTORY_INCOMPLETE
+            );
+            h.core.resync_thread(&id).await.unwrap();
+            assert_eq!(
+                h.core.read_history(&id).await.unwrap_err().code,
+                codes::HISTORY_INCOMPLETE
+            );
+            h.core.shutdown().await.unwrap();
+            assert_eq!(
+                h.core.read_history(&id).await.unwrap_err().code,
+                codes::HISTORY_INCOMPLETE
+            );
+            h.core.archive_thread(&id).await.unwrap();
+            assert_eq!(
+                h.core.read_archived_thread(&id).await.unwrap_err().code,
+                codes::HISTORY_INCOMPLETE
+            );
+            let file = state.join(format!("{id}.json"));
+            let mut saved: serde_json::Value =
+                serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            let steer =
+                serde_json::from_slice(&fs::read(state.join("delayed-input")).unwrap()).unwrap();
+            saved["turns"][0]["items"]
+                .as_array_mut()
+                .unwrap()
+                .insert(1, steer);
+            fs::write(file, serde_json::to_vec(&saved).unwrap()).unwrap();
+        }
+        for _ in 0..2 {
+            let snapshot = h.core.read_history(&id).await.unwrap();
+            assert_eq!(
+                snapshot
+                    .fragments()
+                    .iter()
+                    .map(|f| f.display.as_str())
+                    .collect::<Vec<_>>(),
+                ["original", "accepted steer", "reply"]
+            );
+            h.core.shutdown().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn history_prefers_late_envelope_start_and_dates_temporary_plan_from_turn() {
+    let (h, dir) = harness("history_timing").await;
+    let project = add_project(&h.core, &dir).await;
+    std::fs::write(h._dir.path().join("state/hold"), "").unwrap();
+    let mut events = h.core.subscribe_events();
+    let id = h
+        .core
+        .start_thread(
+            &ConversationTarget::project(project.id),
+            message("original"),
+        )
+        .await
+        .unwrap()
+        .thread_id;
+    h.core
+        .steer_message(&id, "accepted steer", &[], "turn-1")
+        .await
+        .unwrap();
+    wait_for_history_input(&mut events, &id, "accepted steer").await;
+    let history = h.core.read_history(&id).await.unwrap();
+    let start = history.turns[0].started_at_ms.unwrap();
+    assert_eq!(history.items[0].created_at, start + 456);
+    let plan = history
+        .items
+        .iter()
+        .find(|item| matches!(item.kind, TimelineItemKind::Plan { .. }))
+        .unwrap();
+    assert_eq!(plan.created_at, start);
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn history_preserves_item_start_across_reopen_and_accepts_empty_item_pages() {
     use serde_json::json;
     use std::fs;

@@ -39,7 +39,10 @@ pub enum DeltaKind {
 #[derive(Debug, Clone)]
 pub enum MappedThreadEvent {
     None,
-    ItemUpsert(TimelineItem),
+    ItemUpsert {
+        item: TimelineItem,
+        envelope_start: Option<i64>,
+    },
     ItemDelta {
         kind: DeltaKind,
         turn_id: String,
@@ -513,12 +516,15 @@ fn map_history_update(update: HistoryUpdate, params: &Value) -> CoreResult<Mappe
             }
             // A completion time is not a start. The runtime supplies the
             // turn fallback when neither start timestamp was recorded.
-            MappedThreadEvent::ItemUpsert(map_timed_item(
-                &notification.turn_id,
-                &notification.item,
-                notification.started_at_ms,
-                0,
-            ))
+            MappedThreadEvent::ItemUpsert {
+                item: map_timed_item(
+                    &notification.turn_id,
+                    &notification.item,
+                    notification.started_at_ms,
+                    0,
+                ),
+                envelope_start: notification.started_at_ms,
+            }
         }
         HistoryUpdate::ItemDelta(kind) => {
             let notification: protocol::DeltaNotification = serde_json::from_value(params.clone())?;

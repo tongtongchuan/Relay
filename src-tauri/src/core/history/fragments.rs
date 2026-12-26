@@ -1,4 +1,5 @@
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 
 use super::HistorySnapshot;
@@ -141,15 +142,55 @@ impl HistorySnapshot {
     }
 }
 
-fn visible_text(source: &str) -> (String, Vec<TextSpan>) {
+// GFM numbers notes by first use, then displays just the referenced
+// definitions at the end. Keep their original offsets when moving them.
+fn reading_order(source: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>)> {
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_FOOTNOTES;
+    let mut body = Parser::new_ext(source, options).into_offset_iter();
+    let mut definitions = HashMap::new();
+    let mut pending = VecDeque::new();
+    let mut numbers = HashMap::new();
+    let mut note = VecDeque::new();
+    std::iter::from_fn(move || {
+        loop {
+            let Some((event, range)) = body.next().or_else(|| note.pop_front()) else {
+                let label = pending.pop_front()?;
+                note = definitions.remove(&label).unwrap_or_default();
+                continue;
+            };
+            match event {
+                Event::Start(Tag::FootnoteDefinition(label)) => {
+                    let contents = body
+                        .by_ref()
+                        .take_while(|(event, _)| {
+                            !matches!(event, Event::End(TagEnd::FootnoteDefinition))
+                        })
+                        .collect();
+                    definitions.entry(label.to_lowercase()).or_insert(contents);
+                }
+                Event::FootnoteReference(label) => {
+                    let key = label.to_lowercase();
+                    let next = numbers.len() + 1;
+                    let number = numbers.entry(key.clone()).or_insert_with(|| {
+                        pending.push_back(key);
+                        next
+                    });
+                    return Some((Event::Text(number.to_string().into()), range));
+                }
+                _ => return Some((event, range)),
+            }
+        }
+    })
+}
+
+fn visible_text(source: &str) -> (String, Vec<TextSpan>) {
     let mut display = String::new();
     let mut spans = Vec::new();
     let mut separator = None;
-    for (event, mut range) in Parser::new_ext(source, options).into_offset_iter() {
+    for (event, mut range) in reading_order(source) {
         let inline_code = matches!(event, Event::Code(_));
         let text = match event {
             // Match remark-gfm's singleTilde: false. pulldown-cmark reports
@@ -165,21 +206,7 @@ fn visible_text(source: &str) -> (String, Vec<TextSpan>) {
                 }
                 "~".into()
             }
-            Event::Code(value) => {
-                // Strip exactly the opening/closing runs. The inner text may
-                // itself contain backticks, and line breaks become spaces.
-                let raw = &source[range.clone()];
-                let ticks = raw.bytes().take_while(|b| *b == b'`').count();
-                let inner = &raw[ticks..raw.len() - ticks];
-                let pad = usize::from(
-                    inner.starts_with([' ', '\n', '\r'])
-                        && inner.ends_with([' ', '\n', '\r'])
-                        && !value.trim().is_empty(),
-                );
-                range.start += ticks + pad;
-                range.end -= ticks + pad;
-                value
-            }
+            Event::Code(value) => value,
             Event::Text(value) | Event::Html(value) | Event::InlineHtml(value) => value,
             Event::SoftBreak | Event::HardBreak => "\n".into(),
             Event::End(TagEnd::TableCell) => {
@@ -206,44 +233,90 @@ fn visible_text(source: &str) -> (String, Vec<TextSpan>) {
         {
             display.push(sep);
         }
-        let start = display.len();
-        display.push_str(&text);
-        // GFM removes one escape before a pipe even inside table code.
-        // Keep the escape atomic without broadening adjacent search hits.
-        if inline_code && range.len() != text.len() {
-            let raw = &source[range.clone()];
-            if raw.len() == text.len() + raw.matches(r"\|").count() {
-                let mut from = range.start;
-                let mut offset = start;
-                for (index, _) in raw.match_indices(r"\|") {
-                    let at = range.start + index;
-                    if from < at {
-                        spans.push(TextSpan {
-                            display: offset..offset + (at - from),
-                            source: from..at,
-                        });
-                        offset += at - from;
-                    }
-                    spans.push(TextSpan {
-                        display: offset..offset + 1,
-                        source: at..at + 2,
-                    });
-                    offset += 1;
-                    from = at + 2;
-                }
-                if from < range.end {
-                    spans.push(TextSpan {
-                        display: offset..display.len(),
-                        source: from..range.end,
-                    });
-                }
-                continue;
-            }
+        if inline_code {
+            inline_code_spans(source, range, &text, &mut display, &mut spans);
+        } else {
+            append(&mut display, &mut spans, &text, range);
         }
-        spans.push(TextSpan {
-            display: start..display.len(),
-            source: range,
-        });
     }
     (display, spans)
+}
+
+fn append(display: &mut String, spans: &mut Vec<TextSpan>, text: &str, source: Range<usize>) {
+    if !text.is_empty() {
+        let start = display.len();
+        display.push_str(text);
+        spans.push(TextSpan {
+            display: start..display.len(),
+            source,
+        });
+    }
+}
+
+fn inline_code_spans(
+    source: &str,
+    range: Range<usize>,
+    value: &str,
+    display: &mut String,
+    spans: &mut Vec<TextSpan>,
+) {
+    let raw = &source[range.clone()];
+    let ticks = raw.bytes().take_while(|b| *b == b'`').count();
+    let inner = &raw[ticks..raw.len() - ticks];
+    let pad = inner.starts_with([' ', '\n', '\r'])
+        && inner.ends_with([' ', '\n', '\r'])
+        && !value.bytes().all(|b| b == b' ');
+    let mut from = range.start + ticks + usize::from(pad);
+    let mut end = range.end - ticks - usize::from(pad);
+    // A padded CRLF consumes the whole break in remark. pulldown
+    // already stripped one of the two spaces it produced for it.
+    let mut rest = value;
+    if pad && inner.starts_with("\r\n") {
+        from += 1;
+        rest = rest.strip_prefix(' ').unwrap_or(rest);
+    }
+    if pad && inner.ends_with("\r\n") {
+        end -= 1;
+    }
+    let raw = &source[from..end];
+    if !inner.contains(['\r', '\n']) {
+        // GFM removes one escape before a pipe even inside table code.
+        if raw.len() != value.len() {
+            let base = from;
+            for (index, _) in raw.match_indices(r"\|") {
+                let at = base + index;
+                append(display, spans, &source[from..at], from..at);
+                append(display, spans, "|", at..at + 2);
+                from = at + 2;
+            }
+        }
+        append(display, spans, &source[from..end], from..end);
+        return;
+    }
+
+    // pulldown strips list/quote prefixes and emits one space per CR or
+    // LF. Match each literal run against that value, folding CRLF once
+    // as remark does, without mapping the next word onto its prefix.
+    while from < end {
+        let line_end = source[from..end]
+            .find(['\r', '\n'])
+            .map_or(end, |n| from + n);
+        let mut line = &source[from..line_end];
+        while !rest.starts_with(line) && line.starts_with(['>', ' ', '\t']) {
+            line = &line[1..];
+        }
+        append(display, spans, line, line_end - line.len()..line_end);
+        if line_end == end {
+            break;
+        }
+        rest = rest.strip_prefix(line).unwrap_or(rest);
+        let width = if source[line_end..end].starts_with("\r\n") {
+            2
+        } else {
+            1
+        };
+        from = line_end + width;
+        rest = rest.get(width..).unwrap_or_default();
+        append(display, spans, " ", line_end..from);
+    }
 }
