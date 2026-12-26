@@ -136,6 +136,28 @@ describe("useCoreEvents", () => {
     expect(ipc.settingsUpdate).not.toHaveBeenCalled();
   });
 
+  it.each([true, false])("refreshes an external archive once with a replica present = %s", (live) => {
+    let emit!: (event: CoreEvent) => void;
+    const ipc = createMockIpc({
+      subscribe: async (listener) => { emit = listener; return () => undefined; },
+    });
+    if (live) useThreadStore.getState().upsertSnapshot(makeSnapshot({ seq: 1 }));
+    const { result } = renderHook(() => {
+      useCoreEvents();
+      return useQueryClient();
+    }, { wrapper: createProviders(ipc) });
+    const invalidate = vi.spyOn(result.current, "invalidateQueries");
+    const scope = sessionScope(1);
+    act(() => {
+      emit({ type: "thread", threadId: "thread-1", seq: 2, event: { type: "archivedChanged", archived: true } });
+      emit({ type: "sessionsChanged", scope });
+    });
+    expect(invalidate).toHaveBeenCalledExactlyOnceWith({ queryKey: queryKeys.sessions(scope) });
+    expect(useThreadStore.getState().threads["thread-1"]?.snapshot.seq).toBe(live ? 2 : undefined);
+    expect(ipc.threadOpen).not.toHaveBeenCalled();
+    expect(ipc.threadResync).not.toHaveBeenCalled();
+  });
+
   it("keeps a newer snapshot and subsequent events when a pending resync fails", async () => {
     let emit!: (event: CoreEvent) => void;
     let fail!: (error: Error) => void;

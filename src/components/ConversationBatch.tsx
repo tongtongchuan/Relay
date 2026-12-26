@@ -21,8 +21,8 @@ export function BatchToolbar({ batch, onCancel }: {
         <div className="space-y-2" role="alert">
           <p>{t("sidebar.confirmBatch")}</p>
           <ul className="max-h-24 overflow-auto text-muted">
-            {confirmation.map(({ session, title }) => (
-              <li key={session.threadId} className="wrap-anywhere">{title || t("sidebar.untitled")}</li>
+            {confirmation.map(({ threadId, label }) => (
+              <li key={threadId} className="wrap-anywhere">{label}</li>
             ))}
           </ul>
           <div className="flex flex-wrap gap-2">
@@ -66,7 +66,7 @@ export function ArchiveModal({ rows, projects, onBatch, onClose, onPreview, onCl
   const filtered = rows.filter(({ session, title }) =>
     (scope === "all" || String(session.projectId) === scope) &&
     (title.toLowerCase().includes(search) || owner(session.projectId).toLowerCase().includes(search)));
-  const batch = useBatch(filtered, onBatch);
+  const batch = useBatch(filtered, onBatch, owner);
   const locked = batch.busy || !!batch.confirmation;
   return (
     <Modal open size="lg" title={t("sidebar.archived")} closeLabel={t("common.close")}

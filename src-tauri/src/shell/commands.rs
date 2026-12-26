@@ -271,7 +271,12 @@ pub async fn thread_delete(
     state: State<'_, AppState>,
     thread_id: String,
     trash_path: Option<String>,
+    only_if_idle: bool,
 ) -> CoreResult<Option<String>> {
+    if only_if_idle {
+        state.core.delete_thread_if_idle(&thread_id).await?;
+        return Ok(None);
+    }
     if let Some(path) = trash_path {
         return state.core.delete_with_trash(&thread_id, &path).await;
     }

@@ -16,7 +16,7 @@ use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, RwLock, watch};
 
-use crate::codex::engine::{HISTORY_TIMEOUT, goal_set_params};
+use crate::codex::engine::{HISTORY_TIMEOUT, goal_set_params, indexed_threads};
 use crate::codex::mapping::{self, IncomingServerRequest, MappedThreadEvent, ReasoningPart};
 use crate::codex::presets;
 use crate::codex::protocol::{
@@ -28,7 +28,7 @@ use crate::codex::transport::{
     RequestFailure, Transport, TransportEvent, is_missing_thread_error_message,
 };
 use crate::codex::{CodexCatalog, ProcessCodexEngine};
-use crate::core::catalog::{CatalogService, LiveSummary};
+use crate::core::catalog::{ArchiveSync, CatalogService, LiveSummary};
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::{
     AppNotification, CoreEvent, CoreEventSink, NotificationKind, ThreadEvent,
@@ -246,6 +246,7 @@ struct PendingEntry {
 
 struct ThreadRuntime {
     thread_id: String,
+    archive_sync: Arc<ArchiveSync>,
     location: SyncRwLock<SessionLocation>,
     ancestors: Vec<String>,
     read_only: bool,
@@ -659,7 +660,7 @@ impl RuntimeService {
         }
         runtime_state.status = ThreadLifecycleStatus::Starting;
         let runtime = Arc::new(ThreadRuntime::new(
-            &self.inner,
+            self,
             thread_id.clone(),
             location,
             Vec::new(),
@@ -1095,6 +1096,17 @@ impl RuntimeService {
     }
 
     pub(super) async fn archive_thread(&self, thread_id: &str) -> CoreResult<Session> {
+        self.with_idle_thread(thread_id, self.catalog.thread_archive(thread_id))
+            .await
+    }
+
+    // Archive and bulk delete may close an idle runtime, but may never cancel
+    // an open, first delivery, queue drain or in-flight turn/start.
+    pub(super) async fn with_idle_thread<T>(
+        &self,
+        thread_id: &str,
+        work: impl Future<Output = CoreResult<T>>,
+    ) -> CoreResult<T> {
         let starting = || {
             CoreError::new(
                 codes::ARCHIVE_STARTING,
@@ -1102,8 +1114,6 @@ impl RuntimeService {
             )
         };
         let gate = self.open_gate_for(thread_id);
-        // Unlike a destructive close, archive has no authority to cancel an
-        // open, first delivery, queue drain or in-flight turn/start.
         let _open = gate.lock.try_write().map_err(|_| starting())?;
         if gate.first_delivery.is_pending() {
             return Err(starting());
@@ -1123,7 +1133,7 @@ impl RuntimeService {
                 {
                     return Err(CoreError::new(
                         codes::ARCHIVE_WAITING,
-                        "Respond to the pending request before archiving",
+                        "Respond to the pending request first",
                     ));
                 }
                 if state.status == ThreadLifecycleStatus::Starting {
@@ -1132,7 +1142,7 @@ impl RuntimeService {
                 if state.busy() {
                     return Err(CoreError::new(
                         codes::ARCHIVE_RUNNING,
-                        "Wait for the turn to finish before archiving",
+                        "Wait for the turn to finish first",
                     ));
                 }
                 Some(operation)
@@ -1144,7 +1154,7 @@ impl RuntimeService {
         let removed = self.detach_group(thread_id).await;
         drop(operation);
         Self::shutdown_group(removed).await;
-        self.catalog.thread_archive(thread_id).await
+        work.await
     }
 
     pub(super) async fn unarchive_thread(&self, thread_id: &str) -> CoreResult<Session> {
@@ -1392,7 +1402,7 @@ impl RuntimeService {
 
 impl ThreadRuntime {
     fn new(
-        inner: &RuntimeInner,
+        service: &RuntimeService,
         thread_id: String,
         location: &SessionLocation,
         ancestors: Vec<String>,
@@ -1400,8 +1410,10 @@ impl ThreadRuntime {
         mut state: RuntimeState,
         gate: Arc<OpenGate>,
     ) -> Self {
+        let inner = &service.inner;
         state.seq = gate.seq.fetch_add(1, Ordering::SeqCst) + 1;
         Self {
+            archive_sync: service.catalog.archive_sync(&thread_id),
             thread_id,
             location: SyncRwLock::new(location.clone()),
             read_only: !ancestors.is_empty(),
@@ -1648,6 +1660,25 @@ impl ThreadRuntime {
         }
     }
 
+    // A startup correction may have finished while this event waited for op.
+    // Verify after applying it so either this read or the correction's
+    // post-write check sees the race. Use the existing live transport.
+    async fn verify_archive_event(&self, archived: bool) {
+        let confirmed = indexed_threads(
+            &self.transport,
+            std::slice::from_ref(&self.thread_id),
+            archived,
+            Duration::from_secs(2),
+        )
+        .await
+        .is_ok_and(|list| list.data.iter().any(|item| item.id == self.thread_id));
+        if !confirmed
+            && let Err(error) = self.store.mark_archive_mismatch(&self.thread_id, archived)
+        {
+            log::warn!("Could not mark external archive for retry: {error}");
+        }
+    }
+
     async fn handle_notification_locked(&self, method: &str, params: Value) {
         if self.closing.load(Ordering::SeqCst) {
             return;
@@ -1675,6 +1706,9 @@ impl ThreadRuntime {
                 }
                 match self.store.apply_external_archive(&self.thread_id, archived) {
                     Ok(true) => {
+                        if self.archive_sync.take_correction() {
+                            self.verify_archive_event(archived).await;
+                        }
                         let mut state = self.state.lock().await;
                         self.emit_state_event(
                             &mut state,
@@ -2229,6 +2263,10 @@ impl ThreadRuntime {
                 Some(COMMAND_TIMEOUT),
             )
             .await?;
+        // Compaction has no turn ID in its acknowledgement. We still hold op,
+        // so its start or completion notification cannot have run yet.
+        let mut state = self.state.lock().await;
+        self.set_status(&mut state, ThreadLifecycleStatus::Starting, None, None);
         Ok(())
     }
 

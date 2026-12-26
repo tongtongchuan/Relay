@@ -21,9 +21,10 @@ import type {
 } from "../lib/ipc";
 import { useIpc } from "../lib/ipc/context";
 import { cacheSession, queryKeys, useUpdateSettings } from "../lib/queries";
+import { revealThread } from "../lib/sidebar";
 import { destinationFor, type Direction, type Destination } from "../stores/navigation";
 import { useAppStore } from "../stores/appStore";
-import { useThreadStore } from "../stores/threadStore";
+import { idleBlocker, useThreadStore } from "../stores/threadStore";
 import { applySnapshot } from "../stores/threadSync";
 
 // An editor can remount during Plan validation. Order edits by thread across
@@ -103,15 +104,8 @@ export function useThreadActions() {
     if (mode !== "replace" && target.kind === "session") {
       const { sidebarLayout: current } = app;
       const rows = queryClient.getQueryData<SessionSummary[]>(queryKeys.sessions(sessionScope(projectId)));
-      const pinned = rows?.find(({ session }) => session.threadId === target.threadId)?.session.pinOrder != null;
-      const projectVisible = projectId !== null && !current.projectsCollapsed && !current.collapsedProjects.includes(projectId);
-      if (pinned && current.pinnedCollapsed && !projectVisible) {
-        layout = { ...current, pinnedCollapsed: false };
-      } else if (!pinned && projectId === null && current.independentCollapsed) {
-        layout = { ...current, independentCollapsed: false };
-      } else if (!pinned && projectId !== null && !projectVisible) {
-        layout = { ...current, projectsCollapsed: false, collapsedProjects: current.collapsedProjects.filter((id) => id !== projectId) };
-      }
+      const row = rows?.find(({ session }) => session.threadId === target.threadId);
+      layout = revealThread(current, projectId, row?.session.pinOrder != null);
       if (layout) app.setSidebarLayout(layout);
     }
     persistSettings({
@@ -281,28 +275,29 @@ export function useThreadActions() {
     async (threadId: string, quiet = false) => {
       const session = await ipc.threadUnarchive(threadId);
       cacheSession(queryClient, session);
-      const app = useAppStore.getState();
-      if (app.activeThreadId === threadId) {
-        const { projectId } = session;
-        if (projectId !== null) {
-          updateLayout({ projectsCollapsed: false, collapsedProjects: app.sidebarLayout.collapsedProjects.filter((id) => id !== projectId) });
-        } else updateLayout({ independentCollapsed: false });
-        app.navigate({ kind: "session", projectId, threadId }, "replace");
-      }
       invalidateSessions(threadId);
-      if (!quiet) app.showToast(session.codexArchivePending
+      if (!quiet) useAppStore.getState().showToast(session.codexArchivePending
         ? t("sidebar.pendingSync") : t("sidebar.threadUnarchived"), session.codexArchivePending ? "info" : "success");
       return session.codexArchivePending;
     },
-    [invalidateSessions, ipc, queryClient, t, updateLayout],
+    [invalidateSessions, ipc, queryClient, t],
   );
 
   const deleteThread = useCallback(
-    async (threadId: string, cleanupOnly = false, trashPath?: string, quiet = false) => {
+    async (threadId: string, { cleanupOnly, trashPath, quiet, onlyIfIdle }: {
+      cleanupOnly?: boolean;
+      onlyIfIdle?: boolean;
+      trashPath?: string;
+      quiet?: boolean;
+    } = {}) => {
       if (!cleanupOnly) await flushTarget(ipc, sessionTarget(threadId));
+      if (onlyIfIdle) {
+        const blocker = idleBlocker(useThreadStore.getState().threads[threadId]);
+        if (blocker) throw new Error(t(blocker));
+      }
       const retainedPath = cleanupOnly
         ? await ipc.threadCleanupMissing(threadId).then(() => null)
-        : await ipc.threadDelete(threadId, trashPath);
+        : await ipc.threadDelete(threadId, onlyIfIdle ? { onlyIfIdle } : { trashPath });
       removeFromNavigation(threadId);
       void queryClient.invalidateQueries({ queryKey: queryKeys.draft(independentTarget) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.heldDrafts(independentTarget) });

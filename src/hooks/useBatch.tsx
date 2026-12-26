@@ -7,14 +7,35 @@ type Operation = "archive" | "restore" | "delete";
 // True means the local change committed and Codex sync is pending.
 export type BatchAction = (operation: Operation, threadId: string) => Promise<boolean>;
 
-export function useBatch(rows: SessionSummary[], perform: BatchAction) {
+interface BatchTarget {
+  threadId: string;
+  label: string;
+}
+
+export function useBatch(rows: SessionSummary[], perform: BatchAction, owner: (projectId: number | null) => string) {
   const { t } = useI18n();
   const [selected, setSelected] = useState(new Set<string>());
-  const [confirmation, setConfirmation] = useState<SessionSummary[] | null>(null);
+  const [confirmation, setConfirmation] = useState<BatchTarget[] | null>(null);
   const [reports, setReports] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const running = useRef(false);
-  const targets = rows.filter(({ session }) => !session.missing && selected.has(session.threadId));
+  // Freeze names with IDs at confirmation so a refresh or a successful
+  // deletion cannot change which duplicate a later result refers to.
+  const labelFor = ({ title, session }: SessionSummary) =>
+    `${title || t("sidebar.untitled")} · ${owner(session.projectId)}`;
+  const labels = new Map<string, number>();
+  const targets: BatchTarget[] = [];
+  if (selected.size) {
+    for (const row of rows) {
+      if (row.session.missing) continue;
+      const label = labelFor(row);
+      labels.set(label, (labels.get(label) ?? 0) + 1);
+      if (selected.has(row.session.threadId)) targets.push({ threadId: row.session.threadId, label });
+    }
+    for (const target of targets) {
+      if (labels.get(target.label)! > 1) target.label += ` · ${target.threadId}`;
+    }
+  }
 
   const reset = () => {
     setSelected(new Set());
@@ -31,13 +52,12 @@ export function useBatch(rows: SessionSummary[], perform: BatchAction) {
     setReports([]);
     const messages: string[] = [];
     const failed = new Set<string>();
-    for (const { session, title } of batch) {
-      const name = title || t("sidebar.untitled");
+    for (const { threadId, label } of batch) {
       try {
-        if (await perform(operation, session.threadId)) messages.push(`${name} · ${t("sidebar.pendingSync")}`);
+        if (await perform(operation, threadId)) messages.push(`${label} · ${t("sidebar.pendingSync")}`);
       } catch (error) {
-        failed.add(session.threadId);
-        messages.push(`${name} · ${errorMessage(error, t)}`);
+        failed.add(threadId);
+        messages.push(`${label} · ${errorMessage(error, t)}`);
       }
     }
     setReports([t("sidebar.batchResult", { count: batch.length - failed.size, total: batch.length }), ...messages]);
@@ -45,16 +65,21 @@ export function useBatch(rows: SessionSummary[], perform: BatchAction) {
     setBusy(false);
     running.current = false;
   };
-  const checkbox = ({ session, title }: SessionSummary) => (
-    <input type="checkbox" className="mx-1 size-4 shrink-0 accent-accent"
-      aria-label={t("sidebar.selectThread", { title: title || t("sidebar.untitled") })}
-      checked={selected.has(session.threadId)}
-      disabled={busy || !!confirmation || session.missing}
-      onChange={() => {
-        const next = new Set(selected);
-        if (!next.delete(session.threadId)) next.add(session.threadId);
-        setSelected(next);
-      }} />
-  );
+  const checkbox = (row: SessionSummary) => {
+    const { session, title } = row;
+    const description = `${labelFor(row)} · ${session.threadId}`;
+    return (
+      <input type="checkbox" className="mx-1 size-4 shrink-0 accent-accent"
+        title={description} aria-description={description}
+        aria-label={t("sidebar.selectThread", { title: title || t("sidebar.untitled") })}
+        checked={selected.has(session.threadId)}
+        disabled={busy || !!confirmation || session.missing}
+        onChange={() => {
+          const next = new Set(selected);
+          if (!next.delete(session.threadId)) next.add(session.threadId);
+          setSelected(next);
+        }} />
+    );
+  };
   return { targets, checkbox, reports, busy, confirmation, setConfirmation, reset, run };
 }

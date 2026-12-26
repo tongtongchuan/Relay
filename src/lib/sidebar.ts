@@ -1,4 +1,18 @@
-import type { Project, SessionSummary } from "./ipc";
+import type { Project, SessionSummary, SidebarLayout } from "./ipc";
+
+// A pinned project conversation can already be visible in its project.
+// Expand only the group needed to show at least one entry for the selection.
+export function revealThread(layout: SidebarLayout, projectId: number | null, pinned: boolean): SidebarLayout | undefined {
+  const projectVisible = projectId !== null && !layout.projectsCollapsed && !layout.collapsedProjects.includes(projectId);
+  if (projectVisible) return;
+  if (pinned) return layout.pinnedCollapsed ? { ...layout, pinnedCollapsed: false } : undefined;
+  if (projectId === null) return layout.independentCollapsed ? { ...layout, independentCollapsed: false } : undefined;
+  return { ...layout, projectsCollapsed: false, collapsedProjects: layout.collapsedProjects.filter((id) => id !== projectId) };
+}
+
+export function matchesSidebarFilter(title: string, owner: string | undefined, filter: string) {
+  return !filter || title.toLowerCase().includes(filter) || !!owner?.toLowerCase().includes(filter);
+}
 
 export const sentAt = ({ session }: SessionSummary) => session.lastSentAt ?? session.createdAt;
 const byId = (a: SessionSummary, b: SessionSummary) =>

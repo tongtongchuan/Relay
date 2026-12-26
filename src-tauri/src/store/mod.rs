@@ -369,6 +369,16 @@ impl Store {
         )? == 1)
     }
 
+    // A local restore may have superseded the event during index verification.
+    pub(crate) fn mark_archive_mismatch(&self, thread_id: &str, archived: bool) -> CoreResult<()> {
+        self.conn.lock().execute(
+            "UPDATE sessions SET codex_archive_pending=1
+             WHERE thread_id=?1 AND (archived_at IS NOT NULL)=?2",
+            params![thread_id, archived],
+        )?;
+        Ok(())
+    }
+
     pub fn set_archive_pending(&self, thread_id: &str, pending: bool) -> CoreResult<()> {
         let conn = self.conn.lock();
         let changed = conn.execute(

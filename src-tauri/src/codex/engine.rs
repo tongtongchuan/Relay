@@ -319,6 +319,26 @@ pub(crate) async fn request_models(
     Ok(models)
 }
 
+pub(crate) async fn indexed_threads(
+    transport: &Transport,
+    ids: &[String],
+    archived: bool,
+    timeout: Duration,
+) -> CoreResult<ThreadListResponse> {
+    transport
+        .request(
+            "thread/list",
+            serde_json::to_value(ThreadListParams {
+                included_thread_ids: Some(ids.to_vec()),
+                archived: Some(archived),
+                use_state_db_only: Some(true),
+                limit: Some(ids.len() as u32),
+            })?,
+            Some(timeout),
+        )
+        .await
+}
+
 #[async_trait]
 impl CodexCatalog for ProcessCodexEngine {
     async fn read_thread_metadata(&self, thread_id: &str) -> CoreResult<ThreadMetadata> {
@@ -358,18 +378,8 @@ impl CodexCatalog for ProcessCodexEngine {
             let mut metadata: HashMap<String, ThreadMetadata> = HashMap::new();
             for chunk in ids.chunks(THREAD_LIST_CHUNK) {
                 for archived in [false, true] {
-                    let response: ThreadListResponse = transport
-                        .request(
-                            "thread/list",
-                            serde_json::to_value(ThreadListParams {
-                                included_thread_ids: Some(chunk.to_vec()),
-                                archived: Some(archived),
-                                use_state_db_only: Some(true),
-                                limit: Some(chunk.len() as u32),
-                            })?,
-                            Some(CATALOG_TIMEOUT),
-                        )
-                        .await?;
+                    let response =
+                        indexed_threads(&transport, chunk, archived, CATALOG_TIMEOUT).await?;
                     for thread in response.data {
                         if chunk.iter().any(|id| id == &thread.id) {
                             metadata.insert(

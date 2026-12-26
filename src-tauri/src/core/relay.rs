@@ -340,6 +340,14 @@ impl RelayCore {
             .await
     }
 
+    /// Bulk confirmation can predate a new turn. Check each target under
+    /// the same operation guard used by archive, immediately before deletion.
+    pub async fn delete_thread_if_idle(&self, thread_id: &str) -> CoreResult<()> {
+        self.runtime
+            .with_idle_thread(thread_id, self.catalog.thread_delete(thread_id))
+            .await
+    }
+
     pub async fn delete_thread(&self, thread_id: &str) -> CoreResult<()> {
         self.runtime
             .with_closed_thread(thread_id, self.catalog.thread_delete(thread_id))

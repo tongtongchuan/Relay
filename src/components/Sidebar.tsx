@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   AlertTriangle,
   Archive,
@@ -35,13 +36,13 @@ import { primaryPath, independentTarget, projectTarget, sessionTarget, targetKey
 import { cn } from "../lib/cn";
 import { formatRelativeTime, isMacPlatform } from "../lib/format";
 import type { Project, SessionSummary, SidebarChange, SidebarLayout } from "../lib/ipc";
-import { sidebarLists, sentAt } from "../lib/sidebar";
+import { matchesSidebarFilter, sidebarLists, sentAt } from "../lib/sidebar";
 import { ArchiveModal, BatchToolbar } from "./ConversationBatch";
 import { useBatch, type BatchAction } from "../hooks/useBatch";
 import { OrderHandle, SidebarResize } from "./SidebarControls";
 import { useI18n } from "../i18n";
 import type { ThreadReplica } from "../stores/threadStore";
-import { isActiveTurnStatus, isWaitingStatus } from "../stores/threadStore";
+import { idleBlocker, isActiveTurnStatus, isWaiting, isWaitingStatus } from "../stores/threadStore";
 import { Button } from "./ui/Button";
 import { DropdownMenu, MenuItems, type MenuAction } from "./ui/Menu";
 import { RelayMark } from "./ui/Logo";
@@ -92,7 +93,7 @@ export interface SidebarProps {
 interface ContextMenuState {
   x: number;
   y: number;
-  items: MenuAction[];
+  rowKey: string;
 }
 
 function openKeyboardMenu(event: React.KeyboardEvent<HTMLButtonElement>) {
@@ -147,10 +148,6 @@ export function Sidebar({
   const modifier = isMacPlatform() ? "⌘" : "Ctrl";
   const selectedRow = useRef<HTMLButtonElement>(null);
   const [clickedRow, setClickedRow] = useState<{ id: string; pinned: boolean } | null>(null);
-  const revealSelected = useCallback((row: HTMLButtonElement | null) => {
-    selectedRow.current = row;
-    row?.scrollIntoView?.({ block: "nearest" });
-  }, []);
 
   const search = useRef<HTMLInputElement>(null);
   useEffect(() => {
@@ -187,6 +184,23 @@ export function Sidebar({
     };
   }, [contextMenu]);
 
+  // Keep only the target in state. Availability, labels and callbacks come
+  // from the same render as the row's keyboard and dropdown actions.
+  const contextMenuFor = (rowKey: string, items: MenuAction[]) => contextMenu?.rowKey === rowKey && createPortal(
+    <div
+      className="fixed z-50"
+      style={{
+        left: Math.min(contextMenu.x, window.innerWidth - 220),
+        top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - 410)),
+      }}
+      onPointerDown={(event) => event.stopPropagation()}
+      ref={focusContextMenu}
+    >
+      <MenuItems items={items} onSelect={() => setContextMenu(null)} />
+    </div>,
+    document.body,
+  );
+
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [selecting, setSelecting] = useState(false);
   const [announcement, setAnnouncement] = useState("");
@@ -197,14 +211,29 @@ export function Sidebar({
   );
   const owners = new Map(projects.map((p) => [p.id, p]));
   const matches = ({ title, session }: SessionSummary) =>
-    !normalizedFilter || title.toLowerCase().includes(normalizedFilter) ||
-    (session.projectId !== null && !!owners.get(session.projectId)?.displayName.toLowerCase().includes(normalizedFilter));
-  const batch = useBatch(unique.filter(matches), onBatch);
+    matchesSidebarFilter(title, session.projectId === null ? undefined : owners.get(session.projectId)?.displayName, normalizedFilter);
+  const ownerName = (id: number | null) => id == null ? t("sidebar.independent") : owners.get(id)?.displayName ?? `#${id}`;
+  const batch = useBatch(unique.filter(matches), onBatch, ownerName);
   const pins = pinned.filter(matches);
   const solo = independent.filter(matches);
   const projectViews = groups.map(({ project, active }) => ({ project, active: active.filter(matches) }))
     .filter(({ project, active }) => active.length || project.displayName.toLowerCase().includes(normalizedFilter));
-  const pendingThreads = unique.filter(({ session }) => threadStates[session.threadId]?.snapshot.pendingRequests.length > 0);
+  // A keyed button can move without remounting. Follow the selected entry
+  // when its position changes, without scrolling on streaming updates.
+  const isSelected = ({ session }: SessionSummary) => session.threadId === activeThreadId;
+  const selectedPinIndex = pins.findIndex(isSelected);
+  const ownerRows = activeProjectId == null ? solo : projectViews.find(({ project }) => project.id === activeProjectId)?.active;
+  const projectVisible = activeProjectId != null && (!!normalizedFilter ||
+    (!layout.projectsCollapsed && !layout.collapsedProjects.includes(activeProjectId)));
+  const preferPin = selectedPinIndex >= 0 && (!!normalizedFilter || !layout.pinnedCollapsed) &&
+    (!projectVisible || clickedRow?.id !== activeThreadId || clickedRow.pinned);
+  const ownerVisible = activeProjectId == null ? !!normalizedFilter || !layout.independentCollapsed : projectVisible;
+  const selectedIndex = preferPin ? selectedPinIndex : ownerVisible ? ownerRows?.findIndex(isSelected) : undefined;
+  useLayoutEffect(() => {
+    selectedRow.current?.scrollIntoView?.({ block: "nearest" });
+  }, [activeThreadId, preferPin, selectedIndex]);
+
+  const pendingThreads = unique.filter(({ session }) => isWaiting(threadStates[session.threadId]));
   const nextWaiting = () => {
     const current = pendingThreads.findIndex(({ session }) => session.threadId === activeThreadId);
     const { projectId, threadId } = pendingThreads[(current + 1) % pendingThreads.length].session;
@@ -233,10 +262,10 @@ export function Sidebar({
   const totals = (rows: SessionSummary[]) => {
     let unread = 0, running = 0, waiting = 0;
     for (const { session } of rows) {
-      const snapshot = threadStates[session.threadId]?.snapshot;
+      const replica = threadStates[session.threadId];
       if (unreadThreads[session.threadId] ?? isUnread(session.readingState)) unread++;
-      if (snapshot?.pendingRequests.length || (snapshot && isWaitingStatus(snapshot.status))) waiting++;
-      else if (snapshot && isActiveTurnStatus(snapshot.status)) running++;
+      if (isWaiting(replica)) waiting++;
+      else if (replica && isActiveTurnStatus(replica.snapshot.status)) running++;
     }
     const label = [
       unread && t("sidebar.unreadCount", { count: unread }),
@@ -252,7 +281,7 @@ export function Sidebar({
         className="flex min-h-8 min-w-0 flex-1 items-center gap-1 pl-1 text-left text-xs font-medium text-muted hover:text-ink"
         onClick={() => onLayout({ [key]: open })}>
         <ChevronRight aria-hidden="true" className={cn("size-3.5 shrink-0", open && "rotate-90")} />
-        <span>{label}{!open && totals(rows)}</span>
+        <span>{label} {!open && totals(rows)}</span>
       </button>
     );
   };
@@ -276,9 +305,8 @@ export function Sidebar({
     }
     const replica = threadStates[session.threadId];
     const running = replica ? isActiveTurnStatus(replica.snapshot.status) : false;
-    const blocked = replica?.snapshot.pendingRequests.length || (replica && isWaitingStatus(replica.snapshot.status))
-      ? t("sidebar.archiveWaiting") : replica?.snapshot.status === "starting" ? t("sidebar.archiveStarting")
-      : running ? t("sidebar.archiveRunning") : null;
+    const blocker = idleBlocker(replica);
+    const blocked = blocker && t(blocker);
     const unread = unreadThreads[session.threadId] ?? isUnread(session.readingState);
     return [
       {
@@ -344,12 +372,8 @@ export function Sidebar({
     const projectId = project?.id ?? null;
     const owner = project?.displayName ?? t("sidebar.independent");
     const { session } = summary;
+    const rowKey = (pinIndex == null ? "thread:" : "pin:") + session.threadId;
     const selected = activeThreadId === session.threadId;
-    const showPin = session.pinOrder != null && (!!normalizedFilter || !layout.pinnedCollapsed);
-    const showProject = project && (!!normalizedFilter ||
-      (!layout.projectsCollapsed && !layout.collapsedProjects.includes(project.id)));
-    // Only one of the two selected rows should scroll the shared viewport.
-    const preferPin = showPin && (!showProject || clickedRow?.id !== session.threadId || clickedRow.pinned);
     const replica = threadStates[session.threadId];
     const status = replica?.snapshot.status ?? "idle";
     const unread = unreadThreads[session.threadId] ?? isUnread(session.readingState);
@@ -416,14 +440,15 @@ export function Sidebar({
           if (selecting) return;
           event.preventDefault();
           event.stopPropagation();
-          setContextMenu({ x: event.clientX, y: event.clientY, items: actions });
+          setContextMenu({ x: event.clientX, y: event.clientY, rowKey });
         }}
       >
+        {contextMenuFor(rowKey, actions)}
         {selecting && batch.checkbox(summary)}
         {pinIndex != null && canMove && pins.length > 1 && <OrderHandle name={title} move={reorder} />}
         <button
           type="button"
-          ref={selected && preferPin === (pinIndex != null) ? revealSelected : null}
+          ref={selected && preferPin === (pinIndex != null) ? selectedRow : null}
           aria-current={selected ? "page" : undefined}
           onKeyDown={openKeyboardMenu}
           onClick={() => {
@@ -601,6 +626,7 @@ export function Sidebar({
               const reorder = (target: number) => {
                 if (projects[target]) void move({ kind: "moveProject", projectId: project.id, targetId: projects[target].id }, project.displayName, target);
               };
+              const rowKey = "project:" + project.id;
               const selectedProject = activeProjectId === project.id;
               const projectActions: MenuAction[] = [
                 {
@@ -647,9 +673,10 @@ export function Sidebar({
                     )}
                     onContextMenu={(event) => {
                       event.preventDefault();
-                      setContextMenu({ x: event.clientX, y: event.clientY, items: projectActions });
+                      setContextMenu({ x: event.clientX, y: event.clientY, rowKey });
                     }}
                   >
+                    {contextMenuFor(rowKey, projectActions)}
                     {canMove && projects.length > 1 && <OrderHandle name={project.displayName} move={reorder} />}
                     <button
                       type="button"
@@ -762,20 +789,6 @@ export function Sidebar({
           {dark ? <Sun className="size-4" /> : <Moon className="size-4" />}
         </Button>
       </footer>
-
-      {contextMenu ? (
-        <div
-          className="fixed z-50"
-          style={{
-            left: Math.min(contextMenu.x, window.innerWidth - 220),
-            top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - 410)),
-          }}
-          onPointerDown={(event) => event.stopPropagation()}
-          ref={focusContextMenu}
-        >
-          <MenuItems items={contextMenu.items} onSelect={() => setContextMenu(null)} />
-        </div>
-      ) : null}
     </aside>
   );
 }

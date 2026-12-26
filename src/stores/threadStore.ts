@@ -307,6 +307,18 @@ export function isWaitingStatus(status: ThreadLifecycleStatus): boolean {
   return status === "waitingApproval" || status === "waitingInput";
 }
 
+export function isWaiting(replica?: ThreadReplica) {
+  return !!replica && (replica.snapshot.pendingRequests.length > 0 || isWaitingStatus(replica.snapshot.status));
+}
+
+export function idleBlocker(replica?: ThreadReplica) {
+  if (!replica) return null;
+  if (isWaiting(replica)) return "sidebar.archiveWaiting";
+  const { status, activeTurnId } = replica.snapshot;
+  if (status === "starting") return "sidebar.archiveStarting";
+  return activeTurnId || isRunningStatus(status) ? "sidebar.archiveRunning" : null;
+}
+
 export function isActiveTurnStatus(status: ThreadLifecycleStatus): boolean {
   return isRunningStatus(status) || isWaitingStatus(status);
 }

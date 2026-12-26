@@ -762,6 +762,15 @@ def handle_request(request_id, method, params):
         return
 
     if method == "thread/archive":
+        if SCENARIO == "paused_archive_retry":
+            if not (STATE_DIR / "failed-once").exists():
+                (STATE_DIR / "failed-once").touch()
+                respond_error(request_id, -32000, "archive unavailable")
+                return
+            (STATE_DIR / "retry-started").touch()
+            deadline = time.monotonic() + 5
+            while not (STATE_DIR / "allow-retry").exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
         thread = load_thread(params.get("threadId"))
         if thread is None:
             respond_error(request_id, -32004, "thread not found")
@@ -772,6 +781,11 @@ def handle_request(request_id, method, params):
         return
 
     if method == "thread/unarchive":
+        if (STATE_DIR / "pause-restore").exists():
+            (STATE_DIR / "restore-started").touch()
+            deadline = time.monotonic() + 8
+            while not (STATE_DIR / "release-restore").exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
         thread = load_thread(params.get("threadId"))
         if thread is None:
             respond_error(request_id, -32004, "thread not found")
@@ -801,6 +815,12 @@ def handle_request(request_id, method, params):
             notify(method, {"threadId": thread["id"]})
         thread["name"] = params.get("name")
         save_thread(thread)
+        if SCENARIO == "archive_events" and (STATE_DIR / "hold-rename").exists():
+            # thread/archived is already on the wire. Runtime holds op until the reply.
+            (STATE_DIR / "archive-sent").touch()
+            deadline = time.monotonic() + 6
+            while not (STATE_DIR / "release-rename").exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
         respond(request_id, {})
         notify(
             "thread/name/updated",
@@ -904,6 +924,11 @@ def handle_request(request_id, method, params):
         thread.setdefault("turns", []).append(turn)
         save_thread(thread)
         respond(request_id, {})
+        if SCENARIO == "paused_compact_start":
+            # The start response may arrive before the first turn notification.
+            deadline = time.monotonic() + 5
+            while not (STATE_DIR / "release-compact").exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
         if (STATE_DIR / "hold").exists():
             started = {**turn, "status": "inProgress", "items": [], "completedAt": None}
             notify("turn/started", {"threadId": thread["id"], "turn": started})

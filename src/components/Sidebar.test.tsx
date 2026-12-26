@@ -234,8 +234,8 @@ describe("Sidebar", () => {
     fireEvent.click(screen.getByRole("checkbox", { name: "Select Build" }));
     fireEvent.click(screen.getByRole("button", { name: "Archive" }));
     expect(await screen.findByText("1 of 2 updated")).toBeVisible();
-    expect(screen.getByText("Report · Archive sync pending")).toBeVisible();
-    expect(screen.getByText("Build · Wait for the turn to finish")).toBeVisible();
+    expect(screen.getByText("Report · Demo Project · Archive sync pending")).toBeVisible();
+    expect(screen.getByText("Build · Demo Project · Wait for the turn to finish")).toBeVisible();
     expect(props.onBatch).toHaveBeenCalledTimes(2);
     expect(both[0]).not.toBeChecked();
     expect(screen.getByRole("checkbox", { name: "Select Build" })).toBeChecked();
@@ -302,6 +302,17 @@ describe("Sidebar", () => {
     fireEvent.click(screen.getByRole("button", { name: "Clean up record" }));
     expect(props.onCleanupThread).toHaveBeenCalledWith(1, missing);
     expect(props.onSelectThread).not.toHaveBeenCalled();
+  });
+
+  it("includes a status-only wait in the collapsed count and the header shortcut", () => {
+    const props = makeProps({
+      layout: { ...sampleSettings.sidebarLayout, projectsCollapsed: true },
+      threadStates: { "thread-1": createThreadReplica(makeSnapshot({ status: "waitingInput", pendingRequests: [] })) },
+    });
+    renderWithProviders(<Sidebar {...props} />);
+    expect(screen.getByRole("button", { name: "Projects 1 waiting" })).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(screen.getByRole("button", { name: "1 waiting" }));
+    expect(props.onSelectThread).toHaveBeenCalledWith(1, "thread-1");
   });
 
   it("counts a pinned pending thread once and navigates to the waiting thread", () => {
