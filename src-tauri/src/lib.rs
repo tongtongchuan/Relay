@@ -21,6 +21,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         .dangerously_cast_bigints_to_number()
         .constant("MAX_INPUT_CHARS", core::references::MAX_INPUT_CHARS as u32)
         .constant("REFERENCE_LANGUAGE", core::references::REFERENCE_LANGUAGE)
+        .constant("REFERENCE_HEADERS", core::references::reference_headers())
         .constant("SEARCH_PAGE_SIZE", core::search::SEARCH_PAGE_SIZE)
         .constant("FIND_PAGE_SIZE", core::search::FIND_PAGE_SIZE)
         .constant(

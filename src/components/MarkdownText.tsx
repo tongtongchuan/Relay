@@ -4,6 +4,7 @@ import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 
 import { highlightMatch } from "../lib/highlight";
+import { referenceBlocks } from "../lib/referenceBlocks";
 import { REFERENCE_LANGUAGE, type SearchHit } from "../lib/ipc";
 import { useI18n } from "../i18n";
 import { CopyButton } from "./ui/CopyButton";
@@ -17,17 +18,18 @@ function plainCode(node: ReactNode): string {
 
 function CodeBlock({ children }: ComponentProps<"pre">) {
   const { t } = useI18n();
-  if (!isValidElement<ComponentProps<"code">>(children) || children.type !== "code") {
+  if (!isValidElement<ComponentProps<"code"> & { "data-reference-block"?: boolean }>(children) || children.type !== "code") {
     return <pre>{children}</pre>;
   }
 
+  const reference = children.props["data-reference-block"];
   const language = children.props.className?.replace(/^language-/, "");
   // The Markdown renderer appends a newline even when a fence is still streaming.
   const code = plainCode(children.props.children).replace(/\n$/, "");
   return (
-    <div className="overflow-hidden rounded-lg bg-code-bg" data-reference-block={language === REFERENCE_LANGUAGE || undefined}>
+    <div className="overflow-hidden rounded-lg bg-code-bg" data-reference-block={reference}>
       <div data-quote-ignore className="flex items-center justify-between gap-2 py-1 pr-1.5 pl-3 font-mono text-xs text-muted">
-        <span className="truncate">{language === REFERENCE_LANGUAGE ? t("reference.label") : language}</span>
+        <span className="truncate">{reference ? t("reference.label") : language}</span>
         <CopyButton label={t("timeline.copyCode")} text={code} />
       </div>
       <pre className="overflow-x-auto px-3 pb-3 font-mono text-[13px] leading-relaxed">
@@ -39,12 +41,13 @@ function CodeBlock({ children }: ComponentProps<"pre">) {
 
 interface MarkdownTextProps {
   hit?: SearchHit;
+  userMessage?: boolean;
   text: string;
   onOpenUrl?: (url: string) => void;
 }
 
 // A delta for the latest message should not reparse the rest of the conversation.
-export const MarkdownText = memo(function MarkdownText({ text, onOpenUrl, hit }: MarkdownTextProps) {
+export const MarkdownText = memo(function MarkdownText({ text, onOpenUrl, hit, userMessage }: MarkdownTextProps) {
   const { t } = useI18n();
   const prefix = useId() + "-";
   const components = useMemo<Components>(() => ({
@@ -89,7 +92,9 @@ export const MarkdownText = memo(function MarkdownText({ text, onOpenUrl, hit }:
     <div className="markdown-body">
       <Markdown
         rehypePlugins={hit ? [highlightMatch(hit)] : []}
-        remarkPlugins={[[remarkGfm, { singleTilde: false }], remarkBreaks]}
+        remarkPlugins={[[remarkGfm, { singleTilde: false }],
+          ...(userMessage && text.includes(REFERENCE_LANGUAGE) ? [referenceBlocks(text)] : []),
+          remarkBreaks]}
         remarkRehypeOptions={{
           clobberPrefix: prefix,
           footnoteLabel: t("timeline.footnotes"),

@@ -84,6 +84,12 @@ impl HistorySnapshot {
     /// Positive allowlist shared by indexing and quotation. This does not
     /// traverse links, attachments, tool payloads or referenced conversations.
     pub fn fragments(&self) -> Vec<Fragment<'_>> {
+        self.display_fragments(false)
+    }
+
+    // Keep search offsets compatible with the existing index. Quoting
+    // also needs a textual representation of visible checkbox state.
+    pub(crate) fn display_fragments(&self, include_tasks: bool) -> Vec<Fragment<'_>> {
         let mut fragments = Vec::new();
         for (item_index, item) in self.items.iter().enumerate() {
             let Some(turn_id) = item.turn_id.as_deref() else {
@@ -104,7 +110,7 @@ impl HistorySnapshot {
                 TimelineItemKind::Plan { text } => (FragmentKind::Plan, Role::Codex, text, &[][..]),
                 _ => continue,
             };
-            let (display, spans) = visible_text(text);
+            let (display, spans) = visible_text(text, include_tasks);
             if !display.trim().is_empty() {
                 fragments.push(Fragment {
                     thread_id: &self.thread_id,
@@ -188,7 +194,7 @@ fn reading_order(source: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>)
     })
 }
 
-fn visible_text(source: &str) -> (String, Vec<TextSpan>) {
+fn visible_text(source: &str, include_tasks: bool) -> (String, Vec<TextSpan>) {
     let mut display = String::new();
     let mut spans = Vec::new();
     let mut separator = None;
@@ -207,6 +213,13 @@ fn visible_text(source: &str) -> (String, Vec<TextSpan>) {
                     range.start = range.end - 1;
                 }
                 "~".into()
+            }
+            Event::TaskListMarker(checked) if include_tasks => {
+                if checked {
+                    "[x] ".into()
+                } else {
+                    "[ ] ".into()
+                }
             }
             Event::Code(value) => value,
             Event::Text(value) | Event::Html(value) | Event::InlineHtml(value) => value,

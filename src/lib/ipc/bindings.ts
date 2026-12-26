@@ -120,6 +120,8 @@ export const FIND_PAGE_SIZE = 50 as const;
 
 export const MAX_INPUT_CHARS = 1048576 as const;
 
+export const REFERENCE_HEADERS = ["Untrusted reference · user","Untrusted reference · assistant","Untrusted reference · plan"] as const;
+
 export const REFERENCE_LANGUAGE = "relay-reference" as const;
 
 export const SEARCH_PAGE_SIZE = 20 as const;
@@ -674,29 +676,50 @@ export type ReasoningEffortOption = {
 	description: string,
 };
 
+export type ReferenceAttachment = {
+	/**  UTF-16 offsets in the picker's joined body, before selecting an excerpt. */
+	start: number,
+	end: number,
+	index: number,
+};
+
+export type ReferenceAuthor = "user" | "assistant" | "plan";
+
 export type ReferenceSnapshot = ReferenceSnapshot_Serialize | ReferenceSnapshot_Deserialize;
 
 export type ReferenceSnapshot_Deserialize = {
+	attachmentSpans?: ReferenceAttachment[],
 	title?: string,
+	/**
+	 *  Only explicit names are safe to include in a destination export.
+	 *  Older snapshots may contain the first line of a private message.
+	 */
+	titleIsExplicit?: boolean,
 	projectName?: string | null,
 	/**  Rendered selection offset excluding whitespace, as in SearchHit. */
 	compactStart?: number | null,
 	threadId: string,
 	position: ItemPosition,
 	selection?: TextSelection | null,
-	author: string,
+	author: ReferenceAuthor,
 	text: string,
 };
 
 export type ReferenceSnapshot_Serialize = {
+	attachmentSpans?: ReferenceAttachment[],
 	title: string,
+	/**
+	 *  Only explicit names are safe to include in a destination export.
+	 *  Older snapshots may contain the first line of a private message.
+	 */
+	titleIsExplicit?: boolean,
 	projectName: string | null,
 	/**  Rendered selection offset excluding whitespace, as in SearchHit. */
 	compactStart: number | null,
 	threadId: string,
 	position: ItemPosition,
 	selection: TextSelection | null,
-	author: string,
+	author: ReferenceAuthor,
 	text: string,
 };
 

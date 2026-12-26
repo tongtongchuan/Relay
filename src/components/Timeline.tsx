@@ -190,7 +190,7 @@ function TimelineItemView({
     case "userMessage":
       return (
         <div className="ml-auto w-fit max-w-[86%] space-y-2 max-lg:max-w-[90%] rounded-2xl border border-line bg-rail/70 px-4 py-2.5 text-[15px] leading-[1.75]">
-          {kind.text && <MarkdownText hit={hit?.attachmentIndex == null ? hit : undefined} text={kind.text} onOpenUrl={onOpenUrl} />}
+          {kind.text && <MarkdownText userMessage hit={hit?.attachmentIndex == null ? hit : undefined} text={kind.text} onOpenUrl={onOpenUrl} />}
           <AttachmentChips hit={hit} attachments={kind.attachments} />
         </div>
       );

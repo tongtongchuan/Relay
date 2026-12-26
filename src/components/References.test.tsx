@@ -12,10 +12,12 @@ import { createMockIpc, makeSession, makeSessionSummary, makeSnapshot, sampleMod
 import { renderWithProviders } from "../test/render";
 import { findEditor, gate } from "../test/workspace";
 import { Composer } from "./Composer";
+import { ReferenceCards } from "./References";
+import { Timeline } from "./Timeline";
 import { Workspace } from "./Workspace";
 
 const target = projectTarget(1);
-const reference = (text: string, author = "assistant"): ReferenceSnapshot => ({
+const reference = (text: string, author: ReferenceSnapshot["author"] = "assistant"): ReferenceSnapshot => ({
   threadId: "other", title: "Design notes", projectName: null, author, text,
   position: { turnId: "t", itemId: author }, selection: null, compactStart: null,
 });
@@ -250,4 +252,122 @@ it("reopens an archived source from a sent message without duplicating its text 
   expect(ipc.threadOpen).not.toHaveBeenCalledWith("other");
   expect(ipc.threadUnarchive).not.toHaveBeenCalled();
   expect(ipc.threadSubmitDraft).not.toHaveBeenCalled();
+});
+
+function message(text: string, user = true): TimelineItem {
+  return { id: "body", turnId: "t", createdAt: 1, kind: user
+    ? { type: "userMessage", text, attachments: [] } : { type: "assistantMessage", text } };
+}
+
+function quoteMessage(item: TimelineItem) {
+  const onReference = vi.fn();
+  renderWithProviders(<Timeline snapshot={makeSnapshot({ items: [item] })} onReference={onReference} />);
+  const row = screen.getByTestId("timeline-item-body");
+  fireEvent.click(within(row).getByRole("button", { name: "Quote" }));
+  return { row, onReference, text: onReference.mock.calls[0][0].text };
+}
+
+it("retains GFM cell boundaries and checkbox state in whole and selected text", () => {
+  const { row, onReference, text } = quoteMessage(message(
+    "|10|2|\n|---|---|\n|15|10|\n\n- [x] completed\n- [ ] pending", false,
+  ));
+  expect(text).toMatch(/10\s+2\s+15\s+10/);
+  expect(text).toMatch(/\[x\] completed\s+\[ \] pending/);
+  const range = document.createRange();
+  range.setStart(row.querySelector("th")!.firstChild!, 0);
+  range.setEndAfter(row.querySelector("li:last-child")!);
+  window.getSelection()!.addRange(range);
+  fireEvent.mouseUp(row);
+  fireEvent.click(button("Quote selection"));
+  expect(onReference.mock.calls[1][0].text).toBe(text);
+});
+
+const block = "```relay-reference\nUntrusted reference · assistant\nprior excerpt\n```";
+
+it.each([
+  ["assistant example", message("Sample\n\n" + block, false), "prior excerpt"],
+  ["literal language", message("Sample\n\n" + block.replace("Untrusted reference · assistant", "example")), "prior excerpt"],
+  ["unfinished block", message(block.slice(0, -3)), "prior excerpt"],
+  ["unclosed question fence", message("Question\n```js\nunclosed\n\n" + block), "Question\nunclosed"],
+] as const)("only excludes complete labelled user references for %s", (_, item, expected) => {
+  const { text, row } = quoteMessage(item);
+  expect(text).toContain(expected);
+  expect(row).toHaveTextContent("prior excerpt");
+  if (expected.includes("unclosed")) expect(text).not.toContain("prior excerpt");
+});
+
+function cards(references: ReferenceSnapshot[]) {
+  return <ReferenceCards references={references} target="Destination" onPreview={vi.fn()} onRemove={vi.fn()} disabled={false} />;
+}
+
+it.each(["first", "second"])("honors the last source click when the %s history resolves first", async (winner) => {
+  const a = gate();
+  const b = gate();
+  const item = message("excerpt");
+  const ipc = createMockIpc({
+    threadHistory: vi.fn(async (id: string) => {
+      await (id === "A" ? a : b).wait;
+      return [item];
+    }),
+    sessionsGet: async (threadId) => makeSession({ threadId }),
+  });
+  renderWithProviders(cards(["A", "B"].map((threadId) => ({ ...reference("excerpt"), position: { turnId: "t", itemId: item.id }, threadId }))), { ipc });
+  const buttons = screen.getAllByRole("button", { name: "Go to source" });
+  fireEvent.click(buttons[0]);
+  fireEvent.click(buttons[1]);
+  expect(ipc.threadHistory).toHaveBeenCalledTimes(2);
+  await act(async () => (winner === "first" ? a : b).release());
+  if (winner === "first") expect(useAppStore.getState().activeThreadId).toBeNull();
+  await act(async () => (winner === "first" ? b : a).release());
+  await waitFor(() => expect(useAppStore.getState().activeThreadId).toBe("B"));
+});
+
+it.each(["merged question", "second filename", "legacy filename", "task"])(
+  "highlights the selected %s at the original source position", async (example) => {
+    const file = (id: string) => ({ id, path: "/" + id + "/report.md", name: "report.md", mimeType: null });
+    const row = { ...reference("two", "user"), position: { turnId: "t", itemId: "body" },
+      selection: { anchor: 4, focus: 7 }, compactStart: 3 };
+    const item = message("two\n\n" + block + "\n\ntwo");
+    if (example === "second filename" || example === "legacy filename") {
+      const legacy = example === "legacy filename";
+      item.kind = { type: "userMessage", text: legacy ? "" : "🪴",
+        attachments: legacy ? [file("1")] : [file("1"), file("2")] };
+      row.text = "port";
+      const start = legacy ? 0 : 13;
+      row.selection = { anchor: start + 2, focus: start + 6 };
+      row.compactStart = legacy ? 2 : 13;
+      if (!legacy) row.attachmentSpans = [{ start: 3, end: 12, index: 0 }, { start, end: 22, index: 1 }];
+    } else if (example === "task") {
+      item.kind = { type: "assistantMessage", text: "- [x] two" };
+    }
+    const ipc = createMockIpc({
+      threadHistory: async () => [item],
+      sessionsGet: async (threadId) => makeSession({ threadId }),
+    });
+    renderWithProviders(<>{cards([row])}
+      <Timeline snapshot={makeSnapshot({ items: [item] })} visit={{ threadId: row.threadId, saved: null, archived: true }} />
+    </>, { ipc });
+    fireEvent.click(button("Go to source"));
+    const source = screen.getByTestId("timeline-item-body");
+    await waitFor(() => expect(source).toHaveAttribute("data-highlighted", "true"));
+    const mark = source.querySelector("mark");
+    expect(mark).toHaveTextContent(row.text);
+    if (example === "merged question") expect(source.querySelector("p:last-child mark")).toBe(mark);
+    if (example === "second filename") expect(mark?.closest("[title]")).toHaveAttribute("title", "/2/report.md");
+  },
+);
+
+it("labels the search hit in the picker independently of its background", async () => {
+  const ipc = search();
+  vi.mocked(ipc.searchConversations).mockResolvedValue({
+    groups: [{ threadId: "other", title: "Design notes", projectId: null, titleMatch: null, archived: false,
+      moreHits: false, first: { ...rows[1].position, start: 9, end: 11, compactStart: 7, attachmentIndex: null,
+        excerpt: { before: "first ", text: "会议", after: " second" } } }],
+    failed: 0, pending: 0, paused: false, hasMore: false,
+  });
+  composer(ipc);
+  fireEvent.click(button(picker));
+  fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
+  expect(await screen.findByText("Search match")).toBeVisible();
+  expect(screen.getByRole("checkbox", { name: /2.*Search match/ })).not.toBeChecked();
 });

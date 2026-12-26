@@ -1025,13 +1025,15 @@ fn drafts_are_isolated_across_targets_and_snapshots_survive_restart() {
         focus: 2,
     };
     let reference = ReferenceSnapshot {
+        attachment_spans: Vec::new(),
         title: "Source".into(),
+        title_is_explicit: true,
         project_name: None,
         compact_start: Some(1),
         thread_id: "one".into(),
         position,
         selection: Some(selection.clone()),
-        author: "user".into(),
+        author: relay_lib::core::model::ReferenceAuthor::User,
         text: "excerpt".into(),
     };
     let targets = [

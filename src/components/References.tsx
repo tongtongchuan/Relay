@@ -5,7 +5,7 @@ import { ArrowLeft, ArrowUpRight, Quote, X } from "lucide-react";
 import { useMessageSelection } from "../hooks/useMessageSelection";
 import { useThreadActions } from "../hooks/useThreadActions";
 import { useI18n } from "../i18n";
-import { MAX_INPUT_CHARS, type DraftInput, type ReferenceSnapshot, type SearchHit } from "../lib/ipc";
+import { MAX_INPUT_CHARS, type DraftInput, type ReferenceSnapshot, type RelayIpc, type SearchHit, type TimelineItem } from "../lib/ipc";
 import { useIpc } from "../lib/ipc/context";
 import { cacheSession, useProjectsQuery } from "../lib/queries";
 import { useAppStore } from "../stores/appStore";
@@ -27,6 +27,35 @@ function useReferenceLabel() {
   ].filter(Boolean).join(" · ");
 }
 
+// All source links in the window compete for the same navigation. Keep
+// separate windows and independent IPC providers isolated.
+const latestSource = new WeakMap<RelayIpc, symbol>();
+
+function sourceJump(row: ReferenceSnapshot, item: TimelineItem) {
+  if (!row.selection || row.compactStart == null) return row.position;
+  const { anchor, focus } = row.selection;
+  let attachment = row.attachmentSpans?.find(({ start, end }) => start <= anchor && focus <= end);
+  // A legacy attachment-only snapshot may predate the picker offset map.
+  if (!row.attachmentSpans && item.kind.type === "userMessage" && !item.kind.text) {
+    let start = 0;
+    for (const [index, file] of item.kind.attachments.entries()) {
+      const name = file.name || file.path.split(/[\\/]/).pop() || "";
+      const end = start + name.length;
+      if (start <= anchor && focus <= end && name.slice(anchor - start, focus - start) === row.text) {
+        attachment = { start, end, index };
+        break;
+      }
+      start = end + 1;
+    }
+  }
+  const offset = attachment?.start ?? 0;
+  return {
+    ...row.position, fromReference: true, compactStart: row.compactStart,
+    start: anchor - offset, end: focus - offset, attachmentIndex: attachment?.index ?? null,
+    excerpt: { before: "", text: row.text, after: "" },
+  };
+}
+
 function SourceButton({ row, showLabel }: { row: ReferenceSnapshot; showLabel?: boolean }) {
   const { t } = useI18n();
   const label = useReferenceLabel();
@@ -34,8 +63,8 @@ function SourceButton({ row, showLabel }: { row: ReferenceSnapshot; showLabel?: 
   const client = useQueryClient();
   const [missing, setMissing] = useState<ReferenceSnapshot>();
   const [opening, setOpening] = useState<ReferenceSnapshot>();
-  const current = useRef(0);
-  useEffect(() => () => { current.current++; }, [row]);
+  const current = useRef<symbol | null>(null);
+  useEffect(() => () => { current.current = null; }, [row]);
   // Checking registration never resumes the source or marks it read.
   const session = useQuery({
     queryKey: ["search", "reference-source", row.threadId],
@@ -45,20 +74,21 @@ function SourceButton({ row, showLabel }: { row: ReferenceSnapshot; showLabel?: 
   const unavailable = missing === row || session.isError || session.data?.missing;
   async function open() {
     const revision = useAppStore.getState().navigationRevision;
-    const request = ++current.current;
-    const valid = () => request === current.current && revision === useAppStore.getState().navigationRevision;
+    const request = Symbol();
+    current.current = request;
+    latestSource.set(ipc, request);
+    const valid = () => request === current.current && latestSource.get(ipc) === request &&
+      revision === useAppStore.getState().navigationRevision;
     setOpening(row);
     try {
       const items = await ipc.threadHistory(row.threadId);
       if (!valid()) return;
-      if (positionIndex(items, row.position) < 0) throw new Error();
+      const item = items[positionIndex(items, row.position)];
+      if (!item) throw new Error();
       const source = await ipc.sessionsGet(row.threadId);
       if (!valid()) return;
       if (source.missing || source.threadId !== row.threadId) throw new Error();
-      const jump = row.selection && row.compactStart != null ? {
-        ...row.position, compactStart: row.compactStart, start: row.selection.anchor,
-        end: row.selection.focus, attachmentIndex: null, excerpt: { before: "", text: row.text, after: "" },
-      } : row.position;
+      const jump = sourceJump(row, item);
       setMissing(undefined);
       cacheSession(client, source);
       navigate({ kind: source.archivedAt == null ? "session" : "archived",
@@ -185,6 +215,9 @@ function SelectMessages({ rows, hit, onAdd }: {
             <label className="flex items-center gap-2 font-medium">
               <input type="checkbox" checked={!!picked} onChange={(e) => check(index, e.target.checked ? row : undefined)} />
               {t("reference." + row.author)} · {index + 1}
+              {match === index && <span className="rounded border border-current px-1.5 text-xs">
+                {t("reference.match")}
+              </span>}
             </label>
             {excerpt && <Button variant="subtle" size="xs" icon={Quote}
               className={selection?.placement ? "absolute z-10 shadow-sm" : undefined} style={selection?.placement}

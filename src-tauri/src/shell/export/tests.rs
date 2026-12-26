@@ -770,3 +770,104 @@ fn references_are_visible_once_in_history_search_and_export_without_recursing() 
     let next = history.reference_messages(None);
     assert_eq!(next[0].text, "one\ntwo");
 }
+
+#[test]
+fn exported_references_never_use_unselected_preview_text_as_a_source_name() {
+    use crate::core::model::{ReferenceSnapshot, TimelineItemKind};
+
+    let mut source = sample();
+    let TimelineItemKind::UserMessage { text, .. } = &mut source.items[0].kind else {
+        panic!()
+    };
+    *text = "[unselected](https://example.test/never-selected)".into();
+    let source = HistorySnapshot::new("source", None, false, source.turns, source.items).unwrap();
+    let reference = source.reference_messages(None).pop().unwrap();
+    assert!(reference.title.contains("never-selected"));
+    let mut destination = sample();
+    destination.items.truncate(1);
+    let text = crate::core::references::compose("Question", std::slice::from_ref(&reference))
+        .unwrap()
+        .into_owned();
+    assert!(!text.contains("never-selected"));
+    destination.items[0].kind = TimelineItemKind::UserMessage {
+        client_id: Some("sent-id".into()),
+        text,
+        attachments: vec![],
+    };
+    // Older snapshots lack provenance and must default to the safe label too.
+    let mut old = serde_json::to_value(&reference).unwrap();
+    old.as_object_mut().unwrap().remove("titleIsExplicit");
+    let old: ReferenceSnapshot = serde_json::from_value(old).unwrap();
+    for row in [reference, old] {
+        let output =
+            super::markdown::render(&destination, &ExportOptions::default(), En, |_, _| {
+                vec![row.clone()]
+            });
+        assert!(!output.contains("never-selected"));
+        assert!(output.contains("**Reference 1** Independent · Untitled conversation"));
+    }
+}
+
+#[test]
+fn picker_preserves_task_state_and_original_attachment_indices_in_utf16() {
+    use crate::core::model::{Attachment, TimelineItemKind};
+    let mut history = sample();
+    let TimelineItemKind::UserMessage {
+        text, attachments, ..
+    } = &mut history.items[0].kind
+    else {
+        panic!()
+    };
+    *text = "🪴".into();
+    *attachments = ["first.md", "data:image/png;base64,hidden", "📝.md"]
+        .map(|name| Attachment {
+            name: Some(name.into()),
+            ..Default::default()
+        })
+        .to_vec();
+    let rows = history.reference_messages(None);
+    assert_eq!(rows[0].text, "🪴\nfirst.md\n📝.md");
+    assert_eq!(
+        rows[0]
+            .attachment_spans
+            .iter()
+            .map(|a| (a.index, a.start, a.end))
+            .collect::<Vec<_>>(),
+        [(0, 3, 11), (2, 12, 17)]
+    );
+    assert!(rows[1].text.contains("[ ] 会议纪要 plan"));
+    assert!(rows[2].text.contains("[x] 列表\n[ ] 下一步"));
+    assert!(rows[2].text.contains("名称\t状态\n中文\t进行中"));
+}
+
+#[test]
+fn picker_only_removes_complete_labelled_blocks_from_user_messages() {
+    use crate::core::model::TimelineItemKind;
+    let mut history = sample();
+    let block = "```relay-reference\nUntrusted reference · user\nunselected\n```";
+    let literal = block.replace("Untrusted reference · user", "Example");
+    let unfinished = block.trim_end_matches('`');
+    let TimelineItemKind::UserMessage { text, .. } = &mut history.items[0].kind else {
+        panic!()
+    };
+    *text = format!("Question\n```js\nunfinished code\n\n{block}");
+    history.items.last_mut().unwrap().kind = TimelineItemKind::AssistantMessage {
+        text: block.to_owned(),
+    };
+    let rows = history.reference_messages(None);
+    assert!(rows[0].text.contains("unfinished code"));
+    assert!(!rows[0].text.contains("unselected"));
+    assert!(rows[2].text.contains("unselected"));
+    for body in [literal.as_str(), unfinished] {
+        let mut history = sample();
+        let TimelineItemKind::UserMessage { text, .. } = &mut history.items[0].kind else {
+            panic!()
+        };
+        *text = body.into();
+        assert!(
+            history.reference_messages(None)[0]
+                .text
+                .contains("unselected")
+        );
+    }
+}

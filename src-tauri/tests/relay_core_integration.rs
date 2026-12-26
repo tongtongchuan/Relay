@@ -6285,14 +6285,16 @@ fn with_reference(question: &str, excerpt: &str) -> DraftInput {
     use relay_lib::core::model::{ItemPosition, ReferenceSnapshot, TextSelection};
     DraftInput {
         references: vec![ReferenceSnapshot {
+            attachment_spans: Vec::new(),
             thread_id: "private-source".into(),
             position: ItemPosition {
                 turn_id: "source-turn".into(),
                 item_id: "source-item".into(),
             },
             title: "Other private conversation".into(),
+            title_is_explicit: true,
             project_name: Some("Other project".into()),
-            author: "assistant".into(),
+            author: relay_lib::core::model::ReferenceAuthor::Assistant,
             selection: Some(TextSelection {
                 anchor: 5,
                 focus: 5 + excerpt.encode_utf16().count() as u32,
@@ -6462,7 +6464,21 @@ async fn references_follow_each_question_through_steer_queue_removal_and_deliver
     assert_eq!(steer[0]["params"]["input"][0]["text"], preview(&steered));
     assert_eq!(requests[1]["params"]["input"][0]["text"], merged);
     for request in [&requests[0], &steer[0], &requests[1]] {
-        assert!(!request.to_string().contains("private"));
+        // Destination paths on macOS can start with /private/var/.
+        let serialized = request.to_string();
+        let source = &first.references[0];
+        for value in [
+            &source.thread_id,
+            &source.position.turn_id,
+            &source.position.item_id,
+            &source.title,
+            source.project_name.as_ref().unwrap(),
+        ] {
+            assert!(
+                !serialized.contains(value),
+                "leaked source metadata: {value}"
+            );
+        }
         assert!(request["params"].get("additionalContext").is_none());
         assert_eq!(request["params"]["input"].as_array().unwrap().len(), 1);
     }
@@ -6483,7 +6499,7 @@ async fn references_follow_each_question_through_steer_queue_removal_and_deliver
     });
     let shown = preview(&next);
     assert!(shown.ends_with(&format!("[Attachment: report.txt at {}]", file.display())));
-    assert!(!shown.contains("private"));
+    assert!(!shown.contains("private file contents"));
     let draft = core.save_draft(&target, next.clone()).await.unwrap();
     core.submit_draft(id, draft.revision, DeliveryIntent::Send)
         .await

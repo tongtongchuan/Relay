@@ -312,6 +312,7 @@ export const en = {
   "thread.sidebarHidden": "Show sidebar",
 
   "timeline.latest": "Scroll to latest",
+  "reference.match": "Search match",
   "reference.label": "Reference",
   "reference.assistant": "Codex",
   "reference.user": "User",

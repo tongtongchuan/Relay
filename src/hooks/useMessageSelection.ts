@@ -8,6 +8,18 @@ function visible(range: Range, omitReferences: boolean) {
   const fragment = range.cloneContents();
   fragment.querySelectorAll(omitted).forEach((node) => node.remove());
   if (omitReferences) fragment.querySelectorAll("[data-reference-block]").forEach((node) => node.remove());
+  // GFM tables and task state otherwise disappear in textContent. Range
+  // cloning keeps partially selected cells, even without their parent row.
+  for (const input of fragment.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')) {
+    input.replaceWith(input.checked ? "[x]" : "[ ]");
+  }
+  for (const cell of fragment.querySelectorAll("th, td")) {
+    if (cell.previousElementSibling) cell.prepend("\t");
+  }
+  for (const block of fragment.querySelectorAll("tr, li, p, tbody")) {
+    if (block.previousElementSibling) block.prepend("\n");
+  }
+  for (const br of fragment.querySelectorAll("br")) br.replaceWith("\n");
   return fragment.textContent ?? "";
 }
 
@@ -35,7 +47,7 @@ function readSelection(container: HTMLElement) {
   const prefix = document.createRange();
   prefix.selectNodeContents(body);
   prefix.setEnd(range.startContainer, range.startOffset);
-  const before = visible(prefix, false);
+  const before = visible(prefix, true);
   const excerpt: Excerpt = {
     text, selection: { anchor: before.length, focus: before.length + text.length },
     compactStart: before.replace(/\p{White_Space}/gu, "").length,

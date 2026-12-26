@@ -338,6 +338,7 @@ export function ThreadPane({
           visit={{ threadId: snapshot.threadId, saved: session?.session.readingState ?? null }}
           onReference={snapshot.readOnly ? undefined : (row) => composer.current?.addReference({
             ...row, threadId: snapshot.threadId, title: snapshot.title || session?.title || "",
+            titleIsExplicit: !!snapshot.title?.trim(),
             projectName: project?.displayName ?? null,
           })}
           snapshot={snapshot}

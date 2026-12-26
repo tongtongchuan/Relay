@@ -306,6 +306,7 @@ export const zh: Record<TranslationKey, string> = {
   "thread.sidebarHidden": "显示侧栏",
 
   "timeline.latest": "回到最新消息",
+  "reference.match": "搜索命中",
   "reference.label": "引用",
   "reference.assistant": "Codex",
   "reference.user": "用户",

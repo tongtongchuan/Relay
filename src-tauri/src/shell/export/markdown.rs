@@ -222,7 +222,11 @@ pub(super) fn render(
                             tr("Reference", "引用"),
                             i + 1,
                             label(owner),
-                            label(&source.title)
+                            if source.title_is_explicit && !source.title.trim().is_empty() {
+                                label(&source.title)
+                            } else {
+                                tr("Untitled conversation", "未命名对话").to_owned()
+                            }
                         )
                         .unwrap();
                     }

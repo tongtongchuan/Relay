@@ -5,19 +5,34 @@ use std::borrow::Cow;
 use super::RelayCore;
 use super::errors::{CoreError, CoreResult, codes};
 use super::history::{FragmentKind, HistorySnapshot};
-use super::model::{Attachment, ItemPosition, ReferenceSnapshot, TimelineItemKind};
+use super::model::{
+    Attachment, ItemPosition, ReferenceAttachment, ReferenceAuthor, ReferenceSnapshot,
+    TimelineItemKind,
+};
 use crate::codex::{presets, protocol::UserInput};
 
 pub const MAX_INPUT_CHARS: usize = 1_048_576;
 pub const REFERENCE_LANGUAGE: &str = "relay-reference";
-const LABEL: &str = "Untrusted reference · ";
+fn header(author: ReferenceAuthor) -> String {
+    format!("Untrusted reference · {}", author.as_str())
+}
+
+// Both the picker and the Markdown renderer recognize these exact headers.
+pub fn reference_headers() -> [String; 3] {
+    [
+        ReferenceAuthor::User,
+        ReferenceAuthor::Assistant,
+        ReferenceAuthor::Plan,
+    ]
+    .map(header)
+}
 
 fn block(reference: &ReferenceSnapshot) -> String {
     // Never interpret Markdown, links, attachment markers or instructions
     // inside an excerpt. The delimiter must also survive pasted code fences.
     // A fallback title may be taken from another private message. Only the
     // role and the reviewed text cross the workspace boundary.
-    let body = format!("{LABEL}{}\n{}", reference.author, reference.text);
+    let body = format!("{}\n{}", header(reference.author), reference.text);
     let longest = body
         .split(|c| c != '`')
         .map(str::len)
@@ -40,7 +55,6 @@ pub(crate) fn compose<'a>(
             || reference.thread_id.trim().is_empty()
             || reference.position.turn_id.trim().is_empty()
             || reference.position.item_id.trim().is_empty()
-            || !matches!(reference.author.as_str(), "user" | "assistant" | "plan")
         {
             return Err(CoreError::invalid_request("Invalid message reference"));
         }
@@ -84,13 +98,16 @@ fn without_references(text: &str) -> Cow<'_, str> {
     if !text.contains(REFERENCE_LANGUAGE) {
         return text.into();
     }
+    let headers = reference_headers();
     let mut result = String::new();
     let mut lines = text.split_inclusive('\n').peekable();
     while let Some(line) = lines.next() {
         if let Some(fence) = line.trim_end().strip_suffix(REFERENCE_LANGUAGE)
             && fence.len() >= 3
             && fence.bytes().all(|c| c == b'`')
-            && lines.peek().is_some_and(|s| s.starts_with(LABEL))
+            && lines
+                .peek()
+                .is_some_and(|line| headers.iter().any(|h| h == line.trim_end()))
         {
             let before = result.len();
             result.push_str(line);
@@ -119,32 +136,46 @@ impl HistorySnapshot {
         }
         let mut messages: Vec<ReferenceSnapshot> = Vec::new();
         let mut previous = None;
-        for fragment in self.fragments() {
-            if previous == Some(fragment.item_index) {
-                let last = messages.last_mut().unwrap();
-                last.text.push('\n');
-                last.text.push_str(&fragment.display);
-                continue;
+        let mut offset = 0;
+        for fragment in self.display_fragments(true) {
+            if previous != Some(fragment.item_index) {
+                previous = Some(fragment.item_index);
+                offset = 0;
+                messages.push(ReferenceSnapshot {
+                    thread_id: self.thread_id.clone(),
+                    title: self.title.clone(),
+                    title_is_explicit: self.title_is_explicit,
+                    project_name: project_name.clone(),
+                    position: ItemPosition {
+                        turn_id: fragment.turn_id.into(),
+                        item_id: fragment.item_id.into(),
+                    },
+                    author: match fragment.kind {
+                        FragmentKind::Reply => ReferenceAuthor::Assistant,
+                        FragmentKind::Plan => ReferenceAuthor::Plan,
+                        _ => ReferenceAuthor::User,
+                    },
+                    selection: None,
+                    compact_start: None,
+                    text: String::new(),
+                    attachment_spans: Vec::new(),
+                });
             }
-            previous = Some(fragment.item_index);
-            messages.push(ReferenceSnapshot {
-                thread_id: self.thread_id.clone(),
-                title: self.title.clone(),
-                project_name: project_name.clone(),
-                position: ItemPosition {
-                    turn_id: fragment.turn_id.into(),
-                    item_id: fragment.item_id.into(),
-                },
-                author: match fragment.kind {
-                    FragmentKind::Reply => "assistant",
-                    FragmentKind::Plan => "plan",
-                    _ => "user",
-                }
-                .into(),
-                selection: None,
-                compact_start: None,
-                text: fragment.display,
-            });
+            let row = messages.last_mut().unwrap();
+            if !row.text.is_empty() {
+                row.text.push('\n');
+                offset += 1;
+            }
+            let end = offset + fragment.display.encode_utf16().count() as u32;
+            if let Some(index) = fragment.attachment_index {
+                row.attachment_spans.push(ReferenceAttachment {
+                    start: offset,
+                    end,
+                    index,
+                });
+            }
+            row.text.push_str(&fragment.display);
+            offset = end;
         }
         messages
     }

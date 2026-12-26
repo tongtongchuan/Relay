@@ -85,6 +85,7 @@ fn sample(id: &str, text: &str) -> HistorySnapshot {
     HistorySnapshot {
         thread_id: id.into(),
         title: "Notes".into(),
+        title_is_explicit: true,
         captured_at_ms: 0,
         running: false,
         turns: vec![],
