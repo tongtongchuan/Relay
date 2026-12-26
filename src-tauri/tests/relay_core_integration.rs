@@ -5972,4 +5972,155 @@ mod forks {
             h.core.shutdown().await.unwrap();
         }
     }
+
+    fn insert_saved_item(h: &Harness, id: &str, item: serde_json::Value) {
+        let file = h._dir.path().join("state").join(format!("{id}.json"));
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        raw["turns"][0]["items"]
+            .as_array_mut()
+            .unwrap()
+            .insert(1, item);
+        std::fs::write(file, raw.to_string()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn identical_agent_maps_verify_independently_of_iteration_order() {
+        let (h, id) = project_thread("fork_agent_order").await;
+        insert_saved_item(
+            &h,
+            &id,
+            serde_json::json!({
+                "id":"multi", "type":"collabAgentToolCall", "tool":"wait", "status":"completed",
+                "senderThreadId":id, "receiverThreadIds":["b", "a"],
+                "agentsStates":{"a":{"status":"completed"}, "b":{"status":"running"}}
+            }),
+        );
+        let result = h.core.fork_thread(&id).await.unwrap();
+        let TimelineItemKind::SubAgentActivity { agents, .. } = &result.items[1].kind else {
+            panic!("missing agent activity");
+        };
+        assert_eq!(agents[0].thread_id, "a");
+        assert_eq!(agents[1].thread_id, "b");
+        h.core.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_changed_function_output_with_the_same_id_cannot_verify() {
+        let (h, id) = project_thread("fork_changed_output").await;
+        insert_saved_item(
+            &h,
+            &id,
+            serde_json::json!({
+                "id":"output-1", "type":"functionCallOutput", "name":"lookup", "output":"before"
+            }),
+        );
+        let error = h
+            .core
+            .fork_thread_at(
+                &id,
+                point(1, "assistant-turn-1", ForkBoundary::ThroughReply),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, codes::FORK_UNVERIFIED);
+        assert!(h.core.visible_session(&error.detail.unwrap()).is_err());
+        assert_eq!(h.count_rpc("thread/resume"), 0);
+        h.core.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn saved_tool_output_verifies_across_item_pages_and_requires_a_body() {
+        let (h, id) = project_thread("complete").await;
+        insert_saved_item(
+            &h,
+            &id,
+            serde_json::json!({
+                "id":"output-1", "type":"functionCallOutput", "name":"lookup",
+                "output":[{"type":"input_text", "text":"before"}]
+            }),
+        );
+        let file = h._dir.path().join("state").join(format!("{id}.json"));
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        // Force the source through thread/items/list and the fork through full turns.
+        raw["historyTest"] = "envelope_time".into();
+        std::fs::write(&file, raw.to_string()).unwrap();
+        h.core.fork_thread(&id).await.unwrap();
+        assert!(h.count_rpc("thread/items/list") >= 3);
+        raw["turns"][0]["items"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("output");
+        std::fs::write(&file, raw.to_string()).unwrap();
+        let error = h.core.fork_thread(&id).await.unwrap_err();
+        assert_eq!(error.code, codes::HISTORY_INCOMPLETE);
+        assert_eq!(h.count_rpc("thread/fork"), 1);
+        h.core.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_internal_error_after_creation_preserves_independent_folder_protection() {
+        let (mut h, root) = harness("fork_invalid_params").await;
+        h.set_root(&root).await;
+        let mut events = h.core.subscribe_events();
+        let input = independent_input();
+        h.core
+            .save_draft(&ConversationTarget::NewIndependent, input.clone())
+            .await
+            .unwrap();
+        let source = h
+            .core
+            .start_thread(&ConversationTarget::NewIndependent, input)
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &source.thread_id, ThreadLifecycleStatus::Idle).await;
+        let db_path = h._dir.path().join("relay.sqlite");
+        let protected = || {
+            let db = rusqlite::Connection::open(&db_path).unwrap();
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM settings WHERE key GLOB 'keep_fork_directory.*' AND value=?1)",
+                [source.directory_id.unwrap().to_string()],
+                |row| row.get::<_, bool>(0),
+            ).unwrap()
+        };
+        let error = h.core.fork_thread(&source.thread_id).await.unwrap_err();
+        assert_eq!(error.code, codes::FORK_UNSUPPORTED);
+        assert!(!protected());
+        h.restart("fork_internal_error").await;
+        let error = h.core.fork_thread(&source.thread_id).await.unwrap_err();
+        assert!(h._dir.path().join("state/child-created").exists());
+        h.restart("complete").await;
+        assert!(h.core.trash_candidate(&source.thread_id).unwrap().is_none());
+        h.core.shutdown().await.unwrap();
+        assert!(protected(), "lost folder protection after {}", error.code);
+        assert_eq!(error.code, codes::FORK_UNCERTAIN);
+    }
+
+    #[tokio::test]
+    async fn removing_project_after_dispatch_warns_that_fork_may_exist() {
+        let (h, id) = project_thread("fork_delayed_reply").await;
+        let project = h.core.visible_session(&id).unwrap().project_id.unwrap();
+        let remove = async {
+            let flag = h._dir.path().join("state/child-created");
+            tokio::time::timeout(Duration::from_secs(4), async {
+                while !flag.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            h.core.remove_project(project).await.unwrap();
+        };
+        let (fork, _) = tokio::join!(h.core.fork_thread(&id), remove);
+        h.core.shutdown().await.unwrap();
+        let error = fork.unwrap_err();
+        assert!(
+            matches!(
+                error.code.as_str(),
+                codes::FORK_CREATED | codes::FORK_UNCERTAIN | codes::FORK_UNVERIFIED
+            ),
+            "{error:?}"
+        );
+    }
 }

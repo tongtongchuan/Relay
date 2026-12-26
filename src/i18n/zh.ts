@@ -243,7 +243,7 @@ export const zh: Record<TranslationKey, string> = {
   "fork.activeGoal": "分叉会保留当前目标。发送消息后，Codex 可以继续执行该目标。",
   "fork.verifying": "正在创建分叉并核对历史…",
   "fork.busy": "请等待当前会话完成任务后再分叉。",
-  "fork.position": "无法确定这条消息的分叉位置。请刷新会话后重试。",
+  "fork.position": "无法确定这条消息的分叉位置。请刷新会话记录，然后重新选择消息。",
   "fork.unsupported": "Codex 无法在此位置安全分叉。请更新 Codex 后重试。",
   "fork.unverified": "Relay 无法核实分叉的历史或来源。请先在 Codex 中核对，再决定是否重试。",
   "fork.uncertain": "Codex 可能已创建分叉。请先核对会话，再决定是否重试。",

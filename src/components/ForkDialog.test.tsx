@@ -151,3 +151,43 @@ it("keeps the fork attribution when its source disappears", async () => {
   expect(await screen.findByText("Forked from an unavailable conversation")).toBeVisible();
   expect(screen.queryByRole("button", { name: /Forked from/ })).toBeNull();
 });
+
+it("lets the user refresh and reselect a legacy message after a position mismatch", async () => {
+  const live = { ...items[0], id: "live-id" };
+  const saved = { ...live, id: "item-1" };
+  const ipc = createMockIpc({
+    sessionsList: async (scope) => scope.kind === "project" ? [makeSessionSummary({ title: "Legacy" })] : [],
+    threadOpen: async () => makeSnapshot({ items: [live] }),
+    threadResync: vi.fn<RelayIpc["threadResync"]>(async () => makeSnapshot({ seq: 2, items: [saved] }))
+      .mockRejectedValueOnce(new Error("Could not refresh history")),
+    threadFork: vi.fn<RelayIpc["threadFork"]>(async (_, point) => {
+      if (point?.position.itemId !== saved.id) throw { code: "fork.position", message: "Stale ID" };
+      return makeSnapshot({ threadId: "branch" });
+    }),
+  });
+  renderWithProviders(<Workspace />, { ipc });
+  fireEvent.click(await screen.findByText("Legacy"));
+  const select = async (id: string) => {
+    const row = within(await screen.findByTestId("timeline-item-" + id));
+    fireEvent.click(row.getByRole("button", { name: /Fork before this message/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Fork" }));
+  };
+  await select(live.id);
+  const refresh = await screen.findByRole("button", { name: "Refresh history" });
+  expect(screen.queryByRole("button", { name: "Fork" })).toBeNull();
+  expect(ipc.threadResync).not.toHaveBeenCalled();
+  fireEvent.click(refresh);
+  expect(await screen.findByText("Could not refresh history")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Fork" })).toBeNull();
+  expect(ipc.threadResync).toHaveBeenCalledExactlyOnceWith("thread-1");
+  fireEvent.click(refresh);
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(ipc.threadResync).toHaveBeenCalledTimes(2);
+  expect(ipc.threadFork).toHaveBeenCalledTimes(1);
+  await select(saved.id);
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(ipc.threadFork).toHaveBeenCalledTimes(2);
+  expect(ipc.threadFork).toHaveBeenLastCalledWith("thread-1", {
+    position: { turnId: "one", itemId: "item-1" }, boundary: "beforeInput",
+  });
+});

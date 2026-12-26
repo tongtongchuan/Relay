@@ -11,35 +11,43 @@ export interface ForkSelection {
   mode: "beforeInput" | "throughReply" | "middle";
 }
 
-export function ForkDialog({ selection, sharedFolder, activeGoal, blocked, onFork, onClose }: {
+export function ForkDialog({ selection, sharedFolder, activeGoal, blocked, onFork, onRefreshHistory, onClose }: {
   selection: ForkSelection;
   sharedFolder?: boolean;
   activeGoal?: boolean;
   blocked?: boolean;
   onFork: (point: ForkPoint) => Promise<ThreadSnapshot>;
+  onRefreshHistory?: () => Promise<ThreadSnapshot>;
   onClose: () => void;
 }) {
   const { t } = useI18n();
   const { item, mode } = selection;
   const [pending, setPending] = useState(false);
-  const [failure, setFailure] = useState<{ message: string; checkFirst: boolean }>();
+  const [failure, setFailure] = useState<{ message: string; action: "retry" | "refresh" | "close" }>();
+  const refresh = failure?.action === "refresh";
   const choices: ForkBoundary[] = mode === "middle" ? ["beforeTurn", "throughTurn"] : [mode];
 
-  const submit = async (boundary: ForkBoundary) => {
-    if (pending || blocked || !item.turnId) return;
+  const run = async (operation: () => Promise<ThreadSnapshot>) => {
+    if (pending || blocked) return;
     setPending(true);
-    setFailure(undefined);
     try {
-      await onFork({ position: { turnId: item.turnId, itemId: item.id }, boundary });
+      await operation();
       onClose();
     } catch (error) {
+      const { code } = normalizeError(error);
       setFailure({
         message: errorMessage(error, t),
-        checkFirst: ["fork.created", "fork.unverified", "fork.uncertain"].includes(normalizeError(error).code),
+        action: refresh || code === "fork.position" ? "refresh"
+          : ["fork.created", "fork.unverified", "fork.uncertain"].includes(code) ? "close" : "retry",
       });
     } finally {
       setPending(false);
     }
+  };
+
+  const submit = (boundary: ForkBoundary) => {
+    const { turnId, id: itemId } = item;
+    if (turnId) void run(() => onFork({ position: { turnId, itemId }, boundary }));
   };
 
   return (
@@ -52,15 +60,20 @@ export function ForkDialog({ selection, sharedFolder, activeGoal, blocked, onFor
       footer={
         <div className="flex flex-wrap justify-end gap-2">
           <Button size="sm" variant="ghost" disabled={pending} onClick={onClose}>
-            {t(failure?.checkFirst ? "common.close" : "common.cancel")}
+            {t(failure?.action === "close" ? "common.close" : "common.cancel")}
           </Button>
-          {!failure?.checkFirst && choices.map((choice) => (
+          {refresh && onRefreshHistory && (
+            <Button size="sm" variant="primary" disabled={pending || blocked} onClick={() => void run(onRefreshHistory)}>
+              {t("thread.refreshHistory")}
+            </Button>
+          )}
+          {(!failure || failure.action === "retry") && choices.map((choice) => (
             <Button
               key={choice}
               size="sm"
               variant={mode === "middle" ? "secondary" : "primary"}
               disabled={pending || blocked}
-              onClick={() => void submit(choice)}
+              onClick={() => submit(choice)}
             >
               {t(mode === "middle" ? `fork.${choice}` : "thread.fork")}
             </Button>
@@ -78,8 +91,8 @@ export function ForkDialog({ selection, sharedFolder, activeGoal, blocked, onFor
         </div>
         {activeGoal && <p className="text-xs">{t("fork.activeGoal")}</p>}
         {sharedFolder && <p className="text-xs">{t("directory.forkShared")}</p>}
-        {pending && <p role="status">{t("fork.verifying")}</p>}
-        {(blocked || failure) && (
+        {pending && <p role="status">{t(refresh ? "common.loading" : "fork.verifying")}</p>}
+        {!pending && (blocked || failure) && (
           <p role="alert" className="text-xs break-words text-danger">{failure?.message ?? t("fork.busy")}</p>
         )}
       </div>

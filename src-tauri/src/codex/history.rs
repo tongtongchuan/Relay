@@ -20,6 +20,16 @@ struct Page {
     items_revision: Option<String>,
 }
 
+// The UI representation is lossy (e.g. functionCallOutput becomes Unknown).
+// Keep the complete JSON for fork verification only, outside the UI snapshot,
+// logs and exports. Object keys are unordered, item order is significant.
+#[derive(PartialEq)]
+pub(crate) struct ForkTurn {
+    id: String,
+    status: String,
+    items: Vec<Value>,
+}
+
 struct Pages<'a> {
     transport: &'a Transport,
     method: &'static str,
@@ -63,8 +73,25 @@ impl<'a> Pages<'a> {
 
 impl ProcessCodexEngine {
     pub(crate) async fn read_history(&self, id: &str) -> CoreResult<HistorySnapshot> {
+        self.read_saved_history(id, None).await
+    }
+
+    pub(crate) async fn read_fork_history(
+        &self,
+        id: &str,
+    ) -> CoreResult<(HistorySnapshot, Vec<ForkTurn>)> {
+        let mut turns = Vec::new();
+        let snapshot = self.read_saved_history(id, Some(&mut turns)).await?;
+        Ok((snapshot, turns))
+    }
+
+    async fn read_saved_history(
+        &self,
+        id: &str,
+        fork: Option<&mut Vec<ForkTurn>>,
+    ) -> CoreResult<HistorySnapshot> {
         let transport = self.spawn_initialized(None).await?;
-        let result = read(&transport, id).await;
+        let result = read(&transport, id, fork).await;
         transport.close().await;
         result.map_err(|err| {
             if err.code == crate::core::errors::codes::HISTORY_INCOMPLETE {
@@ -76,7 +103,11 @@ impl ProcessCodexEngine {
     }
 }
 
-async fn read(transport: &Transport, id: &str) -> CoreResult<HistorySnapshot> {
+async fn read(
+    transport: &Transport,
+    id: &str,
+    mut fork: Option<&mut Vec<ForkTurn>>,
+) -> CoreResult<HistorySnapshot> {
     let meta: ThreadReadResponse = transport
         .request(
             "thread/read",
@@ -130,21 +161,35 @@ async fn read(transport: &Transport, id: &str) -> CoreResult<HistorySnapshot> {
             let data = take_items(&mut raw)?;
             let turn: Turn = serde_json::from_value(raw)?;
             let header = TurnBoundary::from(&turn);
+            let mut bodies = Vec::new();
+            let mut capture = fork.is_some().then_some(&mut bodies);
             let mut batch = match turn.items_view {
                 ItemsView::Full => data
                     .into_iter()
-                    .map(|v| map_item(v, &header, None))
+                    .map(|v| map_item(v, &header, None, capture.as_deref_mut()))
                     .collect::<CoreResult<Vec<_>>>()?,
                 ItemsView::Summary | ItemsView::NotLoaded => {
-                    read_items(transport, id, &header, &data, &mut revision).await?
+                    read_items(transport, id, &header, &data, &mut revision, capture).await?
                 }
                 ItemsView::Unknown => return Err(incomplete("Unknown history view")),
             };
             if turns.last() == Some(&header) {
-                if items[last_turn_start..] != batch {
+                if items[last_turn_start..] != batch
+                    || fork
+                        .as_ref()
+                        .and_then(|saved| saved.last())
+                        .is_some_and(|t| t.items != bodies)
+                {
                     return Err(incomplete("Changed turn at page boundary"));
                 }
                 continue;
+            }
+            if let Some(saved) = fork.as_mut() {
+                saved.push(ForkTurn {
+                    id: header.id.clone(),
+                    status: header.status.clone(),
+                    items: bodies,
+                });
             }
             turns.push(header);
             last_turn_start = items.len();
@@ -209,12 +254,33 @@ fn take_items(raw: &mut Value) -> CoreResult<Vec<Value>> {
     Ok(std::mem::take(items))
 }
 
-fn map_item(raw: Value, turn: &TurnBoundary, time: Option<i64>) -> CoreResult<TimelineItem> {
+fn map_item(
+    mut raw: Value,
+    turn: &TurnBoundary,
+    time: Option<i64>,
+    capture: Option<&mut Vec<Value>>,
+) -> CoreResult<TimelineItem> {
     if raw["outputDeferred"] == true || raw["id"].as_str().is_none_or(str::is_empty) {
         return Err(incomplete("Incomplete item"));
     }
     let id = raw["id"].as_str().unwrap_or_default().to_owned();
-    let timed = serde_json::from_value::<TimedItem>(raw)?;
+    let timed = if let Some(bodies) = capture {
+        if raw["type"].as_str().is_none_or(str::is_empty)
+            || (raw["type"] == "functionCallOutput"
+                && !matches!(raw["output"], Value::String(_) | Value::Array(_)))
+        {
+            return Err(incomplete("Unverifiable item body"));
+        }
+        let timed = TimedItem::deserialize(&raw)?;
+        // Item timestamps can also travel in the page envelope.
+        if let Some(fields) = raw.as_object_mut() {
+            fields.remove("startedAtMs");
+        }
+        bodies.push(raw);
+        timed
+    } else {
+        serde_json::from_value(raw)?
+    };
     if !timed.body.has_body() {
         return Err(incomplete("Missing item body"));
     }
@@ -235,6 +301,7 @@ async fn read_items(
     turn: &TurnBoundary,
     summary: &[Value],
     revision: &mut Option<String>,
+    mut capture: Option<&mut Vec<Value>>,
 ) -> CoreResult<Vec<TimelineItem>> {
     let mut pages = Pages::new(
         transport,
@@ -260,7 +327,12 @@ async fn read_items(
                 }
                 anchors.next();
             }
-            items.push(map_item(raw, turn, entry["startedAtMs"].as_i64())?);
+            items.push(map_item(
+                raw,
+                turn,
+                entry["startedAtMs"].as_i64(),
+                capture.as_deref_mut(),
+            )?);
         }
     }
     // A single terminal page with no anchors is a valid empty turn.

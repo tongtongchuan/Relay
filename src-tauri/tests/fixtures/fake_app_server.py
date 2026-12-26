@@ -966,6 +966,9 @@ def handle_request(request_id, method, params):
         return
 
     if method == "thread/fork":
+        if SCENARIO == "fork_invalid_params":
+            respond_error(request_id, -32602, "unsupported fork field")
+            return
         source = load_thread(params.get("threadId"))
         if source is None:
             respond_error(request_id, -32004, "thread not found")
@@ -995,7 +998,18 @@ def handle_request(request_id, method, params):
                 forked["status"] = {"type": "active", "activeFlags": []}
         if SCENARIO == "fork_extra_item" and turns:
             forked["turns"][-1]["items"].append({"type": "agentMessage", "id": "later", "text": "unexpected"})
+        if SCENARIO == "fork_changed_output":
+            forked["turns"][0]["items"][1]["output"] = "after"
+        if SCENARIO == "fork_agent_order":
+            item = forked["turns"][0]["items"][1]
+            item["agentsStates"] = dict(reversed(list(item["agentsStates"].items())))
         save_thread(forked)
+        if SCENARIO in ("fork_internal_error", "fork_delayed_reply"):
+            (STATE_DIR / "child-created").touch()
+            if SCENARIO == "fork_internal_error":
+                respond_error(request_id, -32603, "Internal error")
+                return
+            time.sleep(1)
         if SCENARIO == "fork_lost_reply":
             sys.exit(7)
         respond(

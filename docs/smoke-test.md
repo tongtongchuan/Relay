@@ -47,6 +47,7 @@ Use a disposable profile with an independent conversation and a project with two
 - Open the fork menu on a Steer or intermediate reply. Cancel once. Then test each choice. One omits the entire turn and the other includes all of it. Neither choice should replay tools or copy the source queue, pending approvals, pin or unread state.
 - During a running turn or approval request, check that forking is unavailable and the original task continues. After a manual interrupt, verify an earlier completed turn is usable. With an active Goal, check that the new conversation stays idle through reopening until you send a message.
 - Rename the source and follow the updated link in the fork's header. Check the selected message is highlighted and Back returns to the fork. Archive the source and verify the link opens a read-only preview. Delete the source and check that the fork still shows its origin as unavailable.
+- In a legacy conversation, fork a newly completed reply with a live ID that differs from its saved ID. Choose Refresh history in the dialog. Check that the dialog closes without creating a fork. Select the reply again and confirm the fork.
 - Check the project fork's primary and additional folders. For independent forks, confirm the shared-folder warning and change a disposable file. Delete one fork and verify the original file and remaining conversation are usable. Repeat the recycle checks under Independent conversations.
 
 ### Codex 0.179.0 observations on Linux
@@ -55,7 +56,9 @@ The stdio app-server probes used temporary Codex homes, a read-only sandbox and 
 
 With `deferGoalContinuation: true`, an active Goal was carried into the fork. No automatic turn started during the fork or after resuming it. A separate run through Relay's Rust interface used these same disposable sources. Before the first input, through the first reply and through the turn containing Steer, the reopened forks contained 0, 2 and 5 items respectively. All six were idle. The empty forks retained the first input as a draft.
 
-Relay checks the server version and reads the saved source and fork using the [history reader](history-export.md). A mismatched prefix or an inconclusive result stops registration. If Codex may have created a fork, check the reported thread ID or the Codex conversation list before retrying. Relay disables recycling for an independent folder with an unconfirmed fork, even after restart. Review any such folder manually when it is no longer needed.
+Relay checks the server version and reads the saved source and fork using the [history reader](history-export.md). It compares the saved items in order, including tool outputs omitted from the timeline. JSON object key order and item start timestamps may differ. A mismatched prefix or an inconclusive result stops registration.
+
+An internal server error or project removal during the request can hide a successful fork. Check the reported thread ID or the Codex conversation list before retrying. Relay disables recycling for an independent folder with an unconfirmed fork, even after restart. Review any such folder manually when it is no longer needed.
 
 ## Drafts, reading position and navigation (P04)
 

@@ -42,6 +42,7 @@ export interface TimelineProps {
   visit?: TimelineVisit;
   snapshot: Pick<ThreadSnapshot, "items" | "pendingRequests" | "activeTurnId" | "goal">;
   onFork?: (point: ForkPoint) => Promise<ThreadSnapshot>;
+  onRefreshHistory?: () => Promise<ThreadSnapshot>;
   forkBusy?: boolean;
   sharedFolder?: boolean;
   onOpenSubagent?: (childThreadId: string) => void;
@@ -460,7 +461,9 @@ const messageTime = new Intl.DateTimeFormat(undefined, {
   hourCycle: "h23",
 });
 
-export function Timeline({ snapshot, visit, onOpenSubagent, onRespond, onOpenUrl, onFork, forkBusy, sharedFolder }: TimelineProps) {
+export function Timeline({
+  snapshot, visit, onOpenSubagent, onRespond, onOpenUrl, onFork, onRefreshHistory, forkBusy, sharedFolder,
+}: TimelineProps) {
   const { t } = useI18n();
   const [selection, setSelection] = useState<ForkSelection | null>(null);
   const { scrollerRef, showLatest, scrollToLatest, highlight, divider, automatic } =
@@ -578,6 +581,7 @@ export function Timeline({ snapshot, visit, onOpenSubagent, onRespond, onOpenUrl
           blocked={forkBusy}
           onClose={() => setSelection(null)}
           onFork={onFork}
+          onRefreshHistory={onRefreshHistory}
         />
       )}
       {showLatest ? (

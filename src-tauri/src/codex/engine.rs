@@ -29,6 +29,37 @@ const CATALOG_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const HISTORY_TIMEOUT: Duration = Duration::from_secs(120);
 const THREAD_LIST_CHUNK: usize = 100;
 
+/// Initialization and version checks can be cancelled without creating a
+/// child. Once send starts, cancellation can lose a successful response.
+pub(crate) struct PreparedFork {
+    transport: Transport,
+    params: Value,
+}
+
+impl PreparedFork {
+    pub(crate) async fn send(self) -> CoreResult<ThreadForkResponse> {
+        let result = self
+            .transport
+            .request_with_outcome("thread/fork", self.params, Some(CATALOG_TIMEOUT))
+            .await;
+        self.transport.close().await;
+        match result {
+            Ok(value) => serde_json::from_value(value).map_err(|_| CoreError::fork_uncertain()),
+            Err(RequestFailure::Uncertain(error)) => {
+                Err(CoreError::fork_uncertain().with_detail(error.to_string()))
+            }
+            Err(RequestFailure::Rejected(error)) if error.code == codes::CODEX_PROTOCOL_ERROR => {
+                Err(CoreError::new(
+                    codes::FORK_UNSUPPORTED,
+                    "Codex rejected the fork parameters",
+                )
+                .with_detail(error.to_string()))
+            }
+            Err(RequestFailure::Rejected(error)) => Err(error),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct ProcessCodexEngine {
     custom_path: RwLock<Option<String>>,
@@ -143,14 +174,14 @@ impl ProcessCodexEngine {
         Ok(mapping::map_defaults(&response["config"]))
     }
 
-    pub async fn fork_thread(
+    pub(crate) async fn prepare_fork(
         &self,
         thread_id: &str,
         cwd: &str,
         roots: &[String],
         sandbox: Option<SandboxMode>,
         boundary: Option<ThreadForkBoundary>,
-    ) -> CoreResult<ThreadForkResponse> {
+    ) -> CoreResult<PreparedFork> {
         let transport = self.spawn_app_server(Some(PathBuf::from(cwd))).await?;
         // Older servers can silently ignore unknown fields. Check the actual
         // fork process before relying on its Goal deferral or turn boundaries.
@@ -161,49 +192,26 @@ impl ProcessCodexEngine {
             .and_then(|ua| ua.split_once('/'))
             .and_then(|(_, suffix)| suffix.split_whitespace().next())
             .and_then(resolver::parse_version);
-        let unsupported = || {
-            CoreError::new(
-                codes::FORK_UNSUPPORTED,
-                "This Codex version cannot guarantee an idle fork at the requested boundary",
-            )
-        };
         if version
             .is_none_or(|v| !resolver::version_at_least(&v, crate::core::model::MIN_CODEX_VERSION))
         {
-            return Err(unsupported());
+            return Err(CoreError::new(
+                codes::FORK_UNSUPPORTED,
+                "This Codex version cannot guarantee an idle fork at the requested boundary",
+            ));
         }
-        let result = transport
-            .request_with_outcome(
-                "thread/fork",
-                serde_json::to_value(ThreadForkParams {
-                    thread_id: thread_id.to_string(),
-                    boundary,
-                    defer_goal_continuation: true,
-                    cwd: Some(cwd.to_string()),
-                    runtime_workspace_roots: Some(roots.to_vec()),
-                    sandbox,
-                    exclude_turns: Some(true),
-                })?,
-                Some(CATALOG_TIMEOUT),
-            )
-            .await;
-        let _ = transport.close().await;
-        let uncertain = || {
-            CoreError::new(
-                codes::FORK_UNCERTAIN,
-                "Codex may have created a fork. Check before retrying.",
-            )
-        };
-        match result {
-            Ok(value) => serde_json::from_value(value).map_err(|_| uncertain()),
-            Err(RequestFailure::Uncertain(error)) => {
-                Err(uncertain().with_detail(error.to_string()))
-            }
-            Err(RequestFailure::Rejected(error)) if error.code == codes::CODEX_PROTOCOL_ERROR => {
-                Err(unsupported().with_detail(error.to_string()))
-            }
-            Err(RequestFailure::Rejected(error)) => Err(error),
-        }
+        Ok(PreparedFork {
+            transport,
+            params: serde_json::to_value(ThreadForkParams {
+                thread_id: thread_id.to_string(),
+                boundary,
+                defer_goal_continuation: true,
+                cwd: Some(cwd.to_string()),
+                runtime_workspace_roots: Some(roots.to_vec()),
+                sandbox,
+                exclude_turns: Some(true),
+            })?,
+        })
     }
 
     async fn request_one_shot(

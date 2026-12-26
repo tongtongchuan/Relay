@@ -337,6 +337,7 @@ export function ThreadPane({
           visit={{ threadId: snapshot.threadId, saved: session?.session.readingState ?? null }}
           snapshot={snapshot}
           onFork={snapshot.readOnly ? undefined : (point) => actions.forkThread(snapshot.threadId, point)}
+          onRefreshHistory={() => actions.resyncThread(snapshot.threadId)}
           forkBusy={isActiveTurnStatus(snapshot.status) || !!snapshot.activeTurnId || snapshot.pendingRequests.length > 0}
           sharedFolder={snapshot.directoryId != null}
           onOpenSubagent={(childThreadId) =>

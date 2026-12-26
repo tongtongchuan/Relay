@@ -249,7 +249,7 @@ export const en = {
   "fork.activeGoal": "The fork keeps the current Goal. Codex can continue working on it after you send a message.",
   "fork.verifying": "Creating the fork and checking its history…",
   "fork.busy": "Wait for this conversation to finish before forking.",
-  "fork.position": "This message has no stable fork boundary. Refresh the conversation and try again.",
+  "fork.position": "This message has no stable fork boundary. Refresh history, then select the message again.",
   "fork.unsupported": "Codex could not safely fork at this boundary. Update Codex and try again.",
   "fork.unverified": "Relay couldn’t verify the fork’s history or source. Check Codex before trying again.",
   "fork.uncertain": "Codex may have created a fork. Check your conversations before trying again.",

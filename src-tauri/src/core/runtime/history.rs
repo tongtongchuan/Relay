@@ -144,6 +144,18 @@ fn covers_inputs(items: &[TimelineItem], expected: &HashMap<String, usize>) -> b
         .all(|(turn, &n)| observed_inputs(items, turn) >= n)
 }
 
+pub(super) fn check_saved_inputs(
+    snapshot: &HistorySnapshot,
+    expected: &HashMap<String, usize>,
+) -> CoreResult<()> {
+    if !covers_inputs(&snapshot.items, expected) {
+        return Err(incomplete(
+            "Missing acknowledged user input in saved history",
+        ));
+    }
+    Ok(())
+}
+
 impl RuntimeService {
     pub(crate) async fn history_snapshot(
         &self,
@@ -208,11 +220,7 @@ impl RuntimeService {
             Some((cut, active)) => saved.with_live_turn(cut, &active)?,
             None => saved,
         };
-        if !covers_inputs(&snapshot.items, &expected) {
-            return Err(incomplete(
-                "Missing acknowledged user input in saved history",
-            ));
-        }
+        check_saved_inputs(&snapshot, &expected)?;
         Ok(snapshot)
     }
 }

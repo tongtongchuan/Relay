@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 
 use super::{RuntimeService, ThreadRuntime, ensure_response_roots, location, validate_location};
 use crate::codex::protocol::{ThreadForkBoundary, ThreadStatus};
-use crate::codex::{CodexCatalog, mapping, presets};
+use crate::codex::{CodexCatalog, ForkTurn, mapping, presets};
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::history::HistorySnapshot;
 use crate::core::model::{
@@ -25,13 +25,17 @@ fn invalid_position() -> CoreError {
 }
 
 struct ForkPlan {
-    prefix: HistorySnapshot,
+    prefix: Vec<ForkTurn>,
     boundary: Option<ThreadForkBoundary>,
     draft: Option<DraftInput>,
 }
 
 impl ForkPlan {
-    fn resolve(mut history: HistorySnapshot, point: Option<&ForkPoint>) -> CoreResult<Self> {
+    fn resolve(
+        history: HistorySnapshot,
+        mut prefix: Vec<ForkTurn>,
+        point: Option<&ForkPoint>,
+    ) -> CoreResult<Self> {
         if history.running || history.turns.iter().any(|t| t.status == "inProgress") {
             return Err(busy());
         }
@@ -43,7 +47,7 @@ impl ForkPlan {
         }
         let Some(point) = point else {
             return Ok(Self {
-                prefix: history,
+                prefix,
                 boundary: None,
                 draft: None,
             });
@@ -103,37 +107,17 @@ impl ForkPlan {
             _ => return Err(invalid_position()),
         };
         let boundary = if include_turn {
-            history.turns.truncate(turn_index + 1);
-            history.items.truncate(last + 1);
+            prefix.truncate(turn_index + 1);
             ThreadForkBoundary::LastTurnId(pos.turn_id.clone())
         } else {
-            history.turns.truncate(turn_index);
-            history.items.truncate(first);
+            prefix.truncate(turn_index);
             ThreadForkBoundary::BeforeTurnId(pos.turn_id.clone())
         };
         Ok(Self {
-            prefix: history,
+            prefix,
             boundary: Some(boundary),
             draft,
         })
-    }
-
-    fn verifies(&self, fork: &HistorySnapshot) -> bool {
-        // Timestamps are presentation metadata. Check even empty turns and
-        // hidden items, including any unexpected suffix within the final turn.
-        !fork.running
-            && self
-                .prefix
-                .turns
-                .iter()
-                .map(|t| (&t.id, &t.status))
-                .eq(fork.turns.iter().map(|t| (&t.id, &t.status)))
-            && self
-                .prefix
-                .items
-                .iter()
-                .map(|i| (&i.turn_id, &i.id, &i.kind))
-                .eq(fork.items.iter().map(|i| (&i.turn_id, &i.id, &i.kind)))
     }
 }
 
@@ -185,8 +169,9 @@ impl RuntimeService {
 
         // Codex forks the persisted rollout. A live delta or a temporary Plan
         // must never stand in for an item or a completed turn in that rollout.
-        let history = lifetime.run(self.history_snapshot(thread_id, true)).await?;
-        let mut plan = ForkPlan::resolve(history, point.as_ref())?;
+        let (history, turns) = lifetime
+            .run(self.inner.engine.read_fork_history(thread_id))
+            .await?;
         // Let pending notifications settle while reading. Recheck under the
         // delivery lock and hold it through publication so no send can race
         // the fork, even if turn/start has not acknowledged a turn ID yet.
@@ -196,6 +181,8 @@ impl RuntimeService {
             .transpose()
             .map_err(|_| busy())?;
         check_idle(runtime.as_deref()).await?;
+        super::history::check_saved_inputs(&history, &gate.acknowledged_inputs.lock())?;
+        let mut plan = ForkPlan::resolve(history, turns, point.as_ref())?;
         let current = store.visible_session(thread_id)?;
         if current.is_archived() || current.missing || current.last_sent_at != session.last_sent_at
         {
@@ -206,22 +193,24 @@ impl RuntimeService {
             .approval
             .map(|a| a.sandbox);
         let cwd = location.checked_cwd()?;
-        let protection = store.protect_fork(&current)?;
-        let response = lifetime
-            .run(self.inner.engine.fork_thread(
+        let request = lifetime
+            .run(self.inner.engine.prepare_fork(
                 thread_id,
                 cwd,
                 &location.available_roots,
                 sandbox,
                 plan.boundary.take(),
             ))
-            .await;
-        let response = match response {
+            .await?;
+        let protection = store.protect_fork(&current)?;
+        let response = match lifetime.run(request.send()).await {
             Ok(response) => response,
+            Err(error) if error.code == codes::PROJECT_NOT_FOUND => {
+                return Err(CoreError::fork_uncertain().with_detail(error.to_string()));
+            }
+            Err(error) if error.code == codes::FORK_UNCERTAIN => return Err(error),
             Err(error) => {
-                if error.code != codes::FORK_UNCERTAIN {
-                    store.fork_rejected(protection)?;
-                }
+                store.fork_rejected(protection)?;
                 return Err(error);
             }
         };
@@ -255,13 +244,11 @@ impl RuntimeService {
             store.fork_rejected(protection)?;
             return Err(error);
         }
-        let fork = self
-            .inner
-            .engine
-            .read_history(&id)
+        let (fork, turns) = lifetime
+            .run(self.inner.engine.read_fork_history(&id))
             .await
             .map_err(|_| unverified())?;
-        if !plan.verifies(&fork) {
+        if fork.running || turns != plan.prefix {
             return Err(unverified());
         }
 

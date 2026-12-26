@@ -14,6 +14,7 @@ pub mod resolver;
 pub mod transport;
 
 pub use engine::ProcessCodexEngine;
+pub(crate) use history::ForkTurn;
 pub use process::CodexLaunch;
 
 /// Internal seam used by Relay's catalog layer to perform short-lived Codex work.

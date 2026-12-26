@@ -62,6 +62,13 @@ pub struct CoreError {
 }
 
 impl CoreError {
+    pub(crate) fn fork_uncertain() -> Self {
+        Self::new(
+            codes::FORK_UNCERTAIN,
+            "Codex may have created a fork. Check before retrying.",
+        )
+    }
+
     pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             code: code.into(),
