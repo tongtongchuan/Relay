@@ -452,6 +452,7 @@ export const zh: Record<TranslationKey, string> = {
   "error.projectAlreadyExists": "该文件夹已经在 Relay 中。",
   "error.projectFolderDuplicate": "该文件夹已在此项目中：{path}",
   "error.projectConflict": "编辑期间项目文件夹已发生变化，请重新打开项目设置后再试。",
+  "error.projectReopenRequired": "主文件夹已更改。请重试以使用新文件夹的 Codex 权限重新打开会话。",
   "error.projectMultiRootUnsupported": "当前 Codex 无法应用多个项目文件夹。请升级 Codex 或只保留一个文件夹。",
   "error.threadNotFound": "找不到该会话。",
   "error.threadNotReady": "当前会话还不能执行该操作。",

@@ -56,8 +56,10 @@ Use three disposable sibling folders A, B and C and a scripted app-server that l
 
 - Start with A alone. Insert `@same.md` from search, then add B and C in Project Settings. Confirm the draft still points to A's absolute path. Search again, select B's result and check that the outgoing text identifies both files correctly.
 - Hold a turn with A primary and queue a follow-up. Make B primary before releasing the turn. Confirm the running turn keeps its original scope. On the queued `turn/start`, check that `cwd` is B and both `runtimeWorkspaceRoots` and `sandboxPolicy.writableRoots` contain exactly A, B and C.
-- Move C offline. Refocus Relay and confirm it marks C unavailable. Search should omit C. Send again and verify B remains the working directory and both root lists contain only A and B. Restore C and confirm the next turn includes it again.
+- Keep Relay visible beside a file manager. Move C offline. Refocus Relay and confirm it marks C unavailable and offers Locate in Project Settings. Search should omit C. Send again and verify B remains the working directory and both root lists contain only A and B. Restore C and confirm the next turn includes it again.
 - Remove A from Project Settings. Verify A and its original `same.md` are intact on disk. Check that the next turn uses B and lists only B and C in both root lists. No turn should grant access to their shared parent.
+- Start another project with A and B under Codex Default. Configure A for workspace write and B for read only. Switch from A to B and send. Confirm Relay keeps the draft and requests a retry. Check that retry resumes in B under read only before sending. Repeat with a queued message and confirm it waits for a new runtime without being marked as uncertain.
+- Give A a text-only model and B an image-capable model. Switch an idle Plan thread from A to B. Confirm Add image works before sending. Restart Relay and verify the next turn uses B’s model and thinking level. Repeat with an explicit model and confirm it keeps a supported thinking level.
 
 ## Timeline and controls
 

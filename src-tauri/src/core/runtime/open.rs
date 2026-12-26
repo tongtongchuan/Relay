@@ -8,7 +8,7 @@ use super::{
 use crate::codex::transport::Transport;
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::{CoreEvent, ThreadEvent};
-use crate::core::model::{ConversationTarget, Session, ThreadSnapshot};
+use crate::core::model::{ConversationTarget, Session, SessionLocation, ThreadSnapshot};
 
 // Capture the registration before waiting. Removing and re-adding a directory
 // reuses its project id but must cancel every open from the old registration.
@@ -127,16 +127,30 @@ impl<'a> OpenOperation<'a> {
         }
     }
 
+    pub(super) fn current_location(&self) -> CoreResult<SessionLocation> {
+        let root = self
+            .ancestors
+            .first()
+            .map(String::as_str)
+            .unwrap_or(self.thread_id);
+        super::location::opening_location(
+            &self.service.inner.store,
+            &ConversationTarget::session(root),
+            &self.lifetime.location,
+        )
+    }
+
     pub(super) async fn register(
         &self,
         transport: Transport,
         state: RuntimeState,
+        location: &SessionLocation,
     ) -> CoreResult<ThreadSnapshot> {
         let inner = &self.service.inner;
         let runtime = Arc::new(ThreadRuntime::new(
             inner,
             self.thread_id.to_owned(),
-            &self.lifetime.location,
+            location,
             self.ancestors.clone(),
             transport,
             state,

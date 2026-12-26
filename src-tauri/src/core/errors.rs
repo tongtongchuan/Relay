@@ -19,6 +19,7 @@ pub mod codes {
     pub const PROJECT_PATH_INVALID: &str = "project.path_invalid";
     pub const PROJECT_ALREADY_EXISTS: &str = "project.already_exists";
     pub const PROJECT_CONFLICT: &str = "project.conflict";
+    pub const PROJECT_REOPEN_REQUIRED: &str = "project.reopen_required";
     pub const PROJECT_MULTI_ROOT_UNSUPPORTED: &str = "project.multi_root_unsupported";
     pub const SESSION_NOT_FOUND: &str = "thread.not_found";
     pub const SESSION_MISSING: &str = "thread.missing";

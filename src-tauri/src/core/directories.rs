@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use super::errors::{CoreError, CoreResult, codes};
@@ -38,9 +39,15 @@ impl SessionLocation {
 /// disk, so after a case-only rename the stored path still names the same folder.
 /// Elsewhere two spellings are two folders.
 pub(crate) fn is_same_path(stored: &str, canonical: &str) -> bool {
-    stored == canonical
-        || (cfg!(any(windows, target_os = "macos"))
-            && stored.to_lowercase() == canonical.to_lowercase())
+    stored == canonical || path_key(stored) == path_key(canonical)
+}
+
+pub(crate) fn path_key(path: &str) -> Cow<'_, str> {
+    if cfg!(any(windows, target_os = "macos")) {
+        Cow::Owned(path.to_lowercase())
+    } else {
+        Cow::Borrowed(path)
+    }
 }
 
 /// Whether a configured folder still resolves to the same directory. Missing,

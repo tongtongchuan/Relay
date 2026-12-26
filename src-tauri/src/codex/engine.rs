@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use parking_lot::RwLock;
 use serde_json::{Value, json};
 
+use crate::core::directories::{is_same_path, path_key};
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{
     CodexDefaults, CodexProbe, CodexProbeStatus, CollaborationModeInfo, FileSearchResult,
@@ -120,11 +121,20 @@ impl ProcessCodexEngine {
     }
 
     pub(crate) async fn read_defaults(&self, cwd: &str) -> CoreResult<CodexDefaults> {
+        let transport = self.spawn_initialized(Some(PathBuf::from(cwd))).await?;
+        let result = Self::read_defaults_from(&transport, cwd).await;
+        transport.close().await;
+        result
+    }
+
+    pub(crate) async fn read_defaults_from(
+        transport: &Transport,
+        cwd: &str,
+    ) -> CoreResult<CodexDefaults> {
         // Use the same project and executable as thread/start. The full config can
         // contain unrelated private settings and must never reach the WebView.
-        let response = self
-            .request_one_shot(
-                Some(PathBuf::from(cwd)),
+        let response = transport
+            .request_value(
                 "config/read",
                 json!({ "cwd": cwd, "includeLayers": false }),
                 Some(CATALOG_TIMEOUT),
@@ -210,11 +220,7 @@ fn normalize_file_search_results(
         let Some(absolute_path) = absolute.to_str().map(str::to_owned) else {
             continue;
         };
-        let key = if cfg!(any(windows, target_os = "macos")) {
-            absolute_path.to_lowercase()
-        } else {
-            absolute_path.clone()
-        };
+        let key = path_key(&absolute_path).into_owned();
         let display_path = if std::path::MAIN_SEPARATOR == '\\' {
             relative.to_string_lossy().replace('\\', "/")
         } else {
@@ -253,11 +259,7 @@ fn matching_root(
     roots: &[String],
 ) -> Option<String> {
     if !result.root.is_empty()
-        && let Some(root) = roots.iter().find(|root| {
-            *root == &result.root
-                || (cfg!(any(windows, target_os = "macos"))
-                    && root.to_lowercase() == result.root.to_lowercase())
-        })
+        && let Some(root) = roots.iter().find(|root| is_same_path(root, &result.root))
     {
         return Some(root.clone());
     }

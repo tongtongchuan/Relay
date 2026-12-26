@@ -3109,6 +3109,32 @@ fn folder_edit(id: Option<&str>, path: impl Into<String>, primary: bool) -> Proj
     }
 }
 
+fn edit_folders(project: &Project, primary_index: usize) -> ProjectSettingsUpdate {
+    ProjectSettingsUpdate {
+        project_id: project.id,
+        display_name: project.display_name.clone(),
+        expected_folder_revision: project.folder_revision,
+        folders: project
+            .folders
+            .iter()
+            .enumerate()
+            .map(|(index, folder)| {
+                folder_edit(Some(&folder.id), &folder.path, index == primary_index)
+            })
+            .collect(),
+    }
+}
+
+async fn wait_for_pause(state: &Path) {
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while !state.join("paused").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 async fn wait_for_turn_requests(
     h: &Harness,
     thread_id: &str,
@@ -3621,36 +3647,64 @@ async fn every_permission_preset_uses_all_project_roots_across_lifecycle() {
     let roots = vec![primary.clone(), extra.clone()];
 
     let presets = [
-        (ApprovalPreset::CodexDefault, false, None, None),
+        (ApprovalPreset::CodexDefault, None),
         (
             ApprovalPreset::ReadOnly,
-            true,
-            Some("on-request"),
-            Some("user"),
+            Some(("readOnly", "on-request", "user")),
         ),
         (
             ApprovalPreset::WorkspaceWrite,
-            true,
-            Some("on-request"),
-            Some("user"),
+            Some(("workspaceWrite", "on-request", "user")),
         ),
         (
             ApprovalPreset::AutoReview,
-            true,
-            Some("on-request"),
-            Some("auto_review"),
+            Some(("workspaceWrite", "on-request", "auto_review")),
         ),
         (
             ApprovalPreset::FullAccess,
-            true,
-            Some("never"),
-            Some("user"),
+            Some(("dangerFullAccess", "never", "user")),
         ),
     ];
     let hold = h._dir.path().join("state").join("hold");
     let mut events = h.core.subscribe_events();
     let mut threads = Vec::new();
-    for (preset, has_sandbox, approval_policy, reviewer) in presets {
+    for (preset, expected) in presets {
+        let assert_request = |params: &serde_json::Value, turn: bool| {
+            assert_eq!(params["cwd"], primary, "{preset:?}");
+            assert_eq!(
+                params["runtimeWorkspaceRoots"],
+                serde_json::json!(roots),
+                "{preset:?}"
+            );
+            if let Some((sandbox, policy, reviewer)) = expected {
+                assert_eq!(params["approvalPolicy"], policy, "{preset:?}");
+                assert_eq!(params["approvalsReviewer"], reviewer, "{preset:?}");
+                if turn {
+                    let actual = &params["sandboxPolicy"];
+                    assert_eq!(actual["type"], sandbox, "{preset:?}");
+                    if sandbox == "workspaceWrite" {
+                        assert_eq!(
+                            actual["writableRoots"],
+                            serde_json::json!(roots),
+                            "{preset:?}"
+                        );
+                    } else {
+                        assert!(actual.get("writableRoots").is_none(), "{preset:?}");
+                    }
+                } else {
+                    assert_eq!(params["sandbox"], "read-only", "{preset:?}");
+                }
+            } else {
+                for key in [
+                    "sandbox",
+                    "sandboxPolicy",
+                    "approvalPolicy",
+                    "approvalsReviewer",
+                ] {
+                    assert!(params.get(key).is_none(), "unexpected {key} for {preset:?}");
+                }
+            }
+        };
         fs::write(&hold, "").unwrap();
         let snapshot = h
             .core
@@ -3670,78 +3724,10 @@ async fn every_permission_preset_uses_all_project_roots_across_lifecycle() {
         let thread_id = snapshot.thread_id.clone();
         wait_for_status(&mut events, &thread_id, ThreadLifecycleStatus::Running).await;
         let start = h.request_messages("thread/start").pop().unwrap();
-        let start_params = &start["params"];
-        assert_eq!(start_params["cwd"], primary, "{preset:?}");
-        assert_eq!(
-            start_params["runtimeWorkspaceRoots"],
-            serde_json::json!(roots),
-            "{preset:?}"
-        );
-        if has_sandbox {
-            assert_eq!(start_params["sandbox"], "read-only", "{preset:?}");
-            assert_eq!(
-                start_params["approvalPolicy"],
-                approval_policy.unwrap(),
-                "{preset:?}"
-            );
-            assert_eq!(
-                start_params["approvalsReviewer"],
-                reviewer.unwrap(),
-                "{preset:?}"
-            );
-        } else {
-            assert!(start_params.get("sandbox").is_none(), "{preset:?}");
-            assert!(start_params.get("approvalPolicy").is_none(), "{preset:?}");
-            assert!(
-                start_params.get("approvalsReviewer").is_none(),
-                "{preset:?}"
-            );
-        }
+        assert_request(&start["params"], false);
         let first_turns = h.requests_for_thread("turn/start", &thread_id);
         assert_eq!(first_turns.len(), 1, "{preset:?}");
-        let first = &first_turns[0]["params"];
-        assert_eq!(first["cwd"], primary, "{preset:?}");
-        assert_eq!(
-            first["runtimeWorkspaceRoots"],
-            serde_json::json!(roots),
-            "{preset:?}"
-        );
-        if has_sandbox {
-            assert_eq!(
-                first["approvalPolicy"],
-                approval_policy.unwrap(),
-                "{preset:?}"
-            );
-            assert_eq!(first["approvalsReviewer"], reviewer.unwrap(), "{preset:?}");
-            match preset {
-                ApprovalPreset::ReadOnly => {
-                    assert_eq!(first["sandboxPolicy"]["type"], "readOnly", "{preset:?}");
-                    assert!(first["sandboxPolicy"].get("writableRoots").is_none());
-                }
-                ApprovalPreset::WorkspaceWrite | ApprovalPreset::AutoReview => {
-                    assert_eq!(
-                        first["sandboxPolicy"]["type"], "workspaceWrite",
-                        "{preset:?}"
-                    );
-                    assert_eq!(
-                        first["sandboxPolicy"]["writableRoots"],
-                        serde_json::json!(roots),
-                        "{preset:?}"
-                    );
-                }
-                ApprovalPreset::FullAccess => {
-                    assert_eq!(
-                        first["sandboxPolicy"]["type"], "dangerFullAccess",
-                        "{preset:?}"
-                    );
-                }
-                ApprovalPreset::CodexDefault => unreachable!(),
-            }
-        } else {
-            assert!(first.get("sandboxPolicy").is_none(), "{preset:?}");
-            assert!(first.get("approvalPolicy").is_none(), "{preset:?}");
-            assert!(first.get("approvalsReviewer").is_none(), "{preset:?}");
-        }
+        assert_request(&first_turns[0]["params"], true);
 
         // Queue delivery when the turn ends uses the same roots and preset.
         h.core
@@ -3752,31 +3738,13 @@ async fn every_permission_preset_uses_all_project_roots_across_lifecycle() {
         h.core.interrupt_thread(&thread_id).await.unwrap();
         let turns = wait_for_turn_requests(&h, &thread_id, 2).await;
         let queued = &turns[1]["params"];
-        assert_eq!(queued["cwd"], primary, "{preset:?}");
-        assert_eq!(
-            queued["runtimeWorkspaceRoots"],
-            serde_json::json!(roots),
-            "{preset:?}"
-        );
+        assert_request(queued, true);
         assert!(
             queued["input"][0]["text"]
                 .as_str()
                 .unwrap()
                 .contains("queued")
         );
-        if has_sandbox {
-            assert_eq!(
-                queued["sandboxPolicy"]["type"],
-                match preset {
-                    ApprovalPreset::ReadOnly => "readOnly",
-                    ApprovalPreset::WorkspaceWrite | ApprovalPreset::AutoReview => "workspaceWrite",
-                    ApprovalPreset::FullAccess => "dangerFullAccess",
-                    ApprovalPreset::CodexDefault => unreachable!(),
-                }
-            );
-        } else {
-            assert!(queued.get("sandboxPolicy").is_none());
-        }
         wait_for_idle_and_empty_queue(&h.core, &thread_id).await;
 
         // A direct send also carries every root and the selected preset.
@@ -3785,21 +3753,7 @@ async fn every_permission_preset_uses_all_project_roots_across_lifecycle() {
             .await
             .unwrap();
         let turns = wait_for_turn_requests(&h, &thread_id, 3).await;
-        let direct = &turns[2]["params"];
-        assert_eq!(direct["cwd"], primary, "{preset:?}");
-        assert_eq!(
-            direct["runtimeWorkspaceRoots"],
-            serde_json::json!(roots),
-            "{preset:?}"
-        );
-        if has_sandbox {
-            assert_eq!(
-                direct["sandboxPolicy"]["type"],
-                queued["sandboxPolicy"]["type"]
-            );
-        } else {
-            assert!(direct.get("sandboxPolicy").is_none());
-        }
+        assert_request(&turns[2]["params"], true);
         wait_for_idle_and_empty_queue(&h.core, &thread_id).await;
         threads.push((thread_id, preset));
     }
@@ -4102,12 +4056,226 @@ async fn project_queue_releases_claim_if_primary_changes_during_plan_lookup() {
 }
 
 #[tokio::test]
+async fn project_resume_rechecks_roots_after_initialization_and_unarchive() {
+    for (pause, switch_primary) in [
+        ("initialize", false),
+        ("thread/unarchive", false),
+        ("initialize", true),
+    ] {
+        let (mut h, path) = harness("complete").await;
+        let project = add_project(&h.core, &path).await;
+        let project = add_extra_folder(&h, &project, false).await;
+        let target = ConversationTarget::project(project.id);
+        let id = h
+            .core
+            .start_thread(&target, message("first"))
+            .await
+            .unwrap()
+            .thread_id;
+        wait_for_idle_and_empty_queue(&h.core, &id).await;
+        h.restart("paused_cwd").await;
+        let state = h._dir.path().join("state");
+        std::fs::write(state.join("pause"), pause).unwrap();
+        let change = async {
+            wait_for_pause(&state).await;
+            let mut update = edit_folders(&project, usize::from(switch_primary));
+            if !switch_primary {
+                update.folders.pop();
+            }
+            let saved = h.core.update_project_settings(update).await.unwrap();
+            std::fs::write(state.join("release"), "").unwrap();
+            saved
+        };
+        let (result, saved) = tokio::join!(h.core.open_thread(&id), change);
+        let resumes = h.requests_for_thread("thread/resume", &id);
+        if switch_primary {
+            assert!(resumes.is_empty());
+            assert_eq!(result.unwrap_err().code, codes::THREAD_NOT_READY);
+            let retry = h.core.open_thread(&id).await.unwrap();
+            assert_eq!(retry.project_cwd.as_ref(), Some(&project.folders[1].path));
+        } else {
+            assert_eq!(resumes.len(), if pause == "initialize" { 1 } else { 2 });
+            assert_eq!(
+                resumes.last().unwrap()["params"]["runtimeWorkspaceRoots"],
+                serde_json::json!([project.folders[0].path])
+            );
+            assert_eq!(result.unwrap().folder_revision, Some(saved.folder_revision));
+        }
+        h.core.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn project_start_omits_extra_that_goes_offline_during_initialization() {
+    let (h, path) = harness("paused_cwd").await;
+    let project = add_project(&h.core, &path).await;
+    let project = add_extra_folder(&h, &project, false).await;
+    let target = ConversationTarget::project(project.id);
+    let state = h._dir.path().join("state");
+    std::fs::write(state.join("pause"), "initialize").unwrap();
+    let offline = async {
+        wait_for_pause(&state).await;
+        std::fs::rename(&project.folders[1].path, h._dir.path().join("offline")).unwrap();
+        std::fs::write(state.join("release"), "").unwrap();
+    };
+    let (result, ()) = tokio::join!(h.core.start_thread(&target, message("first")), offline);
+    result.unwrap();
+    for method in ["thread/start", "turn/start"] {
+        let request = h.request_messages(method).pop().unwrap();
+        assert_eq!(
+            request["params"]["runtimeWorkspaceRoots"],
+            serde_json::json!([project.folders[0].path])
+        );
+    }
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_codex_default_requires_new_runtime_before_manual_or_queued_delivery() {
+    for queued in [false, true] {
+        let (h, path) = harness("folder_defaults").await;
+        let project = add_project(&h.core, &path).await;
+        let project = add_extra_folder(&h, &project, false).await;
+        let hold = h._dir.path().join("state/hold");
+        if queued {
+            std::fs::write(&hold, "").unwrap();
+        }
+        let mut events = h.core.subscribe_events();
+        let first = h
+            .core
+            .start_thread(&ConversationTarget::project(project.id), message("first"))
+            .await
+            .unwrap();
+        assert_eq!(first.options.approval_preset, ApprovalPreset::CodexDefault);
+        assert_eq!(
+            first.codex_approval_preset,
+            Some(ApprovalPreset::WorkspaceWrite)
+        );
+        let id = &first.thread_id;
+        let target = ConversationTarget::session(id);
+        let draft = message("manual");
+        h.core.save_draft(&target, draft.clone()).await.unwrap();
+        if queued {
+            h.core
+                .queue_message(id, "still queued", &[], "turn-1")
+                .await
+                .unwrap();
+        } else {
+            wait_for_idle_and_empty_queue(&h.core, id).await;
+        }
+        h.core
+            .update_project_settings(edit_folders(&project, 1))
+            .await
+            .unwrap();
+        if queued {
+            std::fs::remove_file(&hold).unwrap();
+            h.core.interrupt_thread(id).await.unwrap();
+            wait_for_status(&mut events, id, ThreadLifecycleStatus::Error).await;
+        } else {
+            let err = h.core.send_message(id, "manual", &[]).await.unwrap_err();
+            assert_eq!(err.code, codes::PROJECT_REOPEN_REQUIRED);
+        }
+        assert_eq!(h.count_rpc("turn/start"), 1);
+        assert_eq!(
+            h.core.get_draft(&target).await.unwrap().unwrap().input,
+            draft
+        );
+        if queued {
+            let reopened = h.core.open_thread(id).await.unwrap();
+            assert_eq!(
+                reopened.codex_approval_preset,
+                Some(ApprovalPreset::ReadOnly)
+            );
+            assert_eq!(reopened.queue[0].text, "still queued");
+            assert!(!reopened.queue[0].delivery_uncertain);
+        }
+        // Retrying the manual send must also reopen without an explicit open.
+        h.core.send_message(id, "manual", &[]).await.unwrap();
+        wait_for_idle_and_empty_queue(&h.core, id).await;
+        assert_eq!(h.count_rpc("turn/start"), if queued { 3 } else { 2 });
+        let resume = h.request_messages("thread/resume").pop().unwrap();
+        assert_eq!(resume["params"]["cwd"], project.folders[1].path);
+        assert!(resume["params"].get("sandbox").is_none());
+        for turn in h.request_messages("turn/start").iter().skip(1) {
+            assert_eq!(turn["params"]["cwd"], project.folders[1].path);
+            assert!(turn["params"].get("sandboxPolicy").is_none());
+        }
+        h.core.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn project_reopen_after_primary_switch_refreshes_inherited_plan_settings() {
+    let (mut h, path) = harness("folder_defaults").await;
+    let project = add_project(&h.core, &path).await;
+    let project = add_extra_folder(&h, &project, false).await;
+    let target = ConversationTarget::project(project.id);
+    let mut first = message("first");
+    first.options.plan_mode = true;
+    let id = h.core.start_thread(&target, first).await.unwrap().thread_id;
+    wait_for_idle_and_empty_queue(&h.core, &id).await;
+    h.core
+        .update_project_settings(edit_folders(&project, 1))
+        .await
+        .unwrap();
+    h.restart("folder_defaults").await;
+    let reopened = h.core.open_thread(&id).await.unwrap();
+    assert_eq!(reopened.options.model, None);
+    assert_eq!(reopened.options.thinking, None);
+    h.core.send_message(&id, "next", &[]).await.unwrap();
+    let next = h.last_turn_start();
+    let params = &next["message"]["params"];
+    assert_eq!(params["cwd"], project.folders[1].path);
+    assert_eq!(
+        params["collaborationMode"]["settings"]["model"],
+        "gpt-5-mini"
+    );
+    assert_eq!(
+        params["collaborationMode"]["settings"]["reasoning_effort"],
+        "xhigh"
+    );
+    assert_eq!(reopened.effective_model.as_deref(), Some("gpt-5-mini"));
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_config_failure_keeps_history_readable_and_retries_before_sending() {
+    let (mut h, path) = harness("folder_defaults").await;
+    let project = add_project(&h.core, &path).await;
+    let target = ConversationTarget::project(project.id);
+    let id = h
+        .core
+        .start_thread(&target, message("first"))
+        .await
+        .unwrap()
+        .thread_id;
+    wait_for_idle_and_empty_queue(&h.core, &id).await;
+    add_extra_folder(&h, &project, true).await;
+    h.restart("folder_defaults").await;
+    let offline = h._dir.path().join("state/no-config");
+    std::fs::write(&offline, "").unwrap();
+    let history = h.core.open_thread(&id).await.unwrap();
+    assert!(!history.items.is_empty());
+    assert!(h.core.send_message(&id, "retry", &[]).await.is_err());
+    assert_eq!(h.count_rpc("turn/start"), 1);
+    std::fs::remove_file(offline).unwrap();
+    h.core.send_message(&id, "retry", &[]).await.unwrap();
+    assert_eq!(
+        h.last_turn_start()["message"]["params"]["model"],
+        "gpt-5-mini"
+    );
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn project_manual_send_rechecks_primary_after_image_lookup() {
     let (h, path) = harness("complete").await;
     let project = add_project(&h.core, &path).await;
+    let mut input = message("first");
+    input.options.approval_preset = Some(DraftApproval::Preset(ApprovalPreset::ReadOnly));
     let first = h
         .core
-        .start_thread(&ConversationTarget::project(project.id), message("first"))
+        .start_thread(&ConversationTarget::project(project.id), input)
         .await
         .unwrap();
     let id = first.thread_id;
@@ -4156,6 +4324,7 @@ async fn project_primary_switch_refreshes_inherited_plan_settings_only() {
         let (h, path) = harness("complete").await;
         let project = add_project(&h.core, &path).await;
         let mut input = message("first plan");
+        input.options.approval_preset = Some(DraftApproval::Preset(ApprovalPreset::ReadOnly));
         input.options.plan_mode = true;
         input.options.model = model.map(str::to_owned);
         input.options.thinking = effort.map(str::to_owned);
@@ -4173,10 +4342,16 @@ async fn project_primary_switch_refreshes_inherited_plan_settings_only() {
         assert_eq!(params["cwd"], changed.folders[1].path);
         let settings = &params["collaborationMode"]["settings"];
         assert_eq!(settings["model"], model.unwrap_or("gpt-5-mini"));
-        assert_eq!(settings["reasoning_effort"], effort.unwrap_or("xhigh"));
+        let inherited = if model.is_some() { "medium" } else { "xhigh" };
+        assert_eq!(settings["reasoning_effort"], effort.unwrap_or(inherited));
+        assert_eq!(params["effort"], settings["reasoning_effort"]);
         wait_for_idle_and_empty_queue(&h.core, id).await;
         let snapshot = h.core.open_thread(id).await.unwrap();
         assert_eq!(snapshot.options, first.options);
+        assert_eq!(
+            snapshot.project_cwd.as_ref(),
+            Some(&changed.folders[1].path)
+        );
         assert_eq!(
             snapshot.effective_model.as_deref(),
             settings["model"].as_str()

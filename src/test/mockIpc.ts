@@ -133,6 +133,7 @@ export function makeSnapshot(overrides: Partial<ThreadSnapshot> = {}): ThreadSna
     effectiveModel: "gpt-5.2",
     effectiveReasoningEffort: "medium",
     folderRevision: null,
+    projectCwd: null,
     codexApprovalPreset: null,
     goal: null,
     items: [],

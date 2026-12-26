@@ -241,7 +241,7 @@ impl RuntimeService {
             open.run(async |_| {
                 let _publication = open.gate.publication.lock().await;
                 state.options = store.visible_session(thread_id)?.options;
-                open.register(transport, state).await
+                open.register(transport, state, &location).await
             })
             .await?;
             self.live_runtime(thread_id)

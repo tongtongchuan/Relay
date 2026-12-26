@@ -29,6 +29,11 @@ SCENARIO = os.environ.get("RELAY_FAKE_SCENARIO", "complete")
 STATE_DIR = pathlib.Path(os.environ.get("RELAY_FAKE_STATE_DIR", "."))
 LOG_PATH = os.environ.get("RELAY_FAKE_LOG")
 STATE_DIR.mkdir(parents=True, exist_ok=True)
+DEFAULT_SANDBOX = (
+    "workspace-write"
+    if SCENARIO == "folder_defaults" and pathlib.Path.cwd().name == "project"
+    else "read-only"
+)
 
 
 def now_s():
@@ -604,7 +609,7 @@ def handle_request(request_id, method, params):
         pause = STATE_DIR / "pause"
         if pause.exists():
             target = pause.read_text()
-            if target == "thread/unarchive" and method == "thread/resume":
+            if target == "thread/unarchive" and method == "thread/resume" and not (STATE_DIR / "release").exists():
                 respond_error(request_id, -32009, "thread is archived")
                 return
             if target == method:
@@ -656,7 +661,7 @@ def handle_request(request_id, method, params):
             "workspace-write": "workspaceWrite",
             "danger-full-access": "dangerFullAccess",
             "read-only": "readOnly",
-        }[params.get("sandbox", "read-only")]
+        }[params.get("sandbox", DEFAULT_SANDBOX)]
         result = {
             "thread": public_thread(thread, include_turns=True),
             "model": thread["model"],
@@ -704,7 +709,7 @@ def handle_request(request_id, method, params):
                 "runtimeWorkspaceRoots": [] if SCENARIO == "drop_runtime_roots" else roots,
                 "approvalPolicy": params.get("approvalPolicy", "on-request"),
                 "approvalsReviewer": params.get("approvalsReviewer", "user"),
-                "sandbox": params.get("sandbox", "read-only"),
+                "sandbox": params.get("sandbox", DEFAULT_SANDBOX),
                 "collaborationMode": None,
             },
         )
@@ -929,8 +934,20 @@ def handle_request(request_id, method, params):
         return
 
     if method == "config/read":
+        if (STATE_DIR / "no-config").exists():
+            respond_error(request_id, -32603, "simulated config read failure")
+            return
         if params.get("cwd") != os.getcwd() or params.get("includeLayers") is not False:
             respond_error(request_id, -32602, "Expected project cwd without layers")
+            return
+        if SCENARIO == "folder_defaults":
+            primary = pathlib.Path(params["cwd"]).name == "project"
+            respond(request_id, {"config": {
+                "model": "gpt-5" if primary else "gpt-5-mini",
+                "model_reasoning_effort": "medium" if primary else "xhigh",
+                "sandbox_mode": DEFAULT_SANDBOX,
+                "approval_policy": "on-request",
+            }})
             return
         respond(request_id, {"config": {
             "model": "gpt-5-mini",

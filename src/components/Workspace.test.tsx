@@ -2,7 +2,7 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { projectTarget, sessionScope } from "../lib/conversations";
-import type { CodexDefaults, ConversationTarget, RelayIpc, SessionSummary, TimelineItem } from "../lib/ipc";
+import type { CodexDefaults, ConversationTarget, RelayIpc, SessionSummary, ThreadSnapshot, TimelineItem } from "../lib/ipc";
 import { useAppStore } from "../stores/appStore";
 import { useThreadStore } from "../stores/threadStore";
 import {
@@ -18,6 +18,67 @@ import {
 import { renderWithProviders } from "../test/render";
 import { gate } from "../test/workspace";
 import { Workspace } from "./Workspace";
+
+function primarySwitchIpc(snapshot?: ThreadSnapshot) {
+  const mainFolder = { id: "f-main", projectId: 1, path: "/repo/main" };
+  const extraFolder = { id: "f-extra", projectId: 1, path: "/repo/extra" };
+  let revision = 1;
+  let current = {
+    ...makeProject(1, "Demo", "/repo/main"),
+    primaryFolderId: "f-main",
+    folderRevision: 1,
+    folders: [mainFolder, extraFolder],
+  };
+  const baseModel = sampleModels[0];
+  const models = [
+    { ...baseModel, id: "model-a", model: "model-a", displayName: "Model A", supportsImages: false, defaultReasoningEffort: "low", isDefault: true },
+    { ...baseModel, id: "model-b", model: "model-b", displayName: "Model B", supportsImages: true, defaultReasoningEffort: "high", isDefault: false },
+  ];
+  return createMockIpc({
+    projectsList: vi.fn<RelayIpc["projectsList"]>(async () => [current]),
+    sessionsList: vi.fn(async () => snapshot ? [makeSessionSummary()] : []),
+    threadOpen: vi.fn(async () => snapshot ?? makeSnapshot()),
+    modelsList: vi.fn(async () => models),
+    resolveTarget: vi.fn<RelayIpc["resolveTarget"]>(async () => ({
+      scope: { kind: "project", projectId: 1 },
+      cwd: current.folders.find((folder) => folder.id === current.primaryFolderId)!.path,
+      roots: current.folders.map((folder) => folder.path),
+      availableRoots: current.folders.map((folder) => folder.path),
+      unavailableRoots: [],
+      folderRevision: current.folderRevision,
+      directory: null,
+    })),
+    codexDefaults: vi.fn<RelayIpc["codexDefaults"]>(async () => revision === 1
+      ? { model: "model-a", thinking: "low", approvalPreset: "readOnly" }
+      : { model: "model-b", thinking: "high", approvalPreset: "fullAccess" }),
+    projectsUpdateSettings: vi.fn<RelayIpc["projectsUpdateSettings"]>(async (update) => {
+      revision = update.expectedFolderRevision + 1;
+      const folders = update.folders.map((folder, index) => ({
+        id: folder.id ?? `new-${index}`,
+        projectId: 1,
+        path: folder.path,
+      }));
+      const primaryIndex = update.folders.findIndex((folder) => folder.primary);
+      current = {
+        ...current,
+        displayName: update.displayName,
+        primaryFolderId: folders[primaryIndex]!.id,
+        folderRevision: revision,
+        folders,
+      };
+      return current;
+    }),
+  });
+}
+
+async function switchPrimary() {
+  fireEvent.click(screen.getByRole("button", { name: "Project actions" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Project settings" }));
+  const dialog = await screen.findByRole("dialog", { name: "Project settings" });
+  fireEvent.click(within(dialog).getByRole("radio", { name: "Make /repo/extra the primary folder" }));
+  fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+}
 
 describe("Workspace", () => {
   beforeEach(() => {
@@ -517,54 +578,7 @@ describe("Workspace", () => {
   });
 
   it("re-reads Codex defaults after changing the primary folder and keeps explicit draft choices", async () => {
-    const mainFolder = { id: "f-main", projectId: 1, path: "/repo/main" };
-    const extraFolder = { id: "f-extra", projectId: 1, path: "/repo/extra" };
-    let revision = 1;
-    let current = {
-      ...makeProject(1, "Demo", "/repo/main"),
-      primaryFolderId: "f-main",
-      folderRevision: 1,
-      folders: [mainFolder, extraFolder],
-    };
-    const baseModel = sampleModels[0];
-    const models = [
-      { ...baseModel, id: "model-a", model: "model-a", displayName: "Model A", defaultReasoningEffort: "low", isDefault: true },
-      { ...baseModel, id: "model-b", model: "model-b", displayName: "Model B", defaultReasoningEffort: "high", isDefault: false },
-    ];
-    const ipc = createMockIpc({
-      projectsList: vi.fn<RelayIpc["projectsList"]>(async () => [current]),
-      sessionsList: vi.fn(async () => []),
-      modelsList: vi.fn(async () => models),
-      resolveTarget: vi.fn<RelayIpc["resolveTarget"]>(async () => ({
-        scope: { kind: "project", projectId: 1 },
-        cwd: current.folders.find((folder) => folder.id === current.primaryFolderId)!.path,
-        roots: current.folders.map((folder) => folder.path),
-        availableRoots: current.folders.map((folder) => folder.path),
-        unavailableRoots: [],
-        folderRevision: current.folderRevision,
-        directory: null,
-      })),
-      codexDefaults: vi.fn<RelayIpc["codexDefaults"]>(async () => revision === 1
-        ? { model: "model-a", thinking: "low", approvalPreset: "readOnly" }
-        : { model: "model-b", thinking: "high", approvalPreset: "fullAccess" }),
-      projectsUpdateSettings: vi.fn<RelayIpc["projectsUpdateSettings"]>(async (update) => {
-        revision = update.expectedFolderRevision + 1;
-        const folders = update.folders.map((folder, index) => ({
-          id: folder.id ?? `new-${index}`,
-          projectId: 1,
-          path: folder.path,
-        }));
-        const primaryIndex = update.folders.findIndex((folder) => folder.primary);
-        current = {
-          ...current,
-          displayName: update.displayName,
-          primaryFolderId: folders[primaryIndex]!.id,
-          folderRevision: revision,
-          folders,
-        };
-        return current;
-      }),
-    });
+    const ipc = primarySwitchIpc();
     act(() => useAppStore.getState().selectProject(1));
     renderWithProviders(<Workspace />, { ipc });
     expect(await screen.findByRole("button", { name: "Model, Model A" })).toBeEnabled();
@@ -582,15 +596,10 @@ describe("Workspace", () => {
     expect(screen.getByRole("button", { name: "Approval, Workspace write" })).toBeEnabled();
 
     const defaultsCalls = vi.mocked(ipc.codexDefaults).mock.calls.length;
-    fireEvent.click(screen.getByRole("button", { name: "Project actions" }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Project settings" }));
-    const dialog = await screen.findByRole("dialog", { name: "Project settings" });
-    fireEvent.click(within(dialog).getByRole("radio", { name: "Make /repo/extra the primary folder" }));
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await switchPrimary();
     await waitFor(() =>
       expect(vi.mocked(ipc.codexDefaults).mock.calls.length).toBeGreaterThan(defaultsCalls),
     );
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(ipc.projectsUpdateSettings).toHaveBeenCalledWith({
       projectId: 1,
       displayName: "Demo",
@@ -606,68 +615,66 @@ describe("Workspace", () => {
   });
 
   it("uses newly read Codex defaults after a primary folder change without explicit draft choices", async () => {
-    const mainFolder = { id: "f-main", projectId: 1, path: "/repo/main" };
-    const extraFolder = { id: "f-extra", projectId: 1, path: "/repo/extra" };
-    let revision = 1;
-    let current = {
-      ...makeProject(1, "Demo", "/repo/main"),
-      primaryFolderId: "f-main",
-      folderRevision: 1,
-      folders: [mainFolder, extraFolder],
-    };
-    const baseModel = sampleModels[0];
-    const models = [
-      { ...baseModel, id: "model-a", model: "model-a", displayName: "Model A", defaultReasoningEffort: "low", isDefault: true },
-      { ...baseModel, id: "model-b", model: "model-b", displayName: "Model B", defaultReasoningEffort: "high", isDefault: false },
-    ];
-    const ipc = createMockIpc({
-      projectsList: vi.fn<RelayIpc["projectsList"]>(async () => [current]),
-      sessionsList: vi.fn(async () => []),
-      modelsList: vi.fn(async () => models),
-      resolveTarget: vi.fn<RelayIpc["resolveTarget"]>(async () => ({
-        scope: { kind: "project", projectId: 1 },
-        cwd: current.folders.find((folder) => folder.id === current.primaryFolderId)!.path,
-        roots: current.folders.map((folder) => folder.path),
-        availableRoots: current.folders.map((folder) => folder.path),
-        unavailableRoots: [],
-        folderRevision: current.folderRevision,
-        directory: null,
-      })),
-      codexDefaults: vi.fn<RelayIpc["codexDefaults"]>(async () => revision === 1
-        ? { model: "model-a", thinking: "low", approvalPreset: "readOnly" }
-        : { model: "model-b", thinking: "high", approvalPreset: "fullAccess" }),
-      projectsUpdateSettings: vi.fn<RelayIpc["projectsUpdateSettings"]>(async (update) => {
-        revision = update.expectedFolderRevision + 1;
-        const folders = update.folders.map((folder, index) => ({
-          id: folder.id ?? `new-${index}`,
-          projectId: 1,
-          path: folder.path,
-        }));
-        const primaryIndex = update.folders.findIndex((folder) => folder.primary);
-        current = {
-          ...current,
-          displayName: update.displayName,
-          primaryFolderId: folders[primaryIndex]!.id,
-          folderRevision: revision,
-          folders,
-        };
-        return current;
-      }),
-    });
+    const ipc = primarySwitchIpc();
     useAppStore.getState().setSettings({ ...sampleSettings, language: "en", defaultApprovalPreset: "codexDefault" });
     act(() => useAppStore.getState().selectProject(1));
     renderWithProviders(<Workspace />, { ipc });
     expect(await screen.findByRole("button", { name: "Model, Model A" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Thinking level, Low" })).toBeEnabled();
 
-    fireEvent.click(screen.getByRole("button", { name: "Project actions" }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Project settings" }));
-    const dialog = await screen.findByRole("dialog", { name: "Project settings" });
-    fireEvent.click(within(dialog).getByRole("radio", { name: "Make /repo/extra the primary folder" }));
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await switchPrimary();
     expect(await screen.findByRole("button", { name: "Model, Model B" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Thinking level, High" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Approval, Full access · Codex default" })).toBeEnabled();
+  });
+
+  it.each([false, true])("previews idle image support after a primary change (pinned model = %s)", async (pinned) => {
+    const snapshot = makeSnapshot({
+      folderRevision: 1,
+      projectCwd: "/repo/main",
+      effectiveModel: "model-a",
+      effectiveReasoningEffort: "low",
+      options: { ...makeSnapshot().options, model: pinned ? "model-a" : null },
+    });
+    const ipc = primarySwitchIpc(snapshot);
+    useAppStore.setState({ activeProjectId: 1, activeThreadId: "thread-1" });
+    renderWithProviders(<Workspace />, { ipc });
+    expect(await screen.findByRole("button", { name: "Model, Model A" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Add image" })).toBeDisabled();
+
+    await switchPrimary();
+    expect(await screen.findByRole("button", { name: "Thinking level, High" })).toBeEnabled();
+    const image = screen.getByRole("button", { name: "Add image" });
+    if (pinned) {
+      expect(screen.getByRole("button", { name: "Model, Model A" })).toBeEnabled();
+      expect(image).toBeDisabled();
+    } else {
+      expect(screen.getByRole("button", { name: "Model, Model B" })).toBeEnabled();
+      expect(image).toBeEnabled();
+    }
+    expect(ipc.threadSend).not.toHaveBeenCalled();
+  });
+
+  it("keeps the steering model until the running turn ends", async () => {
+    const snapshot = makeSnapshot({
+      folderRevision: 1,
+      projectCwd: "/repo/main",
+      effectiveModel: "model-a",
+      status: "running",
+      activeTurnId: "turn-1",
+    });
+    const ipc = primarySwitchIpc(snapshot);
+    useAppStore.setState({ activeProjectId: 1, activeThreadId: "thread-1" });
+    renderWithProviders(<Workspace />, { ipc });
+    await screen.findByRole("button", { name: "Model, Model A" });
+    await switchPrimary();
+    expect(screen.getByRole("button", { name: "Model, Model A" })).toBeVisible();
+    act(() => {
+      useThreadStore.getState().applyEvent("thread-1", snapshot.seq + 1, {
+        type: "statusChanged", status: "idle", activeTurnId: null, error: null,
+      });
+    });
+    expect(await screen.findByRole("button", { name: "Model, Model B" })).toBeEnabled();
   });
 
   it("shows unavailable extra and primary folder notices and opens project settings", async () => {

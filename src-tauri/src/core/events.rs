@@ -150,6 +150,10 @@ pub enum ThreadEvent {
     QueueChanged {
         items: Vec<QueuedMessage>,
     },
+    ProjectLocationChanged {
+        cwd: String,
+        folder_revision: i64,
+    },
     OptionsChanged {
         options: ThreadOptions,
         effective_model: Option<String>,

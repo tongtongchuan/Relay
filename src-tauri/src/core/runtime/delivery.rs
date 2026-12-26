@@ -6,7 +6,7 @@ use serde_json::Value;
 use super::independent::{FirstSubmission, unknown_turn};
 use super::location::{refresh_location, validate_location};
 use super::{
-    COMMAND_TIMEOUT, PlanSupport, RuntimeState, ThreadRuntime, default_model_name,
+    COMMAND_TIMEOUT, PlanSupport, ResumeDefaults, RuntimeState, ThreadRuntime, default_model_name,
     ensure_plan_mode_available, is_compact, shutting_down_error,
 };
 use crate::codex::protocol::{
@@ -17,8 +17,8 @@ use crate::codex::{CodexCatalog, engine, mapping, presets};
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::ThreadEvent;
 use crate::core::model::{
-    ApprovalPreset, Attachment, FirstDelivery, QueuedMessage, SendOutcome, ThreadLifecycleStatus,
-    ThreadOptions,
+    ApprovalPreset, Attachment, CodexDefaults, FirstDelivery, QueuedMessage, SendOutcome,
+    ThreadLifecycleStatus, ThreadOptions,
 };
 
 pub(super) fn delivery_error(failure: RequestFailure) -> CoreError {
@@ -47,6 +47,18 @@ struct PreparedTurn {
 }
 
 impl RuntimeState {
+    pub(super) fn effective_model_settings(&self) -> (Option<String>, Option<String>) {
+        let (model, thinking) = match &self.resumed_defaults {
+            ResumeDefaults::Pending(defaults) => (&defaults.model, &defaults.thinking),
+            ResumeDefaults::Unchanged => (&self.thread_model, &self.thread_reasoning_effort),
+            ResumeDefaults::Retry => (&None, &None),
+        };
+        (
+            self.options.model.clone().or_else(|| model.clone()),
+            self.options.thinking.clone().or_else(|| thinking.clone()),
+        )
+    }
+
     pub(super) fn check_permissions(&self, preset: ApprovalPreset) -> CoreResult<()> {
         // Omitting sandboxPolicy inherits an earlier override. A config/read
         // hint cannot certify that the live process reverted to its defaults.
@@ -285,30 +297,44 @@ impl ThreadRuntime {
     // Only fill a delivery copy so the session continues to inherit future changes.
     async fn apply_primary_defaults(
         &self,
-        cwd: &str,
+        defaults: CodexDefaults,
         options: &mut ThreadOptions,
     ) -> CoreResult<()> {
-        if options.model.is_some() && options.thinking.is_some() {
-            return Ok(());
-        }
-        let defaults = self.engine.read_defaults(cwd).await?;
+        let pinned_model = options.model.is_some();
+        let inherited_effort = options.thinking.is_none();
         options.model = options.model.take().or(defaults.model);
         options.thinking = options.thinking.take().or(defaults.thinking);
-        if options.model.is_some() && options.thinking.is_some() {
+        if options.model.is_some()
+            && options.thinking.is_some()
+            && !(pinned_model && inherited_effort)
+        {
             return Ok(());
         }
         let models = self.engine.list_models().await?;
         if options.model.is_none() {
             options.model = Some(default_model_name(&models)?);
         }
-        if options.thinking.is_none()
+        if inherited_effort
             && let Some(model) = &options.model
-        {
-            options.thinking = models
-                .into_iter()
+            && let Some(entry) = models
+                .iter()
                 .find(|entry| &entry.id == model || &entry.model == model)
-                .map(|entry| entry.default_reasoning_effort)
-                .filter(|effort| !effort.is_empty());
+        {
+            let supported = &entry.supported_reasoning_efforts;
+            let supports = |effort: &str| {
+                supported
+                    .iter()
+                    .any(|level| level.reasoning_effort == effort)
+            };
+            if !options.thinking.as_deref().is_some_and(supports) {
+                options.thinking = if supports(&entry.default_reasoning_effort) {
+                    Some(entry.default_reasoning_effort.clone())
+                } else {
+                    supported
+                        .first()
+                        .map(|level| level.reasoning_effort.clone())
+                };
+            }
         }
         Ok(())
     }
@@ -333,6 +359,7 @@ impl ThreadRuntime {
         let state = self.state.lock().await;
         state.check_permissions(state.options.approval_preset)?;
         let roots_acknowledged = state.runtime_roots_acknowledged;
+        let resumed_defaults = state.resumed_defaults.clone();
         let mut options = state.options.clone();
         let thread_model = state.thread_model.clone();
         let mut thread_reasoning_effort = state.thread_reasoning_effort.clone();
@@ -342,8 +369,28 @@ impl ThreadRuntime {
         let location =
             refresh_location(&self.store, &self.thread_id, &current, roots_acknowledged)?;
         let cwd = location.checked_cwd()?;
-        if cwd != current.cwd {
-            self.apply_primary_defaults(cwd, &mut options).await?;
+        let primary_changed = cwd != current.cwd;
+        if primary_changed && options.approval_preset == ApprovalPreset::CodexDefault {
+            // Omitting sandboxPolicy retains the previous primary's native
+            // permissions. Retire the idle process before taking a queue claim.
+            // The next open or retry must resume in the new primary.
+            let error = CoreError::new(
+                codes::PROJECT_REOPEN_REQUIRED,
+                "The primary folder changed. Retry to reopen with its Codex permissions.",
+            );
+            self.mark_error(&error).await;
+            self.closing.store(true, Ordering::SeqCst);
+            self.transport.close().await;
+            return Err(error);
+        }
+        if primary_changed || !matches!(resumed_defaults, ResumeDefaults::Unchanged) {
+            if options.model.is_none() || options.thinking.is_none() {
+                let defaults = match resumed_defaults {
+                    ResumeDefaults::Pending(defaults) if !primary_changed => defaults,
+                    _ => self.engine.read_defaults(cwd).await?,
+                };
+                self.apply_primary_defaults(defaults, &mut options).await?;
+            }
             thread_reasoning_effort = None;
         }
         let mut model = options.model.clone().or(thread_model.clone());
@@ -456,12 +503,25 @@ impl ThreadRuntime {
         if !self.closing.load(Ordering::SeqCst) {
             {
                 let mut state = self.state.lock().await;
-                let primary_changed = self.location.read().cwd != location.cwd;
-                *self.location.write() = location;
+                let mut current = self.location.write();
+                let primary_changed = current.cwd != location.cwd;
+                let update = location
+                    .folder_revision
+                    .filter(|revision| Some(*revision) != current.folder_revision)
+                    .map(|folder_revision| ThreadEvent::ProjectLocationChanged {
+                        cwd: location.cwd.clone(),
+                        folder_revision,
+                    });
+                *current = location;
+                drop(current);
+                if let Some(event) = update {
+                    self.emit_state_event(&mut state, event);
+                }
                 // Codex keeps this model until a turn names another one.
                 state.thread_model = model;
                 state.turn_models = models;
-                if primary_changed {
+                if primary_changed || !matches!(state.resumed_defaults, ResumeDefaults::Unchanged) {
+                    state.resumed_defaults = ResumeDefaults::Unchanged;
                     state.thread_reasoning_effort = options.thinking;
                     self.emit_options_changed(&mut state);
                 }

@@ -42,7 +42,7 @@ export function ProjectSettingsModal({ project, onClose }: ProjectSettingsModalP
     })),
   );
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState<"save" | "add" | "relocate" | null>(null);
+  const [busy, setBusy] = useState<"save" | "pick" | null>(null);
 
   const location = useProjectLocationQuery(project).data;
   const saveError = conflict && busy !== "save" ? t("error.projectConflict") : error;
@@ -70,41 +70,19 @@ export function ProjectSettingsModal({ project, onClose }: ProjectSettingsModalP
     );
   };
 
-  const addFolder = async () => {
+  const pickFolder = async (key?: string) => {
     if (busy !== null) return;
-    setBusy("add");
+    setBusy("pick");
     setError(null);
     try {
       const path = await ipc.dialogPickDirectory();
-      if (path) {
-        setFolders((current) => [
-          ...current,
-          {
-            key: `new-${++nextKey.current}`,
-            id: null,
-            path,
-            primary: false,
-          },
-        ]);
-      }
-    } catch (cause) {
-      setError(errorMessage(cause, t));
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const locateFolder = async (key: string) => {
-    if (busy !== null) return;
-    setBusy("relocate");
-    setError(null);
-    try {
-      const path = await ipc.dialogPickDirectory();
-      if (path) {
+      if (!path) return;
+      if (key === undefined) {
+        const folder = { key: `new-${++nextKey.current}`, id: null, path, primary: false };
+        setFolders((current) => [...current, folder]);
+      } else {
         setFolders((current) =>
-          current.map((folder) =>
-            folder.key === key ? { ...folder, path } : folder,
-          ),
+          current.map((folder) => folder.key === key ? { ...folder, path } : folder),
         );
       }
     } catch (cause) {
@@ -272,7 +250,7 @@ export function ProjectSettingsModal({ project, onClose }: ProjectSettingsModalP
                           icon={FolderOpen}
                           disabled={busy !== null}
                           aria-label={t("projectSettings.locateFolderFor", { path: folder.path })}
-                          onClick={() => void locateFolder(folder.key)}
+                          onClick={() => void pickFolder(folder.key)}
                         >
                           {t("projectSettings.locate")}
                         </Button>
@@ -303,7 +281,7 @@ export function ProjectSettingsModal({ project, onClose }: ProjectSettingsModalP
               size="sm"
               icon={FolderPlus}
               disabled={busy !== null}
-              onClick={() => void addFolder()}
+              onClick={() => void pickFolder()}
             >
               {t("projectSettings.addFolder")}
             </Button>

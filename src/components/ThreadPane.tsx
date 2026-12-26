@@ -23,9 +23,9 @@ import type {
   SessionLocation,
   SessionSummary,
 } from "../lib/ipc";
-import { invalidateLocations, queryKeys, useArchivedHistoryQuery, useProjectLocationQuery } from "../lib/queries";
+import { invalidateLocations, queryKeys, useArchivedHistoryQuery, useCodexDefaultsQuery, useProjectLocationQuery } from "../lib/queries";
 import { useAppStore } from "../stores/appStore";
-import { useThreadStore, type ThreadReplica } from "../stores/threadStore";
+import { isActiveTurnStatus, useThreadStore, type ThreadReplica } from "../stores/threadStore";
 import { Composer } from "./Composer";
 import { ThreadHeader } from "./ThreadHeader";
 import type { TimelineProps } from "./Timeline";
@@ -151,6 +151,17 @@ export function ThreadPane({
     retry: false,
   });
   const projectLocation = useProjectLocationQuery(project);
+  // Preview the next turn without changing the active turn's steering model
+  // or persisting the new project's defaults as explicit thread options.
+  const live = targetReplica?.snapshot;
+  const previewPrimary = project && live?.projectId === project.id && !live.readOnly
+    && !isActiveTurnStatus(live.status) && !live.activeTurnId
+    && live.folderRevision != null && live.folderRevision !== project.folderRevision
+    && live.projectCwd !== primaryPath(project);
+  const preview = useCodexDefaultsQuery(
+    previewPrimary ? projectTarget(project.id) : null,
+    project?.folderRevision,
+  );
   const relocate = async () => {
     try {
       const path = await ipc.dialogPickDirectory();
@@ -253,6 +264,12 @@ export function ThreadPane({
 
     const snapshot = targetReplica.snapshot;
     const session = currentSession;
+    const composerSnapshot = previewPrimary && preview.data ? {
+      ...snapshot,
+      effectiveModel: snapshot.options.model ?? preview.data.model,
+      effectiveReasoningEffort: snapshot.options.thinking ?? preview.data.thinking,
+      codexApprovalPreset: preview.data.approvalPreset,
+    } : snapshot;
 
     return (
       <div className="flex h-full min-h-0 flex-col bg-canvas">
@@ -316,7 +333,8 @@ export function ThreadPane({
           <Composer
             key={`thread:${snapshot.threadId}`}
             target={sessionTarget(snapshot.threadId)}
-            snapshot={snapshot}
+            snapshot={composerSnapshot}
+            defaultsPending={Boolean(previewPrimary && preview.isPending)}
             models={models}
             collaborationModes={collaborationModes}
             defaultApprovalPreset={defaultApprovalPreset}

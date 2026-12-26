@@ -321,7 +321,8 @@ pub struct Attachment {
     pub mime_type: Option<String>,
 }
 
-/// Only presentation hints from Codex. Never send these as explicit overrides.
+/// Project defaults. The permission hint is for display only and cannot
+/// reproduce Codex's native policy.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexDefaults {
@@ -871,6 +872,8 @@ pub struct ThreadSnapshot {
     pub directory_id: Option<i64>,
     /// Project folder revision this runtime currently uses.
     pub folder_revision: Option<i64>,
+    /// Primary folder acknowledged by Codex, which can lag project settings.
+    pub project_cwd: Option<String>,
     pub parent_thread_id: Option<String>,
     pub read_only: bool,
     pub title: Option<String>,

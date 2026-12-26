@@ -222,7 +222,7 @@ export function Composer({
   const hasContent = text.trim().length > 0 || attachments.length > 0;
   const controlsDisabled = draftLoading || archived || busyAction !== null;
   // Codex would drop images for a text-only model without a word.
-  const modelPending = !knownModels || (isDraft && !options?.model && defaultsPending);
+  const modelPending = !knownModels || (!options?.model && defaultsPending);
   const textOnly = !modelPending && supportsImages === false;
   const holdsImages = attachments.length > 0 && (modelPending || textOnly);
   // A turn at work keeps its model. Only the backend knows whether that one reads images.

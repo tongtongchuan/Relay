@@ -34,10 +34,11 @@ use crate::core::events::{
     AppNotification, CoreEvent, CoreEventSink, NotificationKind, ThreadEvent,
 };
 use crate::core::model::{
-    ApprovalPreset, Attachment, ConversationTarget, Draft, DraftInput, ModelInfo, PendingRequest,
-    PendingRequestKind, PendingResponse, QueuedMessage, SendOutcome, Session, SessionLocation,
-    SessionScope, ThreadGoal, ThreadLifecycleStatus, ThreadOptions, ThreadOptionsUpdate,
-    ThreadSnapshot, TimelineItem, TimelineItemKind, validate_reference_delivery,
+    ApprovalPreset, Attachment, CodexDefaults, ConversationTarget, Draft, DraftInput, ModelInfo,
+    PendingRequest, PendingRequestKind, PendingResponse, QueuedMessage, SendOutcome, Session,
+    SessionLocation, SessionScope, ThreadGoal, ThreadLifecycleStatus, ThreadOptions,
+    ThreadOptionsUpdate, ThreadSnapshot, TimelineItem, TimelineItemKind,
+    validate_reference_delivery,
 };
 use crate::store::Store;
 
@@ -182,10 +183,20 @@ fn shutting_down_error() -> CoreError {
     CoreError::new(codes::THREAD_NOT_READY, "Relay is shutting down")
 }
 
+#[derive(Clone)]
+enum ResumeDefaults {
+    Unchanged,
+    Pending(CodexDefaults),
+    Retry,
+}
+
 struct RuntimeState {
     options: ThreadOptions,
     /// A single-root start/resume can succeed on servers that omit the echo.
     runtime_roots_acknowledged: bool,
+    // A resumed thread can report the previous primary's last model. Keep the
+    // new defaults separate until Codex acknowledges the first delivery.
+    resumed_defaults: ResumeDefaults,
     /// What Codex uses when a turn names no model: the model of the last turn.
     thread_model: Option<String>,
     thread_reasoning_effort: Option<String>,
@@ -359,18 +370,22 @@ impl RuntimeService {
         // Initialization and archive reconciliation both yield. Validate the
         // directory again for each request, including the retry after unarchive.
         let resume_thread = async || {
+            let location = open.current_location()?;
             let params = ThreadResumeParams {
                 thread_id: thread_id.to_string(),
                 overrides: presets::thread_overrides(&session.options),
-                cwd: Some(location.checked_cwd()?.to_owned()),
+                cwd: Some(location.cwd.clone()),
                 runtime_workspace_roots: Some(location.available_roots.clone()),
                 // Resume for live state only; thread/read below is the authoritative history.
                 exclude_turns: Some(true),
             };
-            transport.resume_thread(params, OPEN_TIMEOUT).await
+            transport
+                .resume_thread(params, OPEN_TIMEOUT)
+                .await
+                .map(|resume| (resume, location))
         };
 
-        let resume = match resume_thread().await {
+        let (resume, location) = match resume_thread().await {
             Ok(response) => response,
             Err(error) if is_archived_error(&error) && !session.is_archived() => {
                 // Relay is authoritative for archive state. A stale Codex archive flag is
@@ -466,6 +481,18 @@ impl RuntimeService {
             .unwrap_or(false);
 
         let goal = fetch_goal(&transport, thread_id).await;
+        // Revision 1 has never changed primary. Later revisions don't record
+        // which primary was used by the last turn, so resolve inheritance again.
+        let resumed_defaults = if location.folder_revision.is_some_and(|rev| rev > 1) {
+            // History remains readable if config/read fails. Retry before
+            // delivery so a transient failure can't select the old model.
+            match ProcessCodexEngine::read_defaults_from(&transport, &location.cwd).await {
+                Ok(defaults) => ResumeDefaults::Pending(defaults),
+                Err(_) => ResumeDefaults::Retry,
+            }
+        } else {
+            ResumeDefaults::Unchanged
+        };
         let _publication = open.gate.publication.lock().await;
         let latest = self.inner.store.visible_session(thread_id)?;
         let queue = self.inner.store.list_queue(thread_id)?;
@@ -480,10 +507,13 @@ impl RuntimeService {
         );
         runtime_state.codex_approval_preset = mapping::thread_approval_hint(&resume.permissions);
         runtime_state.runtime_roots_acknowledged = !resume.runtime_workspace_roots.is_empty();
+        runtime_state.resumed_defaults = resumed_defaults;
 
         runtime_state.permissions_overridden =
             session.options.approval_preset != ApprovalPreset::CodexDefault;
-        open.register(transport, runtime_state).await.map(Some)
+        open.register(transport, runtime_state, &location)
+            .await
+            .map(Some)
     }
 
     pub async fn start_thread(
@@ -540,12 +570,14 @@ impl RuntimeService {
             let _ = transport.close().await;
             return Err(shutting_down_error());
         }
-        let response = match lifetime
+        let (response, opened_location) = match lifetime
             .run(async {
-                let params = thread_start_params(location, &options)?;
+                let fresh = location::opening_location(&self.inner.store, target, location)?;
+                let params = thread_start_params(&fresh, &options)?;
                 transport
                     .request::<ThreadStartResponse>("thread/start", params, Some(OPEN_TIMEOUT))
                     .await
+                    .map(|response| (response, fresh))
             })
             .await
         {
@@ -555,6 +587,7 @@ impl RuntimeService {
                 return Err(error);
             }
         };
+        let location = &opened_location;
         if let Err(error) =
             ensure_response_roots(&location.available_roots, &response.runtime_workspace_roots)
         {
@@ -964,7 +997,7 @@ impl RuntimeService {
             .engine
             .spawn_initialized(Some(PathBuf::from(location.checked_cwd()?)))
             .await?;
-        let thread = match load_readonly_thread(&transport, child_thread_id, location).await {
+        let (thread, location) = match load_readonly_thread(&transport, open).await {
             Ok(thread) => thread,
             Err(error) => {
                 let _ = transport.close().await;
@@ -995,7 +1028,7 @@ impl RuntimeService {
             Vec::new(),
             false,
         );
-        open.register(transport, runtime_state).await
+        open.register(transport, runtime_state, &location).await
     }
 
     pub async fn close_thread(&self, thread_id: &str) -> CoreResult<()> {
@@ -1283,21 +1316,13 @@ impl ThreadRuntime {
 
     fn build_snapshot(&self, state: &RuntimeState) -> ThreadSnapshot {
         let location = self.location_snapshot();
-        let effective_model = state
-            .options
-            .model
-            .clone()
-            .or_else(|| state.thread_model.clone());
-        let effective_reasoning_effort = state
-            .options
-            .thinking
-            .clone()
-            .or_else(|| state.thread_reasoning_effort.clone());
+        let (effective_model, effective_reasoning_effort) = state.effective_model_settings();
         ThreadSnapshot {
             thread_id: self.thread_id.clone(),
             project_id: location.scope.project_id(),
             directory_id: location.directory_id(),
             folder_revision: location.folder_revision,
+            project_cwd: location.scope.project_id().map(|_| location.cwd),
             parent_thread_id: self.ancestors.last().cloned(),
             read_only: self.read_only,
             title: state.title.clone(),
@@ -2081,16 +2106,7 @@ impl ThreadRuntime {
     }
 
     fn emit_options_changed(&self, state: &mut RuntimeState) -> u64 {
-        let effective_model = state
-            .options
-            .model
-            .clone()
-            .or_else(|| state.thread_model.clone());
-        let effective_reasoning_effort = state
-            .options
-            .thinking
-            .clone()
-            .or_else(|| state.thread_reasoning_effort.clone());
+        let (effective_model, effective_reasoning_effort) = state.effective_model_settings();
         let options_for_event = state.options.clone();
         self.emit_state_event(
             state,
@@ -2481,6 +2497,7 @@ fn state_from_thread(
     RuntimeState {
         options,
         runtime_roots_acknowledged: false,
+        resumed_defaults: ResumeDefaults::Unchanged,
         thread_model,
         thread_reasoning_effort,
         codex_approval_preset: None,
@@ -2516,9 +2533,9 @@ async fn fetch_goal(transport: &Transport, thread_id: &str) -> Option<ThreadGoal
 
 async fn load_readonly_thread(
     transport: &Transport,
-    thread_id: &str,
-    location: &SessionLocation,
-) -> CoreResult<protocol::Thread> {
+    open: &OpenOperation<'_>,
+) -> CoreResult<(protocol::Thread, SessionLocation)> {
+    let thread_id = open.thread_id;
     let read_result = transport
         .request::<ThreadReadResponse>(
             "thread/read",
@@ -2526,10 +2543,11 @@ async fn load_readonly_thread(
             Some(HISTORY_TIMEOUT),
         )
         .await;
+    let location = open.current_location()?;
     if let Ok(response) = &read_result
         && !response.thread.turns.is_empty()
     {
-        return Ok(response.thread.clone());
+        return Ok((response.thread.clone(), location));
     }
 
     let resume_result = transport
@@ -2553,16 +2571,16 @@ async fn load_readonly_thread(
     }
     if let Ok(response) = resume_result {
         if !response.thread.turns.is_empty() {
-            return Ok(response.thread);
+            return Ok((response.thread, location));
         }
         if let Ok(read) = read_result {
-            return Ok(read.thread);
+            return Ok((read.thread, location));
         }
-        return Ok(response.thread);
+        return Ok((response.thread, location));
     }
 
     match read_result {
-        Ok(read) => Ok(read.thread),
+        Ok(read) => Ok((read.thread, location)),
         Err(error) => Err(error),
     }
 }

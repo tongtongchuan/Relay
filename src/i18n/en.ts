@@ -475,6 +475,7 @@ export const en = {
   "error.projectAlreadyExists": "That folder is already in Relay.",
   "error.projectFolderDuplicate": "This folder is already in this project: {path}",
   "error.projectConflict": "Project folders changed while you were editing. Reopen project settings and try again.",
+  "error.projectReopenRequired": "The primary folder changed. Retry to reopen the conversation with the new folder’s Codex permissions.",
   "error.projectMultiRootUnsupported": "This Codex installation cannot apply multiple project folders. Update Codex or keep one folder.",
   "error.threadNotFound": "This thread could not be found.",
   "error.threadNotReady": "This thread is not ready for that action.",

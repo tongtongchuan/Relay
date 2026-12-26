@@ -17,39 +17,61 @@ pub(super) fn validate_location(location: &SessionLocation) -> CoreResult<()> {
                 .with_detail(location.cwd.clone()),
         );
     }
-    if location
+    if let Some(root) = location
         .available_roots
         .iter()
-        .any(|root| !is_same_path(root, cwd) && !directory_available(root))
+        .find(|root| !is_same_path(root, cwd) && !directory_available(root))
     {
         return Err(CoreError::new(
             codes::PROJECT_PATH_INVALID,
             "Working folder changed while preparing the request",
         )
-        .with_detail(location.cwd.clone()));
+        .with_detail(root));
     }
     Ok(())
 }
 
-/// Resolve the latest project folders before a turn. A primary folder that is
-/// unavailable blocks execution; unavailable extra folders are excluded from
-/// the effective authorization scope until they are back.
-pub(super) fn refresh_location(
+fn latest_location(
     store: &Store,
-    thread_id: &str,
+    target: &ConversationTarget,
     current: &SessionLocation,
-    roots_acknowledged: bool,
 ) -> CoreResult<SessionLocation> {
-    let target = ConversationTarget::session(thread_id);
-    let fresh = store
-        .resolve_target(&target)?
-        .ok_or_else(|| CoreError::not_found("Thread", thread_id))?;
+    let fresh = store.resolve_target(target)?.ok_or_else(|| {
+        CoreError::new(codes::THREAD_NOT_READY, "Conversation folder unavailable")
+    })?;
     if fresh.scope != current.scope || fresh.directory_id() != current.directory_id() {
         return Err(CoreError::new(
             codes::THREAD_NOT_READY,
             "The conversation folder changed. Reopen this conversation to continue.",
         ));
     }
+    Ok(fresh)
+}
+
+/// A process initialized in another primary may have loaded a different policy.
+pub(super) fn opening_location(
+    store: &Store,
+    target: &ConversationTarget,
+    initial: &SessionLocation,
+) -> CoreResult<SessionLocation> {
+    let fresh = latest_location(store, target, initial)?;
+    if !is_same_path(&initial.cwd, &fresh.cwd) {
+        return Err(CoreError::new(
+            codes::THREAD_NOT_READY,
+            "The primary folder changed during initialization. Reopen the conversation.",
+        ));
+    }
+    validate_location(&fresh)?;
+    Ok(fresh)
+}
+
+pub(super) fn refresh_location(
+    store: &Store,
+    thread_id: &str,
+    current: &SessionLocation,
+    roots_acknowledged: bool,
+) -> CoreResult<SessionLocation> {
+    let fresh = latest_location(store, &ConversationTarget::session(thread_id), current)?;
     if !roots_acknowledged && fresh.available_roots.len() > 1 {
         return Err(multi_root_error(&fresh.available_roots, &[]));
     }

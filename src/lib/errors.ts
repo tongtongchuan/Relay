@@ -49,6 +49,7 @@ const CODE_TO_KEY: Record<string, string> = {
   "project.path_invalid": "error.projectPathInvalid",
   "project.already_exists": "error.projectAlreadyExists",
   "project.conflict": "error.projectConflict",
+  "project.reopen_required": "error.projectReopenRequired",
   "project.multi_root_unsupported": "error.projectMultiRootUnsupported",
   "directory.overlap": "directory.overlap",
   "directory.invalid": "directory.invalid",

@@ -1,4 +1,5 @@
 import { type QueryClient, skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect } from "react";
 
 import { useAppStore } from "../stores/appStore";
 import { projectTarget, sessionScope } from "./conversations";
@@ -59,13 +60,24 @@ export function useProjectsQuery(enabled = true) {
 export function useProjectLocationQuery(project: Project | null) {
   const ipc = useIpc();
   const target = project ? projectTarget(project.id) : null;
-  return useQuery({
+  const query = useQuery({
     queryKey: [...queryKeys.location(target), project?.folderRevision],
     queryFn: target ? () => ipc.resolveTarget(target) : skipToken,
     staleTime: 0,
     refetchOnWindowFocus: true,
     retry: false,
   });
+  // React Query observes visibilitychange. Switching between visible desktop
+  // windows can change folder availability without hiding the webview.
+  const { refetch } = query;
+  const enabled = project !== null;
+  useEffect(() => {
+    if (!enabled) return;
+    const refresh = () => { void refetch({ cancelRefetch: false }); };
+    window.addEventListener("focus", refresh);
+    return () => window.removeEventListener("focus", refresh);
+  }, [enabled, refetch]);
+  return query;
 }
 
 export function invalidateLocations(client: QueryClient) {

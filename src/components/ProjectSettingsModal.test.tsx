@@ -62,6 +62,25 @@ describe("ProjectSettingsModal", () => {
     useAppStore.getState().setSettings({ ...sampleSettings, language: "en" });
   });
 
+  it("refreshes Locate controls when a visible window regains focus", async () => {
+    const resolveTarget = vi.fn<RelayIpc["resolveTarget"]>(async () => projectLocation());
+    const ipc = createMockIpc({ resolveTarget });
+    renderWithProviders(<ProjectSettingsModal project={twoFolderProject()} onClose={vi.fn()} />, { ipc });
+    await waitFor(() => expect(resolveTarget).toHaveBeenCalledOnce());
+    fireEvent(window, new Event("blur"));
+    resolveTarget.mockResolvedValue(projectLocation({
+      availableRoots: ["/repo/main"],
+      unavailableRoots: ["/repo/extra"],
+    }));
+    fireEvent(window, new Event("focus"));
+    const locate = await screen.findByRole("button", { name: "Locate /repo/extra" });
+    expect(locate).toBeEnabled();
+    fireEvent(window, new Event("blur"));
+    resolveTarget.mockResolvedValue(projectLocation());
+    fireEvent(window, new Event("focus"));
+    await waitFor(() => expect(locate).not.toBeInTheDocument());
+  });
+
   it("edits a local copy, enforces primary removal rules, and saves all folders together", async () => {
     const onClose = vi.fn();
     const update = vi.fn<RelayIpc["projectsUpdateSettings"]>(async (input) => savedProject(input));
