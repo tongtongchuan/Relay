@@ -2,7 +2,7 @@ import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { projectTarget, sessionTarget } from "../lib/conversations";
+import { independentTarget, projectTarget, sessionTarget } from "../lib/conversations";
 import type { DraftInput, ThreadSnapshot } from "../lib/ipc";
 import { useThreadStore } from "../stores/threadStore";
 import { useAppStore } from "../stores/appStore";
@@ -892,5 +892,84 @@ describe("Composer", () => {
     expect(input).toHaveValue("check history first");
     expect(ipc.threadQueueRemove).not.toHaveBeenCalled();
     expect(ipc.threadSend).not.toHaveBeenCalled();
+  });
+});
+
+describe("independent first-turn recovery", () => {
+  beforeEach(() => {
+    useThreadStore.getState().reset();
+    useAppStore.getState().reset();
+    useAppStore.getState().setSettings({ ...sampleSettings, language: "en" });
+  });
+
+  it.each([false, true])("displays the session preset unless App default is explicitly selected (reset %s)", async (reset) => {
+    const input = {
+      text: "retry", attachments: [], submissionId: crypto.randomUUID(),
+      options: { model: null, thinking: null, approvalPreset: reset ? "fullAccess" as const : null, planMode: false },
+    };
+    const props = baseProps({
+      target: independentTarget, snapshot: null, defaultApprovalPreset: "readOnly",
+      draft: {
+        target: independentTarget, revision: 1, input, updatedAt: 1,
+        recovery: { phase: "created", threadId: "solo", sessionApprovalPreset: "fullAccess", canRetry: true },
+      },
+    });
+    const { ipc } = renderWithProviders(<Composer {...props} />);
+    const control = screen.getByRole("button", { name: "Approval, Full access" });
+    if (reset) {
+      fireEvent.click(control);
+      fireEvent.click(screen.getByRole("menuitemradio", { name: "App default" }));
+      expect(screen.getByRole("button", { name: "Approval, Read only" })).toBeEnabled();
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledExactlyOnceWith(independentTarget, {
+      ...input, options: { ...input.options, ...(reset ? { approvalPreset: "appDefault" } : {}) },
+    }));
+  });
+
+  it("does not replay an applied App default reset after a rejection", async () => {
+    const input = {
+      text: "retry", attachments: [], submissionId: crypto.randomUUID(),
+      options: { model: null, thinking: null, approvalPreset: null, planMode: false },
+    };
+    const draft = {
+      target: independentTarget, revision: 1, updatedAt: 1, input,
+      recovery: { phase: "created" as const, threadId: "solo", sessionApprovalPreset: "readOnly" as const, canRetry: true },
+    };
+    const props = baseProps({
+      target: independentTarget, snapshot: null, defaultApprovalPreset: "readOnly",
+      draft: { ...draft, recovery: { ...draft.recovery, sessionApprovalPreset: "fullAccess" } },
+    });
+    const ipc = createMockIpc({ draftsGet: async () => draft });
+    vi.mocked(ipc.threadStart).mockRejectedValueOnce(new Error("Rejected by Codex"));
+    const { rerender } = renderWithProviders(<Composer {...props} />, { ipc });
+    fireEvent.click(screen.getByRole("button", { name: "Approval, Full access" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "App default" }));
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(await screen.findByText("Rejected by Codex")).toBeInTheDocument();
+    expect(ipc.threadStart).toHaveBeenLastCalledWith(independentTarget, {
+      ...input, options: { ...input.options, approvalPreset: "appDefault" },
+    });
+    rerender(<Composer {...props} draft={draft} defaultApprovalPreset="fullAccess" />);
+    expect(screen.getByRole("button", { name: "Approval, Read only" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledTimes(2));
+    expect(ipc.threadStart).toHaveBeenLastCalledWith(independentTarget, input);
+    expect(ipc.draftsSave).toHaveBeenCalledTimes(1);
+  });
+
+  it("blocks both Enter and the send button when the server cannot confirm delivery", () => {
+    const props = baseProps({
+      target: independentTarget, snapshot: null,
+      draft: {
+        target: independentTarget, revision: 1, updatedAt: 1,
+        input: { text: "pending", attachments: [], submissionId: crypto.randomUUID() },
+        recovery: { phase: "uncertain", threadId: "solo", sessionApprovalPreset: "readOnly", canRetry: false },
+      },
+    });
+    const { ipc } = renderWithProviders(<Composer {...props} />);
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
+    expect(ipc.threadStart).not.toHaveBeenCalled();
   });
 });

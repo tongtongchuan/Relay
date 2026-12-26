@@ -22,6 +22,8 @@ function makeProps(overrides: Partial<SidebarProps> = {}): SidebarProps {
     onAddProject: vi.fn(),
     onSelectProject: vi.fn(),
     onSelectThread: vi.fn(),
+    independentSessions: [],
+    onOpenThreadFolder: vi.fn(),
     onNewThread: vi.fn(),
     onRenameProject: vi.fn(),
     onRemoveProject: vi.fn(),

@@ -13,6 +13,18 @@ import sys
 import time
 import uuid
 
+# Windows pipes inherit the local code page. JSON-RPC is UTF-8 in both directions.
+sys.stdin.reconfigure(encoding="utf-8")
+sys.stdout.reconfigure(encoding="utf-8")
+
+MALFORMED_ERRORS = {
+    "empty_error": {},
+    "missing_code": {"message": "missing code"},
+    "missing_message": {"code": -32602},
+    "array_error": [-32602, "invalid shape"],
+    "bad_code": {"code": "-32602", "message": "bad code"},
+    "bad_message": {"code": -32602, "message": None},
+}
 SCENARIO = os.environ.get("RELAY_FAKE_SCENARIO", "complete")
 STATE_DIR = pathlib.Path(os.environ.get("RELAY_FAKE_STATE_DIR", "."))
 LOG_PATH = os.environ.get("RELAY_FAKE_LOG")
@@ -83,6 +95,11 @@ def new_thread(cwd, model=None):
     thread = {
         "id": thread_id,
         "sessionId": thread_id,
+        "projectId": None,
+        "modelProvider": "openai",
+        "source": "appServer",
+        "cliVersion": "0.179.0",
+        "ephemeral": False,
         "forkedFromId": None,
         "parentThreadId": None,
         "preview": "",
@@ -102,7 +119,11 @@ def new_thread(cwd, model=None):
         "turnCounter": 0,
         "indexed": SCENARIO != "lag_index",
     }
-    save_thread(thread)
+    if SCENARIO == "reject_without_rollout":
+        # Codex 0.179.0 only persists the rollout once a turn is accepted.
+        (STATE_DIR / ("empty-" + thread_id)).touch()
+    else:
+        save_thread(thread)
     return thread
 
 
@@ -225,6 +246,9 @@ def finish_active(status="completed", assistant_text=None, error=None):
 
 
 def handle_turn_start(request_id, params):
+    if SCENARIO == "reject_without_rollout":
+        respond_error(request_id, -32602, "first turn rejected")
+        return
     thread = load_thread(params["threadId"])
     if thread is None:
         respond_error(request_id, -32004, "thread not found")
@@ -255,16 +279,29 @@ def handle_turn_start(request_id, params):
         thread["model"] = params["model"]
     if params.get("effort"):
         thread["reasoningEffort"] = params["effort"]
+    malformed = MALFORMED_ERRORS.get(SCENARIO.removeprefix("turn_"))
     if (SCENARIO == "lost_queue_reply" and turn_number == 2) or (
-        SCENARIO == "lost_first_reply" and turn_number == 1
+        (SCENARIO in ("lost_first_reply", "conflicting_turn") or malformed is not None)
+        and turn_number == 1
     ):
         # The process accepted and completed the work but its reply never arrived.
         turn["status"] = "completed"
         thread["status"] = {"type": "idle"}
         save_thread(thread)
+        if malformed is not None:
+            send({"id": request_id, "error": malformed})
+            return
+        if SCENARIO == "conflicting_turn":
+            send({"id": request_id, "error": {"code": -32602, "message": "conflict"}, "result": {"turn": turn}})
+            return
         sys.exit(7)
     save_thread(thread)
     set_active(thread["id"], turn_id)
+    if SCENARIO == "pending_first_ack":
+        (STATE_DIR / "active-before-ack").touch()
+        deadline = time.monotonic() + 10
+        while not (STATE_DIR / "release-ack").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
 
     respond(request_id, {"turn": turn})
     notify("turn/started", {"threadId": thread["id"], "turn": turn})
@@ -518,6 +555,44 @@ def handle_thread_list(request_id, params):
 
 
 def handle_request(request_id, method, params):
+    if method in ("thread/start", "turn/start"):
+        key = method.split("/")[0]
+        malformed = {
+            key + "_array_success": {key: ["unconfirmed-id"]},
+            key + "_positional_success": [{"id": "unconfirmed-id"}],
+            key + "_blank_success": {key: {"id": "  "}},
+            key + "_numeric_success": {key: {"id": 1234}},
+            key + "_id_only_success": {key: {"id": "unconfirmed-id"}},
+            "turn_bad_status_success": {"turn": {"id": "unconfirmed-id", "items": [], "status": "bogus"}},
+            "turn_no_status_success": {"turn": {"id": "unconfirmed-id", "items": []}},
+            "turn_bad_item_success": {"turn": {"id": "unconfirmed-id", "items": [{}], "status": "inProgress"}},
+            "turn_no_items_success": {"turn": {"id": "unconfirmed-id", "status": "inProgress"}},
+        }
+        if SCENARIO.startswith(key + "_") and SCENARIO in malformed:
+            respond(request_id, malformed[SCENARIO])
+            return
+    if method in ("thread/read", "thread/resume"):
+        thread_id = params["threadId"]
+        if (STATE_DIR / ("empty-" + thread_id)).exists():
+            missing = "no rollout found for thread id " + thread_id
+            inconclusive = {
+                "unconfirmed_resume": (-32600, "thread not loaded: " + thread_id),
+                "wrapped_resume": (-32603, "storage unavailable, cannot confirm: " + missing),
+                "internal_resume": (-32603, missing),
+                "prefixed_resume": (-32600, "cannot confirm: " + missing),
+                "other_resume": (-32600, missing + "-other"),
+            }
+            if method == "thread/resume" and SCENARIO in inconclusive:
+                respond_error(request_id, *inconclusive[SCENARIO])
+                return
+            reason = "thread not loaded: " if method == "thread/read" else "no rollout found for thread id "
+            respond_error(request_id, -32600, reason + thread_id)
+            return
+    if method == "model/list" and (STATE_DIR / "pause-models").exists():
+        (STATE_DIR / "paused").touch()
+        deadline = time.monotonic() + 8
+        while not (STATE_DIR / "release").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
     if SCENARIO == "paused_cwd" and pathlib.Path.cwd() == (STATE_DIR.parent / "project").resolve():
         # Ignore short-lived catalog processes. Only pause the live runtime.
         pause = STATE_DIR / "pause"
@@ -533,6 +608,8 @@ def handle_request(request_id, method, params):
                     time.sleep(0.01)
 
     if method == "initialize":
+        if SCENARIO == "initialization_failure":
+            sys.exit(7)
         respond(
             request_id,
             {
@@ -549,20 +626,41 @@ def handle_request(request_id, method, params):
             deadline = time.monotonic() + 8
             while not (STATE_DIR / "release-start").exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
+        if SCENARIO == "reject_start":
+            respond_error(request_id, -32602, "rejected start")
+            return
         thread = new_thread(params.get("cwd"), params.get("model"))
-        respond(
-            request_id,
-            {
-                "thread": public_thread(thread, include_turns=True),
-                "model": thread["model"],
-                "modelProvider": "openai",
-                "reasoningEffort": thread["reasoningEffort"],
-                "cwd": thread["cwd"],
-                "approvalPolicy": params.get("approvalPolicy", "on-request"),
-                "approvalsReviewer": params.get("approvalsReviewer", "user"),
-                "sandbox": params.get("sandbox", "read-only"),
-            },
-        )
+        malformed = MALFORMED_ERRORS.get(SCENARIO.removeprefix("start_"))
+        if malformed is not None:
+            send({"id": request_id, "error": malformed})
+            return
+        if SCENARIO == "malformed_start":
+            send({"id": request_id, "error": None})
+            return
+        if SCENARIO == "lost_start":
+            sys.exit(7)
+        sandbox = {
+            "workspace-write": "workspaceWrite",
+            "danger-full-access": "dangerFullAccess",
+            "read-only": "readOnly",
+        }[params.get("sandbox", "read-only")]
+        result = {
+            "thread": public_thread(thread, include_turns=True),
+            "model": thread["model"],
+            "modelProvider": "openai",
+            "reasoningEffort": thread["reasoningEffort"],
+            "cwd": thread["cwd"],
+            "approvalPolicy": params.get("approvalPolicy", "on-request"),
+            "approvalsReviewer": params.get("approvalsReviewer", "user"),
+            "sandbox": {"type": sandbox},
+        }
+        if SCENARIO == "thread_no_model_success":
+            del result["model"]
+        if SCENARIO == "thread_no_turns_success":
+            del result["thread"]["turns"]
+        if SCENARIO == "thread_bad_status_success":
+            result["thread"]["status"] = {"type": "bogus"}
+        respond(request_id, result)
         return
 
     if method == "thread/resume":

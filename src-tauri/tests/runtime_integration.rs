@@ -10,10 +10,10 @@ use relay_lib::codex::{CodexCatalog, ProcessCodexEngine};
 use relay_lib::core::errors::{CoreError, codes};
 use relay_lib::core::events::{CoreEvent, CoreEventSink, NotificationKind, ThreadEvent};
 use relay_lib::core::model::{
-    ApprovalPreset, Attachment, CodexProbe, ConversationTarget, DraftInput, DraftOptions,
-    PendingRequestKind, PendingResponse, ProjectAddResult, QuestionAnswer, SendOutcome,
-    SessionScope, SettingsUpdate, ThreadLifecycleStatus, ThreadOptions, ThreadSnapshot,
-    TimelineItemKind,
+    ApprovalPreset, Attachment, CodexProbe, ConversationTarget, DraftApproval, DraftInput,
+    DraftOptions, PendingRequestKind, PendingResponse, ProjectAddResult, QuestionAnswer,
+    SendOutcome, SessionScope, SettingsUpdate, ThreadLifecycleStatus, ThreadOptions,
+    ThreadSnapshot, TimelineItemKind,
 };
 use relay_lib::core::runtime::RuntimeService;
 use relay_lib::store::Store;
@@ -1323,7 +1323,7 @@ async fn forks_start_read_only_unless_codex_decides() {
         (ApprovalPreset::FullAccess, Some("read-only")),
     ] {
         let options = DraftOptions {
-            approval_preset: Some(preset),
+            approval_preset: Some(DraftApproval::Preset(preset)),
             ..Default::default()
         };
         let draft = DraftInput {
@@ -1357,7 +1357,7 @@ async fn first_turn_uses_submitted_options_and_reopening_keeps_them() {
     let options = DraftOptions {
         model: Some("gpt-5".into()),
         thinking: Some("high".into()),
-        approval_preset: Some(ApprovalPreset::WorkspaceWrite),
+        approval_preset: Some(DraftApproval::Preset(ApprovalPreset::WorkspaceWrite)),
         plan_mode: true,
     };
     // The editor can send a newer selection before the debounced save fires.
@@ -1381,7 +1381,10 @@ async fn first_turn_uses_submitted_options_and_reopening_keeps_them() {
         .await
         .unwrap();
     let id = &first.thread_id;
-    assert_eq!(first.options, options.resolve(ApprovalPreset::ReadOnly));
+    assert_eq!(
+        first.options,
+        options.resolve(ApprovalPreset::ReadOnly, None)
+    );
     assert!(
         harness
             .store
@@ -1518,7 +1521,7 @@ async fn only_an_explicit_approval_selection_overrides_the_app_default() {
     ] {
         let options = DraftOptions {
             thinking: Some("high".into()),
-            approval_preset: preset,
+            approval_preset: preset.map(DraftApproval::Preset),
             ..Default::default()
         };
         let snapshot = harness
@@ -2401,4 +2404,57 @@ async fn independent_resume_send_and_whole_thread_fork_share_the_registered_dire
         Some(location)
     );
     assert!(path.is_dir());
+}
+
+#[tokio::test]
+async fn independent_delayed_thread_start_preserves_a_newer_draft_and_shutdown_receipt() {
+    for shutdown in [false, true] {
+        let h = harness("delayed_start").await;
+        let target = ConversationTarget::NewIndependent;
+        let root = h._dir.path().join("solo");
+        std::fs::create_dir(&root).unwrap();
+        h.store
+            .update_settings(&SettingsUpdate {
+                independent_root: Some(root.to_str().unwrap().into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let input = DraftInput {
+            submission_id: Some(uuid::Uuid::new_v4()),
+            ..message("first")
+        };
+        h.store.save_draft(&target, input.clone(), 1).unwrap();
+        let runtime = h.runtime.clone();
+        let first = input.clone();
+        let pending = tokio::spawn(async move {
+            runtime
+                .start_thread(&ConversationTarget::NewIndependent, first)
+                .await
+        });
+        wait_for_requests(&h.log_path, "thread/start", 1).await;
+        if shutdown {
+            h.runtime.close_all().await.unwrap();
+        } else {
+            h.store.save_draft(&target, message("next"), 2).unwrap();
+        }
+        std::fs::write(h.state_dir.join("release-start"), "").unwrap();
+        let result = pending.await.unwrap();
+        if shutdown {
+            assert!(result.is_err());
+            assert!(requests(&h.log_path, "turn/start").is_empty());
+            assert!(requests(&h.log_path, "thread/delete").is_empty());
+            let restored = h.runtime.start_thread(&target, input).await.unwrap();
+            assert!(restored.directory_id.is_some());
+        } else {
+            result.unwrap();
+            assert_eq!(
+                h.store.get_draft(&target).unwrap().unwrap().input,
+                message("next")
+            );
+        }
+        assert_eq!(requests(&h.log_path, "thread/start").len(), 1);
+        assert_eq!(requests(&h.log_path, "turn/start").len(), 1);
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
+        h.runtime.close_all().await.unwrap();
+    }
 }

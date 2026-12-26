@@ -36,12 +36,12 @@ pub fn request_app_quit<R: Runtime>(app: &AppHandle<R>) {
     let state = app.state::<AppState>().inner().clone();
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        if state.core.has_running_threads().await {
+        let running = state.core.has_running_threads().await;
+        if running {
             show_main_window(&app_handle);
-            let _ = app_handle.emit(QUIT_REQUESTED_EVENT, ());
-        } else {
-            finish_quit(&app_handle, &state).await;
         }
+        // The webview must flush debounced drafts before even an idle exit.
+        let _ = app_handle.emit(QUIT_REQUESTED_EVENT, running);
     });
 }
 

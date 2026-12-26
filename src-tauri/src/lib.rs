@@ -46,6 +46,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             shell::commands::thread_archive,
             shell::commands::thread_unarchive,
             shell::commands::thread_delete,
+            shell::commands::trash_candidate,
+            shell::commands::directory_relocate,
             shell::commands::thread_cleanup_missing,
             shell::commands::thread_fork,
             shell::commands::thread_compact,

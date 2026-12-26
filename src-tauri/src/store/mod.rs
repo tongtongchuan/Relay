@@ -1,7 +1,11 @@
 mod directories;
 mod drafts;
+mod independent;
 mod queue;
 mod schema;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod staging;
+mod trash;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -12,11 +16,11 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{
-    AppSettings, ApprovalPreset, Attachment, Language, Session, SessionScope, SettingsUpdate,
-    Theme, ThreadOptions,
+    AppSettings, ApprovalPreset, Attachment, Draft, Language, Session, SessionScope,
+    SettingsUpdate, Theme, ThreadOptions,
 };
 
-pub const DATABASE_FILENAME: &str = "relay-conversations.sqlite3";
+pub const DATABASE_FILENAME: &str = "relay-independent.sqlite3";
 
 /// Concrete SQLite store owned by Relay.
 ///
@@ -247,8 +251,11 @@ impl Store {
     }
 
     pub fn insert_session(&self, session: &Session) -> CoreResult<()> {
+        Self::insert_session_in(&self.conn.lock(), session)
+    }
+
+    fn insert_session_in(conn: &Connection, session: &Session) -> CoreResult<()> {
         session.validate()?;
-        let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO sessions (\
                 thread_id, project_id, forked_from, created_at, archived_at, \
@@ -369,8 +376,18 @@ impl Store {
         thread_id: &str,
         options: &ThreadOptions,
     ) -> CoreResult<Session> {
-        let conn = self.conn.lock();
-        let changed = conn.execute(
+        self.apply_session_options(thread_id, options, None)
+    }
+
+    pub(crate) fn apply_session_options(
+        &self,
+        thread_id: &str,
+        options: &ThreadOptions,
+        draft: Option<&Draft>,
+    ) -> CoreResult<Session> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
             "UPDATE sessions SET model_override = ?1, thinking_override = ?2, \
              approval_preset = ?3, plan_mode = ?4 WHERE thread_id = ?5 AND EXISTS (SELECT 1 FROM visible_sessions WHERE thread_id = ?5)",
             params![
@@ -387,6 +404,10 @@ impl Store {
                 "Thread was not found",
             ));
         }
+        if let Some(draft) = draft {
+            Self::consume_approval(&tx, draft)?;
+        }
+        tx.commit()?;
         drop(conn);
         self.visible_session(thread_id)
     }
@@ -413,6 +434,24 @@ impl Store {
             "DELETE FROM queue_items WHERE thread_id = ?1",
             params![thread_id],
         )?;
+        // Only a definitively unsent first turn can release the deleted
+        // thread. Accepted and ambiguous receipts must survive deletion.
+        // Keep the effective session policy if deleting the empty thread
+        // severs inheritance. A newer explicit selection wins.
+        tx.execute(
+            "UPDATE drafts SET input_json=json_set(input_json, '$.options.approvalPreset', s.approval_preset)
+             FROM independent_starts i JOIN sessions s ON i.thread_id=s.thread_id
+             WHERE i.thread_id=?1 AND i.phase='created'
+               AND drafts.project_id IS NULL AND drafts.thread_id IS NULL
+               AND json_extract(input_json,'$.submissionId')=i.submission_id
+               AND json_extract(input_json,'$.options.approvalPreset') IS NULL",
+            [thread_id],
+        )?;
+        tx.execute(
+            "UPDATE independent_starts SET phase='allocated',thread_id=NULL
+             WHERE thread_id=?1 AND phase='created'",
+            [thread_id],
+        )?;
         tx.execute(
             "DELETE FROM sessions WHERE thread_id = ?1",
             params![thread_id],
@@ -433,7 +472,11 @@ impl Store {
             values.insert(key, value);
         }
 
-        let mut settings = AppSettings::default();
+        let mut settings = AppSettings {
+            independent_root: values.remove("independent_root"),
+            last_independent_draft: values.contains_key("last_independent_draft"),
+            ..Default::default()
+        };
         if let Some(value) = values.get("theme") {
             settings.theme = theme_from_str(value);
         }
@@ -485,6 +528,25 @@ impl Store {
             } else {
                 set_setting(&tx, "codex_path", trimmed)?;
             }
+        }
+
+        if update.clear_independent_root {
+            delete_setting(&tx, "independent_root")?;
+        } else if let Some(path) = &update.independent_root {
+            let root = crate::core::directories::normalize_directory(path)?;
+            independent::check_isolation(&tx, Path::new(&root), independent::Destination::Root)?;
+            set_setting(&tx, "independent_root", &root)?;
+        }
+        if update.clear_last_thread
+            && (update.clear_last_project
+                || (update.last_project_id.is_none()
+                    && !tx
+                        .prepare("SELECT 1 FROM settings WHERE key='last_project_id'")?
+                        .exists([])?))
+        {
+            set_setting(&tx, "last_independent_draft", "1")?;
+        } else if update.last_project_id.is_some() || update.last_thread_id.is_some() {
+            delete_setting(&tx, "last_independent_draft")?;
         }
 
         if update.clear_last_project {

@@ -98,8 +98,8 @@ export function useComposerInteraction(
       setInlineError(null);
       // A queued draft write can outlive this editor before IPC even starts.
       const { navigationRevision } = useAppStore.getState();
-      return input.startThread(() =>
-        actions.startThread(target, { ...input.value, text: trimmed, options }, navigationRevision),
+      return input.startThread({ ...input.value, text: trimmed, options },
+        (message) => actions.startThread(target, message, navigationRevision),
       );
     } else if (optionsPending) {
       setInlineError(t("composer.optionsPending"));
@@ -186,7 +186,13 @@ export function useComposerInteraction(
       }
       if (archived || busyAction) return;
       dismissError();
-      input.edit(({ options }) => ({ options: { ...draftDefaults, ...options, ...patch } }));
+      input.edit(({ options, submissionId }) => {
+        const next: DraftOptions = { ...draftDefaults, ...options, ...patch };
+        if (target.kind === "newIndependent" && submissionId && patch.approvalPreset === null) {
+          next.approvalPreset = "appDefault";
+        }
+        return { options: next };
+      });
     },
     changeGoal: (objective: string) => snapshot && run("goal", () => objective
       ? actions.setGoal(snapshot.threadId, objective)

@@ -1,5 +1,6 @@
 import { useState } from "react";
 
+import { flushDrafts } from "../hooks/useComposerInput";
 import { useI18n } from "../i18n";
 import { errorMessage } from "../lib/errors";
 import { useIpc } from "../lib/ipc/context";
@@ -33,6 +34,7 @@ export function QuitConfirmModal({ runningCount }: { runningCount?: number } = {
     setBusy(true);
     setError(null);
     try {
+      await flushDrafts(ipc);
       if (isUpdate) await ipc.updaterInstall(true);
       else await ipc.appConfirmQuit();
       setBusy(false);

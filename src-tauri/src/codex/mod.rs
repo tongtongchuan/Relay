@@ -3,6 +3,7 @@ use async_trait::async_trait;
 use crate::core::errors::CoreResult;
 use crate::core::model::{CollaborationModeInfo, FileSearchResult, ModelInfo, ThreadMetadata};
 
+mod acknowledgement;
 pub mod engine;
 pub mod mapping;
 pub mod presets;

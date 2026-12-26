@@ -64,7 +64,9 @@ export interface RelayIpc {
   threadArchive(threadId: string): Promise<void>;
   threadUnarchive(threadId: string): Promise<void>;
   threadCleanupMissing(threadId: string): Promise<void>;
-  threadDelete(threadId: string): Promise<void>;
+  threadDelete(threadId: string, trashPath?: string): Promise<string | null>;
+  trashCandidate(threadId: string): Promise<string | null>;
+  directoryRelocate(target: ConversationTarget, path: string, submissionId?: string): Promise<void>;
   threadFork(threadId: string): Promise<ThreadSnapshot>;
   threadCompact(threadId: string): Promise<void>;
   threadSetGoal(threadId: string, objective: string): Promise<ThreadGoal | null>;
@@ -88,10 +90,10 @@ export interface RelayIpc {
   updaterCheck(): Promise<UpdateCheckResult>;
   updaterInstall(confirmRunning: boolean): Promise<void>;
   appSetActiveThread(threadId: string | null): Promise<void>;
-  appConfirmQuit(): Promise<void>;
+  appConfirmQuit(confirmed?: boolean): Promise<void>;
 
   subscribe(handler: (event: CoreEvent) => void): Promise<UnlistenFn>;
-  subscribeQuitRequested(handler: () => void): Promise<UnlistenFn>;
+  subscribeQuitRequested(handler: (running?: boolean) => void): Promise<UnlistenFn>;
   subscribeOpenThread(handler: (threadId: string) => void): Promise<UnlistenFn>;
 }
 
@@ -137,7 +139,9 @@ export const tauriIpc: RelayIpc = {
   threadArchive: (threadId) => voidCommand(commands.threadArchive(threadId)),
   threadUnarchive: (threadId) => voidCommand(commands.threadUnarchive(threadId)),
   threadCleanupMissing: (threadId) => voidCommand(commands.threadCleanupMissing(threadId)),
-  threadDelete: (threadId) => voidCommand(commands.threadDelete(threadId)),
+  threadDelete: (threadId, path) => commands.threadDelete(threadId, path ?? null),
+  trashCandidate: (threadId) => commands.trashCandidate(threadId),
+  directoryRelocate: (target, path, submissionId) => voidCommand(commands.directoryRelocate(target, path, submissionId ?? null)),
   threadFork: (threadId) => commands.threadFork(threadId),
   threadCompact: (threadId) => voidCommand(commands.threadCompact(threadId)),
   threadSetGoal: (threadId, objective) => commands.threadSetGoal(threadId, objective),
@@ -165,12 +169,12 @@ export const tauriIpc: RelayIpc = {
   updaterInstall: (confirmRunning) =>
     voidCommand(commands.updaterInstall(confirmRunning)),
   appSetActiveThread: (threadId) => commands.appSetActiveThread(threadId),
-  appConfirmQuit: () => voidCommand(commands.appConfirmQuit()),
+  appConfirmQuit: (confirmed = true) => voidCommand(commands.appConfirmQuit(confirmed)),
 
   subscribe: (handler) =>
     events.coreEvent.listen((event) => handler(event.payload)),
   subscribeQuitRequested: (handler) =>
-    listen("app://quit-requested", () => handler()),
+    listen<boolean>("app://quit-requested", (event) => handler(event.payload)),
   subscribeOpenThread: (handler) =>
     listen<{ threadId: string }>("app://open-thread", (event) =>
       handler(event.payload.threadId),

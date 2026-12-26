@@ -15,6 +15,8 @@ export interface ThreadHeaderProps {
   sidebarVisible: boolean;
   onShowSidebar: () => void;
   onBackToParent?: () => void;
+  directoryPath?: string;
+  onRelocate?: () => void;
   onOpenFolder?: () => void;
   onUnarchive?: () => void;
   onDelete?: () => void;
@@ -27,12 +29,16 @@ export function ThreadHeader({
   sidebarVisible,
   onShowSidebar,
   onBackToParent,
+  directoryPath,
+  onRelocate,
   onOpenFolder,
   onUnarchive,
   onDelete,
 }: ThreadHeaderProps) {
   const { t } = useI18n();
+  const path = project ? primaryPath(project) : directoryPath;
   const archived = session?.session.archivedAt != null;
+  const sharedFolder = directoryPath && session?.session.forkedFrom && session.session.directoryId != null;
   const threadId = snapshot?.threadId ?? session?.session.threadId;
   const title = snapshot || session
     ? snapshot?.title || session?.title || t(snapshot?.readOnly ? "thread.subagent" : "thread.untitled")
@@ -97,7 +103,20 @@ export function ThreadHeader({
           {snapshot.status === "idle" ? t("app.ready") : t(`sidebar.status.${snapshot.status}`)}
         </span>
       ) : null}
-      {project && onOpenFolder ? (
+      {directoryPath && onOpenFolder && (
+        <Button
+          variant="ghost"
+          size={sharedFolder ? "sm" : "icon"}
+          title={sharedFolder ? `${directoryPath}\n${t("directory.forkShared")}` : directoryPath}
+          aria-label={t("sidebar.menu.openFolder")}
+          aria-description={sharedFolder ? t("directory.forkShared") : undefined}
+          onClick={onOpenFolder}
+        >
+          <FolderOpen className="size-4" aria-hidden="true" />
+          {sharedFolder ? <span className="max-lg:hidden">{t("directory.shared")}</span> : null}
+        </Button>
+      )}
+      {path && onOpenFolder ? (
         <DropdownMenu
           label={t("thread.more")}
           trigger={
@@ -107,7 +126,10 @@ export function ThreadHeader({
           }
           items={[
             { id: "open", label: t("sidebar.menu.openFolder"), icon: FolderOpen, onSelect: onOpenFolder },
-            { id: "path", label: t("thread.copyPath"), icon: Copy, onSelect: () => void copy(primaryPath(project)) },
+            { id: "path", label: t("thread.copyPath"), icon: Copy, onSelect: () => void copy(path) },
+            ...(onRelocate ? [{
+              id: "locate", label: t("directory.locate"), icon: FolderOpen, onSelect: onRelocate,
+            }] : []),
             ...(threadId ? [{
               id: "id", label: t("thread.copyId"), icon: Copy, onSelect: () => void copy(threadId),
             }] : []),

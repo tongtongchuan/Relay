@@ -144,9 +144,13 @@ export function Composer({
   }, [mentionIndex, mentionResults]);
 
   const conversationKey = targetKey(target);
+  const recovery = target.kind === "newIndependent" && input.value.submissionId
+    && draft?.input.submissionId === input.value.submissionId ? draft.recovery : undefined;
+  const canSearch = target.kind !== "newIndependent" || (!!recovery && recovery.phase !== "reserved");
+  const retryBlocked = recovery?.canRetry === false;
   const mentionKey = mention ? `${mention.start}:${mention.end}:${mention.query}` : "";
   useEffect(() => {
-    if (!mention) return;
+    if (!mention || !canSearch) return;
     const seq = ++mentionSeq.current;
     const timer = setTimeout(() => {
       if (seq !== mentionSeq.current) return;
@@ -168,7 +172,7 @@ export function Composer({
     return () => { clearTimeout(timer); mentionSeq.current++; };
     // mentionKey is a stable serialization of the mention state.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ipc, mentionKey, conversationKey]);
+  }, [ipc, mentionKey, conversationKey, canSearch]);
 
   const refreshModels = () => {
     void queryClient.refetchQueries(
@@ -189,7 +193,9 @@ export function Composer({
     (mode) =>
       mode.mode?.toLowerCase() === "plan" || mode.name.toLowerCase() === "plan",
   );
-  const approvalPreset = options?.approvalPreset ?? defaultApprovalPreset;
+  const selectedPreset = options?.approvalPreset === "appDefault"
+    ? null : options?.approvalPreset ?? recovery?.sessionApprovalPreset;
+  const approvalPreset = selectedPreset ?? defaultApprovalPreset;
   const codexApproval = snapshot?.codexApprovalPreset ?? defaults?.approvalPreset;
   const approvalChoices = approvalPresets.filter((id) =>
     id !== "codexDefault" || isDraft || approvalPreset === id,
@@ -224,7 +230,7 @@ export function Composer({
   };
 
   const updateMentionFromCaret = (value: string, caret: number) => {
-    const next = detectMention(value, caret);
+    const next = canSearch ? detectMention(value, caret) : null;
     setMention(next);
     if (!next) {
       mentionSeq.current += 1;
@@ -235,7 +241,7 @@ export function Composer({
   };
 
   const submit = async (intent?: "send" | "queue" | "steer") => {
-    if (planBlocked || (holdsImages && intent !== "steer")) return;
+    if (planBlocked || retryBlocked || (holdsImages && intent !== "steer")) return;
     if (await input.submit(intent, deliveryOptions)) updateMentionFromCaret("", 0);
   };
 
@@ -642,7 +648,7 @@ export function Composer({
             <CompactSelect
               label={t("composer.approval")}
               icon={<ShieldCheck className="size-4" aria-hidden="true" />}
-              value={options?.approvalPreset ?? ""}
+              value={selectedPreset ?? ""}
               defaultLabel={isDraft ? t("composer.approvalDefault") : undefined}
               effectiveLabel={approvalLabel(approvalPreset)}
               options={approvalChoices.map((id) => ({ id, label: approvalLabel(id) }))}
@@ -707,7 +713,7 @@ export function Composer({
                 aria-label={sendLabel}
                 aria-keyshortcuts="Enter"
                 title={`${sendLabel} (Enter) · ${sendHint}`}
-                disabled={archived || deliveryBusy || planBlocked || holdsImages || !hasContent}
+                disabled={archived || deliveryBusy || planBlocked || retryBlocked || holdsImages || !hasContent}
                 onClick={() => void submit()}
               >
                 {busyAction === "send" || busyAction === "queue" || busyAction === "compact" ? (

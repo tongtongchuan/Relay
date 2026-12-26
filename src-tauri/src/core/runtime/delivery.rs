@@ -3,6 +3,7 @@ use std::sync::atomic::Ordering;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use super::independent::{FirstSubmission, unknown_turn};
 use super::{
     COMMAND_TIMEOUT, PlanSupport, RuntimeState, ThreadRuntime, ensure_plan_mode_available,
     is_compact, resolve_collaboration_model, shutting_down_error,
@@ -14,7 +15,9 @@ use crate::codex::transport::RequestFailure;
 use crate::codex::{engine, mapping, presets};
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::ThreadEvent;
-use crate::core::model::{Attachment, QueuedMessage, SendOutcome, ThreadLifecycleStatus};
+use crate::core::model::{
+    ApprovalPreset, Attachment, FirstDelivery, QueuedMessage, SendOutcome, ThreadLifecycleStatus,
+};
 
 pub(super) fn delivery_error(failure: RequestFailure) -> CoreError {
     match failure {
@@ -41,6 +44,18 @@ struct PreparedTurn {
 }
 
 impl RuntimeState {
+    pub(super) fn check_permissions(&self, preset: ApprovalPreset) -> CoreResult<()> {
+        // Omitting sandboxPolicy inherits an earlier override. A config/read
+        // hint cannot certify that the live process reverted to its defaults.
+        if preset == ApprovalPreset::CodexDefault && self.permissions_overridden {
+            return Err(CoreError::new(
+                codes::PERMISSIONS_RESET,
+                "Cannot reset live Codex permissions. Choose an explicit preset before retrying.",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn busy(&self) -> bool {
         self.active_turn_id.is_some()
             || matches!(
@@ -281,6 +296,7 @@ impl ThreadRuntime {
         }
         let state_snapshot = {
             let state = self.state.lock().await;
+            state.check_permissions(state.options.approval_preset)?;
             (
                 state.options.clone(),
                 state.thread_model.clone(),
@@ -360,6 +376,9 @@ impl ThreadRuntime {
             .checked_cwd()
             .map_err(RequestFailure::Rejected)?;
         params.input = presets::build_user_input(text, attachments);
+        if params.approval.is_some() {
+            self.state.lock().await.permissions_overridden = true;
+        }
         let params =
             serde_json::to_value(params).map_err(|error| RequestFailure::Rejected(error.into()))?;
         if self.closing.load(Ordering::SeqCst) {
@@ -520,5 +539,48 @@ impl ThreadRuntime {
         state.queue = queue.clone();
         self.emit_state_event(&mut state, ThreadEvent::QueueChanged { items: queue });
         Ok(())
+    }
+}
+
+impl ThreadRuntime {
+    pub(super) async fn start_first_turn(&self, submission: FirstSubmission) -> CoreResult<()> {
+        let _options = self.gate.options.lock().await;
+        let FirstSubmission {
+            draft,
+            app_default,
+            plan,
+        } = submission;
+        let input = &draft.input;
+        let id = input.required_submission_id()?;
+        let current = self.state.lock().await.options.clone();
+        // An existing-session edit may have completed during model/Plan preflight.
+        // Resolve inheritance only after acquiring the same lock as that edit.
+        let requested = input
+            .options
+            .resolve(app_default, Some(current.approval_preset));
+        if current != requested || input.options.approval_preset.is_some() {
+            self.set_options(requested, Some(&draft)).await?;
+        }
+        let prepared = self.prepare_turn_locked(plan).await?;
+        self.store
+            .transition_start(id, FirstDelivery::Created, FirstDelivery::Uncertain)?;
+        match self
+            .submit_turn_locked(prepared, input.text.trim(), &input.attachments)
+            .await
+        {
+            Ok(_) => self
+                .store
+                .accept_first_turn(id, draft.revision)
+                .map_err(|_| unknown_turn()),
+            Err(RequestFailure::Rejected(error)) => {
+                self.store.transition_start(
+                    id,
+                    FirstDelivery::Uncertain,
+                    FirstDelivery::Created,
+                )?;
+                Err(error)
+            }
+            Err(failure) => Err(delivery_error(failure)),
+        }
     }
 }

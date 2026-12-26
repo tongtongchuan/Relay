@@ -12,9 +12,29 @@ Run this checklist on macOS, Windows, and Linux before promoting a release.
 
 ## Local database initialization
 
-- Use a disposable app data directory and a test Codex profile. Place a sample development `relay.db` in that directory and record its checksum. Confirm the first launch creates `relay-conversations.sqlite3` without importing the sample projects or settings.
-- Create a project, send a message, and save a new draft with an attachment. Restart twice. Check that the same conversation and draft remain, the old database checksum is unchanged, and unrelated work files are intact.
+- Use a disposable app data directory and a test Codex profile. Place sample development databases `relay.db` and `relay-conversations.sqlite3` in that directory and record their checksums. Confirm the first launch creates `relay-independent.sqlite3` without importing the sample projects or settings.
+- Create a project, send a message, and save a new draft with an attachment. Restart twice. Check that the same conversation and draft remain, both old checksums are unchanged, and unrelated work files are intact.
 - In a separate disposable profile, put a database with an unknown schema at the new filename. Confirm the native error dialog and log include the database path and reason. Dismiss the dialog and check that Relay exits with the database intact. The automated schema tests also inject a failure inside the creation transaction and retry on the same file.
+
+## Independent conversations
+
+- Start with no projects. Type a first message, attach an image, choose Plan and read-only access, then quit from the tray immediately. Restart and verify the draft and settings. Check that the working directory has not been created yet and that @ offers no files.
+- Double-click Send. Check for one dated subfolder inside the system Documents folder under Relay, one thread and one first turn. Repeat the title in a second conversation and verify a distinct folder. Check file search against a file present only in the other conversation.
+- Try setting the independent root to a conversation’s folder, a subfolder and an alias of either. Verify that Relay rejects each change. Check that locating a different conversation inside or above the first folder also fails.
+- Change the independent root in General. Rename a thread, reopen it, then open its folder from both the title bar and sidebar menu. Check the old path and verify a new thread uses the new root.
+- Press Ctrl/Cmd+N from a project and check the independent draft. Use the project plus button and menu to return to the project draft. Switch between both, open a notification and verify approvals and queued messages stay with their threads.
+- Move the disposable folder while Relay is closed. Reopen the conversation, locate the moved folder and retry. Verify the next turn uses the selected folder and does not change the permission preset.
+- Fork the whole conversation. Check the shared-folder notice and reopen the fork to verify the reminder by the folder button. Archive the fork, delete the source and check the shared folder survives. Restore the fork and verify its files. Deleting the last thread keeps files by default. Only test the optional trash action with an isolated test bin. Confirm no option appears for a replaced folder, a link, an overlapping project or an unavailable trash service.
+- Interrupt startup and first delivery using the scripted server. Retry explicit rejection, check persisted progress after restart and confirm a lost or malformed reply never sends a second request. Change the global permission default after a rejected first turn and verify the existing session keeps its original preset.
+- Interrupt publication before the folder is registered, move the published folder and restart. Verify that Send stays disabled until you locate the folder. Check that no duplicate is created.
+- Reject a first turn with explicit Full access, then change the session to Read only during retry preflight. Verify the outgoing sandbox is read-only. Change the app default to Full access, delete the empty thread and verify the open draft still retries with Read only.
+- Try more than 1,048,576 characters, including attachment paths. Check that the draft survives and no folder is created. After a definite first-turn rejection, restart with an unpersisted thread. Check that a confirmed missing rollout permits retry in the original folder and an inconclusive error keeps the original thread ID.
+- After a rejected first turn with an explicit sandbox, select Codex default. Verify that Relay blocks the live retry and offers an explicit preset. Select App default with Read only configured, reject the turn again, fail the first recovery read and edit the text after refresh. Change the global preset and restart. The next retry should still use Read only.
+- Test a read-only trash location and a failed move. Verify the failure notice identifies where to look for retained files. After relocating a folder, confirm that it is treated as user-selected and cannot be trashed.
+
+Linux only offers recycling with an existing private, writable FreeDesktop home trash on the same filesystem. macOS requires a file reference URL and a system trash location on the volume. Windows keeps the folder because this build has no verified recycle-only operation. Other unavailable or unverified configurations also keep the folder.
+
+The Linux 0.179.0 protocol probe used a temporary Codex profile, a read-only sandbox and a local offline model endpoint. It confirmed a turn acknowledgement and history item, single-root file search, whole-thread fork with the same cwd and parent ID, archive and unarchive. A separate oversized rejection left no rollout after restart. Relay reused the folder and the replacement turn recorded read-only access. The probes did not exercise a model response or a system trash service.
 
 ## Projects and threads
 

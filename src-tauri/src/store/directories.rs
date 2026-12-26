@@ -84,10 +84,10 @@ impl Store {
         restore_project_id: Option<i64>,
         now: i64,
     ) -> CoreResult<ProjectAddResult> {
-        let path = normalize_directory(path)?;
         let display_name = display_name.map(str::trim).filter(|name| !name.is_empty());
         let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let path = normalize_directory(path)?;
         let candidates = tx
             .prepare(
                 "SELECT p.id, p.display_name, p.removed_at FROM projects p
@@ -136,9 +136,9 @@ impl Store {
     }
 
     pub fn add_project_folder(&self, id: i64, path: &str) -> CoreResult<Project> {
-        let path = normalize_directory(path)?;
         let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let path = normalize_directory(path)?;
         if tx.execute("UPDATE projects SET folder_revision = folder_revision + 1 WHERE id = ?1 AND removed_at IS NULL", [id])? == 0 {
             return Err(missing_project());
         }
@@ -187,37 +187,72 @@ impl Store {
         Ok(())
     }
 
+    pub(super) fn check_working_path(conn: &Connection, path: &std::path::Path) -> CoreResult<()> {
+        let root = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key='independent_root'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .map(Into::into);
+        let database_dir = conn
+            .path()
+            .and_then(|p| std::path::Path::new(p).parent().map(ToOwned::to_owned));
+        crate::core::directories::check_working_path(path, root, database_dir)
+    }
+
     pub fn register_directory(&self, path: &str, source: DirectorySource) -> CoreResult<Directory> {
+        use super::independent::{Destination, check_isolation};
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let path = normalize_directory(path)?;
-        let conn = self.conn.lock();
+        check_isolation(&tx, std::path::Path::new(&path), Destination::Registration)?;
+        let directory = Self::insert_directory_in(&tx, path, source, None)?;
+        tx.commit()?;
+        Ok(directory)
+    }
+
+    pub(super) fn insert_directory_in(
+        conn: &Connection,
+        path: String,
+        source: DirectorySource,
+        identity: Option<String>,
+    ) -> CoreResult<Directory> {
         let origin = match source {
             DirectorySource::Relay => "relay",
             DirectorySource::User => "user",
         };
         conn.execute(
-            "INSERT INTO directories(path, source) VALUES (?1, ?2)",
-            params![path, origin],
+            "INSERT INTO directories(path, source, identity) VALUES (?1, ?2, ?3)",
+            params![path, origin, identity],
         )?;
         Ok(Directory {
             id: conn.last_insert_rowid(),
             path,
             source,
+            identity,
         })
     }
 
     pub fn get_directory(&self, id: i64) -> CoreResult<Directory> {
         let conn = self.conn.lock();
-        let (path, source): (String, String) = conn.query_row(
-            "SELECT path, source FROM directories WHERE id = ?1",
+        let (path, source, identity): (String, String, Option<String>) = conn.query_row(
+            "SELECT path, source, identity FROM directories WHERE id = ?1 AND trashed=0",
             [id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         let source = match source.as_str() {
             "relay" => DirectorySource::Relay,
             "user" => DirectorySource::User,
             _ => return Err(CoreError::internal("Unknown directory source")),
         };
-        Ok(Directory { id, path, source })
+        Ok(Directory {
+            id,
+            path,
+            source,
+            identity,
+        })
     }
 
     pub fn resolve_target(
@@ -225,7 +260,12 @@ impl Store {
         target: &ConversationTarget,
     ) -> CoreResult<Option<SessionLocation>> {
         let project_id = match target {
-            ConversationTarget::NewIndependent => return Ok(None),
+            ConversationTarget::NewIndependent => {
+                return self
+                    .draft_directory_id()?
+                    .map(|id| self.directory_location(id))
+                    .transpose();
+            }
             ConversationTarget::NewProject { project_id } => *project_id,
             ConversationTarget::Session { thread_id } => {
                 let session = self.visible_session(thread_id)?;

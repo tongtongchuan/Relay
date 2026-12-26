@@ -1,6 +1,9 @@
 import { useEffect } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
+import { resolveLanguage, translate } from "../i18n";
+import { errorMessage } from "../lib/errors";
+import { flushDrafts } from "./useComposerInput";
 import { queryKeys } from "../lib/queries";
 import type { AppNotification, CoreEvent, SessionScope } from "../lib/ipc";
 import { useAppStore } from "../stores/appStore";
@@ -73,7 +76,15 @@ export function useCoreEvents() {
 
     void Promise.all([
       ipc.subscribe(handleCoreEvent),
-      ipc.subscribeQuitRequested(() => {
+      ipc.subscribeQuitRequested((running) => {
+        if (running === false) {
+          void flushDrafts(ipc).then(() => ipc.appConfirmQuit(false)).catch((error) => {
+            const app = useAppStore.getState();
+            const language = resolveLanguage(app.settings?.language);
+            app.showToast(errorMessage(error, (key) => translate(language, key)), "error");
+          });
+          return;
+        }
         const app = useAppStore.getState();
         app.setSettingsOpen(false);
         app.setQuitPromptAction("quit");

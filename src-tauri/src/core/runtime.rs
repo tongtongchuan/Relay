@@ -1,4 +1,5 @@
 mod delivery;
+mod independent;
 mod open;
 
 use open::OpenOperation;
@@ -31,10 +32,10 @@ use crate::core::events::{
     AppNotification, CoreEvent, CoreEventSink, NotificationKind, ThreadEvent,
 };
 use crate::core::model::{
-    ApprovalPreset, Attachment, ConversationTarget, DraftInput, PendingRequest, PendingRequestKind,
-    PendingResponse, QueuedMessage, SendOutcome, Session, SessionLocation, SessionScope,
-    ThreadGoal, ThreadLifecycleStatus, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot,
-    TimelineItem, TimelineItemKind, validate_reference_delivery,
+    ApprovalPreset, Attachment, ConversationTarget, Draft, DraftInput, PendingRequest,
+    PendingRequestKind, PendingResponse, QueuedMessage, SendOutcome, Session, SessionLocation,
+    SessionScope, ThreadGoal, ThreadLifecycleStatus, ThreadOptions, ThreadOptionsUpdate,
+    ThreadSnapshot, TimelineItem, TimelineItemKind, validate_reference_delivery,
 };
 use crate::store::Store;
 
@@ -55,6 +56,7 @@ struct RuntimeInner {
     runtimes: AsyncMutex<HashMap<String, Arc<ThreadRuntime>>>,
     projects: SyncMutex<ProjectRegistrations>,
     open_gates: SyncMutex<HashMap<String, Arc<OpenGate>>>,
+    independent: AsyncMutex<()>,
     shutdown_lock: AsyncMutex<()>,
     shutdown_in_progress: AtomicBool,
     shutdown_epoch: AtomicU64,
@@ -184,6 +186,8 @@ struct RuntimeState {
     thread_model: Option<String>,
     thread_reasoning_effort: Option<String>,
     codex_approval_preset: Option<ApprovalPreset>,
+    // Codex retains thread/turn overrides for the lifetime of this process.
+    permissions_overridden: bool,
     goal: Option<ThreadGoal>,
     title: Option<String>,
     items: Vec<TimelineItem>,
@@ -223,6 +227,7 @@ struct ThreadRuntime {
     // claim. Delivery acquires op, options, then queue in that order.
     queue: AsyncMutex<()>,
     pending_raw: SyncMutex<HashMap<String, PendingEntry>>,
+    first_delivery: independent::PendingDelivery,
     closing: AtomicBool,
     gate: Arc<OpenGate>,
 }
@@ -247,6 +252,7 @@ impl RuntimeService {
                 runtimes: AsyncMutex::new(HashMap::new()),
                 projects: SyncMutex::new(ProjectRegistrations::default()),
                 open_gates: SyncMutex::new(HashMap::new()),
+                independent: AsyncMutex::new(()),
                 shutdown_lock: AsyncMutex::new(()),
                 shutdown_in_progress: AtomicBool::new(false),
                 shutdown_epoch: AtomicU64::new(0),
@@ -298,7 +304,15 @@ impl RuntimeService {
             // A catalog read can issue an archive correction. It belongs to
             // the same cancellable operation as resume and registration.
             let session = self.catalog.reconcile_archive(&session.thread_id).await?;
-            self.open_thread_inner(&session, &open).await
+            self.open_thread_inner(&session, &open)
+                .await?
+                .ok_or_else(|| {
+                    self.inner.event_sink.sessions_changed(session.scope());
+                    CoreError::new(
+                        codes::SESSION_MISSING,
+                        "Codex has no rollout for this thread",
+                    )
+                })
         })
         .await
     }
@@ -315,11 +329,13 @@ impl RuntimeService {
         runtime.snapshot().await
     }
 
+    // None is reserved for a definitive no-rollout response to thread/resume.
+    // An index miss, failed read or transport error cannot establish this.
     async fn open_thread_inner(
         &self,
         session: &Session,
         open: &OpenOperation<'_>,
-    ) -> CoreResult<ThreadSnapshot> {
+    ) -> CoreResult<Option<ThreadSnapshot>> {
         let thread_id = session.thread_id.as_str();
         let location = &open.lifetime.location;
         if session.is_archived() {
@@ -345,16 +361,10 @@ impl RuntimeService {
                 // Resume for live state only; thread/read below is the authoritative history.
                 exclude_turns: Some(true),
             };
-            transport
-                .request::<ThreadResumeResponse>(
-                    "thread/resume",
-                    serde_json::to_value(params)?,
-                    Some(OPEN_TIMEOUT),
-                )
-                .await
+            transport.resume_thread(params, OPEN_TIMEOUT).await
         };
 
-        let mut resume = match resume_thread().await {
+        let resume = match resume_thread().await {
             Ok(response) => response,
             Err(error) if is_archived_error(&error) && !session.is_archived() => {
                 // Relay is authoritative for archive state. A stale Codex archive flag is
@@ -391,6 +401,11 @@ impl RuntimeService {
                 }
                 return Err(error);
             }
+        };
+
+        let Some(mut resume) = resume else {
+            transport.close().await;
+            return Ok(None);
         };
 
         let mut thread = match transport
@@ -453,7 +468,9 @@ impl RuntimeService {
         );
         runtime_state.codex_approval_preset = mapping::thread_approval_hint(&resume.permissions);
 
-        open.register(transport, runtime_state).await
+        runtime_state.permissions_overridden =
+            session.options.approval_preset != ApprovalPreset::CodexDefault;
+        open.register(transport, runtime_state).await.map(Some)
     }
 
     pub async fn start_thread(
@@ -480,11 +497,16 @@ impl RuntimeService {
             ));
         }
         validate_reference_delivery(&input.references)?;
+        if matches!(target, ConversationTarget::NewIndependent) {
+            return self.start_independent(input, shutdown_epoch).await;
+        }
         let lifetime = self.target_lifetime(target)?;
         let location = &lifetime.location;
         let submitted_draft = self.inner.store.get_draft(target)?;
         let settings = self.inner.store.get_settings()?;
-        let options = input.options.resolve(settings.default_approval_preset);
+        let options = input
+            .options
+            .resolve(settings.default_approval_preset, None);
         let (transport, plan_support) = tokio::select! {
             biased;
             _ = wait_for_generation_change(&mut shutdown_cancel, shutdown_epoch) => {
@@ -506,17 +528,9 @@ impl RuntimeService {
         }
         let response = match lifetime
             .run(async {
-                let params = ThreadStartParams {
-                    overrides: presets::thread_overrides(&options),
-                    cwd: Some(location.checked_cwd()?.to_owned()),
-                    ephemeral: None,
-                };
+                let params = thread_start_params(location, &options)?;
                 transport
-                    .request::<ThreadStartResponse>(
-                        "thread/start",
-                        serde_json::to_value(params)?,
-                        Some(OPEN_TIMEOUT),
-                    )
+                    .request::<ThreadStartResponse>("thread/start", params, Some(OPEN_TIMEOUT))
                     .await
             })
             .await
@@ -527,45 +541,14 @@ impl RuntimeService {
                 return Err(error);
             }
         };
-        let ThreadStartResponse {
-            thread,
-            permissions,
-            model: response_model,
-            reasoning_effort: response_reasoning_effort,
-        } = response;
-        if thread.id.trim().is_empty() {
-            let _ = transport.close().await;
-            return Err(CoreError::new(
-                codes::CODEX_PROTOCOL_ERROR,
-                "Codex did not return a thread id",
-            ));
-        }
-        let thread_id = thread.id.clone();
+        let (session, mut runtime_state) = new_session_state(response, location, options);
+        let thread_id = session.thread_id.clone();
         if self.shutdown_started(shutdown_epoch) {
             let _ = transport.close().await;
             let _ = self.inner.engine.delete_thread(&thread_id).await;
             return Err(shutting_down_error());
         }
-        let now = mapping::now_ms();
-        let session = Session {
-            forked_from: thread.forked_from_id.clone(),
-            last_opened_at: Some(now),
-            ..Session::new(thread_id.clone(), location, options.clone(), now)
-        };
-        let thread_model = response_model.or(thread.model.clone());
-        let thread_reasoning_effort = response_reasoning_effort.or(thread.reasoning_effort.clone());
-        let mut runtime_state = state_from_thread(
-            &thread,
-            options,
-            thread_model,
-            thread_reasoning_effort,
-            None,
-            Vec::new(),
-            false,
-        );
         runtime_state.status = ThreadLifecycleStatus::Starting;
-        runtime_state.codex_approval_preset = mapping::thread_approval_hint(&permissions);
-
         let runtime = Arc::new(ThreadRuntime::new(
             &self.inner,
             thread_id.clone(),
@@ -721,7 +704,7 @@ impl RuntimeService {
         }
         let _publication = gate.publication.lock().await;
         if let Some(runtime) = self.registered_runtime(thread_id).await {
-            let update = runtime.set_options(options).await?;
+            let update = runtime.set_options(options, None).await?;
             if runtime.transport.is_closed() {
                 self.inner
                     .event_sink
@@ -786,6 +769,21 @@ impl RuntimeService {
     }
 
     pub async fn fork(&self, thread_id: &str) -> CoreResult<ThreadSnapshot> {
+        // Serialize publication with relocation, which locks all sibling
+        // runtimes. A delete cannot pass its sharing check during a fork.
+        let independent = if self
+            .inner
+            .store
+            .visible_session(thread_id)?
+            .directory_id
+            .is_some()
+        {
+            Some(self.inner.independent.lock().await)
+        } else {
+            None
+        };
+        let gate = self.open_gate_for(thread_id);
+        let _source = gate.lock.read().await;
         let lifetime = self.target_lifetime(&ConversationTarget::session(thread_id))?;
         let session = self.inner.store.visible_session(thread_id)?;
         let location = &lifetime.location;
@@ -800,7 +798,7 @@ impl RuntimeService {
             )
             .await?;
         let new_thread_id = response.thread.id.clone();
-        if new_thread_id.trim().is_empty() {
+        if new_thread_id.trim().is_empty() || new_thread_id == thread_id {
             return Err(CoreError::new(
                 codes::CODEX_PROTOCOL_ERROR,
                 "Codex did not return a forked thread id",
@@ -821,6 +819,8 @@ impl RuntimeService {
             lifetime.check()?;
             self.inner.store.insert_session(&forked_session)?;
         }
+        drop(_source);
+        drop(independent);
         let result = lifetime.run(self.open_thread(&new_thread_id)).await;
         self.inner.event_sink.sessions_changed(session.scope());
         result
@@ -1134,7 +1134,7 @@ impl RuntimeService {
         let mut running = Vec::new();
         for runtime in candidates {
             let state = runtime.state.lock().await;
-            if state.busy() {
+            if state.busy() || runtime.first_delivery.is_pending() {
                 running.push(runtime.thread_id.clone());
             }
         }
@@ -1226,6 +1226,7 @@ impl ThreadRuntime {
             op: AsyncMutex::new(()),
             queue: AsyncMutex::new(()),
             pending_raw: SyncMutex::new(HashMap::new()),
+            first_delivery: independent::PendingDelivery::default(),
             closing: AtomicBool::new(false),
             gate,
         }
@@ -2004,7 +2005,11 @@ impl ThreadRuntime {
         Ok(())
     }
 
-    async fn set_options(&self, options: ThreadOptions) -> CoreResult<ThreadOptionsUpdate> {
+    async fn set_options(
+        &self,
+        options: ThreadOptions,
+        draft: Option<&Draft>,
+    ) -> CoreResult<ThreadOptionsUpdate> {
         if self.read_only {
             return Err(CoreError::new(
                 codes::THREAD_READ_ONLY,
@@ -2017,9 +2022,10 @@ impl ThreadRuntime {
         if self.closing.load(Ordering::SeqCst) {
             return Err(CoreError::new(codes::THREAD_NOT_READY, "Thread is closing"));
         }
+        state.check_permissions(options.approval_preset)?;
         let session = self
             .store
-            .update_session_options(&self.thread_id, &options)?;
+            .apply_session_options(&self.thread_id, &options, draft)?;
         state.options = options;
         let effective_model = state
             .options
@@ -2373,6 +2379,41 @@ fn live_lifecycle(
     }
 }
 
+fn thread_start_params(location: &SessionLocation, options: &ThreadOptions) -> CoreResult<Value> {
+    Ok(serde_json::to_value(ThreadStartParams {
+        overrides: presets::thread_overrides(options),
+        cwd: Some(location.checked_cwd()?.to_owned()),
+        ephemeral: None,
+    })?)
+}
+
+fn new_session_state(
+    response: ThreadStartResponse,
+    location: &SessionLocation,
+    options: ThreadOptions,
+) -> (Session, RuntimeState) {
+    let thread = response.thread;
+    let now = mapping::now_ms();
+    let session = Session {
+        forked_from: thread.forked_from_id.clone(),
+        last_opened_at: Some(now),
+        ..Session::new(thread.id.clone(), location, options.clone(), now)
+    };
+    let mut state = state_from_thread(
+        &thread,
+        options,
+        response.model.or(thread.model.clone()),
+        response
+            .reasoning_effort
+            .or(thread.reasoning_effort.clone()),
+        None,
+        Vec::new(),
+        false,
+    );
+    state.codex_approval_preset = mapping::thread_approval_hint(&response.permissions);
+    (session, state)
+}
+
 fn state_from_thread(
     thread: &protocol::Thread,
     options: ThreadOptions,
@@ -2382,12 +2423,14 @@ fn state_from_thread(
     queue: Vec<QueuedMessage>,
     plan_mode_active: bool,
 ) -> RuntimeState {
+    let permissions_overridden = options.approval_preset != ApprovalPreset::CodexDefault;
     let lifecycle = terminal_lifecycle(thread.turns.last());
     RuntimeState {
         options,
         thread_model,
         thread_reasoning_effort,
         codex_approval_preset: None,
+        permissions_overridden,
         goal,
         title: thread.name.clone(),
         items: mapping::map_history(thread),

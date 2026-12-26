@@ -13,6 +13,7 @@ export const queryKeys = {
   projects: ["projects"] as const,
   sessions: (scope: SessionScope) => ["sessions", scope] as const,
   archivedHistory: (threadId: string, archivedAt: number) => ["archived-history", threadId, archivedAt] as const,
+  location: (target: ConversationTarget) => ["location", target] as const,
   draft: (target: ConversationTarget | null) => ["draft", target] as const,
   models: ["models"] as const,
   collaborationModes: ["collaboration-modes"] as const,

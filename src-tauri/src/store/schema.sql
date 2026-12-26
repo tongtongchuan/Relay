@@ -20,8 +20,24 @@ CREATE TABLE project_folders (
 
 CREATE TABLE directories (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    path TEXT NOT NULL UNIQUE CHECK (path <> ''),
-    source TEXT NOT NULL CHECK (source IN ('relay', 'user'))
+    path TEXT NOT NULL CHECK (path <> ''),
+    source TEXT NOT NULL CHECK (source IN ('relay', 'user')),
+    identity TEXT,
+    trashed INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE UNIQUE INDEX idx_directory_path ON directories(path) WHERE trashed=0;
+
+-- Keep receipts after session deletion so a delayed request cannot resurrect it.
+CREATE TABLE independent_starts (
+    submission_id TEXT PRIMARY KEY NOT NULL,
+    candidate TEXT UNIQUE,
+    directory_id INTEGER UNIQUE REFERENCES directories(id),
+    thread_id TEXT UNIQUE,
+    phase TEXT NOT NULL CHECK (phase IN ('reserved','allocated','starting','created','uncertain','accepted')),
+    CHECK ((phase = 'reserved') = (candidate IS NOT NULL)),
+    CHECK ((phase = 'reserved') = (directory_id IS NULL)),
+    CHECK ((phase IN ('created','uncertain','accepted')) = (thread_id IS NOT NULL))
 );
 
 CREATE TABLE sessions (

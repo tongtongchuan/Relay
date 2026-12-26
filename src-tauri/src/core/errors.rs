@@ -2,6 +2,13 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 
 pub mod codes {
+    pub const DIRECTORY_OVERLAP: &str = "directory.overlap";
+    pub const DIRECTORY_INVALID: &str = "directory.invalid";
+    pub const ALREADY_SENT: &str = "thread.already_sent";
+    pub const INPUT_TOO_LARGE: &str = "thread.input_too_large";
+    pub const PERMISSIONS_RESET: &str = "thread.permissions_reset";
+    pub const OPTIONS_INVALID: &str = "thread.options_invalid";
+    pub const START_UNCERTAIN: &str = "thread.start_uncertain";
     pub const CODEX_MISSING: &str = "codex.missing";
     pub const CODEX_VERSION_TOO_OLD: &str = "codex.version_too_old";
     pub const CODEX_NOT_LOGGED_IN: &str = "codex.not_logged_in";

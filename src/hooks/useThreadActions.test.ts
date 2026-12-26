@@ -34,6 +34,17 @@ describe("thread navigation", () => {
     });
   });
 
+  it("explains shared file changes only when forking an independent conversation", async () => {
+    useAppStore.getState().setSettings({ ...sampleSettings, language: "en" });
+    const ipc = createMockIpc();
+    vi.mocked(ipc.threadFork).mockResolvedValueOnce(makeSnapshot({ projectId: null, directoryId: 3 }));
+    const { result } = renderHook(useThreadActions, { wrapper: createProviders(ipc) });
+    await act(async () => { await result.current.forkThread("solo"); });
+    expect(useAppStore.getState().toast?.message).toContain("File changes are visible in both");
+    await act(async () => { await result.current.forkThread("project"); });
+    expect(useAppStore.getState().toast?.message).toBe("Thread forked");
+  });
+
   it("ignores a late options reply after a newer sequenced change", async () => {
     const snapshot = makeSnapshot();
     const store = useThreadStore.getState();

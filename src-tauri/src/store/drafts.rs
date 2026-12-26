@@ -2,7 +2,7 @@ use rusqlite::{OptionalExtension, params};
 
 use super::{Store, json_column};
 use crate::core::errors::{CoreError, CoreResult};
-use crate::core::model::{ConversationTarget, Draft, DraftInput};
+use crate::core::model::{ConversationTarget, Draft, DraftInput, FirstDelivery};
 
 fn keys(target: &ConversationTarget) -> (Option<i64>, Option<&str>) {
     match target {
@@ -14,22 +14,32 @@ fn keys(target: &ConversationTarget) -> (Option<i64>, Option<&str>) {
 
 impl Store {
     pub fn get_draft(&self, target: &ConversationTarget) -> CoreResult<Option<Draft>> {
-        self.conn.lock().query_row(
+        let conn = self.conn.lock();
+        let mut draft = conn.query_row(
             "SELECT revision, input_json, updated_at FROM drafts WHERE project_id IS ?1 AND thread_id IS ?2",
             keys(target),
             |row| Ok(Draft {
+                recovery: None,
                 target: target.clone(),
                 revision: row.get(0)?,
                 input: json_column(row, 1)?,
                 updated_at: row.get(2)?,
             }),
-        ).optional().map_err(Into::into)
+        ).optional()?;
+        if *target == ConversationTarget::NewIndependent
+            && let Some(value) = &mut draft
+            && let Some(id) = value.input.submission_id
+            && let Some(start) = Self::first_start_in(&conn, id)?
+        {
+            value.recovery = Some(start.recovery());
+        }
+        Ok(draft)
     }
 
     pub fn save_draft(
         &self,
         target: &ConversationTarget,
-        input: DraftInput,
+        mut input: DraftInput,
         now: i64,
     ) -> CoreResult<Draft> {
         let (project, thread) = keys(target);
@@ -38,13 +48,46 @@ impl Store {
                 "Existing conversations own their thread options",
             ));
         }
-        let revision = self.conn.lock().query_row(
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut recovery = None;
+        if let Some(id) = input.submission_id {
+            if *target != ConversationTarget::NewIndependent {
+                return Err(CoreError::invalid_request("Invalid draft submission"));
+            }
+            recovery = Self::first_start_in(&tx, id)?.map(|start| start.recovery());
+            let phase = recovery.as_ref().map(|receipt| receipt.phase);
+            if phase == Some(FirstDelivery::Accepted) {
+                return Err(CoreError::new(
+                    crate::core::errors::codes::ALREADY_SENT,
+                    "The first message has already been sent",
+                ));
+            }
+            if phase == Some(FirstDelivery::Allocated) && input.options.approval_preset.is_none() {
+                // A text edit may have been queued before the empty thread was
+                // detached. Null still inherits the pinned preset. An explicit
+                // change, including AppDefault, supersedes it.
+                input.options.approval_preset = tx
+                    .query_row(
+                        "SELECT json_quote(json_extract(input_json,'$.options.approvalPreset'))
+                     FROM drafts WHERE project_id IS NULL AND thread_id IS NULL
+                       AND json_extract(input_json,'$.submissionId')=?1",
+                        [id.to_string()],
+                        |row| json_column(row, 0),
+                    )
+                    .optional()?
+                    .flatten();
+            }
+        }
+        let revision = tx.query_row(
             "INSERT OR REPLACE INTO drafts (project_id, thread_id, input_json, updated_at)
              VALUES (?1, ?2, ?3, ?4) RETURNING revision",
             params![project, thread, serde_json::to_string(&input)?, now],
             |row| row.get(0),
         )?;
+        tx.commit()?;
         Ok(Draft {
+            recovery,
             target: target.clone(),
             revision,
             input,

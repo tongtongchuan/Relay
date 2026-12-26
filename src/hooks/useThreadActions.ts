@@ -3,7 +3,7 @@ import { createStore, useStore, type StoreApi } from "zustand";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { useI18n } from "../i18n";
-import { sessionScope } from "../lib/conversations";
+import { independentTarget, sessionScope } from "../lib/conversations";
 import { errorMessage } from "../lib/errors";
 import type {
   ConversationTarget,
@@ -99,7 +99,11 @@ export function useThreadActions() {
     [persistSettings],
   );
 
-  const newThread = selectProject;
+  const newThread = useCallback((projectId: number | null) => {
+    if (projectId !== null) return selectProject(projectId);
+    useAppStore.getState().setActiveProjectId(null);
+    persistSettings({ clearLastProject: true, clearLastThread: true });
+  }, [persistSettings, selectProject]);
 
   const openThread = useCallback(
     async (threadId: string): Promise<ThreadSnapshot> => {
@@ -180,7 +184,10 @@ export function useThreadActions() {
     async (threadId: string) => {
       const { navigationRevision } = useAppStore.getState();
       const snapshot = publishNewThread(await ipc.threadFork(threadId), navigationRevision);
-      useAppStore.getState().showToast(t("sidebar.threadForked"), "success");
+      const shared = snapshot.directoryId != null;
+      useAppStore.getState().showToast(
+        t(shared ? "directory.forkShared" : "sidebar.threadForked"), "success", shared ? 6500 : undefined,
+      );
       return snapshot;
     },
     [ipc, publishNewThread, t],
@@ -216,9 +223,10 @@ export function useThreadActions() {
   );
 
   const deleteThread = useCallback(
-    async (threadId: string, cleanupOnly = false) => {
-      if (cleanupOnly) await ipc.threadCleanupMissing(threadId);
-      else await ipc.threadDelete(threadId);
+    async (threadId: string, cleanupOnly = false, trashPath?: string) => {
+      const retainedPath = cleanupOnly
+        ? await ipc.threadCleanupMissing(threadId).then(() => null)
+        : await ipc.threadDelete(threadId, trashPath);
       useThreadStore.getState().removeThread(threadId);
       const app = useAppStore.getState();
       if (app.activeThreadId === threadId) {
@@ -226,9 +234,11 @@ export function useThreadActions() {
         persistSettings({ clearLastThread: true });
       }
       invalidateSessions(threadId);
-      app.showToast(t("sidebar.threadDeleted"), "success");
+      void queryClient.invalidateQueries({ queryKey: queryKeys.draft(independentTarget) });
+      if (retainedPath) app.showToast(t("directory.trashFailed", { path: retainedPath }), "error", 8000);
+      else app.showToast(t("sidebar.threadDeleted"), "success");
     },
-    [invalidateSessions, ipc, persistSettings, t],
+    [invalidateSessions, ipc, persistSettings, queryClient, t],
   );
 
   const openSubagent = useCallback(

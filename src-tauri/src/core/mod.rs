@@ -1,3 +1,4 @@
+pub(crate) mod attachments;
 pub mod catalog;
 pub mod directories;
 pub mod errors;

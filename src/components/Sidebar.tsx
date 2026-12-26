@@ -34,9 +34,13 @@ import { DropdownMenu, MenuItems, type MenuAction } from "./ui/Menu";
 import { RelayMark } from "./ui/Logo";
 import { StatusDot } from "./ui/Status";
 
+type ThreadAction = (projectId: number | null, session: SessionSummary) => void;
+
 export interface SidebarProps {
   projects: Project[];
   sessionsByProject: Record<number, SessionSummary[]>;
+  independentSessions: SessionSummary[];
+  onOpenThreadFolder: (threadId: string) => void;
   activeProjectId: number | null;
   activeThreadId: string | null;
   threadStates: Record<string, ThreadReplica>;
@@ -50,17 +54,17 @@ export interface SidebarProps {
   onAddProject: () => void;
   onSelectProject: (projectId: number) => void;
   onSelectThread: (projectId: number | null, threadId: string) => void;
-  onNewThread: (projectId: number) => void;
+  onNewThread: (projectId: number | null) => void;
   onRenameProject: (project: Project) => void;
   onRemoveProject: (project: Project) => void;
   onOpenProjectFolder: (project: Project) => void;
-  onRenameThread: (projectId: number, session: SessionSummary) => void;
-  onForkThread: (projectId: number, session: SessionSummary) => void;
-  onArchiveThread: (projectId: number, session: SessionSummary) => void;
-  onUnarchiveThread: (projectId: number, session: SessionSummary) => void;
-  onDeleteThread: (projectId: number, session: SessionSummary) => void;
-  onInterruptThread: (projectId: number, session: SessionSummary) => void;
-  onCleanupThread: (projectId: number, session: SessionSummary) => void;
+  onRenameThread: ThreadAction;
+  onForkThread: ThreadAction;
+  onArchiveThread: ThreadAction;
+  onUnarchiveThread: ThreadAction;
+  onDeleteThread: ThreadAction;
+  onInterruptThread: ThreadAction;
+  onCleanupThread: ThreadAction;
   onToggleProjectCollapsed: (projectId: number) => void;
   onToggleArchived: () => void;
   onOpenSettings: () => void;
@@ -78,6 +82,8 @@ interface ContextMenuState {
 export function Sidebar({
   projects,
   sessionsByProject,
+  independentSessions,
+  onOpenThreadFolder,
   activeProjectId,
   activeThreadId,
   threadStates,
@@ -151,12 +157,9 @@ export function Sidebar({
 
   const normalizedFilter = filterText.trim().toLowerCase();
   const pendingThreads = useMemo(
-    () => projects.flatMap(({ id }) =>
-      (sessionsByProject[id] ?? []).filter(({ session }) =>
-        threadStates[session.threadId]?.snapshot.pendingRequests.length > 0,
-      ),
-    ),
-    [projects, sessionsByProject, threadStates],
+    () => projects.flatMap(({ id }) => sessionsByProject[id] ?? []).concat(independentSessions)
+      .filter(({ session }) => threadStates[session.threadId]?.snapshot.pendingRequests.length > 0),
+    [projects, sessionsByProject, independentSessions, threadStates],
   );
 
   const nextWaiting = () => {
@@ -176,9 +179,9 @@ export function Sidebar({
     });
   };
 
-  const { projectViews, archived } = useMemo(() => {
+  const { projectViews, independent, archived } = useMemo(() => {
     const projectViews: { project: Project; active: SessionSummary[] }[] = [];
-    const archived: { project: Project; summary: SessionSummary }[] = [];
+    const archived: { project: Project | null; summary: SessionSummary }[] = [];
     for (const project of projects) {
       const projectMatches = !normalizedFilter || project.displayName.toLowerCase().includes(normalizedFilter);
       const active: SessionSummary[] = [];
@@ -195,15 +198,21 @@ export function Sidebar({
         projectViews.push({ project, active });
       }
     }
+    const independent = independentSessions.filter((summary) => {
+      if (!summary.title.toLowerCase().includes(normalizedFilter)) return false;
+      if (summary.session.archivedAt == null) return true;
+      archived.push({ project: null, summary });
+      return false;
+    });
     archived.sort((a, b) => (b.summary.session.archivedAt ?? 0) - (a.summary.session.archivedAt ?? 0));
-    return { projectViews, archived };
-  }, [projects, sessionsByProject, normalizedFilter]);
+    return { projectViews, independent, archived };
+  }, [projects, sessionsByProject, independentSessions, normalizedFilter]);
 
   // Matching archived threads are visible during search without changing the saved expansion.
   const archivedOpen = archivedExpanded || Boolean(normalizedFilter);
 
   const buildThreadActions = (
-    projectId: number,
+    projectId: number | null,
     summary: SessionSummary,
   ): MenuAction[] => {
     const { session } = summary;
@@ -234,6 +243,12 @@ export function Sidebar({
         icon: GitFork,
         onSelect: () => onForkThread(projectId, summary),
       },
+      ...(projectId === null ? [{
+        id: "folder",
+        label: t("sidebar.menu.openFolder"),
+        icon: FolderOpen,
+        onSelect: () => onOpenThreadFolder(session.threadId),
+      }] : []),
       archived
         ? {
             id: "unarchive",
@@ -268,8 +283,9 @@ export function Sidebar({
     ];
   };
 
-  const renderThreadRow = (project: Project, summary: SessionSummary) => {
-    const projectId = project.id;
+  const renderThreadRow = (project: Project | null, summary: SessionSummary) => {
+    const projectId = project?.id ?? null;
+    const owner = project?.displayName ?? t("sidebar.independent");
     const { session } = summary;
     const selected = activeThreadId === session.threadId;
     const replica = threadStates[session.threadId];
@@ -304,7 +320,7 @@ export function Sidebar({
           <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-warning" aria-hidden="true" />
           <span className="min-w-0 flex-1 truncate">
             {summary.title || t("sidebar.missing")}
-            {session.archivedAt != null && <span className="block truncate text-[11px]">{project.displayName}</span>}
+            {session.archivedAt != null && <span className="block truncate text-[11px]">{owner}</span>}
           </span>
           <span className="shrink-0 text-[10px] text-muted-2">{t("sidebar.missing")}</span>
           <Button
@@ -353,8 +369,8 @@ export function Sidebar({
           <span className="min-w-0 flex-1">
             <span className="block truncate text-[13.5px]">{title}</span>
             {session.archivedAt != null && (
-              <span className="block truncate text-[11.5px] font-normal text-muted" title={primaryPath(project)}>
-                {project.displayName}
+              <span className="block truncate text-[11.5px] font-normal text-muted" title={project ? primaryPath(project) : owner}>
+                {owner}
               </span>
             )}
           </span>
@@ -406,8 +422,7 @@ export function Sidebar({
         <Button
           variant="ghost"
           className="reveal-row mt-1 w-full justify-start gap-3 px-1.5 text-[13.5px] text-ink"
-          disabled={activeProjectId == null}
-          onClick={() => activeProjectId != null && onNewThread(activeProjectId)}
+          onClick={() => onNewThread(null)}
         >
           <SquarePen className="size-4 text-accent" aria-hidden="true" />
           {t("sidebar.newThread")}
@@ -483,7 +498,7 @@ export function Sidebar({
               {t("sidebar.noProjectsDescription")}
             </p>
           </div>
-        ) : !projectViews.length && !archived.length ? (
+        ) : !projectViews.length && !independent.length && !archived.length ? (
           <div className="mx-2 mt-6 text-center text-xs text-muted">
             {t("sidebar.noMatches")}
           </div>
@@ -590,6 +605,12 @@ export function Sidebar({
               );
             })}
           </div>
+        )}
+        {independent.length > 0 && (
+          <section className="mt-5" aria-label={t("sidebar.independent")}>
+            <h2 className="mb-1 pl-1.5 text-xs font-medium text-muted">{t("sidebar.independent")}</h2>
+            {independent.map((summary) => renderThreadRow(null, summary))}
+          </section>
         )}
       </div>
 

@@ -1,10 +1,9 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { useQueries, useQueryClient } from "@tanstack/react-query";
-import { PanelLeftOpen } from "lucide-react";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { useThreadActions } from "../hooks/useThreadActions";
 import { useI18n } from "../i18n";
-import { projectTarget, sessionScope } from "../lib/conversations";
+import { independentTarget, projectTarget, sessionTarget, sessionScope } from "../lib/conversations";
 import { errorMessage } from "../lib/errors";
 import { useIpc } from "../lib/ipc/context";
 import type { Project, ProjectRestoreCandidate, SessionSummary } from "../lib/ipc";
@@ -67,7 +66,17 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
   const [prompt, setPrompt] = useState<PromptState>(null);
   const [confirm, setConfirm] = useState<ConfirmState>(null);
   const [openingNotification, setOpeningNotification] = useState(false);
+  const navigationRevision = useAppStore((state) => state.navigationRevision);
   const restoredRef = useRef(false);
+  const [trashPath, setTrashPath] = useState<string>();
+  const deleteId = confirm?.kind === "deleteThread" ? confirm.threadId : null;
+  const trash = useQuery({
+    queryKey: ["trash-candidate", deleteId],
+    queryFn: () => ipc.trashCandidate(deleteId!),
+    enabled: !!deleteId,
+    gcTime: 0,
+    retry: false,
+  });
   const restoredThreadRef = useRef(false);
   const restoreRevisionRef = useRef(0);
   const actionsRef = useRef(actions);
@@ -93,14 +102,16 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
 
   const activeProject = projects.find((project) => project.id === activeProjectId) ?? null;
   const activeProjectIndex = projects.findIndex((project) => project.id === activeProjectId);
-  const restoringIndependent = activeProjectId == null && settings?.lastProjectId == null && !!settings?.lastThreadId;
+  const independent = useSessionsQuery(sessionScope(null));
+  const restoringIndependent = navigationRevision === 0 && activeProjectId == null && settings?.lastProjectId == null && !!settings?.lastThreadId;
   // A notification can select a project before projectsList has populated the sidebar.
   const outsideSidebar = useSessionsQuery(sessionScope(activeProjectId),
-    activeProjectIndex < 0 && (!!activeThreadId || restoringIndependent));
+    activeProjectId != null && activeProjectIndex < 0 && !!activeThreadId);
   const activeSessions = activeProjectIndex >= 0
     ? sessionQueries[activeProjectIndex]?.data
-    : outsideSidebar.data;
-  const draftTarget = activeProjectId != null ? projectTarget(activeProjectId) : null;
+    : activeProjectId == null ? independent.data : outsideSidebar.data;
+  const draftTarget = activeProjectId != null ? projectTarget(activeProjectId)
+    : navigationRevision > 0 && !activeThreadId ? independentTarget : null;
   const draftQuery = useDraftQuery(draftTarget);
   const defaultsQuery = useCodexDefaultsQuery(activeThreadId == null ? draftTarget : null, activeProject?.folderRevision);
 
@@ -114,13 +125,13 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
 
   useEffect(() => {
     if (openingNotification || restoredRef.current || projectsQuery.isLoading || !settings) return;
-    if (activeThreadId || (activeProjectId != null && projects.some((project) => project.id === activeProjectId))) {
+    if (navigationRevision > 0 || activeThreadId || activeProjectId != null) {
       restoredRef.current = true;
       return;
     }
     if (restoringIndependent) {
-      if (!outsideSidebar.data && !outsideSidebar.isError) return;
-      const last = restorableSession(outsideSidebar.data, settings.lastThreadId);
+      if (!independent.data && !independent.isError) return;
+      const last = restorableSession(independent.data, settings.lastThreadId);
       if (last) {
         restoredRef.current = true;
         restoredThreadRef.current = true;
@@ -128,7 +139,8 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
         return;
       }
     }
-    if (projects.length === 0) {
+    if (projects.length === 0 || settings.lastIndependentDraft) {
+      useAppStore.getState().setActiveProjectId(null);
       restoredRef.current = true;
       return;
     }
@@ -137,7 +149,7 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
     useAppStore.getState().setActiveProjectId(selected.id);
     restoreRevisionRef.current = useAppStore.getState().navigationRevision;
     restoredRef.current = true;
-  }, [activeProjectId, activeThreadId, outsideSidebar.data, outsideSidebar.isError, openingNotification, projects, projectsQuery.isLoading, restoringIndependent, settings]);
+  }, [activeProjectId, activeThreadId, independent.data, independent.isError, navigationRevision, openingNotification, projects, projectsQuery.isLoading, restoringIndependent, settings]);
 
   useEffect(() => {
     let active = true;
@@ -230,6 +242,8 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
       {sidebarVisible ? (
         <Sidebar
           projects={projects}
+          independentSessions={independent.data?.filter(({ session }) => session.projectId == null) ?? []}
+          onOpenThreadFolder={(id) => void ipc.shellOpenPath(sessionTarget(id)).catch(handleError)}
           sessionsByProject={sessionsByProject}
           activeProjectId={activeProjectId}
           activeThreadId={activeThreadId}
@@ -294,38 +308,25 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
       ) : null}
 
       <main className="relative min-w-0 flex-1">
-        {!sidebarVisible && activeProjectId == null && !activeThreadId ? (
-          <Button
-            variant="secondary"
-            size="sm"
-            icon={PanelLeftOpen}
-            className="absolute left-3 top-3 z-10"
-            onClick={() => {
-              useAppStore.getState().setSidebarVisible(true);
-              actions.persistSettings({ sidebarVisible: true });
-            }}
-          >
-            {t("thread.sidebarHidden")}
-          </Button>
-        ) : null}
-        <ThreadPane
-          project={activeProject}
-          sessions={activeSessions ?? []}
-          models={modelsQuery.isPending ? undefined : modelsQuery.data ?? []}
-          collaborationModes={modesQuery.isPending ? undefined : modesQuery.data ?? []}
-          draft={draftQuery.data}
-          defaults={defaultsQuery.data}
-          defaultsPending={defaultsQuery.isPending}
-          defaultApprovalPreset={settings?.defaultApprovalPreset ?? "codexDefault"}
-          actions={actions}
-          onRequestAddProject={() => void handleAddProject()}
-          onRequestDeleteThread={(threadId, title) =>
-            setConfirm({ kind: "deleteThread", threadId, title })
-          }
-          onRequestCleanupThread={(threadId, title) =>
-            setConfirm({ kind: "cleanupThread", threadId, title })
-          }
-        />
+        {(activeThreadId || activeProject || draftTarget?.kind === "newIndependent") && (
+          <ThreadPane
+            project={activeProject}
+            sessions={activeSessions ?? []}
+            models={modelsQuery.isPending ? undefined : modelsQuery.data ?? []}
+            collaborationModes={modesQuery.isPending ? undefined : modesQuery.data ?? []}
+            draft={draftQuery.data}
+            defaults={defaultsQuery.data}
+            defaultsPending={defaultsQuery.isPending}
+            defaultApprovalPreset={settings?.defaultApprovalPreset ?? "codexDefault"}
+            actions={actions}
+            onRequestDeleteThread={(threadId, title) =>
+              setConfirm({ kind: "deleteThread", threadId, title })
+            }
+            onRequestCleanupThread={(threadId, title) =>
+              setConfirm({ kind: "cleanupThread", threadId, title })
+            }
+          />
+        )}
       </main>
 
       {restoreChoice ? (
@@ -420,13 +421,22 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
         cancelLabel={t("common.cancel")}
         danger
         formatError={(error) => errorMessage(error, t)}
-        onCancel={() => setConfirm(null)}
+        onCancel={() => { setConfirm(null); setTrashPath(undefined); }}
         onConfirm={async () => {
           if (!confirm) return;
           if (confirm.kind === "removeProject") await handleRemoveProject(confirm.project);
-          else await actions.deleteThread(confirm.threadId, confirm.kind === "cleanupThread");
+          else await actions.deleteThread(confirm.threadId, confirm.kind === "cleanupThread",
+            trashPath === trash.data ? trashPath : undefined);
         }}
-        />
+        >
+          {deleteId && trash.data && (
+            <label className="mt-4 flex items-start gap-2 text-sm">
+              <input type="checkbox" className="mt-1" checked={trashPath === trash.data}
+                onChange={(event) => setTrashPath(event.target.checked ? trash.data ?? undefined : undefined)} />
+              <span>{t("directory.trash")}<span className="block break-all text-xs text-muted">{trash.data}</span></span>
+            </label>
+          )}
+        </ConfirmModal>
       ) : null}
     </div>
   );

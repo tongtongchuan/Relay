@@ -7,7 +7,8 @@ import {
   RefreshCw,
 } from "lucide-react";
 
-import { primaryPath, projectTarget, sessionTarget } from "../lib/conversations";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { independentTarget, primaryPath, projectTarget, sessionTarget } from "../lib/conversations";
 import type { useThreadActions } from "../hooks/useThreadActions";
 import { useI18n } from "../i18n";
 import { codexNotice } from "../lib/codexNotice";
@@ -21,7 +22,7 @@ import type {
   Project,
   SessionSummary,
 } from "../lib/ipc";
-import { useArchivedHistoryQuery } from "../lib/queries";
+import { queryKeys, useArchivedHistoryQuery } from "../lib/queries";
 import { useAppStore } from "../stores/appStore";
 import { useThreadStore, type ThreadReplica } from "../stores/threadStore";
 import { Composer } from "./Composer";
@@ -61,7 +62,6 @@ export interface ThreadPaneProps {
   defaultsPending?: boolean;
   defaultApprovalPreset: ApprovalPreset;
   actions: ReturnType<typeof useThreadActions>;
-  onRequestAddProject: () => void;
   onRequestDeleteThread: (threadId: string, currentTitle: string) => void;
   onRequestCleanupThread: (threadId: string, currentTitle: string) => void;
 }
@@ -76,7 +76,6 @@ export function ThreadPane({
   defaultsPending,
   defaultApprovalPreset,
   actions,
-  onRequestAddProject,
   onRequestDeleteThread,
   onRequestCleanupThread,
 }: ThreadPaneProps) {
@@ -107,24 +106,35 @@ export function ThreadPane({
     void ipc.shellOpenUrl(url).catch(toastError);
   }, [ipc, toastError]);
 
-  if (!project && !activeThreadId && !activeSubagent) {
-    return (
-      <div className="flex h-full flex-col items-center justify-center bg-canvas px-6 text-center">
-        <div className="flex h-14 w-14 items-center justify-center text-accent">
-          <Folder className="h-6 w-6" aria-hidden="true" />
-        </div>
-        <h1 className="mt-4 text-lg font-semibold tracking-[-0.02em]">
-          {t("app.noProjectTitle")}
-        </h1>
-        <p className="mt-2 max-w-md text-sm leading-relaxed text-muted">
-          {t("app.noProjectDescription")}
-        </p>
-        <Button variant="primary" className="mt-5" onClick={onRequestAddProject}>
-          {t("app.addProject")}
-        </Button>
-      </div>
-    );
-  }
+  const directoryTarget = activeThreadId ? sessionTarget(activeThreadId) : independentTarget;
+  const client = useQueryClient();
+  const location = useQuery({
+    queryKey: [...queryKeys.location(directoryTarget), activeThreadId ? null : draft?.input.submissionId],
+    queryFn: () => ipc.resolveTarget(directoryTarget),
+    enabled: !project && (!!activeThreadId || !!draft?.recovery),
+    retry: false,
+  });
+  const relocate = async () => {
+    try {
+      const path = await ipc.dialogPickDirectory();
+      if (!path) return;
+      await ipc.directoryRelocate(directoryTarget, path, activeThreadId ? undefined : draft?.input.submissionId);
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ["location"] }),
+        client.invalidateQueries({ queryKey: queryKeys.codexDefaults }),
+        client.invalidateQueries({ queryKey: queryKeys.draft(independentTarget) }),
+      ]);
+      useAppStore.getState().showToast(t("directory.located"), "success");
+    } catch (error) {
+      toastError(error);
+    }
+  };
+  const folder = activeThreadId || draft?.recovery ? location.data?.cwd : undefined;
+  const independentFolder = !project && folder ? {
+    directoryPath: folder,
+    onRelocate: () => void relocate(),
+    onOpenFolder: () => void ipc.shellOpenPath(directoryTarget).catch(toastError),
+  } : {};
 
   if (activeSubagent) {
     if (!targetReplica) {
@@ -165,7 +175,7 @@ export function ThreadPane({
           title={
             currentSession.title || t("sidebar.missing")
           }
-          projectName={project?.displayName ?? ""}
+          projectName={project?.displayName ?? t("sidebar.independent")}
           sidebarVisible={sidebarVisible}
           onShowSidebar={showSidebar}
           onCleanup={() => onRequestCleanupThread(activeThreadId, currentSession.title)}
@@ -183,6 +193,7 @@ export function ThreadPane({
           sidebarVisible={sidebarVisible}
           onShowSidebar={showSidebar}
           onOpenFolder={() => void actions.ipc.shellOpenPath(sessionTarget(activeThreadId)).catch(toastError)}
+          {...independentFolder}
           onUnarchive={() => void actions.unarchiveThread(activeThreadId).catch(toastError)}
           onDelete={() => onRequestDeleteThread(activeThreadId, currentSession.title)}
         />
@@ -193,6 +204,8 @@ export function ThreadPane({
         <ThreadAutoOpen
           key={`thread:${activeThreadId}`}
           mode="thread"
+          onRelocate={!project ? relocate : undefined}
+          path={folder}
           targetId={activeThreadId}
           title={currentSession?.title || t("thread.loading")}
           sidebarVisible={sidebarVisible}
@@ -212,6 +225,7 @@ export function ThreadPane({
           session={session}
           project={project}
           onOpenFolder={() => void actions.ipc.shellOpenPath(sessionTarget(activeThreadId)).catch(toastError)}
+          {...independentFolder}
           sidebarVisible={sidebarVisible}
           onShowSidebar={showSidebar}
         />
@@ -272,9 +286,10 @@ export function ThreadPane({
     );
   }
 
-  if (!project) {
-    return null;
-  }
+  const target = project ? projectTarget(project.id) : independentTarget;
+  const recovery = draft?.recovery;
+  const reviewThread = recovery?.phase === "uncertain" ? recovery.threadId : null;
+  const path = project ? primaryPath(project) : recovery ? folder : null;
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-canvas">
@@ -282,7 +297,8 @@ export function ThreadPane({
         project={project}
         sidebarVisible={sidebarVisible}
         onShowSidebar={showSidebar}
-        onOpenFolder={() => void actions.ipc.shellOpenPath(projectTarget(project.id)).catch(toastError)}
+        onOpenFolder={project ? () => void ipc.shellOpenPath(target).catch(toastError) : undefined}
+        {...(recovery ? independentFolder : {})}
       />
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto py-8">
         <div className="my-auto pb-[6vh]">
@@ -291,12 +307,29 @@ export function ThreadPane({
             <h2 className="mt-4 text-2xl font-semibold tracking-tight">{t("timeline.emptyTitle")}</h2>
             <p className="mx-auto mt-2 flex max-w-[80%] items-center justify-center gap-2 text-[13px] text-muted">
               <Folder className="size-4 shrink-0" aria-hidden="true" />
-              <span className="truncate" title={primaryPath(project)}>{primaryPath(project)}</span>
+              <span className="truncate" title={path ?? undefined}>{path ?? t("directory.onSend")}</span>
             </p>
           </div>
+          {!project && recovery && (
+            <div className="thread-column mb-3">
+              <Banner tone="info">
+                {recovery.phase === "uncertain" ? t("error.deliveryUncertain")
+                  : recovery.phase === "starting" ? t("error.startUncertain")
+                  : recovery.phase === "reserved" ? t("directory.reserved") : t("directory.retry")}
+                {reviewThread && (
+                  <Button size="sm" variant="ghost" onClick={() => actions.selectThread(null, reviewThread)}>
+                    {t("directory.review")}
+                  </Button>
+                )}
+                {recovery.phase === "reserved" && (
+                  <Button size="sm" variant="ghost" onClick={() => void relocate()}>{t("directory.locate")}</Button>
+                )}
+              </Banner>
+            </div>
+          )}
           <Composer
-            key={`draft:${project.id}`}
-            target={projectTarget(project.id)}
+            key={`draft:${project?.id ?? "independent"}`}
+            target={target}
             snapshot={null}
             draft={draft}
             defaults={defaults}
@@ -313,6 +346,8 @@ export function ThreadPane({
 
 function ThreadAutoOpen({
   mode,
+  onRelocate,
+  path,
   targetId,
   parentId,
   title,
@@ -322,6 +357,8 @@ function ThreadAutoOpen({
   actions,
 }: {
   mode: "thread" | "subagent";
+  onRelocate?: () => Promise<void>;
+  path?: string;
   targetId: string;
   parentId?: string;
   title: string;
@@ -359,6 +396,8 @@ function ThreadAutoOpen({
     <ThreadLoadingPane
       title={title}
       error={error}
+      onRelocate={onRelocate}
+      path={path}
       loading={busy}
       onRetry={() => {
         setError(null);
@@ -376,6 +415,8 @@ function ThreadLoadingPane({
   title,
   error,
   loading,
+  onRelocate,
+  path,
   onRetry,
   onBack,
   sidebarVisible,
@@ -384,6 +425,8 @@ function ThreadLoadingPane({
   title: string;
   error: string | null;
   loading: boolean;
+  onRelocate?: () => Promise<void>;
+  path?: string;
   onRetry: () => void;
   onBack?: () => void;
   sidebarVisible: boolean;
@@ -416,6 +459,12 @@ function ThreadLoadingPane({
             <MessageSquare className="h-6 w-6 text-danger" aria-hidden="true" />
             <h2 className="mt-3 text-sm font-semibold">{t("thread.loadError")}</h2>
             <p className="mt-1 max-w-md text-xs text-muted">{error}</p>
+            {onRelocate && (
+              <>
+                <p className="mt-2 break-all text-xs text-muted">{path}</p>
+                <Button variant="ghost" size="sm" onClick={() => void onRelocate()}>{t("directory.locate")}</Button>
+              </>
+            )}
             <Button variant="secondary" icon={RefreshCw} className="mt-4" onClick={onRetry}>
               {t("common.retry")}
             </Button>
@@ -445,6 +494,8 @@ function ArchivedThreadPane({
   project: Project | null;
   sidebarVisible: boolean;
   onShowSidebar: () => void;
+  directoryPath?: string;
+  onRelocate?: () => void;
   onOpenFolder: () => void;
   onUnarchive: () => void;
   onDelete: () => void;

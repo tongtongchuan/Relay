@@ -15,6 +15,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot, watch};
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::logging::RollingFileLog;
 
+use super::acknowledgement::valid_start_result;
 use super::process::{CodexLaunch, StderrBuffer, apply_launch_args};
 use super::protocol::{self, RpcError, RpcId};
 
@@ -98,7 +99,26 @@ pub struct TransportConfig {
 
 struct PendingRequest {
     method: String,
-    responder: oneshot::Sender<Result<Value, RpcError>>,
+    responder: oneshot::Sender<Reply>,
+}
+
+enum Reply {
+    Result(Value),
+    Error(RpcError),
+    Invalid,
+}
+
+impl Reply {
+    fn into_result(self, method: &str) -> Result<Value, RequestFailure> {
+        match self {
+            Self::Result(value) => Ok(value),
+            Self::Error(error) => Err(rpc_failure(method, error)),
+            Self::Invalid => Err(RequestFailure::Uncertain(CoreError::new(
+                codes::CODEX_PROTOCOL_ERROR,
+                "Codex returned an invalid response",
+            ))),
+        }
+    }
 }
 
 /// Only a definite rejection permits retrying a non-idempotent request.
@@ -297,6 +317,30 @@ impl Transport {
         timeout: Option<Duration>,
     ) -> CoreResult<T> {
         let value = self.request_value(method, params, timeout).await?;
+        Self::decode(method, value)
+    }
+
+    // Only this exact Codex 0.179.0 reply proves that this ID has no rollout.
+    // Do not use the broader "missing session" classification for replacement.
+    pub(crate) async fn resume_thread(
+        &self,
+        params: protocol::ThreadResumeParams,
+        timeout: Duration,
+    ) -> CoreResult<Option<protocol::ThreadResumeResponse>> {
+        const METHOD: &str = "thread/resume";
+        let reply = self
+            .exchange(METHOD, serde_json::to_value(&params)?, Some(timeout))
+            .await?;
+        if let Reply::Error(error) = &reply
+            && error.code == -32600
+            && error.message == format!("no rollout found for thread id {}", params.thread_id)
+        {
+            return Ok(None);
+        }
+        Self::decode(METHOD, reply.into_result(METHOD)?).map(Some)
+    }
+
+    fn decode<T: DeserializeOwned>(method: &str, value: Value) -> CoreResult<T> {
         serde_json::from_value(value).map_err(|error| {
             CoreError::new(
                 codes::CODEX_PROTOCOL_ERROR,
@@ -321,6 +365,17 @@ impl Transport {
         params: Value,
         timeout: Option<Duration>,
     ) -> Result<Value, RequestFailure> {
+        self.exchange(method, params, timeout)
+            .await?
+            .into_result(method)
+    }
+
+    async fn exchange(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Reply, RequestFailure> {
         use RequestFailure::{Rejected, Uncertain};
         if self.is_closed() {
             return Err(Rejected(CoreError::new(
@@ -351,15 +406,7 @@ impl Transport {
 
         let wait = timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT);
         match tokio::time::timeout(wait, response_rx).await {
-            Ok(Ok(Ok(value))) => Ok(value),
-            Ok(Ok(Err(error))) => {
-                let error = classify_rpc_error(method, error);
-                if error.code == codes::CODEX_PROCESS_EXITED {
-                    Err(Uncertain(error))
-                } else {
-                    Err(Rejected(error))
-                }
-            }
+            Ok(Ok(result)) => Ok(result),
             Ok(Err(_)) => Err(Uncertain(CoreError::new(
                 codes::CODEX_PROCESS_EXITED,
                 "Codex app-server exited before responding",
@@ -484,16 +531,20 @@ impl TransportInner {
                     tracing_log(format!("ignoring response for unknown request id {id}"));
                     return;
                 };
-                let result = if let Some(error) = value.get("error") {
-                    Err(
-                        serde_json::from_value::<RpcError>(error.clone()).unwrap_or(RpcError {
-                            code: -32603,
-                            message: "Codex returned an invalid error object".into(),
-                            data: Some(error.clone()),
-                        }),
-                    )
-                } else {
-                    Ok(value.get("result").cloned().unwrap_or(Value::Null))
+                // A malformed or conflicting envelope is not proof that a
+                // non-idempotent operation was rejected.
+                let result = match (value.get("result"), value.get("error")) {
+                    (Some(result), None) if valid_start_result(&pending.method, result) => {
+                        Reply::Result(result.clone())
+                    }
+                    (None, Some(error))
+                        if error.is_object()
+                            && let Ok(error) =
+                                serde_json::from_value::<RpcError>(error.clone()) =>
+                    {
+                        Reply::Error(error)
+                    }
+                    _ => Reply::Invalid,
                 };
                 let _ = pending.responder.send(result);
             }
@@ -522,7 +573,7 @@ impl TransportInner {
             data: Some(json!({ "exitCode": exit_code, "stderrTail": tail })),
         };
         for (_, pending) in pending {
-            let _ = pending.responder.send(Err(RpcError {
+            let _ = pending.responder.send(Reply::Error(RpcError {
                 code: error.code,
                 message: format!("Codex app-server exited during {}", pending.method),
                 data: error.data.clone(),
@@ -556,6 +607,15 @@ fn tracing_log(message: String) {
     // stdout is reserved for JSONL, so transport diagnostics go through the
     // bounded file logger configured by the shell.
     log::warn!("{message}");
+}
+
+fn rpc_failure(method: &str, error: RpcError) -> RequestFailure {
+    let error = classify_rpc_error(method, error);
+    if error.code == codes::CODEX_PROCESS_EXITED {
+        RequestFailure::Uncertain(error)
+    } else {
+        RequestFailure::Rejected(error)
+    }
 }
 
 fn classify_rpc_error(method: &str, error: RpcError) -> CoreError {

@@ -64,6 +64,8 @@ pub struct Directory {
     pub id: i64,
     pub path: String,
     pub source: DirectorySource,
+    #[serde(skip)]
+    pub(crate) identity: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -300,13 +302,22 @@ pub struct CodexDefaults {
     pub approval_preset: Option<ApprovalPreset>,
 }
 
-/// An unset preset follows the app setting until the first message is sent.
+/// None inherits the session preset (or the app setting before creation).
+/// A selection (including AppDefault) is consumed once applied to the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum DraftApproval {
+    AppDefault,
+    #[serde(untagged)]
+    Preset(ApprovalPreset),
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DraftOptions {
     pub model: Option<String>,
     pub thinking: Option<String>,
-    pub approval_preset: Option<ApprovalPreset>,
+    pub approval_preset: Option<DraftApproval>,
     pub plan_mode: bool,
 }
 
@@ -315,11 +326,19 @@ impl DraftOptions {
         self == &Self::default()
     }
 
-    pub fn resolve(self, default_approval_preset: ApprovalPreset) -> ThreadOptions {
+    pub fn resolve(
+        &self,
+        app_default: ApprovalPreset,
+        session: Option<ApprovalPreset>,
+    ) -> ThreadOptions {
         ThreadOptions {
-            model: self.model,
-            thinking: self.thinking,
-            approval_preset: self.approval_preset.unwrap_or(default_approval_preset),
+            model: self.model.clone(),
+            thinking: self.thinking.clone(),
+            approval_preset: match self.approval_preset {
+                Some(DraftApproval::Preset(preset)) => preset,
+                Some(DraftApproval::AppDefault) => app_default,
+                None => session.unwrap_or(app_default),
+            },
             plan_mode: self.plan_mode,
         }
     }
@@ -355,10 +374,16 @@ pub(crate) fn validate_reference_delivery(
     }
 }
 
+/// Serialized as a canonical hyphenated UUID in IPC, drafts and receipt keys.
+pub type SubmissionId = uuid::Uuid;
+
 /// Input shared by draft persistence and first delivery. Missing options inherit defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct DraftInput {
+    /// Stable across retries and restarts, independent of the editor revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_id: Option<SubmissionId>,
     pub text: String,
     pub attachments: Vec<Attachment>,
     #[serde(default, skip_serializing_if = "DraftOptions::is_default")]
@@ -369,9 +394,38 @@ pub struct DraftInput {
     pub references: Vec<ReferenceSnapshot>,
 }
 
+impl DraftInput {
+    pub(crate) fn required_submission_id(&self) -> super::errors::CoreResult<SubmissionId> {
+        self.submission_id
+            .ok_or_else(|| super::errors::CoreError::invalid_request("Missing draft submission id"))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum FirstDelivery {
+    Reserved,
+    Allocated,
+    Starting,
+    Created,
+    Uncertain,
+    Accepted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct FirstRecovery {
+    pub phase: FirstDelivery,
+    pub thread_id: Option<String>,
+    pub session_approval_preset: Option<ApprovalPreset>,
+    pub can_retry: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct Draft {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<FirstRecovery>,
     pub target: ConversationTarget,
     pub revision: i64,
     pub input: DraftInput,
@@ -399,6 +453,8 @@ pub struct QueuedMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    pub independent_root: Option<String>,
+    pub last_independent_draft: bool,
     pub theme: Theme,
     pub language: Language,
     pub default_approval_preset: ApprovalPreset,
@@ -411,6 +467,8 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            independent_root: None,
+            last_independent_draft: false,
             theme: Theme::System,
             language: Language::System,
             default_approval_preset: ApprovalPreset::CodexDefault,
@@ -425,6 +483,8 @@ impl Default for AppSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SettingsUpdate {
+    pub independent_root: Option<String>,
+    pub clear_independent_root: bool,
     pub theme: Option<Theme>,
     pub language: Option<Language>,
     pub default_approval_preset: Option<ApprovalPreset>,

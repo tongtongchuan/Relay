@@ -8,13 +8,14 @@ use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
 use uuid::Uuid;
 
+use crate::core::attachments::{MAX_ATTACHMENT_BYTES, check_size};
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{
     AppInfo, AppSettings, Attachment, CodexDefaults, CodexProbe, CollaborationModeInfo,
     ConversationTarget, Draft, DraftInput, FileSearchResult, ModelInfo, PendingResponse, Project,
     ProjectAddResult, QueuedMessage, SendOutcome, Session, SessionLocation, SessionScope,
-    SessionSummary, SettingsUpdate, ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot,
-    TimelineItem, UpdateCheckResult,
+    SessionSummary, SettingsUpdate, SubmissionId, ThreadGoal, ThreadOptions, ThreadOptionsUpdate,
+    ThreadSnapshot, TimelineItem, UpdateCheckResult,
 };
 
 use super::{
@@ -22,7 +23,6 @@ use super::{
     state::AppState,
 };
 
-const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
 const MAX_BASE64_CHARS: usize = MAX_ATTACHMENT_BYTES.div_ceil(3) * 4 + 4;
 
 #[tauri::command]
@@ -238,8 +238,37 @@ pub async fn thread_cleanup_missing(
 }
 
 #[tauri::command]
-pub async fn thread_delete(state: State<'_, AppState>, thread_id: String) -> CoreResult<()> {
-    state.core.delete_thread(&thread_id).await
+pub async fn thread_delete(
+    state: State<'_, AppState>,
+    thread_id: String,
+    trash_path: Option<String>,
+) -> CoreResult<Option<String>> {
+    if let Some(path) = trash_path {
+        return state.core.delete_with_trash(&thread_id, &path).await;
+    }
+    state.core.delete_thread(&thread_id).await?;
+    Ok(None)
+}
+
+#[tauri::command]
+pub async fn trash_candidate(
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> CoreResult<Option<String>> {
+    state.core.trash_candidate(&thread_id)
+}
+
+#[tauri::command]
+pub async fn directory_relocate(
+    state: State<'_, AppState>,
+    target: ConversationTarget,
+    path: String,
+    submission_id: Option<SubmissionId>,
+) -> CoreResult<()> {
+    state
+        .core
+        .relocate_directory(&target, &path, submission_id)
+        .await
 }
 
 #[tauri::command]
@@ -355,13 +384,6 @@ pub async fn attachment_save(
         )
         .with_detail(error.to_string())
     })?;
-    if bytes.len() > MAX_ATTACHMENT_BYTES {
-        return Err(CoreError::new(
-            codes::ATTACHMENT_TOO_LARGE,
-            "Attachment exceeds the 25 MiB limit",
-        ));
-    }
-
     store_attachment_bytes(&state.app_data_dir, &file_name, bytes).await
 }
 
@@ -370,6 +392,7 @@ async fn store_attachment_bytes(
     file_name: &str,
     bytes: Vec<u8>,
 ) -> CoreResult<Attachment> {
+    check_size(bytes.len() as u64)?;
     let id = Uuid::new_v4().to_string();
     let safe_name = sanitize_file_name(file_name);
     let extension = Path::new(&safe_name)
@@ -460,12 +483,7 @@ pub async fn dialog_pick_image(
         return Ok(None);
     };
     let metadata = tokio::fs::metadata(&source).await?;
-    if metadata.len() > MAX_ATTACHMENT_BYTES as u64 {
-        return Err(CoreError::new(
-            codes::ATTACHMENT_TOO_LARGE,
-            "Attachment exceeds the 25 MiB limit",
-        ));
-    }
+    check_size(metadata.len())?;
     let bytes = tokio::fs::read(&source).await?;
     let file_name = source
         .file_name()
@@ -622,7 +640,15 @@ pub async fn updater_install(
 }
 
 #[tauri::command]
-pub async fn app_confirm_quit(app: AppHandle, state: State<'_, AppState>) -> CoreResult<()> {
+pub async fn app_confirm_quit(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    confirmed: bool,
+) -> CoreResult<()> {
+    if !confirmed && state.core.has_running_threads().await {
+        super::lifecycle::request_app_quit(&app);
+        return Ok(());
+    }
     finish_quit(&app, &state).await;
     Ok(())
 }

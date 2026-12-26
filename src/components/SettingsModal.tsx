@@ -10,6 +10,7 @@ import {
   Terminal,
 } from "lucide-react";
 
+import { flushDrafts } from "../hooks/useComposerInput";
 import { useI18n } from "../i18n";
 import { errorMessage, normalizeError } from "../lib/errors";
 import { useIpc } from "../lib/ipc/context";
@@ -148,6 +149,7 @@ export function SettingsModal() {
     setUpdatePhase("installing");
     setUpdateError(null);
     try {
+      await flushDrafts(ipc);
       await ipc.updaterInstall(false);
       setAvailableUpdate(null);
       setUpdatePhase("done");
@@ -249,6 +251,22 @@ export function SettingsModal() {
                       onClick={() => void update({ language: option.value })}
                     />
                   ))}
+                </div>
+              </section>
+              <section>
+                <h4 className="mb-2 text-base font-bold">{t("directory.root")}</h4>
+                <p className="break-all text-sm">{settings.independentRoot ?? t("directory.default")}</p>
+                <p className="mt-1 text-xs text-muted">{t("directory.scope")}</p>
+                <div className="mt-3 flex gap-2">
+                  <Button size="sm" disabled={updateSettings.isPending} onClick={() => {
+                    void ipc.dialogPickDirectory().then((path) => { if (path) void update({ independentRoot: path }); })
+                      .catch((error) => setMessage({ tone: "error", text: errorMessage(error, t) }));
+                  }}>{t("directory.choose")}</Button>
+                  {settings.independentRoot && (
+                    <Button size="sm" variant="ghost" onClick={() => void update({ clearIndependentRoot: true })}>
+                      {t("directory.reset")}
+                    </Button>
+                  )}
                 </div>
               </section>
             </div>
