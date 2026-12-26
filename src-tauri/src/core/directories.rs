@@ -7,11 +7,11 @@ impl SessionLocation {
     /// Revalidate at the point of use. Drafts and history must remain
     /// accessible even when the working directory is offline.
     pub fn checked_cwd(&self) -> CoreResult<&str> {
-        let invalid = |err| {
+        let invalid = |err: CoreError| {
             if self.directory.is_some() {
                 directory_error(Path::new(&self.cwd))
             } else {
-                err
+                err.with_detail(self.cwd.clone())
             }
         };
         let canonical = normalize_directory(&self.cwd).map_err(invalid)?;
@@ -37,10 +37,25 @@ impl SessionLocation {
 /// Windows and macOS find a name whatever its case but report the spelling on
 /// disk, so after a case-only rename the stored path still names the same folder.
 /// Elsewhere two spellings are two folders.
-fn is_same_path(stored: &str, canonical: &str) -> bool {
+pub(crate) fn is_same_path(stored: &str, canonical: &str) -> bool {
     stored == canonical
         || (cfg!(any(windows, target_os = "macos"))
             && stored.to_lowercase() == canonical.to_lowercase())
+}
+
+/// Whether a configured folder still resolves to the same directory. Missing,
+/// non-directory and redirected symlink paths are unavailable.
+pub(crate) fn directory_available(path: &str) -> bool {
+    normalize_directory(path).is_ok_and(|canonical| is_same_path(path, &canonical))
+}
+
+/// Normalizes a user-supplied project folder and reports the original value in
+/// the error detail so the settings page can point at the invalid entry.
+pub(crate) fn normalize_project_folder(path: &str) -> CoreResult<String> {
+    let trimmed = path.trim();
+    normalize_directory(trimmed).map_err(|error| {
+        CoreError::new(codes::PROJECT_PATH_INVALID, error.message).with_detail(trimmed.to_string())
+    })
 }
 
 /// Canonicalizes a directory for storage and deduplication across platforms.
@@ -295,6 +310,8 @@ mod tests {
         SessionLocation {
             scope: SessionScope::Independent,
             roots: vec![cwd.clone()],
+            available_roots: vec![cwd.clone()],
+            unavailable_roots: Vec::new(),
             cwd,
             folder_revision: None,
             directory: None,

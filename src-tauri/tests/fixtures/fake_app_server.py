@@ -89,9 +89,10 @@ def public_thread(thread, include_turns=True):
     return result
 
 
-def new_thread(cwd, model=None):
+def new_thread(cwd, model=None, roots=None):
     thread_id = "thread-" + uuid.uuid4().hex[:10]
     timestamp = now_s()
+    cwd = cwd or os.getcwd()
     thread = {
         "id": thread_id,
         "sessionId": thread_id,
@@ -103,7 +104,8 @@ def new_thread(cwd, model=None):
         "forkedFromId": None,
         "parentThreadId": None,
         "preview": "",
-        "cwd": cwd or os.getcwd(),
+        "cwd": cwd,
+        "runtimeWorkspaceRoots": list(roots) if roots is not None else [cwd],
         "model": model or "gpt-5",
         "reasoningEffort": "medium",
         "createdAt": timestamp,
@@ -279,6 +281,10 @@ def handle_turn_start(request_id, params):
         thread["model"] = params["model"]
     if params.get("effort"):
         thread["reasoningEffort"] = params["effort"]
+    if params.get("cwd"):
+        thread["cwd"] = params["cwd"]
+    if params.get("runtimeWorkspaceRoots") is not None:
+        thread["runtimeWorkspaceRoots"] = list(params["runtimeWorkspaceRoots"])
     malformed = MALFORMED_ERRORS.get(SCENARIO.removeprefix("turn_"))
     if (SCENARIO == "lost_queue_reply" and turn_number == 2) or (
         (SCENARIO in ("lost_first_reply", "conflicting_turn") or malformed is not None)
@@ -629,7 +635,10 @@ def handle_request(request_id, method, params):
         if SCENARIO == "reject_start":
             respond_error(request_id, -32602, "rejected start")
             return
-        thread = new_thread(params.get("cwd"), params.get("model"))
+        cwd = params.get("cwd") or os.getcwd()
+        requested_roots = params.get("runtimeWorkspaceRoots")
+        roots = list(requested_roots) if requested_roots is not None else [cwd]
+        thread = new_thread(cwd, params.get("model"), roots)
         malformed = MALFORMED_ERRORS.get(SCENARIO.removeprefix("start_"))
         if malformed is not None:
             send({"id": request_id, "error": malformed})
@@ -650,6 +659,7 @@ def handle_request(request_id, method, params):
             "modelProvider": "openai",
             "reasoningEffort": thread["reasoningEffort"],
             "cwd": thread["cwd"],
+            "runtimeWorkspaceRoots": [] if SCENARIO == "drop_runtime_roots" else roots,
             "approvalPolicy": params.get("approvalPolicy", "on-request"),
             "approvalsReviewer": params.get("approvalsReviewer", "user"),
             "sandbox": {"type": sandbox},
@@ -673,6 +683,12 @@ def handle_request(request_id, method, params):
         if thread.get("archived"):
             respond_error(request_id, -32009, "thread is archived")
             return
+        if params.get("cwd"):
+            thread["cwd"] = params["cwd"]
+        if params.get("runtimeWorkspaceRoots") is not None:
+            thread["runtimeWorkspaceRoots"] = list(params["runtimeWorkspaceRoots"])
+        save_thread(thread)
+        roots = list(thread.get("runtimeWorkspaceRoots") or [thread["cwd"]])
         respond(
             request_id,
             {
@@ -681,6 +697,7 @@ def handle_request(request_id, method, params):
                 "modelProvider": "openai",
                 "reasoningEffort": thread.get("reasoningEffort") or "medium",
                 "cwd": thread.get("cwd") or os.getcwd(),
+                "runtimeWorkspaceRoots": [] if SCENARIO == "drop_runtime_roots" else roots,
                 "approvalPolicy": params.get("approvalPolicy", "on-request"),
                 "approvalsReviewer": params.get("approvalsReviewer", "user"),
                 "sandbox": params.get("sandbox", "read-only"),
@@ -783,7 +800,10 @@ def handle_request(request_id, method, params):
         if source is None:
             respond_error(request_id, -32004, "thread not found")
             return
-        forked = new_thread(source.get("cwd"), source.get("model"))
+        cwd = params.get("cwd") or source.get("cwd") or os.getcwd()
+        requested_roots = params.get("runtimeWorkspaceRoots")
+        roots = list(requested_roots) if requested_roots is not None else [cwd]
+        forked = new_thread(cwd, source.get("model"), roots)
         forked["forkedFromId"] = source["id"]
         forked["preview"] = source.get("preview", "")
         forked["turns"] = json.loads(json.dumps(source.get("turns", [])))
@@ -797,6 +817,7 @@ def handle_request(request_id, method, params):
                 "modelProvider": "openai",
                 "reasoningEffort": forked["reasoningEffort"],
                 "cwd": forked["cwd"],
+                "runtimeWorkspaceRoots": [] if SCENARIO == "drop_runtime_roots" else roots,
                 "approvalPolicy": "on-request",
                 "approvalsReviewer": "user",
                 "sandbox": "read-only",
@@ -975,22 +996,36 @@ def handle_request(request_id, method, params):
         return
 
     if method == "fuzzyFileSearch":
-        root = (params.get("roots") or [os.getcwd()])[0]
-        respond(
-            request_id,
-            {
-                "files": [
+        files = []
+        query = (params.get("query") or "").casefold()
+        for root in params.get("roots") or [os.getcwd()]:
+            base = pathlib.Path(root)
+            if not base.is_dir():
+                continue
+            entries = []
+            for path in base.rglob("*"):
+                try:
+                    relative = path.relative_to(base).as_posix()
+                except ValueError:
+                    continue
+                if len(relative.split("/")) > 8:
+                    continue
+                if query and query not in relative.casefold() and query not in path.name.casefold():
+                    continue
+                entries.append(path)
+            for path in sorted(entries, key=lambda item: item.as_posix().casefold()):
+                relative = path.relative_to(base).as_posix()
+                files.append(
                     {
-                        "file_name": "README.md",
-                        "path": f"{root}/README.md",
+                        "file_name": path.name,
+                        "path": relative,
                         "root": root,
-                        "match_type": "file",
+                        "match_type": "directory" if path.is_dir() else "file",
                         "score": 100,
                         "indices": None,
                     }
-                ]
-            },
-        )
+                )
+        respond(request_id, {"files": files})
         return
 
     respond_error(request_id, -32601, f"unknown method {method}")

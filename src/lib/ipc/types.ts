@@ -36,6 +36,8 @@ export type {
   PendingResponse_Deserialize as PendingResponse,
   Project_Serialize as Project,
   ProjectAddResult_Serialize as ProjectAddResult,
+  ProjectFolderEdit_Deserialize as ProjectFolderEdit,
+  ProjectSettingsUpdate_Deserialize as ProjectSettingsUpdate,
   ProjectRestoreCandidate,
   QuestionAnswer,
   QuestionOption,

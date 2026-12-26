@@ -1,12 +1,17 @@
+use std::collections::HashSet;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
 use super::{Store, now_ms};
-use crate::core::directories::{default_project_name, normalize_directory};
+use crate::core::directories::{
+    default_project_name, directory_available, is_same_path, normalize_directory,
+    normalize_project_folder,
+};
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{
     ConversationTarget, Directory, DirectorySource, Project, ProjectAddResult, ProjectFolder,
-    ProjectRestoreCandidate, SessionLocation, SessionScope,
+    ProjectRestoreCandidate, ProjectSettingsUpdate, SessionLocation, SessionScope,
 };
 
 fn missing_project() -> CoreError {
@@ -176,6 +181,139 @@ impl Store {
         project(&conn, id)
     }
 
+    /// Replace the complete project settings atomically. Existing folder ids
+    /// are preserved so primary switches and relocations remain stable; new
+    /// folders get new ids. Any invalid path, duplicate or stale revision
+    /// rolls the whole save back without touching the previous configuration.
+    pub fn update_project_settings(&self, update: &ProjectSettingsUpdate) -> CoreResult<Project> {
+        let display_name = update.display_name.trim();
+        if display_name.is_empty() {
+            return Err(CoreError::invalid_request(
+                "Project display name must not be empty",
+            ));
+        }
+        if update.folders.is_empty() {
+            return Err(CoreError::invalid_request(
+                "A project must keep at least one folder",
+            ));
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current = project(&tx, update.project_id)?;
+        if current.folder_revision != update.expected_folder_revision {
+            return Err(CoreError::new(
+                codes::PROJECT_CONFLICT,
+                "Project folders changed while editing",
+            )
+            .with_detail(format!(
+                "expected revision {}, current revision {}",
+                update.expected_folder_revision, current.folder_revision
+            )));
+        }
+
+        let primary_count = update
+            .folders
+            .iter()
+            .filter(|folder| folder.primary)
+            .count();
+        if primary_count != 1 {
+            return Err(CoreError::invalid_request(
+                "Exactly one primary folder must be selected",
+            ));
+        }
+        let mut seen_ids = HashSet::new();
+        let mut final_folders = Vec::with_capacity(update.folders.len());
+        let mut primary_id = None;
+        for edit in &update.folders {
+            let path = normalize_project_folder(&edit.path)?;
+            let id = match &edit.id {
+                Some(id) => {
+                    if !current.folders.iter().any(|folder| &folder.id == id) {
+                        return Err(CoreError::invalid_request(
+                            "Folder does not belong to this project",
+                        ));
+                    }
+                    if !seen_ids.insert(id.clone()) {
+                        return Err(CoreError::invalid_request(
+                            "Folder appears more than once in project settings",
+                        ));
+                    }
+                    id.clone()
+                }
+                None => {
+                    let id = Uuid::new_v4().to_string();
+                    seen_ids.insert(id.clone());
+                    id
+                }
+            };
+            if final_folders
+                .iter()
+                .any(|existing: &ProjectFolder| is_same_path(&existing.path, &path))
+            {
+                return Err(CoreError::new(
+                    codes::PROJECT_ALREADY_EXISTS,
+                    "Folder already belongs to this project",
+                )
+                .with_detail(path));
+            }
+            if edit.primary {
+                primary_id = Some(id.clone());
+            }
+            final_folders.push(ProjectFolder {
+                id,
+                project_id: update.project_id,
+                path,
+            });
+        }
+        let primary_id = primary_id.ok_or_else(|| {
+            CoreError::invalid_request("Exactly one primary folder must be selected")
+        })?;
+        let changed = current.primary_folder_id != primary_id
+            || final_folders.len() != current.folders.len()
+            || final_folders
+                .iter()
+                .zip(current.folders.iter())
+                .any(|(folder, existing)| folder.id != existing.id || folder.path != existing.path);
+        let next_revision = if changed {
+            current.folder_revision + 1
+        } else {
+            current.folder_revision
+        };
+
+        // Replace the folder rows within this transaction so path swaps and
+        // relocations never trip the per-project unique path constraint.
+        tx.execute(
+            "DELETE FROM project_folders WHERE project_id = ?1",
+            [update.project_id],
+        )?;
+        for folder in &final_folders {
+            tx.execute(
+                "INSERT INTO project_folders(id, project_id, path) VALUES (?1, ?2, ?3)",
+                params![folder.id, update.project_id, folder.path],
+            )?;
+        }
+        let updated = tx.execute(
+            "UPDATE projects SET display_name = ?1, primary_folder_id = ?2, folder_revision = ?3
+             WHERE id = ?4 AND folder_revision = ?5",
+            params![
+                display_name,
+                primary_id,
+                next_revision,
+                update.project_id,
+                update.expected_folder_revision
+            ],
+        )?;
+        if updated == 0 {
+            return Err(CoreError::new(
+                codes::PROJECT_CONFLICT,
+                "Project folders changed while editing",
+            ));
+        }
+        let saved = project(&tx, update.project_id)?;
+        tx.commit()?;
+        Ok(saved)
+    }
+
     pub fn remove_project(&self, id: i64) -> CoreResult<()> {
         if self.conn.lock().execute(
             "UPDATE projects SET removed_at = ?1 WHERE id = ?2 AND removed_at IS NULL",
@@ -283,10 +421,21 @@ impl Store {
             .ok_or_else(|| CoreError::internal("Missing primary folder"))?
             .path
             .clone();
+        let roots: Vec<String> = project
+            .folders
+            .into_iter()
+            .map(|folder| folder.path)
+            .collect();
+        let (available_roots, unavailable_roots) = roots
+            .iter()
+            .cloned()
+            .partition::<Vec<_>, _>(|root| directory_available(root));
         Ok(Some(SessionLocation {
             scope: SessionScope::Project { project_id },
             cwd,
-            roots: project.folders.into_iter().map(|f| f.path).collect(),
+            roots,
+            available_roots,
+            unavailable_roots,
             folder_revision: Some(project.folder_revision),
             directory: None,
         }))
@@ -294,12 +443,20 @@ impl Store {
 
     pub fn directory_location(&self, id: i64) -> CoreResult<SessionLocation> {
         let directory = self.get_directory(id)?;
-        Ok(SessionLocation {
+        let mut location = SessionLocation {
             scope: SessionScope::Independent,
             cwd: directory.path.clone(),
             roots: vec![directory.path.clone()],
+            available_roots: Vec::new(),
+            unavailable_roots: Vec::new(),
             directory: Some(directory),
             folder_revision: None,
-        })
+        };
+        if location.checked_cwd().is_ok() {
+            location.available_roots.push(location.cwd.clone());
+        } else {
+            location.unavailable_roots.push(location.cwd.clone());
+        }
+        Ok(location)
     }
 }

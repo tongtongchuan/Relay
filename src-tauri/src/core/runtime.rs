@@ -1,7 +1,9 @@
 mod delivery;
 mod independent;
+mod location;
 mod open;
 
+use location::{ensure_response_roots, refresh_location, validate_location};
 use open::OpenOperation;
 
 use std::collections::HashMap;
@@ -10,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use parking_lot::Mutex as SyncMutex;
+use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, RwLock, watch};
 
@@ -214,7 +216,7 @@ struct PendingEntry {
 
 struct ThreadRuntime {
     thread_id: String,
-    location: SessionLocation,
+    location: SyncRwLock<SessionLocation>,
     ancestors: Vec<String>,
     read_only: bool,
     store: Arc<Store>,
@@ -283,7 +285,7 @@ impl RuntimeService {
             self.catalog.projects_remove(project_id)?;
             projects.remove(project_id);
             runtimes
-                .extract_if(|_, runtime| runtime.location.scope.project_id() == Some(project_id))
+                .extract_if(|_, runtime| runtime.scope().project_id() == Some(project_id))
                 .map(|(_, runtime)| {
                     runtime.closing.store(true, Ordering::SeqCst);
                     runtime
@@ -344,6 +346,7 @@ impl RuntimeService {
                 "Unarchive this thread before opening it",
             ));
         }
+        validate_location(location)?;
 
         let transport = self
             .inner
@@ -358,6 +361,7 @@ impl RuntimeService {
                 thread_id: thread_id.to_string(),
                 overrides: presets::thread_overrides(&session.options),
                 cwd: Some(location.checked_cwd()?.to_owned()),
+                runtime_workspace_roots: Some(location.available_roots.clone()),
                 // Resume for live state only; thread/read below is the authoritative history.
                 exclude_turns: Some(true),
             };
@@ -407,6 +411,12 @@ impl RuntimeService {
             transport.close().await;
             return Ok(None);
         };
+        if let Err(error) =
+            ensure_response_roots(&location.available_roots, &resume.runtime_workspace_roots)
+        {
+            let _ = transport.close().await;
+            return Err(error);
+        }
 
         let mut thread = match transport
             .request::<ThreadReadResponse>(
@@ -502,6 +512,7 @@ impl RuntimeService {
         }
         let lifetime = self.target_lifetime(target)?;
         let location = &lifetime.location;
+        validate_location(location)?;
         let submitted_draft = self.inner.store.get_draft(target)?;
         let settings = self.inner.store.get_settings()?;
         let options = input
@@ -541,6 +552,15 @@ impl RuntimeService {
                 return Err(error);
             }
         };
+        if let Err(error) =
+            ensure_response_roots(&location.available_roots, &response.runtime_workspace_roots)
+        {
+            let _ = transport.close().await;
+            if !response.thread.id.trim().is_empty() {
+                let _ = self.inner.engine.delete_thread(&response.thread.id).await;
+            }
+            return Err(error);
+        }
         let (session, mut runtime_state) = new_session_state(response, location, options);
         let thread_id = session.thread_id.clone();
         if self.shutdown_started(shutdown_epoch) {
@@ -706,9 +726,7 @@ impl RuntimeService {
         if let Some(runtime) = self.registered_runtime(thread_id).await {
             let update = runtime.set_options(options, None).await?;
             if runtime.transport.is_closed() {
-                self.inner
-                    .event_sink
-                    .sessions_changed(runtime.location.scope);
+                self.inner.event_sink.sessions_changed(runtime.scope());
             }
             // Delivery takes the lock of this edit, so it can only follow later.
             if !runtime.state.lock().await.held_images.is_empty() {
@@ -787,16 +805,26 @@ impl RuntimeService {
         let lifetime = self.target_lifetime(&ConversationTarget::session(thread_id))?;
         let session = self.inner.store.visible_session(thread_id)?;
         let location = &lifetime.location;
+        validate_location(location)?;
         let sandbox = presets::thread_overrides(&session.options)
             .approval
             .map(|approval| approval.sandbox);
         let response = lifetime
-            .run(
-                self.inner
-                    .engine
-                    .fork_thread(thread_id, location.checked_cwd()?, sandbox),
-            )
+            .run(self.inner.engine.fork_thread(
+                thread_id,
+                location.checked_cwd()?,
+                &location.available_roots,
+                sandbox,
+            ))
             .await?;
+        if let Err(error) =
+            ensure_response_roots(&location.available_roots, &response.runtime_workspace_roots)
+        {
+            if !response.thread.id.trim().is_empty() && response.thread.id != thread_id {
+                let _ = self.inner.engine.delete_thread(&response.thread.id).await;
+            }
+            return Err(error);
+        }
         let new_thread_id = response.thread.id.clone();
         if new_thread_id.trim().is_empty() || new_thread_id == thread_id {
             return Err(CoreError::new(
@@ -927,6 +955,7 @@ impl RuntimeService {
     ) -> CoreResult<ThreadSnapshot> {
         let child_thread_id = open.thread_id;
         let location = &open.lifetime.location;
+        validate_location(location)?;
         let transport = self
             .inner
             .engine
@@ -1063,7 +1092,7 @@ impl RuntimeService {
             .values()
             .filter(|rt| {
                 !rt.read_only
-                    && rt.location.scope == scope
+                    && rt.scope() == scope
                     && !rt.transport.is_closed()
                     && !rt.closing.load(Ordering::SeqCst)
             })
@@ -1215,7 +1244,7 @@ impl ThreadRuntime {
         state.seq = gate.seq.fetch_add(1, Ordering::SeqCst) + 1;
         Self {
             thread_id,
-            location: location.clone(),
+            location: SyncRwLock::new(location.clone()),
             read_only: !ancestors.is_empty(),
             ancestors,
             store: Arc::clone(&inner.store),
@@ -1232,12 +1261,35 @@ impl ThreadRuntime {
         }
     }
 
+    fn location_snapshot(&self) -> SessionLocation {
+        self.location.read().clone()
+    }
+
+    fn scope(&self) -> SessionScope {
+        self.location.read().scope
+    }
+
+    fn directory_id(&self) -> Option<i64> {
+        self.location.read().directory_id()
+    }
+
+    async fn refresh_location_locked(&self) -> CoreResult<SessionLocation> {
+        let current = self.location_snapshot();
+        let fresh = refresh_location(&self.store, &self.thread_id, &current)?;
+        validate_location(&fresh)?;
+        if fresh != current {
+            *self.location.write() = fresh.clone();
+        }
+        Ok(fresh)
+    }
+
     async fn snapshot(&self) -> ThreadSnapshot {
         let state = self.state.lock().await;
         self.build_snapshot(&state)
     }
 
     fn build_snapshot(&self, state: &RuntimeState) -> ThreadSnapshot {
+        let location = self.location_snapshot();
         let effective_model = state
             .options
             .model
@@ -1250,8 +1302,9 @@ impl ThreadRuntime {
             .or_else(|| state.thread_reasoning_effort.clone());
         ThreadSnapshot {
             thread_id: self.thread_id.clone(),
-            project_id: self.location.scope.project_id(),
-            directory_id: self.location.directory_id(),
+            project_id: location.scope.project_id(),
+            directory_id: location.directory_id(),
+            folder_revision: location.folder_revision,
             parent_thread_id: self.ancestors.last().cloned(),
             read_only: self.read_only,
             title: state.title.clone(),
@@ -1789,7 +1842,7 @@ impl ThreadRuntime {
             self.drain_queue_locked().await;
         }
         if !self.read_only && !self.closing.load(Ordering::SeqCst) {
-            self.event_sink.sessions_changed(self.location.scope);
+            self.event_sink.sessions_changed(self.scope());
         }
     }
 
@@ -2380,9 +2433,11 @@ fn live_lifecycle(
 }
 
 fn thread_start_params(location: &SessionLocation, options: &ThreadOptions) -> CoreResult<Value> {
+    validate_location(location)?;
     Ok(serde_json::to_value(ThreadStartParams {
         overrides: presets::thread_overrides(options),
         cwd: Some(location.checked_cwd()?.to_owned()),
+        runtime_workspace_roots: Some(location.available_roots.clone()),
         ephemeral: None,
     })?)
 }
@@ -2481,14 +2536,22 @@ async fn load_readonly_thread(
     let resume_result = transport
         .request::<ThreadResumeResponse>(
             "thread/resume",
-            json!({
-                "threadId": thread_id,
-                "cwd": location.checked_cwd()?,
-                "excludeTurns": false
-            }),
+            serde_json::to_value(ThreadResumeParams {
+                thread_id: thread_id.to_string(),
+                overrides: Default::default(),
+                cwd: Some(location.checked_cwd()?.to_owned()),
+                runtime_workspace_roots: Some(location.available_roots.clone()),
+                exclude_turns: Some(false),
+            })?,
             Some(OPEN_TIMEOUT),
         )
         .await;
+    if let Ok(response) = &resume_result
+        && let Err(error) =
+            ensure_response_roots(&location.available_roots, &response.runtime_workspace_roots)
+    {
+        return Err(error);
+    }
     if let Ok(response) = resume_result {
         if !response.thread.turns.is_empty() {
             return Ok(response.thread);

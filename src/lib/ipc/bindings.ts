@@ -12,6 +12,7 @@ export const commands = {
 	projectsAdd: (path: string, restoreProjectId: number | null, options?: InvokeOptions) => __TAURI_INVOKE<ProjectAddResult_Serialize>("projects_add", { path, restoreProjectId }, options),
 	projectsRename: (projectId: number, displayName: string, options?: InvokeOptions) => __TAURI_INVOKE<Project_Serialize>("projects_rename", { projectId, displayName }, options),
 	projectsRemove: (projectId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("projects_remove", { projectId }, options),
+	projectsUpdateSettings: (update: ProjectSettingsUpdate_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<Project_Serialize>("projects_update_settings", { update }, options),
 	sessionsGet: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<Session_Serialize>("sessions_get", { threadId }, options),
 	resolveTarget: (target: ConversationTarget, options?: InvokeOptions) => __TAURI_INVOKE<SessionLocation_Serialize | null>("resolve_target", { target }, options),
 	sessionsList: (scope: SessionScope, includeArchived: boolean, options?: InvokeOptions) => __TAURI_INVOKE<SessionSummary_Serialize[]>("sessions_list", { scope, includeArchived }, options),
@@ -362,7 +363,10 @@ export type FileDiff = {
 export type FileSearchResult = FileSearchResult_Serialize | FileSearchResult_Deserialize;
 
 export type FileSearchResult_Deserialize = {
+	/**  Path relative to `root`, as reported by Codex. */
 	path: string,
+	/**  Absolute path joined from `root` and `path` for unambiguous references. */
+	absolutePath: string,
 	fileName: string,
 	root: string,
 	matchType: string,
@@ -371,7 +375,10 @@ export type FileSearchResult_Deserialize = {
 };
 
 export type FileSearchResult_Serialize = {
+	/**  Path relative to `root`, as reported by Codex. */
 	path: string,
+	/**  Absolute path joined from `root` and `path` for unambiguous references. */
+	absolutePath: string,
 	fileName: string,
 	root: string,
 	matchType: string,
@@ -458,10 +465,55 @@ export type ProjectFolder = {
 	path: string,
 };
 
+/**
+ *  One folder in a project settings edit. Existing folders keep their id;
+ *  new folders omit it. Exactly one folder must be marked as primary.
+ */
+export type ProjectFolderEdit = ProjectFolderEdit_Serialize | ProjectFolderEdit_Deserialize;
+
+/**
+ *  One folder in a project settings edit. Existing folders keep their id;
+ *  new folders omit it. Exactly one folder must be marked as primary.
+ */
+export type ProjectFolderEdit_Deserialize = {
+	id?: string | null,
+	path: string,
+	primary?: boolean,
+};
+
+/**
+ *  One folder in a project settings edit. Existing folders keep their id;
+ *  new folders omit it. Exactly one folder must be marked as primary.
+ */
+export type ProjectFolderEdit_Serialize = {
+	id?: string,
+	path: string,
+	primary: boolean,
+};
+
 export type ProjectRestoreCandidate = {
 	id: number,
 	displayName: string,
 	removedAt: number,
+};
+
+/**  The complete project settings page is validated and committed together. */
+export type ProjectSettingsUpdate = ProjectSettingsUpdate_Serialize | ProjectSettingsUpdate_Deserialize;
+
+/**  The complete project settings page is validated and committed together. */
+export type ProjectSettingsUpdate_Deserialize = {
+	projectId: number,
+	displayName: string,
+	expectedFolderRevision: number,
+	folders: ProjectFolderEdit_Deserialize[],
+};
+
+/**  The complete project settings page is validated and committed together. */
+export type ProjectSettingsUpdate_Serialize = {
+	projectId: number,
+	displayName: string,
+	expectedFolderRevision: number,
+	folders: ProjectFolderEdit_Serialize[],
 };
 
 export type Project_Deserialize = {
@@ -580,7 +632,15 @@ export type SessionLocation = SessionLocation_Serialize | SessionLocation_Deseri
 export type SessionLocation_Deserialize = {
 	scope: SessionScope,
 	cwd: string,
+	/**
+	 *  All configured folders for a project, or the single working folder of
+	 *  an independent conversation.
+	 */
 	roots: string[],
+	/**  Roots that passed validation at resolution time and may be used now. */
+	availableRoots: string[],
+	/**  Configured roots that are currently missing, replaced or redirected. */
+	unavailableRoots: string[],
 	folderRevision?: number | null,
 	directory?: Directory | null,
 };
@@ -589,7 +649,15 @@ export type SessionLocation_Deserialize = {
 export type SessionLocation_Serialize = {
 	scope: SessionScope,
 	cwd: string,
+	/**
+	 *  All configured folders for a project, or the single working folder of
+	 *  an independent conversation.
+	 */
 	roots: string[],
+	/**  Roots that passed validation at resolution time and may be used now. */
+	availableRoots: string[],
+	/**  Configured roots that are currently missing, replaced or redirected. */
+	unavailableRoots: string[],
 	folderRevision: number | null,
 	directory: Directory | null,
 };
@@ -770,6 +838,8 @@ export type ThreadSnapshot_Deserialize = {
 	threadId: string,
 	projectId?: number | null,
 	directoryId?: number | null,
+	/**  Project folder revision this runtime currently uses. */
+	folderRevision?: number | null,
 	parentThreadId?: string | null,
 	readOnly: boolean,
 	title?: string | null,
@@ -796,6 +866,8 @@ export type ThreadSnapshot_Serialize = {
 	threadId: string,
 	projectId: number | null,
 	directoryId: number | null,
+	/**  Project folder revision this runtime currently uses. */
+	folderRevision: number | null,
 	parentThreadId: string | null,
 	readOnly: boolean,
 	title: string | null,

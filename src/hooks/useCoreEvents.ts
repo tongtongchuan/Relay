@@ -52,6 +52,8 @@ export function useCoreEvents() {
           switch (event.catalog) {
             case "projects":
               void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
+              void queryClient.invalidateQueries({ queryKey: ["location"] });
+              void queryClient.invalidateQueries({ queryKey: queryKeys.codexDefaults });
               break;
             case "models":
               void queryClient.invalidateQueries({ queryKey: queryKeys.models });

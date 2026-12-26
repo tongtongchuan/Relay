@@ -20,6 +20,7 @@ import type {
   Draft,
   ModelInfo,
   Project,
+  SessionLocation,
   SessionSummary,
 } from "../lib/ipc";
 import { queryKeys, useArchivedHistoryQuery } from "../lib/queries";
@@ -64,6 +65,40 @@ export interface ThreadPaneProps {
   actions: ReturnType<typeof useThreadActions>;
   onRequestDeleteThread: (threadId: string, currentTitle: string) => void;
   onRequestCleanupThread: (threadId: string, currentTitle: string) => void;
+  onOpenProjectSettings?: () => void;
+}
+
+function ProjectFolderNotice({
+  location,
+  onOpenProjectSettings,
+}: {
+  location?: SessionLocation | null;
+  onOpenProjectSettings?: () => void;
+}) {
+  const { t } = useI18n();
+  if (!location || location.unavailableRoots.length === 0) return null;
+  const primaryUnavailable = location.unavailableRoots.includes(location.cwd);
+  const available = location.availableRoots.join(", ") || "—";
+  const message = primaryUnavailable
+    ? t("projectSettings.projectFolderNoticePrimary", { path: location.cwd, available })
+    : t("projectSettings.projectFolderNoticeExtra", {
+        paths: location.unavailableRoots.join(", "),
+        available,
+      });
+  return (
+    <Banner
+      tone="warning"
+      action={
+        onOpenProjectSettings ? (
+          <Button size="sm" variant="ghost" onClick={onOpenProjectSettings}>
+            {t("projectSettings.open")}
+          </Button>
+        ) : undefined
+      }
+    >
+      {message}
+    </Banner>
+  );
 }
 
 export function ThreadPane({
@@ -78,6 +113,7 @@ export function ThreadPane({
   actions,
   onRequestDeleteThread,
   onRequestCleanupThread,
+  onOpenProjectSettings,
 }: ThreadPaneProps) {
   const { t } = useI18n();
   const activeThreadId = useAppStore((state) => state.activeThreadId);
@@ -112,6 +148,17 @@ export function ThreadPane({
     queryKey: [...queryKeys.location(directoryTarget), activeThreadId ? null : draft?.input.submissionId],
     queryFn: () => ipc.resolveTarget(directoryTarget),
     enabled: !project && (!!activeThreadId || !!draft?.recovery),
+    retry: false,
+  });
+  const projectLocation = useQuery({
+    queryKey: [
+      ...queryKeys.location(projectTarget(project?.id ?? -1)),
+      project?.folderRevision ?? null,
+    ],
+    queryFn: () => ipc.resolveTarget(projectTarget(project!.id)),
+    enabled: project !== null,
+    staleTime: 0,
+    refetchOnWindowFocus: true,
     retry: false,
   });
   const relocate = async () => {
@@ -231,6 +278,10 @@ export function ThreadPane({
         />
 
         <div className="thread-column space-y-2 pt-3 empty:hidden">
+          <ProjectFolderNotice
+            location={projectLocation.data}
+            onOpenProjectSettings={onOpenProjectSettings}
+          />
           {snapshot.lastInterrupted ? (
             <Banner tone="info">{t("thread.lastInterrupted")}</Banner>
           ) : null}
@@ -280,6 +331,8 @@ export function ThreadPane({
             models={models}
             collaborationModes={collaborationModes}
             defaultApprovalPreset={defaultApprovalPreset}
+            multiRoot={Boolean(project && project.folders.length > 1)}
+            folderRevision={project?.folderRevision ?? snapshot.folderRevision ?? undefined}
           />
         ) : null}
       </div>
@@ -301,6 +354,14 @@ export function ThreadPane({
         {...(recovery ? independentFolder : {})}
       />
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto py-8">
+        {project ? (
+          <div className="thread-column mb-3 empty:hidden">
+            <ProjectFolderNotice
+              location={projectLocation.data}
+              onOpenProjectSettings={onOpenProjectSettings}
+            />
+          </div>
+        ) : null}
         <div className="my-auto pb-[6vh]">
           <div className="mb-7 text-center">
             <RelayMark className="mx-auto size-11" />
@@ -337,6 +398,8 @@ export function ThreadPane({
             models={models}
             collaborationModes={collaborationModes}
             defaultApprovalPreset={defaultApprovalPreset}
+            multiRoot={Boolean(project && project.folders.length > 1)}
+            folderRevision={project?.folderRevision}
           />
         </div>
       </div>

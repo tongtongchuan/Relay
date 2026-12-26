@@ -4,6 +4,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::independent::{FirstSubmission, unknown_turn};
+use super::location::validate_location;
 use super::{
     COMMAND_TIMEOUT, PlanSupport, RuntimeState, ThreadRuntime, ensure_plan_mode_available,
     is_compact, resolve_collaboration_model, shutting_down_error,
@@ -16,7 +17,8 @@ use crate::codex::{engine, mapping, presets};
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::ThreadEvent;
 use crate::core::model::{
-    ApprovalPreset, Attachment, FirstDelivery, QueuedMessage, SendOutcome, ThreadLifecycleStatus,
+    ApprovalPreset, Attachment, FirstDelivery, QueuedMessage, SendOutcome, SessionLocation,
+    ThreadLifecycleStatus,
 };
 
 pub(super) fn delivery_error(failure: RequestFailure) -> CoreError {
@@ -36,6 +38,7 @@ fn has_images(attachments: &[Attachment]) -> bool {
 
 struct PreparedTurn {
     params: TurnStartParams,
+    location: SessionLocation,
     plan_mode: bool,
     /// The model that Codex keeps from this turn on, if it is known.
     model: Option<String>,
@@ -187,7 +190,7 @@ impl ThreadRuntime {
         let models = self.state.lock().await.turn_models.clone();
         self.require_images(&models, attachments, codes::TURN_IMAGES_UNSUPPORTED)
             .await?;
-        self.location.checked_cwd()?;
+        self.location_snapshot().checked_cwd()?;
         let params = TurnSteerParams {
             thread_id: self.thread_id.clone(),
             input: presets::build_user_input(text, attachments),
@@ -280,6 +283,7 @@ impl ThreadRuntime {
 
     async fn prepare_turn_locked(
         &self,
+        location: &SessionLocation,
         plan_support: Option<PlanSupport>,
     ) -> CoreResult<PreparedTurn> {
         if self.read_only {
@@ -322,14 +326,16 @@ impl ThreadRuntime {
             model = Some(resolved);
         }
 
+        validate_location(location)?;
         let params = TurnStartParams {
             thread_id: self.thread_id.clone(),
             input: Vec::new(),
             model: options.model.clone(),
             effort: options.thinking.clone(),
-            approval: presets::turn_approval(options.approval_preset, &self.location.cwd),
+            approval: presets::turn_approval(options.approval_preset, &location.available_roots),
             collaboration_mode,
-            cwd: Some(self.location.cwd.clone()),
+            cwd: Some(location.cwd.clone()),
+            runtime_workspace_roots: Some(location.available_roots.clone()),
         };
         let mut models = vec![model.clone()];
         if goes_on {
@@ -337,6 +343,7 @@ impl ThreadRuntime {
         }
         Ok(PreparedTurn {
             params,
+            location: location.clone(),
             plan_mode: options.plan_mode,
             model,
             models,
@@ -350,8 +357,12 @@ impl ThreadRuntime {
         plan_support: Option<PlanSupport>,
     ) -> Result<String, RequestFailure> {
         let _options = self.gate.options.lock().await;
+        let location = self
+            .refresh_location_locked()
+            .await
+            .map_err(RequestFailure::Rejected)?;
         let prepared = self
-            .prepare_turn_locked(plan_support)
+            .prepare_turn_locked(&location, plan_support)
             .await
             .map_err(RequestFailure::Rejected)?;
         self.require_images(&prepared.models, attachments, codes::IMAGES_UNSUPPORTED)
@@ -368,13 +379,12 @@ impl ThreadRuntime {
     ) -> Result<String, RequestFailure> {
         let PreparedTurn {
             mut params,
+            location,
             plan_mode,
             model,
             models,
         } = prepared;
-        self.location
-            .checked_cwd()
-            .map_err(RequestFailure::Rejected)?;
+        validate_location(&location).map_err(RequestFailure::Rejected)?;
         params.input = presets::build_user_input(text, attachments);
         if params.approval.is_some() {
             self.state.lock().await.permissions_overridden = true;
@@ -442,7 +452,11 @@ impl ThreadRuntime {
         // Plan lookup can outlive this runtime. Do not leave a claim for a
         // reopened thread to mistake for uncertain delivery during that wait.
         let _options = self.gate.options.lock().await;
-        let prepared = match self.prepare_turn_locked(None).await {
+        let location = match self.refresh_location_locked().await {
+            Ok(location) => location,
+            Err(error) => return self.mark_error(&error).await,
+        };
+        let prepared = match self.prepare_turn_locked(&location, None).await {
             Ok(prepared) => prepared,
             Err(error) => return self.mark_error(&error).await,
         };
@@ -561,7 +575,8 @@ impl ThreadRuntime {
         if current != requested || input.options.approval_preset.is_some() {
             self.set_options(requested, Some(&draft)).await?;
         }
-        let prepared = self.prepare_turn_locked(plan).await?;
+        let location = self.refresh_location_locked().await?;
+        let prepared = self.prepare_turn_locked(&location, plan).await?;
         self.store
             .transition_start(id, FirstDelivery::Created, FirstDelivery::Uncertain)?;
         match self

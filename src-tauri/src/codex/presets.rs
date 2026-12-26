@@ -48,7 +48,9 @@ pub fn thread_overrides(options: &ThreadOptions) -> ThreadOverrides {
     }
 }
 
-pub fn turn_approval(preset: ApprovalPreset, cwd: &str) -> Option<TurnApproval> {
+/// The selected policy covers every currently available folder of the
+/// conversation. Never widen it to a shared parent directory.
+pub fn turn_approval(preset: ApprovalPreset, roots: &[String]) -> Option<TurnApproval> {
     let ThreadApproval {
         sandbox,
         approval_policy,
@@ -59,7 +61,7 @@ pub fn turn_approval(preset: ApprovalPreset, cwd: &str) -> Option<TurnApproval> 
             network_access: false,
         },
         SandboxMode::WorkspaceWrite => SandboxPolicy::WorkspaceWrite {
-            writable_roots: vec![cwd.to_string()],
+            writable_roots: roots.to_vec(),
             network_access: false,
             exclude_tmpdir_env_var: false,
             exclude_slash_tmp: false,
@@ -184,7 +186,7 @@ mod tests {
         use serde_json::to_value;
 
         assert!(thread_approval(ApprovalPreset::CodexDefault).is_none());
-        assert!(turn_approval(ApprovalPreset::CodexDefault, "/tmp/p").is_none());
+        assert!(turn_approval(ApprovalPreset::CodexDefault, &["/tmp/p".into()]).is_none());
         for preset in [
             ApprovalPreset::ReadOnly,
             ApprovalPreset::WorkspaceWrite,
@@ -192,7 +194,7 @@ mod tests {
             ApprovalPreset::FullAccess,
         ] {
             let thread = to_value(thread_approval(preset)).unwrap();
-            let turn = to_value(turn_approval(preset, "/tmp/p")).unwrap();
+            let turn = to_value(turn_approval(preset, &["/tmp/p".into()])).unwrap();
             let mut permissions: ThreadPermissions = serde_json::from_value(thread).unwrap();
             assert_eq!(thread_approval_hint(&permissions), Some(preset));
             assert_eq!(turn["approvalPolicy"], permissions.approval_policy);
@@ -217,7 +219,7 @@ mod tests {
                 ..Default::default()
             };
             let start = to_value(thread_overrides(&options)).unwrap();
-            let turn = to_value(turn_approval(preset, "/tmp/p")).unwrap();
+            let turn = to_value(turn_approval(preset, &["/tmp/p".into()])).unwrap();
             assert_eq!(start["sandbox"], "read-only", "{preset:?}");
             assert_eq!(turn["sandboxPolicy"]["type"], sandbox, "{preset:?}");
             assert_eq!(start["approvalPolicy"], turn["approvalPolicy"]);
@@ -229,6 +231,42 @@ mod tests {
             ..Default::default()
         };
         assert!(thread_overrides(&default).approval.is_none());
+    }
+
+    #[test]
+    fn every_preset_uses_all_project_roots_with_its_own_review_policy() {
+        use serde_json::to_value;
+        let roots = vec![
+            "/work/report".to_string(),
+            "/work/research".to_string(),
+            "/work/history".to_string(),
+        ];
+        assert!(turn_approval(ApprovalPreset::CodexDefault, &roots).is_none());
+
+        let read_only = to_value(turn_approval(ApprovalPreset::ReadOnly, &roots)).unwrap();
+        assert_eq!(read_only["sandboxPolicy"]["type"], "readOnly");
+        assert_eq!(read_only["approvalPolicy"], "on-request");
+        assert_eq!(read_only["approvalsReviewer"], "user");
+        assert!(read_only["sandboxPolicy"].get("writableRoots").is_none());
+
+        for (preset, reviewer) in [
+            (ApprovalPreset::WorkspaceWrite, "user"),
+            (ApprovalPreset::AutoReview, "auto_review"),
+        ] {
+            let turn = to_value(turn_approval(preset, &roots)).unwrap();
+            assert_eq!(turn["sandboxPolicy"]["type"], "workspaceWrite");
+            assert_eq!(
+                turn["sandboxPolicy"]["writableRoots"],
+                serde_json::json!(roots)
+            );
+            assert_eq!(turn["approvalPolicy"], "on-request");
+            assert_eq!(turn["approvalsReviewer"], reviewer);
+        }
+
+        let full = to_value(turn_approval(ApprovalPreset::FullAccess, &roots)).unwrap();
+        assert_eq!(full["sandboxPolicy"]["type"], "dangerFullAccess");
+        assert_eq!(full["approvalPolicy"], "never");
+        assert_eq!(full["approvalsReviewer"], "user");
     }
 
     #[test]

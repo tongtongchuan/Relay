@@ -236,6 +236,8 @@ pub struct ThreadStartParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_workspace_roots: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ephemeral: Option<bool>,
 }
 
@@ -247,6 +249,8 @@ pub struct ThreadResumeParams {
     pub overrides: ThreadOverrides,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_workspace_roots: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exclude_turns: Option<bool>,
 }
@@ -265,6 +269,8 @@ pub struct ThreadForkParams {
     pub thread_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_workspace_roots: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<SandboxMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -347,6 +353,8 @@ pub struct TurnStartParams {
     pub collaboration_mode: Option<CollaborationMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_workspace_roots: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -686,6 +694,8 @@ pub struct ThreadStartResponse {
     pub model: Option<String>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub runtime_workspace_roots: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -700,6 +710,8 @@ pub struct ThreadResumeResponse {
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub collaboration_mode: Option<CollaborationMode>,
+    #[serde(default)]
+    pub runtime_workspace_roots: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -716,6 +728,8 @@ pub struct ThreadForkResponse {
     pub model: Option<String>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub runtime_workspace_roots: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

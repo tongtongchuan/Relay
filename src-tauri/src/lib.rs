@@ -26,6 +26,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             shell::commands::projects_add,
             shell::commands::projects_rename,
             shell::commands::projects_remove,
+            shell::commands::projects_update_settings,
             shell::commands::sessions_get,
             shell::commands::resolve_target,
             shell::commands::sessions_list,

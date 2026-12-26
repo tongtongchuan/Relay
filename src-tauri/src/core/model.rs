@@ -51,6 +51,28 @@ pub struct ProjectFolder {
     pub path: String,
 }
 
+/// One folder in a project settings edit. Existing folders keep their id;
+/// new folders omit it. Exactly one folder must be marked as primary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectFolderEdit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub path: String,
+    #[serde(default)]
+    pub primary: bool,
+}
+
+/// The complete project settings page is validated and committed together.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSettingsUpdate {
+    pub project_id: i64,
+    pub display_name: String,
+    pub expected_folder_revision: i64,
+    pub folders: Vec<ProjectFolderEdit>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum DirectorySource {
@@ -118,7 +140,13 @@ impl SessionScope {
 pub struct SessionLocation {
     pub scope: SessionScope,
     pub cwd: String,
+    /// All configured folders for a project, or the single working folder of
+    /// an independent conversation.
     pub roots: Vec<String>,
+    /// Roots that passed validation at resolution time and may be used now.
+    pub available_roots: Vec<String>,
+    /// Configured roots that are currently missing, replaced or redirected.
+    pub unavailable_roots: Vec<String>,
     pub folder_revision: Option<i64>,
     pub directory: Option<Directory>,
 }
@@ -583,7 +611,10 @@ pub struct CollaborationModeInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct FileSearchResult {
+    /// Path relative to `root`, as reported by Codex.
     pub path: String,
+    /// Absolute path joined from `root` and `path` for unambiguous references.
+    pub absolute_path: String,
     pub file_name: String,
     pub root: String,
     pub match_type: String,
@@ -838,6 +869,8 @@ pub struct ThreadSnapshot {
     pub thread_id: String,
     pub project_id: Option<i64>,
     pub directory_id: Option<i64>,
+    /// Project folder revision this runtime currently uses.
+    pub folder_revision: Option<i64>,
     pub parent_thread_id: Option<String>,
     pub read_only: bool,
     pub title: Option<String>,

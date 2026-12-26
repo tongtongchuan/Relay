@@ -324,7 +324,7 @@ impl RuntimeService {
             .lock()
             .await
             .values()
-            .filter(|rt| rt.location.directory_id() == Some(id))
+            .filter(|rt| rt.directory_id() == Some(id))
             .cloned()
             .collect::<Vec<_>>();
         let mut operations = Vec::new();
