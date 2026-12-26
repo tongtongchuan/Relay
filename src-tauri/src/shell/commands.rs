@@ -12,10 +12,10 @@ use crate::core::attachments::{MAX_ATTACHMENT_BYTES, check_size};
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{
     AppInfo, AppSettings, Attachment, CodexDefaults, CodexProbe, CollaborationModeInfo,
-    ConversationTarget, Draft, DraftInput, FileSearchResult, ModelInfo, PendingResponse, Project,
-    ProjectAddResult, QueuedMessage, SendOutcome, Session, SessionLocation, SessionScope,
-    SessionSummary, SettingsUpdate, SubmissionId, ThreadGoal, ThreadOptions, ThreadOptionsUpdate,
-    ThreadSnapshot, TimelineItem, UpdateCheckResult,
+    ConversationTarget, DeliveryIntent, Draft, DraftInput, FileSearchResult, ModelInfo,
+    PendingResponse, Project, ProjectAddResult, ReadingState, SendOutcome, Session,
+    SessionLocation, SessionScope, SessionSummary, SettingsUpdate, SubmissionId, ThreadGoal,
+    ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem, UpdateCheckResult,
 };
 
 use super::{
@@ -89,6 +89,22 @@ pub async fn sessions_list(
 }
 
 #[tauri::command]
+pub async fn drafts_list_targets(
+    state: State<'_, AppState>,
+) -> CoreResult<Vec<ConversationTarget>> {
+    state.core.draft_targets()
+}
+
+#[tauri::command]
+pub async fn reading_save(
+    state: State<'_, AppState>,
+    thread_id: String,
+    reading: ReadingState,
+) -> CoreResult<()> {
+    state.core.save_reading_state(&thread_id, &reading)
+}
+
+#[tauri::command]
 pub async fn drafts_get(
     state: State<'_, AppState>,
     target: ConversationTarget,
@@ -134,8 +150,9 @@ pub async fn thread_start(
     state: State<'_, AppState>,
     target: ConversationTarget,
     input: DraftInput,
+    revision: i64,
 ) -> CoreResult<ThreadSnapshot> {
-    state.core.start_thread(&target, input).await
+    state.core.start_draft(&target, input, revision).await
 }
 
 #[tauri::command]
@@ -147,44 +164,13 @@ pub async fn thread_resync(
 }
 
 #[tauri::command]
-pub async fn thread_send(
+pub async fn thread_submit_draft(
     state: State<'_, AppState>,
     thread_id: String,
-    text: String,
-    attachments: Vec<Attachment>,
+    revision: i64,
+    intent: DeliveryIntent,
 ) -> CoreResult<SendOutcome> {
-    state
-        .core
-        .send_message(&thread_id, &text, &attachments)
-        .await
-}
-
-#[tauri::command]
-pub async fn thread_steer(
-    state: State<'_, AppState>,
-    thread_id: String,
-    text: String,
-    attachments: Vec<Attachment>,
-    expected_turn_id: String,
-) -> CoreResult<()> {
-    state
-        .core
-        .steer_message(&thread_id, &text, &attachments, &expected_turn_id)
-        .await
-}
-
-#[tauri::command]
-pub async fn thread_queue_add(
-    state: State<'_, AppState>,
-    thread_id: String,
-    text: String,
-    attachments: Vec<Attachment>,
-    expected_turn_id: String,
-) -> CoreResult<QueuedMessage> {
-    state
-        .core
-        .queue_message(&thread_id, &text, &attachments, &expected_turn_id)
-        .await
+    state.core.submit_draft(&thread_id, revision, intent).await
 }
 
 #[tauri::command]
@@ -277,11 +263,6 @@ pub async fn thread_fork(
     thread_id: String,
 ) -> CoreResult<ThreadSnapshot> {
     state.core.fork_thread(&thread_id).await
-}
-
-#[tauri::command]
-pub async fn thread_compact(state: State<'_, AppState>, thread_id: String) -> CoreResult<()> {
-    state.core.compact_thread(&thread_id).await
 }
 
 #[tauri::command]

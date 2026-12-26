@@ -137,6 +137,18 @@ impl Store {
         references: &[ReferenceSnapshot],
         now: i64,
     ) -> CoreResult<QueuedMessage> {
+        self.enqueue_draft(thread_id, text, attachments, references, now, None)
+    }
+
+    pub(crate) fn enqueue_draft(
+        &self,
+        thread_id: &str,
+        text: &str,
+        attachments: &[Attachment],
+        references: &[ReferenceSnapshot],
+        now: i64,
+        revision: Option<i64>,
+    ) -> CoreResult<QueuedMessage> {
         let json = encode_attachments(attachments)?;
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
@@ -151,6 +163,14 @@ impl Store {
             params![thread_id, text, json, now, next_order, serde_json::to_string(references)?],
         )?;
         let id = tx.last_insert_rowid();
+        if let Some(revision) = revision {
+            // The queue entry and consumption of this specific draft are indivisible.
+            // A later edit is a separate revision and must survive.
+            tx.execute(
+                "DELETE FROM drafts WHERE thread_id=?1 AND revision=?2",
+                params![thread_id, revision],
+            )?;
+        }
         tx.commit()?;
         Ok(QueuedMessage {
             id,
@@ -172,5 +192,65 @@ impl Store {
             params![thread_id, id],
         )?;
         Ok(changed > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::model::{
+        ConversationTarget, DraftInput, ProjectAddResult, Session, ThreadOptions,
+    };
+
+    #[test]
+    fn enqueue_and_draft_consumption_commit_together_across_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("queue.db");
+        let store = Store::open(&path).unwrap();
+        let ProjectAddResult::Added { project } = store
+            .add_project(root.path().to_str().unwrap(), None, None, 1)
+            .unwrap()
+        else {
+            panic!("expected a project")
+        };
+        let location = store
+            .resolve_target(&ConversationTarget::project(project.id))
+            .unwrap()
+            .unwrap();
+        store
+            .insert_session(&Session::new(
+                "one".into(),
+                &location,
+                ThreadOptions::default(),
+                1,
+            ))
+            .unwrap();
+        let target = ConversationTarget::session("one");
+        let input = DraftInput {
+            text: "queued".into(),
+            ..Default::default()
+        };
+        let draft = store.save_draft(&target, input, 1).unwrap();
+
+        store.conn.lock().execute_batch(
+            "CREATE TEMP TRIGGER fail_clear BEFORE DELETE ON drafts BEGIN SELECT RAISE(ABORT, 'failed clear'); END;"
+        ).unwrap();
+        assert!(
+            store
+                .enqueue_draft("one", "queued", &[], &[], 2, Some(draft.revision))
+                .is_err()
+        );
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert!(store.list_queue("one").unwrap().is_empty());
+        assert_eq!(store.get_draft(&target).unwrap().as_ref(), Some(&draft));
+        let item = store
+            .enqueue_draft("one", "queued", &[], &[], 2, Some(draft.revision))
+            .unwrap();
+        drop(store);
+
+        let store = Store::open(&path).unwrap();
+        assert!(store.get_draft(&target).unwrap().is_none());
+        assert_eq!(store.list_queue("one").unwrap(), vec![item]);
     }
 }

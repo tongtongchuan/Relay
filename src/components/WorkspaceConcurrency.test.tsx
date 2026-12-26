@@ -157,9 +157,7 @@ it.each([
   const message = screen.queryByRole("alert")?.textContent;
   await act(async () => saving.release());
   expect(input).toHaveValue("/compact");
-  expect(ipc.threadCompact).not.toHaveBeenCalled();
-  expect(ipc.threadSend).not.toHaveBeenCalled();
-  expect(ipc.threadSteer).not.toHaveBeenCalled();
+  expect(ipc.threadSubmitDraft).not.toHaveBeenCalled();
   expect(message).toEqual("Wait for the current turn to finish before running /compact.");
 });
 
@@ -291,7 +289,7 @@ it("explains an idle /compact blocked by a pending options change", async () => 
   const feedback = screen.queryByRole("alert")?.textContent;
   await act(async () => saving.release());
   expect(input).toHaveValue("/compact");
-  expect(ipc.threadCompact).not.toHaveBeenCalled();
+  expect(ipc.threadSubmitDraft).not.toHaveBeenCalled();
   expect(feedback).toEqual("Wait for the current action to finish before running /compact.");
 });
 
@@ -320,13 +318,13 @@ it("does not send under Workspace write while Read only is saving across remount
   const input = await findEditor();
   fireEvent.change(input, { target: { value: "next" } });
   await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
-  const earlyCalls = vi.mocked(ipc.threadSend).mock.calls.slice();
+  const earlyCalls = vi.mocked(ipc.threadSubmitDraft).mock.calls.slice();
   await act(async () => validation.release());
   expect(stored.approvalPreset).toBe("readOnly");
   expect(earlyCalls).toEqual([]);
   expect(input).toHaveValue("next");
   fireEvent.keyDown(input, { key: "Enter" });
-  await waitFor(() => expect(ipc.threadSend).toHaveBeenCalledExactlyOnceWith("thread-1", "next", []));
+  await waitFor(() => expect(ipc.threadSubmitDraft).toHaveBeenCalledExactlyOnceWith("thread-1", expect.any(Number), { type: "send" }));
 });
 
 it.each(["before failure", "during retry", "after retry"])(

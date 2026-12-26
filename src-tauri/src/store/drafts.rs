@@ -13,6 +13,30 @@ fn keys(target: &ConversationTarget) -> (Option<i64>, Option<&str>) {
 }
 
 impl Store {
+    // The sidebar only needs keys, never the text or attachment snapshots.
+    pub fn draft_targets(&self) -> CoreResult<Vec<ConversationTarget>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT project_id, thread_id FROM drafts
+             WHERE (project_id IS NULL OR project_id IN (SELECT id FROM projects WHERE removed_at IS NULL))
+               AND (thread_id IS NULL OR thread_id IN (SELECT thread_id FROM visible_sessions WHERE missing=0))"
+        )?;
+        Ok(stmt
+            .query_map([], |row| {
+                Ok(
+                    match (
+                        row.get::<_, Option<i64>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                    ) {
+                        (Some(project_id), _) => ConversationTarget::NewProject { project_id },
+                        (_, Some(thread_id)) => ConversationTarget::Session { thread_id },
+                        _ => ConversationTarget::NewIndependent,
+                    },
+                )
+            })?
+            .collect::<Result<_, _>>()?)
+    }
+
     pub fn get_draft(&self, target: &ConversationTarget) -> CoreResult<Option<Draft>> {
         let conn = self.conn.lock();
         let mut draft = conn.query_row(

@@ -1,6 +1,7 @@
 import { create } from "zustand";
 
-import type { AppInfo, AppSettings, CodexProbe, UpdateCheckResult } from "../lib/ipc";
+import type { AppInfo, AppSettings, CodexProbe, ReadingState, UpdateCheckResult } from "../lib/ipc";
+import { captureDestination, destinationFor, sameDestination, type Destination, type Direction } from "./navigation";
 
 export type ToastTone = "info" | "success" | "error";
 
@@ -23,6 +24,12 @@ interface AppStoreState {
   appInfo: AppInfo | null;
   availableUpdate: UpdateCheckResult | null;
   navigationRevision: number;
+  destination: Destination | null;
+  back: Destination[];
+  forward: Destination[];
+  readings: Record<string, ReadingState>;
+  navigate: (target: Destination, mode?: Direction | "push" | "replace") => void;
+  forget: (matches: (target: Destination) => boolean) => void;
   activeProjectId: number | null;
   activeThreadId: string | null;
   activeSubagent: ActiveSubagentRef | null;
@@ -35,6 +42,8 @@ interface AppStoreState {
   archivedExpanded: boolean;
   collapsedProjects: Record<number, boolean>;
   unreadThreads: Record<string, boolean>;
+  drafts: Record<string, boolean>;
+  setDraftPresent: (key: string, present: boolean) => void;
   toast: ToastMessage | null;
 
   setSettings: (settings: AppSettings) => void;
@@ -55,8 +64,6 @@ interface AppStoreState {
   setFilterText: (filterText: string) => void;
   toggleArchived: () => void;
   toggleProjectCollapsed: (projectId: number) => void;
-  markUnread: (threadId: string) => void;
-  clearUnread: (threadId: string) => void;
   showToast: (message: string, tone?: ToastTone, durationMs?: number) => void;
   clearToast: () => void;
   reset: () => void;
@@ -71,6 +78,10 @@ const initialAppState = {
   appInfo: null as AppInfo | null,
   availableUpdate: null as UpdateCheckResult | null,
   navigationRevision: 0,
+  destination: null as Destination | null,
+  back: [] as Destination[],
+  forward: [] as Destination[],
+  readings: {} as Record<string, ReadingState>,
   activeProjectId: null as number | null,
   activeThreadId: null as string | null,
   activeSubagent: null as ActiveSubagentRef | null,
@@ -82,6 +93,7 @@ const initialAppState = {
   filterText: "",
   archivedExpanded: false,
   collapsedProjects: {} as Record<number, boolean>,
+  drafts: {} as Record<string, boolean>,
   unreadThreads: {} as Record<string, boolean>,
   toast: null as ToastMessage | null,
 };
@@ -99,23 +111,35 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   setAppInfo: (appInfo) => set({ appInfo }),
   setAvailableUpdate: (availableUpdate) => set({ availableUpdate }),
 
-  setActiveProjectId: (activeProjectId) =>
-    set((state) => ({
+  navigate: (destination, mode = "push") => set((state) => {
+    const current = state.destination && captureDestination(state.destination, state.readings);
+    const { back, forward } = state;
+    const previous = back.at(-1);
+    const replacingPrevious = mode === "replace" && previous && sameDestination(previous, destination);
+    const push = current && mode === "push" && !sameDestination(current, destination);
+    return {
+      destination,
       navigationRevision: state.navigationRevision + 1,
-      activeProjectId, activeThreadId: null, activeSubagent: null, subagentStack: [],
-    })),
-
-  setActiveThreadId: (activeThreadId, projectId) =>
-    set((state) => ({
-      navigationRevision: state.navigationRevision + 1,
-      activeProjectId: projectId === undefined ? state.activeProjectId : projectId,
-      activeThreadId,
+      activeProjectId: "projectId" in destination ? destination.projectId : null,
+      activeThreadId: "threadId" in destination ? destination.threadId : null,
       activeSubagent: null,
       subagentStack: [],
-      unreadThreads: activeThreadId
-        ? { ...state.unreadThreads, [activeThreadId]: false }
-        : state.unreadThreads,
-    })),
+      back: mode === "back" || replacingPrevious ? back.slice(0, -1)
+        : current && (mode === "forward" || push) ? [...back, current] : back,
+      forward: mode === "forward" ? forward.slice(0, -1)
+        : current && mode === "back" ? [...forward, current] : push ? [] : forward,
+    };
+  }),
+
+  forget: (matches) => set((state) => ({
+    back: state.back.filter((entry) => !matches(entry)),
+    forward: state.forward.filter((entry) => !matches(entry)),
+  })),
+
+  setActiveProjectId: (projectId) => get().navigate(destinationFor(projectId, null)),
+
+  setActiveThreadId: (threadId, projectId = get().activeProjectId) =>
+    get().navigate(destinationFor(projectId, threadId)),
 
   selectProject: (projectId) => get().setActiveProjectId(projectId),
 
@@ -163,15 +187,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       },
     })),
 
-  markUnread: (threadId) =>
-    set((state) => ({
-      unreadThreads: { ...state.unreadThreads, [threadId]: true },
-    })),
-
-  clearUnread: (threadId) =>
-    set((state) => ({
-      unreadThreads: { ...state.unreadThreads, [threadId]: false },
-    })),
+  setDraftPresent: (key, present) => {
+    if (get().drafts[key] !== present) set((state) => ({ drafts: { ...state.drafts, [key]: present } }));
+  },
 
   showToast: (message, tone = "info", durationMs = 3600) => {
     const id = ++toastCounter;

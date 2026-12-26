@@ -85,7 +85,7 @@ describe("Workspace", () => {
     expect(screen.getByRole("button", { name: "Thinking level, Codex default" })).toBeEnabled();
     fireEvent.change(screen.getByRole("textbox", { name: "Message Codex…" }), { target: { value: "first" } });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(projectTarget(2), { text: "first", attachments: [] }));
+    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(projectTarget(2), { text: "first", attachments: [] }, expect.any(Number)));
   });
 
   it("keeps a newer project draft when an earlier editor's first send fails", async () => {
@@ -103,7 +103,7 @@ describe("Workspace", () => {
     const input = await editor();
     fireEvent.change(input, { target: { value: "first" } });
     fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(projectTarget(1), { text: "first", attachments: [] }));
+    await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(projectTarget(1), { text: "first", attachments: [] }, expect.any(Number)));
 
     select(2);
     select(1);
@@ -260,7 +260,7 @@ describe("Workspace", () => {
     expect(ipc.threadReadArchived).toHaveBeenCalledTimes(2);
     expect(ipc.threadOpen).not.toHaveBeenCalled();
     expect(ipc.threadUnarchive).not.toHaveBeenCalled();
-    expect(ipc.threadSend).not.toHaveBeenCalled();
+    expect(ipc.threadSubmitDraft).not.toHaveBeenCalled();
   });
 
   it("opens subagents as a read-only timeline with no composer", async () => {
@@ -468,7 +468,7 @@ describe("Workspace", () => {
     await screen.findByRole("textbox", { name: "Message Codex…" });
     expect(ipc.sessionsList).toHaveBeenCalledWith(sessionScope(null), true);
     expect(ipc.threadOpen).toHaveBeenCalledWith("solo");
-    expect(ipc.draftsGet).not.toHaveBeenCalled();
+    expect(ipc.draftsGet).toHaveBeenCalledWith({ kind: "session", threadId: "solo" });
   });
 
   it("keeps a new draft selected when startup history arrives late", async () => {

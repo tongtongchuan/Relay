@@ -164,6 +164,8 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
     sessionsList: vi.fn<RelayIpc["sessionsList"]>(async (scope) => scope.kind === "independent" ? [] : [
       makeSessionSummary({ session: makeSession({ projectId: scope.projectId }) }),
     ]),
+    draftsListTargets: vi.fn(async () => []),
+    readingSave: vi.fn(async () => undefined),
     draftsGet: vi.fn(async () => null),
     draftsSave: vi.fn(async (target: ConversationTarget, input: DraftInput) => ({
       target,
@@ -180,17 +182,7 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
       return makeSnapshot({ projectId: target.projectId });
     }),
     threadResync: vi.fn(async () => makeSnapshot()),
-    threadSend: vi.fn<RelayIpc["threadSend"]>(async () => ({ type: "turnStarted", turnId: "turn-1" })),
-    threadSteer: vi.fn(async () => undefined),
-    threadQueueAdd: vi.fn(async (threadId: string, text: string) => ({
-      id: 1,
-      threadId,
-      text,
-      attachments: [],
-      createdAt: Date.now(),
-      orderIndex: 1,
-      deliveryUncertain: false, heldForImages: false,
-    })),
+    threadSubmitDraft: vi.fn<RelayIpc["threadSubmitDraft"]>(async () => ({ type: "turnStarted", turnId: "turn-1" })),
     threadQueueRemove: vi.fn(async () => undefined),
     threadInterrupt: vi.fn(async () => undefined),
     threadSetOptions: vi.fn<RelayIpc["threadSetOptions"]>(async (_, options) => ({ options, seq: ++optionsSeq })),
@@ -202,7 +194,6 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
     trashCandidate: vi.fn(async () => null),
     directoryRelocate: vi.fn(async () => undefined),
     threadFork: vi.fn(async () => makeSnapshot({ threadId: "thread-fork" })),
-    threadCompact: vi.fn(async () => undefined),
     threadSetGoal: vi.fn(async () => null),
     threadClearGoal: vi.fn(async () => undefined),
     subagentOpen: vi.fn(async () => makeSnapshot({ readOnly: true, parentThreadId: "thread-1" })),
@@ -237,6 +228,7 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
     appSetActiveThread: vi.fn(async () => undefined),
     appConfirmQuit: vi.fn(async () => undefined),
     subscribe: vi.fn(async () => () => undefined),
+    subscribeHiding: vi.fn(async () => () => undefined),
     subscribeQuitRequested: vi.fn(async () => () => undefined),
     subscribeOpenThread: vi.fn(async () => () => undefined),
   } satisfies RelayIpc;

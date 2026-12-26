@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   ChevronDown,
@@ -34,6 +34,7 @@ import type {
   FileSearchResult,
   ModelInfo,
   QueuedMessage,
+  TextSelection,
   ThreadSnapshot,
 } from "../lib/ipc";
 import { useIpc } from "../lib/ipc/context";
@@ -95,6 +96,13 @@ function detectMention(value: string, caret: number): MentionState | null {
   return { query, start: atIndex, end: caret };
 }
 
+// Textarea offsets are UTF-16 code units. An omitted range means the end.
+function selectionOf(node: HTMLTextAreaElement): TextSelection | undefined {
+  const { selectionStart: start, selectionEnd: end, selectionDirection } = node;
+  if (start === node.value.length) return undefined;
+  return selectionDirection === "backward" ? { anchor: end, focus: start } : { anchor: start, focus: end };
+}
+
 export function Composer({
   target,
   snapshot,
@@ -129,6 +137,29 @@ export function Composer({
   const [mentionIndex, setMentionIndex] = useState(0);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const composing = useRef(false);
+  const selection = input.value.selection;
+  const conversationKey = targetKey(target);
+  useLayoutEffect(() => {
+    const node = textareaRef.current;
+    if (!node || composing.current || node.value !== text) return;
+    const { anchor, focus } = selection ?? { anchor: text.length, focus: text.length };
+    const start = Math.min(anchor, focus);
+    const end = Math.max(anchor, focus);
+    const backwards = anchor > focus;
+    if (node.selectionStart !== start || node.selectionEnd !== end ||
+        (start !== end && (node.selectionDirection === "backward") !== backwards)) {
+      node.setSelectionRange(start, end, backwards ? "backward" : "forward");
+    }
+  }, [conversationKey, text, selection]);
+
+  const rememberSelection = (node: HTMLTextAreaElement) => {
+    if (composing.current || node.value !== text || !text) return;
+    const next = selectionOf(node);
+    if (selection?.anchor !== next?.anchor || selection?.focus !== next?.focus) {
+      input.edit({ selection: next });
+    }
+  };
   const selectedMentionRef = useRef<HTMLButtonElement>(null);
   const mentionSeq = useRef(0);
 
@@ -143,7 +174,6 @@ export function Composer({
     selectedMentionRef.current?.scrollIntoView?.({ block: "nearest" });
   }, [mentionIndex, mentionResults]);
 
-  const conversationKey = targetKey(target);
   const recovery = target.kind === "newIndependent" && input.value.submissionId
     && draft?.input.submissionId === input.value.submissionId ? draft.recovery : undefined;
   const canSearch = target.kind !== "newIndependent" || (!!recovery && recovery.phase !== "reserved");
@@ -271,11 +301,11 @@ export function Composer({
       : result.path;
     const insertion = `@${quotedPath}${after.startsWith(" ") ? "" : " "}`;
     const next = before + insertion + after;
-    input.edit({ text: next });
+    const caret = before.length + insertion.length;
+    input.edit({ text: next, selection: caret === next.length ? undefined : { anchor: caret, focus: caret } });
     setMention(null);
     setMentionResults([]);
     setMentionLoading(false);
-    const caret = before.length + insertion.length;
     queueMicrotask(() => {
       textareaRef.current?.focus();
       textareaRef.current?.setSelectionRange(caret, caret);
@@ -284,7 +314,7 @@ export function Composer({
 
   const onTextareaKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     const native = event.nativeEvent as unknown as { isComposing?: boolean; keyCode?: number };
-    if (native.isComposing || event.keyCode === 229) return;
+    if (composing.current || native.isComposing || event.keyCode === 229) return;
 
     if (mention && event.key === "Escape") {
       event.preventDefault();
@@ -573,9 +603,19 @@ export function Composer({
           ref={textareaRef}
           autoFocus={isDraft}
           value={text}
+          onCompositionStart={() => { composing.current = true; }}
+          onCompositionEnd={(event) => {
+            composing.current = false;
+            rememberSelection(event.currentTarget);
+          }}
+          onSelect={(event) => rememberSelection(event.currentTarget)}
+          onBlur={(event) => {
+            rememberSelection(event.currentTarget);
+            input.flush();
+          }}
           onChange={(event) => {
             const next = event.target.value;
-            input.edit({ text: next });
+            input.edit({ text: next, selection: selectionOf(event.currentTarget) });
             dismissError();
             updateMentionFromCaret(next, event.target.selectionStart ?? next.length);
           }}

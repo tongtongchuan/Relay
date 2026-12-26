@@ -21,7 +21,8 @@ import type {
   PendingResponse,
   Project,
   ProjectAddResult,
-  QueuedMessage,
+  DeliveryIntent,
+  ReadingState,
   SendOutcome,
   SessionSummary,
   SettingsUpdate,
@@ -46,17 +47,17 @@ export interface RelayIpc {
   sessionsGet(threadId: string): Promise<Session>;
   resolveTarget(target: ConversationTarget): Promise<SessionLocation | null>;
   sessionsList(scope: SessionScope, includeArchived?: boolean): Promise<SessionSummary[]>;
+  draftsListTargets(): Promise<ConversationTarget[]>;
+  readingSave(threadId: string, reading: ReadingState): Promise<void>;
   draftsGet(target: ConversationTarget): Promise<Draft | null>;
   draftsSave(target: ConversationTarget, input: DraftInput): Promise<Draft>;
   draftsClear(target: ConversationTarget): Promise<void>;
 
   threadOpen(threadId: string): Promise<ThreadSnapshot>;
   threadReadArchived(threadId: string): Promise<TimelineItem[]>;
-  threadStart(target: ConversationTarget, input: DraftInput): Promise<ThreadSnapshot>;
+  threadStart(target: ConversationTarget, input: DraftInput, revision: number): Promise<ThreadSnapshot>;
   threadResync(threadId: string): Promise<ThreadSnapshot>;
-  threadSend(threadId: string, text: string, attachments: Attachment[]): Promise<SendOutcome>;
-  threadSteer(threadId: string, text: string, attachments: Attachment[], expectedTurnId: string): Promise<void>;
-  threadQueueAdd(threadId: string, text: string, attachments: Attachment[], expectedTurnId: string): Promise<QueuedMessage>;
+  threadSubmitDraft(threadId: string, revision: number, intent: DeliveryIntent): Promise<SendOutcome>;
   threadQueueRemove(threadId: string, itemId: number): Promise<void>;
   threadInterrupt(threadId: string): Promise<void>;
   threadSetOptions(threadId: string, options: ThreadOptions): Promise<ThreadOptionsUpdate>;
@@ -68,7 +69,6 @@ export interface RelayIpc {
   trashCandidate(threadId: string): Promise<string | null>;
   directoryRelocate(target: ConversationTarget, path: string, submissionId?: string): Promise<void>;
   threadFork(threadId: string): Promise<ThreadSnapshot>;
-  threadCompact(threadId: string): Promise<void>;
   threadSetGoal(threadId: string, objective: string): Promise<ThreadGoal | null>;
   threadClearGoal(threadId: string): Promise<void>;
   subagentOpen(parentThreadId: string, childThreadId: string): Promise<ThreadSnapshot>;
@@ -93,6 +93,7 @@ export interface RelayIpc {
   appConfirmQuit(confirmed?: boolean): Promise<void>;
 
   subscribe(handler: (event: CoreEvent) => void): Promise<UnlistenFn>;
+  subscribeHiding(handler: () => void): Promise<UnlistenFn>;
   subscribeQuitRequested(handler: (running?: boolean) => void): Promise<UnlistenFn>;
   subscribeOpenThread(handler: (threadId: string) => void): Promise<UnlistenFn>;
 }
@@ -116,20 +117,17 @@ export const tauriIpc: RelayIpc = {
   resolveTarget: (target) => commands.resolveTarget(target),
   sessionsList: (scope, includeArchived = false) =>
     commands.sessionsList(scope, includeArchived),
+  draftsListTargets: () => commands.draftsListTargets(),
+  readingSave: (id, reading) => voidCommand(commands.readingSave(id, reading)),
   draftsGet: (target) => commands.draftsGet(target),
   draftsSave: (target, input) => commands.draftsSave(target, input),
   draftsClear: (target) => voidCommand(commands.draftsClear(target)),
 
   threadOpen: (threadId) => commands.threadOpen(threadId),
   threadReadArchived: (threadId) => commands.threadReadArchived(threadId),
-  threadStart: (target, input) => commands.threadStart(target, input),
+  threadStart: (target, input, revision) => commands.threadStart(target, input, revision),
   threadResync: (threadId) => commands.threadResync(threadId),
-  threadSend: (threadId, text, attachments) =>
-    commands.threadSend(threadId, text, attachments),
-  threadSteer: (threadId, text, attachments, expectedTurnId) =>
-    voidCommand(commands.threadSteer(threadId, text, attachments, expectedTurnId)),
-  threadQueueAdd: (threadId, text, attachments, expectedTurnId) =>
-    commands.threadQueueAdd(threadId, text, attachments, expectedTurnId),
+  threadSubmitDraft: (id, revision, intent) => commands.threadSubmitDraft(id, revision, intent),
   threadQueueRemove: (threadId, itemId) =>
     voidCommand(commands.threadQueueRemove(threadId, itemId)),
   threadInterrupt: (threadId) => voidCommand(commands.threadInterrupt(threadId)),
@@ -143,7 +141,6 @@ export const tauriIpc: RelayIpc = {
   trashCandidate: (threadId) => commands.trashCandidate(threadId),
   directoryRelocate: (target, path, submissionId) => voidCommand(commands.directoryRelocate(target, path, submissionId ?? null)),
   threadFork: (threadId) => commands.threadFork(threadId),
-  threadCompact: (threadId) => voidCommand(commands.threadCompact(threadId)),
   threadSetGoal: (threadId, objective) => commands.threadSetGoal(threadId, objective),
   threadClearGoal: (threadId) => voidCommand(commands.threadClearGoal(threadId)),
   subagentOpen: (parentThreadId, childThreadId) =>
@@ -173,6 +170,7 @@ export const tauriIpc: RelayIpc = {
 
   subscribe: (handler) =>
     events.coreEvent.listen((event) => handler(event.payload)),
+  subscribeHiding: (handler) => listen("app://hiding", handler),
   subscribeQuitRequested: (handler) =>
     listen<boolean>("app://quit-requested", (event) => handler(event.payload)),
   subscribeOpenThread: (handler) =>

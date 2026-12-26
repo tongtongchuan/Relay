@@ -13,10 +13,25 @@ export function useShortcuts(actions: ReturnType<typeof useThreadActions>, enabl
 
   useEffect(() => {
     if (!enabled) return;
+    const blocked = () => {
+      const app = useAppStore.getState();
+      return app.settingsOpen || app.quitPromptOpen || !!document.querySelector('[role="dialog"], [role="menu"]');
+    };
+    const onSideButton = (event: MouseEvent) => {
+      if (event.button !== 3 && event.button !== 4) return;
+      event.preventDefault();
+      if (event.type === "mousedown" && !blocked()) actions.travel(event.button === 3 ? "back" : "forward");
+    };
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || blocked() || event.isComposing || event.keyCode === 229) return;
+      if (event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey &&
+          (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+        event.preventDefault();
+        actions.travel(event.key === "ArrowLeft" ? "back" : "forward");
+        return;
+      }
       if (!event.metaKey && !event.ctrlKey) return;
       const app = useAppStore.getState();
-      if (app.settingsOpen || app.quitPromptOpen || event.isComposing || document.querySelector('[role="dialog"], [role="menu"]')) return;
 
       const key = event.key.toLowerCase();
       if (key === "n") {
@@ -71,6 +86,12 @@ export function useShortcuts(actions: ReturnType<typeof useThreadActions>, enabl
       }
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("mousedown", onSideButton);
+    window.addEventListener("auxclick", onSideButton);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("mousedown", onSideButton);
+      window.removeEventListener("auxclick", onSideButton);
+    };
   }, [actions, enabled, queryClient]);
 }

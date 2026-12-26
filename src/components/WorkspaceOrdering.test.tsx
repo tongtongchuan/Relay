@@ -122,17 +122,20 @@ it("prevents sending a partial paste when the second image is still saving", asy
   await act(async () => first.release());
   await waitFor(() => expect(ipc.attachmentSave).toHaveBeenCalledTimes(2));
   fireEvent.keyDown(editor, { key: "Enter" });
-  const sentEarly = vi.mocked(ipc.threadSend).mock.calls.length;
+  const sentEarly = vi.mocked(ipc.threadSubmitDraft).mock.calls.length;
   await act(async () => second.release());
   expect(sentEarly).toBe(0);
   await screen.findByText("second.png");
   fireEvent.keyDown(editor, { key: "Enter" });
-  await waitFor(() => expect(ipc.threadSend).toHaveBeenCalledExactlyOnceWith(
-    "thread-1", "both images", [
+  await waitFor(() => expect(ipc.threadSubmitDraft).toHaveBeenCalledExactlyOnceWith(
+    "thread-1", expect.any(Number), { type: "send" },
+  ));
+  expect(ipc.draftsSave).toHaveBeenLastCalledWith(
+    { kind: "session", threadId: "thread-1" }, { text: "both images", attachments: [
       expect.objectContaining({ name: "first.png" }),
       expect.objectContaining({ name: "second.png" }),
-    ],
-  ));
+    ] },
+  );
 });
 
 it("reports a failed save and retains the unsaved input across navigation", async () => {
@@ -219,7 +222,7 @@ it("keeps delivery blocked after returning to a draft with a pending paste", asy
   await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledExactlyOnceWith(projectTarget(1), { text: "message", attachments: [
       expect.objectContaining({ name: "first.png" }),
       expect.objectContaining({ name: "second.png" }),
-    ] }));
+    ] }, expect.any(Number)));
 });
 
 it("cannot start the same draft twice across project changes", async () => {
@@ -229,5 +232,5 @@ it("cannot start the same draft twice across project changes", async () => {
   const returned = await returnToDraft();
   await act(async () => { fireEvent.keyDown(returned, { key: "Enter" }); });
   await act(async () => finish());
-  expect(ipc.threadStart).toHaveBeenCalledExactlyOnceWith(projectTarget(1), { text: "message", attachments: [] });
+  expect(ipc.threadStart).toHaveBeenCalledExactlyOnceWith(projectTarget(1), { text: "message", attachments: [] }, expect.any(Number));
 });

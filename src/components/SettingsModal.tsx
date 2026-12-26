@@ -10,7 +10,7 @@ import {
   Terminal,
 } from "lucide-react";
 
-import { flushDrafts } from "../hooks/useComposerInput";
+import { flushWorkspace } from "../hooks/useComposerInput";
 import { useI18n } from "../i18n";
 import { errorMessage, normalizeError } from "../lib/errors";
 import { useIpc } from "../lib/ipc/context";
@@ -149,7 +149,7 @@ export function SettingsModal() {
     setUpdatePhase("installing");
     setUpdateError(null);
     try {
-      await flushDrafts(ipc);
+      await flushWorkspace(ipc, queryClient);
       await ipc.updaterInstall(false);
       setAvailableUpdate(null);
       setUpdatePhase("done");

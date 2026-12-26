@@ -148,6 +148,11 @@ pub struct ReadingState {
     pub at_bottom: bool,
     pub last_read: Option<ItemPosition>,
     pub manual_unread: bool,
+    #[serde(default)]
+    pub auto_unread: bool,
+    // Fall back near the old position if history was compacted.
+    #[serde(default)]
+    pub anchor_index: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type, Default)]
@@ -861,7 +866,20 @@ pub struct ThreadSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(tag = "type", rename_all = "camelCase")]
 #[serde(rename_all_fields = "camelCase")]
+pub enum DeliveryIntent {
+    Send,
+    Queue { expected_turn_id: String },
+    Steer { expected_turn_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum SendOutcome {
+    Steered,
     TurnStarted { turn_id: Option<String> },
     Queued { item: QueuedMessage },
     Compacted,

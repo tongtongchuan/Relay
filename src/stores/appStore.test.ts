@@ -13,15 +13,15 @@ describe("app store", () => {
     vi.useRealTimers();
   });
 
-  it("syncs sidebar visibility from settings and clears unread on selection", () => {
+  it("syncs sidebar visibility from settings and preserves unread until content is seen", () => {
     const store = useAppStore.getState();
     store.setSettings({ ...sampleSettings, sidebarVisible: false });
     expect(useAppStore.getState().sidebarVisible).toBe(false);
-    store.markUnread("thread-1");
+    useAppStore.setState({ unreadThreads: { "thread-1": true } });
     expect(useAppStore.getState().unreadThreads["thread-1"]).toBe(true);
     store.selectThread("thread-1");
     expect(useAppStore.getState().activeThreadId).toBe("thread-1");
-    expect(useAppStore.getState().unreadThreads["thread-1"]).toBe(false);
+    expect(useAppStore.getState().unreadThreads["thread-1"]).toBe(true);
   });
 
   it("maintains a nested subagent back stack", () => {

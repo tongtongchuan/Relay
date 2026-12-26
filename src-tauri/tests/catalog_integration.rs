@@ -998,8 +998,14 @@ fn drafts_are_isolated_across_targets_and_snapshots_survive_restart() {
         at_bottom: false,
         last_read: None,
         manual_unread: true,
+        auto_unread: false,
+        anchor_index: Some(1),
     });
+    let reading = fork.reading_state.take().unwrap();
     store.insert_session(&fork).unwrap();
+    store.save_reading_state("two", &reading).unwrap();
+    assert!(store.save_reading_state("unmanaged", &reading).is_err());
+    fork.reading_state = Some(reading);
     let selection = TextSelection {
         anchor: 1,
         focus: 2,
@@ -1033,7 +1039,10 @@ fn drafts_are_isolated_across_targets_and_snapshots_survive_restart() {
         .unwrap();
     drop(store);
     let store = Store::open(&path).unwrap();
+    let keys = store.draft_targets().unwrap();
+    assert_eq!(keys.len(), saved.len());
     for draft in &saved {
+        assert!(keys.contains(&draft.target));
         assert_eq!(
             store.get_draft(&draft.target).unwrap().as_ref(),
             Some(draft)

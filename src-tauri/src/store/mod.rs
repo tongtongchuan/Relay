@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{
-    AppSettings, ApprovalPreset, Attachment, Draft, Language, Session, SessionScope,
+    AppSettings, ApprovalPreset, Attachment, Draft, Language, ReadingState, Session, SessionScope,
     SettingsUpdate, Theme, ThreadOptions,
 };
 
@@ -248,6 +248,18 @@ impl Store {
     pub fn schema_version(&self) -> CoreResult<i64> {
         let conn = self.conn.lock();
         Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+    }
+
+    pub fn save_reading_state(&self, thread_id: &str, reading: &ReadingState) -> CoreResult<()> {
+        let changed = self.conn.lock().execute(
+            "UPDATE sessions SET reading_state_json=?2 WHERE thread_id=?1
+             AND thread_id IN (SELECT thread_id FROM visible_sessions WHERE missing=0)",
+            params![thread_id, serde_json::to_string(reading)?],
+        )?;
+        if changed == 0 {
+            return Err(CoreError::not_found("Thread", thread_id));
+        }
+        Ok(())
     }
 
     pub fn insert_session(&self, session: &Session) -> CoreResult<()> {

@@ -71,7 +71,7 @@ it("flushes a zero-project draft before idle exit and reuses one submission acro
   fireEvent.click(screen.getByRole("button", { name: "Send" }));
   await waitFor(() => expect(useAppStore.getState().activeThreadId).toBe("solo"));
   expect(ipc.threadStart).toHaveBeenCalledTimes(2);
-  expect(ipc.threadStart).toHaveBeenLastCalledWith(independentTarget, payload);
+  expect(ipc.threadStart).toHaveBeenLastCalledWith(independentTarget, payload, expect.any(Number));
 });
 
 it("keeps independent and project inputs separate, and late success cannot clear or select a newer draft", async () => {
@@ -283,7 +283,7 @@ it("refreshes the open draft after deleting an empty thread despite a higher glo
   await waitFor(() => expect(vi.mocked(ipc.draftsGet).mock.calls.length).toBeGreaterThan(reads));
   expect(screen.getByRole("button", { name: "Approval, Read only" })).toBeEnabled();
   fireEvent.click(screen.getByRole("button", { name: "Send" }));
-  await waitFor(() => expect(ipc.threadStart).toHaveBeenLastCalledWith(independentTarget, detached.input));
+  await waitFor(() => expect(ipc.threadStart).toHaveBeenLastCalledWith(independentTarget, detached.input, expect.any(Number)));
   expect(ipc.draftsSave).toHaveBeenCalledTimes(1);
 });
 

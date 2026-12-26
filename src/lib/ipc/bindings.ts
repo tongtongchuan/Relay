@@ -15,16 +15,16 @@ export const commands = {
 	sessionsGet: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<Session_Serialize>("sessions_get", { threadId }, options),
 	resolveTarget: (target: ConversationTarget, options?: InvokeOptions) => __TAURI_INVOKE<SessionLocation_Serialize | null>("resolve_target", { target }, options),
 	sessionsList: (scope: SessionScope, includeArchived: boolean, options?: InvokeOptions) => __TAURI_INVOKE<SessionSummary_Serialize[]>("sessions_list", { scope, includeArchived }, options),
+	draftsListTargets: (options?: InvokeOptions) => __TAURI_INVOKE<ConversationTarget[]>("drafts_list_targets", undefined, options),
+	readingSave: (threadId: string, reading: ReadingState_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<null>("reading_save", { threadId, reading }, options),
 	draftsGet: (target: ConversationTarget, options?: InvokeOptions) => __TAURI_INVOKE<Draft_Serialize | null>("drafts_get", { target }, options),
 	draftsSave: (target: ConversationTarget, input: DraftInput_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<Draft_Serialize>("drafts_save", { target, input }, options),
 	draftsClear: (target: ConversationTarget, options?: InvokeOptions) => __TAURI_INVOKE<null>("drafts_clear", { target }, options),
 	threadOpen: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("thread_open", { threadId }, options),
 	threadReadArchived: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<TimelineItem_Serialize[]>("thread_read_archived", { threadId }, options),
-	threadStart: (target: ConversationTarget, input: DraftInput_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("thread_start", { target, input }, options),
+	threadStart: (target: ConversationTarget, input: DraftInput_Deserialize, revision: number, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("thread_start", { target, input, revision }, options),
 	threadResync: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("thread_resync", { threadId }, options),
-	threadSend: (threadId: string, text: string, attachments: Attachment_Deserialize[], options?: InvokeOptions) => __TAURI_INVOKE<SendOutcome_Serialize>("thread_send", { threadId, text, attachments }, options),
-	threadSteer: (threadId: string, text: string, attachments: Attachment_Deserialize[], expectedTurnId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_steer", { threadId, text, attachments, expectedTurnId }, options),
-	threadQueueAdd: (threadId: string, text: string, attachments: Attachment_Deserialize[], expectedTurnId: string, options?: InvokeOptions) => __TAURI_INVOKE<QueuedMessage_Serialize>("thread_queue_add", { threadId, text, attachments, expectedTurnId }, options),
+	threadSubmitDraft: (threadId: string, revision: number, intent: DeliveryIntent, options?: InvokeOptions) => __TAURI_INVOKE<SendOutcome_Serialize>("thread_submit_draft", { threadId, revision, intent }, options),
 	threadQueueRemove: (threadId: string, itemId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_queue_remove", { threadId, itemId }, options),
 	threadInterrupt: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_interrupt", { threadId }, options),
 	threadSetOptions: (threadId: string, options: ThreadOptions_Deserialize, _options?: InvokeOptions) => __TAURI_INVOKE<ThreadOptionsUpdate_Serialize>("thread_set_options", { threadId, options }, _options),
@@ -36,7 +36,6 @@ export const commands = {
 	directoryRelocate: (target: ConversationTarget, path: string, submissionId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("directory_relocate", { target, path, submissionId }, options),
 	threadCleanupMissing: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_cleanup_missing", { threadId }, options),
 	threadFork: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("thread_fork", { threadId }, options),
-	threadCompact: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_compact", { threadId }, options),
 	threadSetGoal: (threadId: string, objective: string, options?: InvokeOptions) => __TAURI_INVOKE<ThreadGoal_Serialize | null>("thread_set_goal", { threadId, objective }, options),
 	threadClearGoal: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_clear_goal", { threadId }, options),
 	subagentOpen: (parentThreadId: string, childThreadId: string, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("subagent_open", { parentThreadId, childThreadId }, options),
@@ -279,6 +278,8 @@ export type CoreEvent_Deserialize = { type: "thread"; threadId: string; seq: num
 
 /**  Single event stream exposed by RelayCore and the Tauri shell. */
 export type CoreEvent_Serialize = { type: "thread"; threadId: string; seq: number; event: ThreadEvent_Serialize } | { type: "sessionsChanged"; scope: SessionScope } | { type: "catalogChanged"; catalog: CatalogKind } | { type: "codexStatus"; probe: CodexProbe_Serialize } | { type: "notification"; notification: AppNotification_Serialize };
+
+export type DeliveryIntent = { type: "send" } | { type: "queue"; expectedTurnId: string } | { type: "steer"; expectedTurnId: string };
 
 export type Directory = {
 	id: number,
@@ -532,6 +533,8 @@ export type ReadingState_Deserialize = {
 	atBottom: boolean,
 	lastRead?: ItemPosition | null,
 	manualUnread: boolean,
+	autoUnread?: boolean,
+	anchorIndex?: number | null,
 };
 
 export type ReadingState_Serialize = {
@@ -540,6 +543,8 @@ export type ReadingState_Serialize = {
 	atBottom: boolean,
 	lastRead: ItemPosition | null,
 	manualUnread: boolean,
+	autoUnread: boolean,
+	anchorIndex: number | null,
 };
 
 export type ReasoningEffortOption = {
@@ -567,9 +572,9 @@ export type ReferenceSnapshot_Serialize = {
 
 export type SendOutcome = SendOutcome_Serialize | SendOutcome_Deserialize;
 
-export type SendOutcome_Deserialize = { type: "turnStarted"; turnId?: string | null } | { type: "queued"; item: QueuedMessage_Deserialize } | { type: "compacted" };
+export type SendOutcome_Deserialize = { type: "steered" } | { type: "turnStarted"; turnId?: string | null } | { type: "queued"; item: QueuedMessage_Deserialize } | { type: "compacted" };
 
-export type SendOutcome_Serialize = { type: "turnStarted"; turnId: string | null } | { type: "queued"; item: QueuedMessage_Serialize } | { type: "compacted" };
+export type SendOutcome_Serialize = { type: "steered" } | { type: "turnStarted"; turnId: string | null } | { type: "queued"; item: QueuedMessage_Serialize } | { type: "compacted" };
 
 export type Session = Session_Serialize | Session_Deserialize;
 

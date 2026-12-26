@@ -2,13 +2,15 @@ import { useCallback, useMemo } from "react";
 import { createStore, useStore, type StoreApi } from "zustand";
 import { useQueryClient } from "@tanstack/react-query";
 
+import { flushTarget } from "./useComposerInput";
 import { useI18n } from "../i18n";
-import { independentTarget, sessionScope } from "../lib/conversations";
+import { independentTarget, sessionScope, sessionTarget } from "../lib/conversations";
 import { errorMessage } from "../lib/errors";
 import type {
   ConversationTarget,
   SessionScope,
   DraftInput,
+  ItemPosition,
   PendingResponse,
   RelayIpc,
   SessionSummary,
@@ -18,6 +20,7 @@ import type {
 } from "../lib/ipc";
 import { useIpc } from "../lib/ipc/context";
 import { queryKeys, useUpdateSettings } from "../lib/queries";
+import { destinationFor, type Direction, type Destination } from "../stores/navigation";
 import { useAppStore } from "../stores/appStore";
 import { useThreadStore } from "../stores/threadStore";
 
@@ -81,29 +84,57 @@ export function useThreadActions() {
     }, { cancelRefetch: false });
   }, [queryClient]);
 
-  const selectProject = useCallback(
-    (projectId: number) => {
-      useAppStore.getState().selectProject(projectId);
-      persistSettings({ lastProjectId: projectId, clearLastThread: true });
-    },
-    [persistSettings],
-  );
+  const navigate = useCallback((target: Destination, mode: Direction | "push" | "replace" = "push") => {
+    const app = useAppStore.getState();
+    app.navigate(target, mode);
+    const projectId = "projectId" in target ? target.projectId : null;
+    persistSettings({
+      ...(projectId === null ? { clearLastProject: true } : { lastProjectId: projectId }),
+      ...("threadId" in target ? { lastThreadId: target.threadId } : { clearLastThread: true }),
+    });
+  }, [persistSettings]);
 
-  const selectThread = useCallback(
-    (projectId: number | null, threadId: string) => {
-      useAppStore.getState().setActiveThreadId(threadId, projectId);
-      persistSettings(projectId === null
-        ? { clearLastProject: true, lastThreadId: threadId }
-        : { lastProjectId: projectId, lastThreadId: threadId });
-    },
-    [persistSettings],
-  );
+  const travel = useCallback((direction: Direction) => {
+    const app = useAppStore.getState();
+    if (direction === "back" && app.activeSubagent) {
+      app.closeSubagent();
+      return;
+    }
+    // A project removal or a missing rollout can invalidate older visits.
+    for (const entry of [...app[direction]].reverse()) {
+      if ("threadId" in entry) {
+        const list = queryClient.getQueryData<SessionSummary[]>(queryKeys.sessions(sessionScope(entry.projectId)));
+        const session = list?.find((item) => item.session.threadId === entry.threadId)?.session;
+        if (session?.missing || (list && !session && !useThreadStore.getState().threads[entry.threadId])) {
+          app.forget((candidate) => candidate === entry);
+          continue;
+        }
+        if (session) {
+          navigate({ ...entry, kind: session.archivedAt == null ? "session" : "archived" }, direction);
+          return;
+        }
+      }
+      navigate(entry, direction);
+      return;
+    }
+  }, [navigate, queryClient]);
 
   const newThread = useCallback((projectId: number | null) => {
-    if (projectId !== null) return selectProject(projectId);
-    useAppStore.getState().setActiveProjectId(null);
-    persistSettings({ clearLastProject: true, clearLastThread: true });
-  }, [persistSettings, selectProject]);
+    navigate(destinationFor(projectId, null));
+  }, [navigate]);
+
+  const selectProject = useCallback((projectId: number) => newThread(projectId), [newThread]);
+
+  const selectThread = useCallback(
+    (projectId: number | null, threadId: string, jump?: ItemPosition | "bottom", replace = false) => {
+      const list = queryClient.getQueryData<SessionSummary[]>(queryKeys.sessions(sessionScope(projectId)));
+      const session = list?.find((row) => row.session.threadId === threadId)?.session;
+      navigate({
+        kind: session?.archivedAt != null ? "archived" : "session", projectId, threadId, jump,
+      }, replace ? "replace" : "push");
+    },
+    [navigate, queryClient],
+  );
 
   const openThread = useCallback(
     async (threadId: string): Promise<ThreadSnapshot> => {
@@ -139,8 +170,9 @@ export function useThreadActions() {
     async (
       target: ConversationTarget,
       input: DraftInput,
+      revision: number,
       navigationRevision = useAppStore.getState().navigationRevision,
-    ) => publishNewThread(await ipc.threadStart(target, input), navigationRevision),
+    ) => publishNewThread(await ipc.threadStart(target, input, revision), navigationRevision),
     [ipc, publishNewThread],
   );
 
@@ -199,13 +231,13 @@ export function useThreadActions() {
       useThreadStore.getState().removeThread(threadId);
       const app = useAppStore.getState();
       if (app.activeThreadId === threadId) {
-        app.setActiveThreadId(null);
-        persistSettings({ clearLastThread: true });
+        navigate(destinationFor(app.activeProjectId, null), "replace");
       }
+      app.forget((target) => "threadId" in target && target.threadId === threadId);
       invalidateSessions(threadId);
       app.showToast(t("sidebar.threadArchived"), "success");
     },
-    [invalidateSessions, ipc, persistSettings, t],
+    [invalidateSessions, ipc, navigate, t],
   );
 
   const unarchiveThread = useCallback(
@@ -216,6 +248,9 @@ export function useThreadActions() {
       if (app.activeThreadId === threadId && projectId != null && app.collapsedProjects[projectId]) {
         app.toggleProjectCollapsed(projectId);
       }
+      if (app.activeThreadId === threadId) {
+        app.navigate({ kind: "session", projectId, threadId }, "replace");
+      }
       invalidateSessions(threadId);
       app.showToast(t("sidebar.threadUnarchived"), "success");
     },
@@ -224,21 +259,22 @@ export function useThreadActions() {
 
   const deleteThread = useCallback(
     async (threadId: string, cleanupOnly = false, trashPath?: string) => {
+      if (!cleanupOnly) await flushTarget(ipc, sessionTarget(threadId));
       const retainedPath = cleanupOnly
         ? await ipc.threadCleanupMissing(threadId).then(() => null)
         : await ipc.threadDelete(threadId, trashPath);
       useThreadStore.getState().removeThread(threadId);
       const app = useAppStore.getState();
       if (app.activeThreadId === threadId) {
-        app.setActiveThreadId(null);
-        persistSettings({ clearLastThread: true });
+        navigate(destinationFor(app.activeProjectId, null), "replace");
       }
+      app.forget((target) => "threadId" in target && target.threadId === threadId);
       invalidateSessions(threadId);
       void queryClient.invalidateQueries({ queryKey: queryKeys.draft(independentTarget) });
       if (retainedPath) app.showToast(t("directory.trashFailed", { path: retainedPath }), "error", 8000);
       else app.showToast(t("sidebar.threadDeleted"), "success");
     },
-    [invalidateSessions, ipc, persistSettings, queryClient, t],
+    [invalidateSessions, ipc, navigate, queryClient, t],
   );
 
   const openSubagent = useCallback(
@@ -265,6 +301,7 @@ export function useThreadActions() {
     async (path: string, restoreProjectId: number | null) => {
       const result = await ipc.projectsAdd(path, restoreProjectId);
       if (result.kind === "added") {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.draftTargets });
         await queryClient.invalidateQueries({ queryKey: queryKeys.projects });
         selectProject(result.project.id);
         useAppStore.getState().showToast(t("sidebar.projectAdded"), "success");
@@ -293,6 +330,8 @@ export function useThreadActions() {
     () => ({
       ipc,
       persistSettings,
+      navigate,
+      travel,
       selectProject,
       selectThread,
       newThread,
@@ -331,6 +370,8 @@ export function useThreadActions() {
       renameThread,
       respondPending,
       resyncThread,
+      navigate,
+      travel,
       selectProject,
       selectThread,
       setGoal,

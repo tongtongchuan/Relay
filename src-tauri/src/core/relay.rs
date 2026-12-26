@@ -9,10 +9,10 @@ use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::{CoreEvent, CoreEventSink, ThreadEvent};
 use crate::core::model::{
     AppSettings, Attachment, CodexDefaults, CodexProbe, CollaborationModeInfo, ConversationTarget,
-    Draft, DraftInput, FileSearchResult, ModelInfo, PendingResponse, Project, ProjectAddResult,
-    QueuedMessage, SendOutcome, Session, SessionLocation, SessionScope, SessionSummary,
-    SettingsUpdate, SubmissionId, ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot,
-    TimelineItem,
+    DeliveryIntent, Draft, DraftInput, FileSearchResult, ModelInfo, PendingResponse, Project,
+    ProjectAddResult, QueuedMessage, ReadingState, SendOutcome, Session, SessionLocation,
+    SessionScope, SessionSummary, SettingsUpdate, SubmissionId, ThreadGoal, ThreadOptions,
+    ThreadOptionsUpdate, ThreadSnapshot, TimelineItem,
 };
 use crate::core::runtime::RuntimeService;
 use crate::store::Store;
@@ -174,6 +174,14 @@ impl RelayCore {
             .await
     }
 
+    pub fn draft_targets(&self) -> CoreResult<Vec<ConversationTarget>> {
+        self.store.draft_targets()
+    }
+
+    pub fn save_reading_state(&self, thread_id: &str, reading: &ReadingState) -> CoreResult<()> {
+        self.store.save_reading_state(thread_id, reading)
+    }
+
     pub async fn get_draft(&self, target: &ConversationTarget) -> CoreResult<Option<Draft>> {
         self.catalog.draft_get(target)
     }
@@ -330,6 +338,26 @@ impl RelayCore {
 
     pub async fn open_thread(&self, thread_id: &str) -> CoreResult<ThreadSnapshot> {
         self.runtime.open_thread(thread_id).await
+    }
+
+    pub async fn start_draft(
+        &self,
+        target: &ConversationTarget,
+        input: DraftInput,
+        revision: i64,
+    ) -> CoreResult<ThreadSnapshot> {
+        self.runtime
+            .start_draft(target, input, Some(revision))
+            .await
+    }
+
+    pub async fn submit_draft(
+        &self,
+        thread_id: &str,
+        revision: i64,
+        intent: DeliveryIntent,
+    ) -> CoreResult<SendOutcome> {
+        self.runtime.submit_draft(thread_id, revision, intent).await
     }
 
     pub async fn start_thread(
