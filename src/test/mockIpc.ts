@@ -40,6 +40,10 @@ export const sampleSettings: AppSettings = {
   lastProjectId: null,
   lastThreadId: null,
   sidebarVisible: true,
+  sidebarLayout: {
+    width: 272, collapsedProjects: [], expandedProjects: [],
+    pinnedCollapsed: false, projectsCollapsed: false, independentCollapsed: false,
+  },
 };
 
 export const sampleAppInfo: AppInfo = {
@@ -221,8 +225,9 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
     threadInterrupt: vi.fn(async () => undefined),
     threadSetOptions: vi.fn<RelayIpc["threadSetOptions"]>(async (_, options) => ({ options, seq: ++optionsSeq })),
     threadRename: vi.fn(async () => undefined),
-    threadArchive: vi.fn(async () => undefined),
-    threadUnarchive: vi.fn(async () => undefined),
+    sidebarChange: vi.fn(async () => undefined),
+    threadArchive: vi.fn(async (threadId: string) => makeSession({ threadId, archivedAt: Date.now() })),
+    threadUnarchive: vi.fn(async (threadId: string) => makeSession({ threadId })),
     threadCleanupMissing: vi.fn(async () => undefined),
     threadDelete: vi.fn(async () => null),
     trashCandidate: vi.fn(async () => null),

@@ -488,6 +488,51 @@ pub struct QueuedMessage {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
+pub struct SidebarLayout {
+    pub width: u16,
+    pub pinned_collapsed: bool,
+    pub projects_collapsed: bool,
+    pub independent_collapsed: bool,
+    pub collapsed_projects: Vec<i64>,
+    pub expanded_projects: Vec<i64>,
+}
+
+impl Default for SidebarLayout {
+    fn default() -> Self {
+        Self {
+            width: 272,
+            pinned_collapsed: false,
+            projects_collapsed: false,
+            independent_collapsed: false,
+            collapsed_projects: Vec::new(),
+            expanded_projects: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum SidebarChange {
+    Pin {
+        thread_id: String,
+        pinned: bool,
+    },
+    MovePin {
+        thread_id: String,
+        target_id: String,
+    },
+    MoveProject {
+        project_id: i64,
+        target_id: i64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub independent_root: Option<String>,
     pub last_independent_draft: bool,
@@ -498,6 +543,7 @@ pub struct AppSettings {
     pub last_project_id: Option<i64>,
     pub last_thread_id: Option<String>,
     pub sidebar_visible: bool,
+    pub sidebar_layout: SidebarLayout,
 }
 
 impl Default for AppSettings {
@@ -512,6 +558,7 @@ impl Default for AppSettings {
             last_project_id: None,
             last_thread_id: None,
             sidebar_visible: true,
+            sidebar_layout: SidebarLayout::default(),
         }
     }
 }
@@ -531,6 +578,7 @@ pub struct SettingsUpdate {
     pub last_thread_id: Option<String>,
     pub clear_last_thread: bool,
     pub sidebar_visible: Option<bool>,
+    pub sidebar_layout: Option<SidebarLayout>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]

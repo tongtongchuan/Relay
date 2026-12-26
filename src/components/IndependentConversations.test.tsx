@@ -144,7 +144,7 @@ it.each([false, true])("places independent sessions after projects and asks sepa
   expect(box).not.toBeChecked();
   if (checked) fireEvent.click(box);
   fireEvent.click(dialog.getByRole("button", { name: "Delete permanently" }));
-  await waitFor(() => expect(ipc.threadDelete).toHaveBeenCalledExactlyOnceWith("solo", checked ? "/tmp/notes" : undefined));
+  await waitFor(() => expect(ipc.threadDelete).toHaveBeenCalledExactlyOnceWith("solo", { trashPath: checked ? "/tmp/notes" : undefined }));
   if (checked) {
     await waitFor(() => expect(useAppStore.getState().toast?.message).toContain("/tmp/.relay-test/work"));
   }

@@ -148,7 +148,7 @@ impl<'a> OpenOperation<'a> {
     ) -> CoreResult<ThreadSnapshot> {
         let inner = &self.service.inner;
         let runtime = Arc::new(ThreadRuntime::new(
-            inner,
+            self.service,
             self.thread_id.to_owned(),
             location,
             self.ancestors.clone(),

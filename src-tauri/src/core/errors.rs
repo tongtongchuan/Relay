@@ -27,6 +27,9 @@ pub mod codes {
     pub const THREAD_NOT_ACTIVE: &str = "thread.not_active";
     pub const DELIVERY_UNCERTAIN: &str = "thread.delivery_uncertain";
     pub const THREAD_READ_ONLY: &str = "thread.read_only";
+    pub const ARCHIVE_STARTING: &str = "archive.starting";
+    pub const ARCHIVE_RUNNING: &str = "archive.running";
+    pub const ARCHIVE_WAITING: &str = "archive.waiting";
     pub const THREAD_BUSY: &str = "thread.busy";
     pub const APPROVAL_NOT_PENDING: &str = "approval.not_pending";
     pub const QUESTION_INVALID_RESPONSE: &str = "question.invalid_response";

@@ -415,9 +415,10 @@ async fn sessions_only_include_relay_roots_and_track_missing_threads() {
         .await
         .unwrap();
     assert_eq!(active.len(), 2);
-    assert_eq!(active[0].session.thread_id, "relay-2");
-    assert_eq!(active[0].title, "Recovered");
-    assert!(!active[0].session.missing);
+    // Newer Codex metadata alone must not move the recovered row.
+    assert_eq!(active[1].session.thread_id, "relay-2");
+    assert_eq!(active[1].title, "Recovered");
+    assert!(!active[1].session.missing);
 
     let with_archived = service
         .sessions_list(
@@ -1061,6 +1062,7 @@ fn drafts_are_isolated_across_targets_and_snapshots_survive_restart() {
             Some(draft)
         );
     }
+    fork.last_sent_at = Some(42);
     assert_eq!(store.visible_session("two").unwrap(), fork);
     store.clear_draft(&targets[1]).unwrap();
     store.delete_session("one").unwrap();
@@ -1110,4 +1112,123 @@ fn independent_root_and_draft_selection_persist_without_creating_a_project() {
         .unwrap();
     assert!(!reset.last_independent_draft);
     assert!(reset.independent_root.is_none());
+}
+
+#[tokio::test]
+async fn sidebar_order_survives_restart_and_archive_clears_pins_even_when_sync_fails() {
+    use relay_lib::core::model::{DirectorySource, SidebarChange, SidebarLayout};
+    let root = tempdir().unwrap();
+    let path = root.path().join("sidebar.db");
+    let store = Arc::new(Store::open(&path).unwrap());
+    let codex = Arc::new(FakeCodex::default());
+    let service = new_service(
+        store.clone(),
+        codex.clone(),
+        Arc::new(RecordingSink::default()),
+    );
+    let a = add_project(&service, root.path(), "A");
+    let b = add_project(&service, root.path(), "B");
+    assert_eq!(service.projects_list().unwrap()[0].id, b.id);
+    service
+        .change_sidebar(&SidebarChange::MoveProject {
+            project_id: a.id,
+            target_id: b.id,
+        })
+        .unwrap();
+    let layout = SidebarLayout {
+        width: 336,
+        pinned_collapsed: true,
+        collapsed_projects: vec![a.id],
+        expanded_projects: vec![b.id],
+        ..Default::default()
+    };
+    service
+        .settings_update(&SettingsUpdate {
+            sidebar_layout: Some(layout.clone()),
+            sidebar_visible: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    let project = seed_session(&store, a.id, "project");
+    let dir = store
+        .register_directory(root.path().to_str().unwrap(), DirectorySource::User)
+        .unwrap();
+    store
+        .insert_session(&Session::new(
+            "solo".into(),
+            &store.directory_location(dir.id).unwrap(),
+            ThreadOptions::default(),
+            2,
+        ))
+        .unwrap();
+    let pin = |id: &str| SidebarChange::Pin {
+        thread_id: id.into(),
+        pinned: true,
+    };
+    service.change_sidebar(&pin("project")).unwrap();
+    service.change_sidebar(&pin("solo")).unwrap();
+    let rank = |id| store.visible_session(id).unwrap().pin_order.unwrap();
+    assert!(rank("solo") > rank("project"));
+    let reorder = SidebarChange::MovePin {
+        thread_id: "project".into(),
+        target_id: "solo".into(),
+    };
+    service.change_sidebar(&reorder).unwrap();
+    assert!(rank("solo") < rank("project"));
+    store.touch_session_opened("solo", 999).unwrap();
+    let draft = service
+        .draft_save(&ConversationTarget::session("project"), message("unsent"))
+        .unwrap();
+    store
+        .enqueue_message("project", "queued", &[], &[], 4)
+        .unwrap();
+    drop(service);
+    drop(store);
+
+    let store = Arc::new(Store::open(&path).unwrap());
+    let service = new_service(
+        store.clone(),
+        codex.clone(),
+        Arc::new(RecordingSink::default()),
+    );
+    assert_eq!(service.settings_get().unwrap().sidebar_layout, layout);
+    assert!(!service.settings_get().unwrap().sidebar_visible);
+    assert_eq!(service.projects_list().unwrap()[0].id, a.id);
+    let solo = store.visible_session("solo").unwrap();
+    let active = store.visible_session("project").unwrap();
+    assert!(active.pin_order > solo.pin_order);
+    assert_eq!(active.last_sent_at, Some(4));
+    assert_eq!(solo.last_sent_at, None);
+    assert_eq!(
+        store.list_sessions(None, false).unwrap()[0].thread_id,
+        "project"
+    );
+
+    codex.add_thread("project", Some("A"), "", 9000);
+    codex.state.lock().fail_archive = true;
+    let archived = service.thread_archive("project").await.unwrap();
+    assert!(archived.codex_archive_pending && archived.is_archived());
+    assert!(archived.pin_order.is_none());
+    assert!(service.change_sidebar(&pin("project")).is_err());
+    assert!(service.change_sidebar(&reorder).is_err());
+    assert_eq!(store.visible_session("solo").unwrap(), solo);
+    let restored = service.thread_unarchive("project").await.unwrap();
+    assert_eq!(restored.project_id, project.project_id);
+    assert_eq!(restored.last_sent_at, active.last_sent_at);
+    assert!(restored.pin_order.is_none());
+    assert_eq!(store.list_queue("project").unwrap().len(), 1);
+    assert_eq!(
+        service.draft_get(&draft.target).unwrap().as_ref(),
+        Some(&draft)
+    );
+    service.projects_remove(a.id).unwrap();
+    assert!(service.change_sidebar(&pin("project")).is_err());
+    assert!(
+        service
+            .change_sidebar(&SidebarChange::MoveProject {
+                project_id: b.id,
+                target_id: a.id
+            })
+            .is_err()
+    );
 }

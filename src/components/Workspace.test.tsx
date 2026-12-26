@@ -251,6 +251,64 @@ describe("Workspace", () => {
     await waitFor(() => expect(ipc.threadOpen).toHaveBeenCalledTimes(1));
   });
 
+  it("persists layout changes together and reveals a pinned notification in its owning project", async () => {
+    let notify!: (threadId: string) => void;
+    const session = makeSession({ pinOrder: 1 });
+    const ipc = createMockIpc({
+      subscribeOpenThread: async (handler) => { notify = handler; return () => undefined; },
+      sessionsGet: async () => session,
+      sessionsList: async (scope) => scope.kind === "project" ? [makeSessionSummary({ session, title: "Pinned work" })] : [],
+    });
+    renderWithProviders(<Workspace />, { ipc });
+    expect(await screen.findAllByText("Pinned work")).toHaveLength(2);
+    fireEvent.keyDown(screen.getByRole("separator", { name: "Resize sidebar" }), { key: "ArrowRight" });
+    fireEvent.click(screen.getByRole("button", { name: "Pinned" }));
+    fireEvent.click(screen.getByRole("button", { name: "Collapse project" }));
+    const layout = { ...sampleSettings.sidebarLayout, width: 284, pinnedCollapsed: true, collapsedProjects: [1] };
+    await waitFor(() => expect(ipc.settingsUpdate).toHaveBeenCalledWith({ sidebarLayout: layout }));
+    expect(screen.queryByText("Pinned work")).toBeNull();
+    act(() => notify(session.threadId));
+    expect(await screen.findByRole("button", { current: "page" })).toHaveTextContent("Pinned work");
+    expect(useAppStore.getState().activeProjectId).toBe(1);
+    expect(useAppStore.getState().sidebarLayout).toEqual({ ...layout, pinnedCollapsed: false });
+    expect(ipc.threadOpen).toHaveBeenCalledTimes(1);
+  });
+
+  it("pins through IPC and bulk restores without opening or sending the archived conversation", async () => {
+    let session = makeSession();
+    const ipc = createMockIpc({
+      sessionsList: async (scope) => scope.kind === "project" ? [makeSessionSummary({ session, title: "Report" })] : [],
+      sidebarChange: vi.fn<RelayIpc["sidebarChange"]>(async (change) => {
+        if (change.kind === "pin") session = { ...session, pinOrder: change.pinned ? 1 : null };
+      }),
+      threadArchive: vi.fn(async () => {
+        session = { ...session, pinOrder: null, archivedAt: 1000, codexArchivePending: true };
+        return session;
+      }),
+      threadUnarchive: vi.fn(async () => {
+        session = { ...session, archivedAt: null, codexArchivePending: false };
+        return session;
+      }),
+    });
+    renderWithProviders(<Workspace />, { ipc });
+    fireEvent.click(await screen.findByRole("button", { name: "Thread actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Pin" }));
+    await waitFor(() => expect(screen.getAllByText("Report")).toHaveLength(2));
+    expect(ipc.sidebarChange).toHaveBeenCalledWith({ kind: "pin", threadId: session.threadId, pinned: true });
+    fireEvent.click(screen.getAllByRole("button", { name: "Thread actions" })[0]);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Archive" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Archived 1" }));
+    expect(screen.getByText("Archive sync pending")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select Report" }));
+    fireEvent.click(screen.getByRole("button", { name: "Unarchive" }));
+    expect(await screen.findByText("1 of 1 updated")).toBeVisible();
+    expect(screen.getAllByText("Report")).toHaveLength(1);
+    expect(ipc.threadUnarchive).toHaveBeenCalledWith(session.threadId);
+    expect(ipc.threadOpen).not.toHaveBeenCalled();
+    expect(ipc.threadStart).not.toHaveBeenCalled();
+    expect(ipc.threadSubmitDraft).not.toHaveBeenCalled();
+  });
+
   it("shows the full archived timeline and only opens a live thread after an explicit restore", async () => {
     const summary = makeSessionSummary({ title: "Saved notes", preview: "An earlier discussion" });
     const archived = { ...summary, session: { ...summary.session, archivedAt: 1000 } };
@@ -271,9 +329,9 @@ describe("Workspace", () => {
     const ipc = createMockIpc({
       sessionsList: vi.fn(async () => [current]),
       threadReadArchived: vi.fn(async () => history),
-      threadUnarchive: vi.fn(async () => { current = summary; }),
+      threadUnarchive: vi.fn(async () => { current = summary; return summary.session; }),
     });
-    useAppStore.setState({ activeProjectId: 1, collapsedProjects: { 1: true } });
+    useAppStore.setState({ activeProjectId: 1, sidebarLayout: { ...sampleSettings.sidebarLayout, collapsedProjects: [1] } });
     renderWithProviders(<Workspace />, { ipc });
 
     fireEvent.click(await screen.findByRole("button", { name: "Archived 1" }));
@@ -310,10 +368,11 @@ describe("Workspace", () => {
         .mockResolvedValueOnce([]),
     });
     useThreadStore.getState().upsertSnapshot(makeSnapshot());
-    useAppStore.setState({ activeProjectId: 1, archivedExpanded: true });
+    useAppStore.setState({ activeProjectId: 1 });
     renderWithProviders(<Workspace />, { ipc });
 
-    fireEvent.click(await screen.findByRole("button", { name: /Read later/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Archived 1" }));
+    fireEvent.click(screen.getByRole("button", { name: /Read later/ }));
     expect(await screen.findByText("Read failed")).toBeVisible();
     expect(screen.queryByRole("textbox", { name: "Message Codex…" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));

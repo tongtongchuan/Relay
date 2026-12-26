@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Activity, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { flushTarget } from "../hooks/useComposerInput";
@@ -9,7 +9,7 @@ import { errorMessage } from "../lib/errors";
 import { useIpc } from "../lib/ipc/context";
 import type { Project, ProjectRestoreCandidate, SessionSummary } from "../lib/ipc";
 import {
-  cacheNotificationSession,
+  cacheSession,
   queryKeys,
   useCodexDefaultsQuery,
   useCollaborationModesQuery,
@@ -18,6 +18,7 @@ import {
   useProjectsQuery,
   useSessionsQuery,
 } from "../lib/queries";
+import { matchesSidebarFilter, revealThread } from "../lib/sidebar";
 import { useAppStore } from "../stores/appStore";
 import { itemPosition, updateReading } from "../stores/reading";
 import { useThreadStore } from "../stores/threadStore";
@@ -56,8 +57,7 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
   const activeThreadId = useAppStore((state) => state.activeThreadId);
   const sidebarVisible = useAppStore((state) => state.sidebarVisible);
   const filterText = useAppStore((state) => state.filterText);
-  const collapsedProjects = useAppStore((state) => state.collapsedProjects);
-  const archivedExpanded = useAppStore((state) => state.archivedExpanded);
+  const layout = useAppStore((state) => state.sidebarLayout);
   const draftKeys = useQuery({
     queryKey: queryKeys.draftTargets,
     queryFn: () => ipc.draftsListTargets(),
@@ -130,13 +130,51 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
   const draftTarget = activeThreadId ? sessionTarget(activeThreadId) : activeProjectId != null ? projectTarget(activeProjectId)
     : navigationRevision > 0 ? independentTarget : null;
   const destination = useAppStore((state) => state.destination);
-  const selected = activeSessions?.find(({ session }) => session.threadId === activeThreadId)?.session;
-  const draftQuery = useDraftQuery(destination?.kind === "archived" || selected?.archivedAt != null || selected?.missing ? null : draftTarget);
+  const selectedRow = activeSessions?.find(({ session }) => session.threadId === activeThreadId);
+  const selected = selectedRow?.session;
+  const archived = selected ? selected.archivedAt != null : destination?.kind === "archived";
+  const draftQuery = useDraftQuery(archived || selected?.missing ? null : draftTarget);
+  // A preview may still have a live replica. Guard its first editable draft
+  // by thread ID even if the user reselects it or leaves and comes back.
+  const [previews, setPreviews] = useState<ReadonlySet<string>>(() => new Set());
+  const previewed = !!activeThreadId && previews.has(activeThreadId);
+  const waitingForRestore = previewed && !archived && !selected?.missing &&
+    (draftQuery.isFetching || !draftQuery.isSuccess);
+  const guardDraft = archived || waitingForRestore;
+  if (activeThreadId && previewed !== guardDraft) {
+    const next = new Set(previews);
+    if (guardDraft) next.add(activeThreadId);
+    else next.delete(activeThreadId);
+    setPreviews(next);
+  }
   const defaultsQuery = useCodexDefaultsQuery(activeThreadId == null ? draftTarget : null, activeProject?.folderRevision);
 
   useLayoutEffect(() => {
     actionsRef.current = actions;
   }, [actions]);
+
+  // Recheck the filter on navigation, restore or rename. Typing a filter
+  // is allowed to hide the current selection until one of those changes.
+  useLayoutEffect(() => {
+    if (!activeThreadId || archived) return;
+    const app = useAppStore.getState();
+    const filter = app.filterText.trim().toLowerCase();
+    if (filter && !matchesSidebarFilter(selectedRow?.title ?? "", activeProject?.displayName, filter)) {
+      app.setFilterText("");
+    }
+  }, [activeProject?.displayName, activeThreadId, archived, selectedRow?.title]);
+
+  useLayoutEffect(() => {
+    if (!selected || selected.missing || !destination || !("threadId" in destination)) return;
+    const kind = archived ? "archived" : "session";
+    const app = useAppStore.getState();
+    if (destination.kind === kind || app.destination !== destination) return;
+    app.navigate({ ...destination, kind }, "replace");
+    if (!archived) {
+      const next = revealThread(app.sidebarLayout, selected.projectId, selected.pinOrder != null);
+      if (next) actions.updateLayout(next);
+    }
+  }, [actions, archived, destination, selected]);
 
   const handleError = (error: unknown) => {
     useAppStore.getState().showToast(errorMessage(error, t), "error");
@@ -154,7 +192,7 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
       if (last) {
         restoredRef.current = true;
         restoredThreadRef.current = true;
-        actionsRef.current.selectThread(null, last.threadId);
+        actionsRef.current.selectThread(null, last.threadId, undefined, true);
         return;
       }
     }
@@ -182,7 +220,9 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
         const { navigationRevision } = useAppStore.getState();
         void ipc.sessionsGet(threadId).then((session) => {
           if (!active || current !== request || useAppStore.getState().navigationRevision !== navigationRevision) return;
-          cacheNotificationSession(queryClient, session);
+          if (session.threadId !== threadId) return;
+          useAppStore.getState().setFilterText("");
+          cacheSession(queryClient, session);
           actionsRef.current.selectThread(session.projectId, session.threadId);
         }).catch(() => {
           // The session may have been removed since the notification was sent.
@@ -264,7 +304,7 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
 
   return (
     <div className="relative flex h-full min-h-0 overflow-hidden bg-canvas">
-      {sidebarVisible ? (
+      <Activity mode={sidebarVisible ? "visible" : "hidden"}>
         <Sidebar
           projects={projects}
           independentSessions={independent.data?.filter(({ session }) => session.projectId == null) ?? []}
@@ -284,8 +324,39 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
               : { manualUnread: true }, readingState);
           }}
           filterText={filterText}
-          collapsedProjects={collapsedProjects}
-          archivedExpanded={archivedExpanded}
+          layout={layout}
+          onLayout={actions.updateLayout}
+          onChangeOrder={async (change) => {
+            try {
+              await ipc.sidebarChange(change);
+              const app = useAppStore.getState();
+              if (change.kind === "pin" && app.activeThreadId === change.threadId) {
+                const next = revealThread(app.sidebarLayout, app.activeProjectId, change.pinned);
+                if (next) actions.updateLayout(next);
+              }
+              if (change.kind === "moveProject") {
+                await queryClient.invalidateQueries({ queryKey: queryKeys.projects });
+              } else if (change.kind === "pin") {
+                await queryClient.invalidateQueries({
+                  queryKey: ["sessions"],
+                  predicate: (query) => queryClient.getQueryData<SessionSummary[]>(query.queryKey)
+                    ?.some(({ session }) => session.threadId === change.threadId) ?? false,
+                }, { cancelRefetch: false });
+              }
+              // A pin move can span owners. The store publishes sessionsChanged
+              // for precisely the scopes whose ranks changed.
+              return true;
+            } catch (error) {
+              handleError(error);
+              return false;
+            }
+          }}
+          onBatch={async (action, threadId) => {
+            if (action === "archive") return actions.archiveThread(threadId, true);
+            if (action === "restore") return actions.unarchiveThread(threadId, true);
+            await actions.deleteThread(threadId, { onlyIfIdle: true, quiet: true });
+            return false;
+          }}
           projectsLoading={projectsQuery.isLoading}
           addingProject={addingProject}
           onFilterTextChange={useAppStore.getState().setFilterText}
@@ -310,9 +381,6 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
           onArchiveThread={(_, session) =>
             void actions.archiveThread(session.session.threadId).catch(handleError)
           }
-          onUnarchiveThread={(_, session) =>
-            void actions.unarchiveThread(session.session.threadId).catch(handleError)
-          }
           onDeleteThread={(_, session) =>
             setConfirm({
               kind: "deleteThread",
@@ -330,8 +398,6 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
               title: session.title,
             })
           }
-          onToggleProjectCollapsed={useAppStore.getState().toggleProjectCollapsed}
-          onToggleArchived={useAppStore.getState().toggleArchived}
           dark={dark}
           onToggleTheme={() => actions.persistSettings({ theme: dark ? "light" : "dark" })}
           onHideSidebar={() => {
@@ -340,10 +406,17 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
           }}
           onOpenSettings={() => useAppStore.getState().setSettingsOpen(true)}
         />
-      ) : null}
+      </Activity>
 
       <main className="relative min-w-0 flex-1">
-        {(activeThreadId || activeProject || draftTarget?.kind === "newIndependent") && (
+        {waitingForRestore ? (
+          <div role="status" className="flex h-full items-center justify-center gap-2 text-sm text-muted">
+            {draftQuery.isError ? <>
+              {errorMessage(draftQuery.error, t)}
+              <Button onClick={() => void draftQuery.refetch()}>{t("common.retry")}</Button>
+            </> : t("thread.loading")}
+          </div>
+        ) : (activeThreadId || activeProject || draftTarget?.kind === "newIndependent") && (
           <ThreadPane
             project={activeProject}
             sessions={activeSessions ?? []}
@@ -469,8 +542,10 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
         onConfirm={async () => {
           if (!confirm) return;
           if (confirm.kind === "removeProject") await handleRemoveProject(confirm.project);
-          else await actions.deleteThread(confirm.threadId, confirm.kind === "cleanupThread",
-            trashPath === trash.data ? trashPath : undefined);
+          else await actions.deleteThread(confirm.threadId, {
+            cleanupOnly: confirm.kind === "cleanupThread",
+            trashPath: trashPath === trash.data ? trashPath : undefined,
+          });
         }}
         >
           {deleteId && trash.data && (

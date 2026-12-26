@@ -165,13 +165,26 @@ button:disabled {
   border-color: var(--muted-2);
 }
 
+[data-drop="before"] {
+  box-shadow: 0 -2px var(--accent);
+}
+
+[data-drop="after"] {
+  box-shadow: 0 2px var(--accent);
+}
+
 /* Keep actions in the tab order. Touch devices show them next to the time. */
 .folder-icon {
   visibility: hidden;
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .thread-menu {
+  .order-handle {
+    position: absolute;
+    left: -0.45rem;
+  }
+
+  .thread-menu, .project-menu {
     position: absolute;
   }
 
@@ -194,6 +207,10 @@ button:disabled {
     & .row-tools {
       opacity: 1;
       pointer-events: auto;
+    }
+
+    & .project-content {
+      padding-inline-end: 3.75rem;
     }
 
     & .row-time, & .folder-icon {

@@ -225,6 +225,7 @@ impl ThreadRuntime {
         attachments: &[Attachment],
         revision: Option<i64>,
     ) -> CoreResult<SendOutcome> {
+        self.check_active()?;
         if is_compact(text, attachments) {
             self.compact_locked().await?;
             return Ok(SendOutcome::Compacted);
@@ -286,6 +287,14 @@ impl ThreadRuntime {
             .submit("turn/steer", serde_json::to_value(params)?)
             .await
             .map_err(delivery_error)?;
+        self.record_send()
+    }
+
+    fn record_send(&self) -> CoreResult<()> {
+        self.store
+            .touch_session_sent(&self.thread_id)
+            .map_err(receipt_error)?;
+        self.event_sink.sessions_changed(self.scope());
         Ok(())
     }
 
@@ -327,6 +336,7 @@ impl ThreadRuntime {
         attachments: &[Attachment],
         expected_turn_id: Option<&str>,
     ) -> CoreResult<()> {
+        self.check_active()?;
         if is_compact(text, attachments) {
             return Err(CoreError::new(
                 codes::THREAD_NOT_READY,
@@ -365,6 +375,7 @@ impl ThreadRuntime {
             mapping::now_ms(),
             revision,
         )?;
+        self.event_sink.sessions_changed(self.scope());
         // A refresh failure after commit must not invite duplicate delivery.
         if let Err(error) = self.refresh_queue_locked().await {
             self.mark_error(&error).await;
@@ -517,7 +528,11 @@ impl ThreadRuntime {
         self.require_images(&prepared.models, attachments, codes::IMAGES_UNSUPPORTED)
             .await
             .map_err(RequestFailure::Rejected)?;
-        self.submit_turn_locked(prepared, text, attachments).await
+        // Queue drains call submit_turn_locked directly. Their send time was
+        // committed with the queue entry, even if delivery takes much longer.
+        let id = self.submit_turn_locked(prepared, text, attachments).await?;
+        self.record_send().map_err(RequestFailure::Uncertain)?;
+        Ok(id)
     }
 
     async fn submit_turn_locked(
@@ -643,6 +658,9 @@ impl ThreadRuntime {
 
     pub(super) async fn drain_queue_locked(&self) {
         if self.read_only || self.closing.load(Ordering::SeqCst) || self.state.lock().await.busy() {
+            return;
+        }
+        if self.check_active().is_err() {
             return;
         }
         // Listing also retries cleanup of previously accepted messages.

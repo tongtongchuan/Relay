@@ -16,7 +16,7 @@ use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, RwLock, watch};
 
-use crate::codex::engine::{HISTORY_TIMEOUT, goal_set_params};
+use crate::codex::engine::{HISTORY_TIMEOUT, goal_set_params, indexed_threads};
 use crate::codex::mapping::{self, IncomingServerRequest, MappedThreadEvent, ReasoningPart};
 use crate::codex::presets;
 use crate::codex::protocol::{
@@ -28,7 +28,7 @@ use crate::codex::transport::{
     RequestFailure, Transport, TransportEvent, is_missing_thread_error_message,
 };
 use crate::codex::{CodexCatalog, ProcessCodexEngine};
-use crate::core::catalog::{CatalogService, LiveSummary};
+use crate::core::catalog::{ArchiveSync, CatalogService, LiveSummary};
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::{
     AppNotification, CoreEvent, CoreEventSink, NotificationKind, ThreadEvent,
@@ -147,6 +147,8 @@ impl LocationLifetime {
 }
 
 struct OpenGate {
+    // Independent starts publish a session before registering its runtime.
+    first_delivery: independent::PendingDelivery,
     lock: RwLock<()>,
     // Local edits can proceed during slow Codex I/O. Only publication must
     // be serialized with the choice between a stored and a live edit.
@@ -163,6 +165,7 @@ impl OpenGate {
     fn new() -> Self {
         let (cancel, _) = watch::channel(0);
         Self {
+            first_delivery: independent::PendingDelivery::default(),
             lock: RwLock::new(()),
             publication: AsyncMutex::new(()),
             options: AsyncMutex::new(()),
@@ -243,6 +246,7 @@ struct PendingEntry {
 
 struct ThreadRuntime {
     thread_id: String,
+    archive_sync: Arc<ArchiveSync>,
     location: SyncRwLock<SessionLocation>,
     ancestors: Vec<String>,
     read_only: bool,
@@ -256,7 +260,6 @@ struct ThreadRuntime {
     // claim. Delivery acquires op, options, then queue in that order.
     queue: AsyncMutex<()>,
     pending_raw: SyncMutex<HashMap<String, PendingEntry>>,
-    first_delivery: independent::PendingDelivery,
     closing: AtomicBool,
     gate: Arc<OpenGate>,
 }
@@ -657,7 +660,7 @@ impl RuntimeService {
         }
         runtime_state.status = ThreadLifecycleStatus::Starting;
         let runtime = Arc::new(ThreadRuntime::new(
-            &self.inner,
+            self,
             thread_id.clone(),
             location,
             Vec::new(),
@@ -693,7 +696,6 @@ impl RuntimeService {
             .await
         {
             Ok(_) => {
-                self.inner.event_sink.sessions_changed(location.scope);
                 if let Some(draft) = submitted_draft {
                     self.inner
                         .store
@@ -1093,6 +1095,74 @@ impl RuntimeService {
         open.register(transport, runtime_state, &location).await
     }
 
+    pub(super) async fn archive_thread(&self, thread_id: &str) -> CoreResult<Session> {
+        self.with_idle_thread(thread_id, self.catalog.thread_archive(thread_id))
+            .await
+    }
+
+    // Archive and bulk delete may close an idle runtime, but may never cancel
+    // an open, first delivery, queue drain or in-flight turn/start.
+    pub(super) async fn with_idle_thread<T>(
+        &self,
+        thread_id: &str,
+        work: impl Future<Output = CoreResult<T>>,
+    ) -> CoreResult<T> {
+        let starting = || {
+            CoreError::new(
+                codes::ARCHIVE_STARTING,
+                "The conversation is starting or changing",
+            )
+        };
+        let gate = self.open_gate_for(thread_id);
+        let _open = gate.lock.try_write().map_err(|_| starting())?;
+        if gate.first_delivery.is_pending() {
+            return Err(starting());
+        }
+        self.inner.store.visible_session(thread_id)?;
+        let runtime = self.registered_runtime(thread_id).await;
+        let operation = match &runtime {
+            Some(rt) => {
+                let operation = rt.op.try_lock().map_err(|_| starting())?;
+                let state = rt.state.lock().await;
+                if !state.pending.is_empty()
+                    || matches!(
+                        state.status,
+                        ThreadLifecycleStatus::WaitingInput
+                            | ThreadLifecycleStatus::WaitingApproval
+                    )
+                {
+                    return Err(CoreError::new(
+                        codes::ARCHIVE_WAITING,
+                        "Respond to the pending request first",
+                    ));
+                }
+                if state.status == ThreadLifecycleStatus::Starting {
+                    return Err(starting());
+                }
+                if state.busy() {
+                    return Err(CoreError::new(
+                        codes::ARCHIVE_RUNNING,
+                        "Wait for the turn to finish first",
+                    ));
+                }
+                Some(operation)
+            }
+            None => None,
+        };
+        // Hold the operation until the runtime has been fenced and detached.
+        // No new delivery can start between the check and shutdown.
+        let removed = self.detach_group(thread_id).await;
+        drop(operation);
+        Self::shutdown_group(removed).await;
+        work.await
+    }
+
+    pub(super) async fn unarchive_thread(&self, thread_id: &str) -> CoreResult<Session> {
+        let gate = self.open_gate_for(thread_id);
+        let _open = gate.lock.write().await;
+        self.catalog.thread_unarchive(thread_id).await
+    }
+
     pub async fn close_thread(&self, thread_id: &str) -> CoreResult<()> {
         self.with_closed_thread(thread_id, async { Ok(()) }).await
     }
@@ -1106,20 +1176,21 @@ impl RuntimeService {
         let gate = self.open_gate_for(thread_id);
         gate.cancel();
         let _open_guard = gate.lock.write().await;
-        let removed = {
-            let mut runtimes = self.inner.runtimes.lock().await;
-            runtimes
-                .extract_if(|id, runtime| {
-                    id == thread_id || runtime.ancestors.iter().any(|a| a == thread_id)
-                })
-                .map(|(_, runtime)| {
-                    runtime.closing.store(true, Ordering::SeqCst);
-                    runtime
-                })
-                .collect()
-        };
-        Self::shutdown_group(removed).await;
+        Self::shutdown_group(self.detach_group(thread_id).await).await;
         work.await
+    }
+
+    async fn detach_group(&self, thread_id: &str) -> Vec<Arc<ThreadRuntime>> {
+        let mut runtimes = self.inner.runtimes.lock().await;
+        runtimes
+            .extract_if(|id, runtime| {
+                id == thread_id || runtime.ancestors.iter().any(|a| a == thread_id)
+            })
+            .map(|(_, runtime)| {
+                runtime.closing.store(true, Ordering::SeqCst);
+                runtime
+            })
+            .collect()
     }
 
     pub async fn close_all(&self) -> CoreResult<()> {
@@ -1261,7 +1332,7 @@ impl RuntimeService {
         let mut running = Vec::new();
         for runtime in candidates {
             let state = runtime.state.lock().await;
-            if state.busy() || runtime.first_delivery.is_pending() {
+            if state.busy() || runtime.gate.first_delivery.is_pending() {
                 running.push(runtime.thread_id.clone());
             }
         }
@@ -1331,7 +1402,7 @@ impl RuntimeService {
 
 impl ThreadRuntime {
     fn new(
-        inner: &RuntimeInner,
+        service: &RuntimeService,
         thread_id: String,
         location: &SessionLocation,
         ancestors: Vec<String>,
@@ -1339,8 +1410,10 @@ impl ThreadRuntime {
         mut state: RuntimeState,
         gate: Arc<OpenGate>,
     ) -> Self {
+        let inner = &service.inner;
         state.seq = gate.seq.fetch_add(1, Ordering::SeqCst) + 1;
         Self {
+            archive_sync: service.catalog.archive_sync(&thread_id),
             thread_id,
             location: SyncRwLock::new(location.clone()),
             read_only: !ancestors.is_empty(),
@@ -1353,7 +1426,6 @@ impl ThreadRuntime {
             op: AsyncMutex::new(()),
             queue: AsyncMutex::new(()),
             pending_raw: SyncMutex::new(HashMap::new()),
-            first_delivery: independent::PendingDelivery::default(),
             closing: AtomicBool::new(false),
             gate,
         }
@@ -1588,6 +1660,25 @@ impl ThreadRuntime {
         }
     }
 
+    // A startup correction may have finished while this event waited for op.
+    // Verify after applying it so either this read or the correction's
+    // post-write check sees the race. Use the existing live transport.
+    async fn verify_archive_event(&self, archived: bool) {
+        let confirmed = indexed_threads(
+            &self.transport,
+            std::slice::from_ref(&self.thread_id),
+            archived,
+            Duration::from_secs(2),
+        )
+        .await
+        .is_ok_and(|list| list.data.iter().any(|item| item.id == self.thread_id));
+        if !confirmed
+            && let Err(error) = self.store.mark_archive_mismatch(&self.thread_id, archived)
+        {
+            log::warn!("Could not mark external archive for retry: {error}");
+        }
+    }
+
     async fn handle_notification_locked(&self, method: &str, params: Value) {
         if self.closing.load(Ordering::SeqCst) {
             return;
@@ -1606,7 +1697,29 @@ impl ThreadRuntime {
         };
 
         match mapped {
-            MappedThreadEvent::None | MappedThreadEvent::Archived(_) => {}
+            MappedThreadEvent::None => {}
+            MappedThreadEvent::Archived(archived) => {
+                if self.read_only
+                    || params.get("threadId").and_then(Value::as_str) != Some(&self.thread_id)
+                {
+                    return;
+                }
+                match self.store.apply_external_archive(&self.thread_id, archived) {
+                    Ok(true) => {
+                        if self.archive_sync.take_correction() {
+                            self.verify_archive_event(archived).await;
+                        }
+                        let mut state = self.state.lock().await;
+                        self.emit_state_event(
+                            &mut state,
+                            ThreadEvent::ArchivedChanged { archived },
+                        );
+                        self.event_sink.sessions_changed(self.scope());
+                    }
+                    Err(error) => log::warn!("Could not update archive state: {error}"),
+                    Ok(false) => {}
+                }
+            }
             MappedThreadEvent::ItemUpsert(item) => {
                 let mut state = self.state.lock().await;
                 self.upsert_item(&mut state, item);
@@ -2120,7 +2233,22 @@ impl ThreadRuntime {
         self.compact_locked().await
     }
 
+    // A caller may already hold an Arc when another operation archives the
+    // thread. Check after acquiring op, including on external notifications.
+    fn check_active(&self) -> CoreResult<()> {
+        if self.closing.load(Ordering::SeqCst)
+            || self.store.visible_session(&self.thread_id)?.is_archived()
+        {
+            return Err(CoreError::new(
+                codes::THREAD_NOT_READY,
+                "Restore the conversation before sending",
+            ));
+        }
+        Ok(())
+    }
+
     async fn compact_locked(&self) -> CoreResult<()> {
+        self.check_active()?;
         let has_active_turn = self.state.lock().await.busy();
         if has_active_turn {
             return Err(CoreError::new(
@@ -2135,6 +2263,10 @@ impl ThreadRuntime {
                 Some(COMMAND_TIMEOUT),
             )
             .await?;
+        // Compaction has no turn ID in its acknowledgement. We still hold op,
+        // so its start or completion notification cannot have run yet.
+        let mut state = self.state.lock().await;
+        self.set_status(&mut state, ThreadLifecycleStatus::Starting, None, None);
         Ok(())
     }
 
@@ -2224,6 +2356,7 @@ impl ThreadRuntime {
             ));
         }
         let _guard = self.op.lock().await;
+        self.check_active()?;
         let response: ThreadGoalSetResponse = self
             .transport
             .request(
@@ -2252,6 +2385,7 @@ impl ThreadRuntime {
             ));
         }
         let _guard = self.op.lock().await;
+        self.check_active()?;
         let _: ThreadGoalClearResponse = self
             .transport
             .request(

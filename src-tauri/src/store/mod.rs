@@ -3,6 +3,7 @@ mod drafts;
 mod independent;
 mod queue;
 mod schema;
+mod sidebar;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod staging;
 mod trash;
@@ -45,7 +46,7 @@ fn session_list_sql(scoped: bool) -> String {
     format!(
         "SELECT {SESSION_COLUMNS} FROM visible_sessions s
          WHERE (?1 OR s.archived_at IS NULL){owner}
-         ORDER BY COALESCE(s.last_opened_at, s.created_at) DESC, s.thread_id ASC"
+         ORDER BY COALESCE(s.last_sent_at, s.created_at) DESC, s.thread_id ASC"
     )
 }
 
@@ -341,7 +342,8 @@ impl Store {
     ) -> CoreResult<()> {
         let conn = self.conn.lock();
         let changed = conn.execute(
-            "UPDATE sessions SET archived_at = ?1, pin_order = NULL WHERE thread_id = ?2",
+            "UPDATE sessions SET archived_at = ?1, pin_order = NULL, codex_archive_pending = 1
+             WHERE thread_id = ?2",
             params![archived_at, thread_id],
         )?;
         if changed == 0 {
@@ -350,6 +352,30 @@ impl Store {
                 "Thread was not found",
             ));
         }
+        Ok(())
+    }
+
+    // External notifications must not reverse a newer, unsynced local decision.
+    pub(crate) fn apply_external_archive(
+        &self,
+        thread_id: &str,
+        archived: bool,
+    ) -> CoreResult<bool> {
+        Ok(self.conn.lock().execute(
+            "UPDATE sessions SET archived_at=?2, pin_order=NULL
+             WHERE thread_id=?1 AND codex_archive_pending=0
+               AND (archived_at IS NULL)=?3",
+            params![thread_id, archived.then(now_ms), archived],
+        )? == 1)
+    }
+
+    // A local restore may have superseded the event during index verification.
+    pub(crate) fn mark_archive_mismatch(&self, thread_id: &str, archived: bool) -> CoreResult<()> {
+        self.conn.lock().execute(
+            "UPDATE sessions SET codex_archive_pending=1
+             WHERE thread_id=?1 AND (archived_at IS NOT NULL)=?2",
+            params![thread_id, archived],
+        )?;
         Ok(())
     }
 
@@ -512,6 +538,9 @@ impl Store {
         if let Some(value) = values.get("sidebar_visible") {
             settings.sidebar_visible = value != "false";
         }
+        if let Some(value) = values.get("sidebar_layout") {
+            settings.sidebar_layout = serde_json::from_str(value)?;
+        }
         Ok(settings)
     }
 
@@ -580,6 +609,9 @@ impl Store {
             }
         }
 
+        if let Some(layout) = &update.sidebar_layout {
+            set_setting(&tx, "sidebar_layout", &serde_json::to_string(layout)?)?;
+        }
         if let Some(sidebar_visible) = update.sidebar_visible {
             set_setting(
                 &tx,

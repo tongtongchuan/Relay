@@ -1,6 +1,6 @@
 import { create } from "zustand";
 
-import type { AppInfo, AppSettings, CodexProbe, ReadingState, UpdateCheckResult } from "../lib/ipc";
+import type { AppInfo, AppSettings, SidebarLayout, CodexProbe, ReadingState, UpdateCheckResult } from "../lib/ipc";
 import { captureDestination, destinationFor, canReuseVisit, type Destination, type Direction } from "./navigation";
 
 export type ToastTone = "info" | "success" | "error";
@@ -39,8 +39,7 @@ interface AppStoreState {
   quitPromptOpen: boolean;
   quitPromptAction: QuitPromptAction;
   filterText: string;
-  archivedExpanded: boolean;
-  collapsedProjects: Record<number, boolean>;
+  sidebarLayout: SidebarLayout;
   unreadThreads: Record<string, boolean>;
   drafts: Record<string, boolean>;
   setDraftPresent: (key: string, present: boolean) => void;
@@ -62,8 +61,7 @@ interface AppStoreState {
   setQuitPromptOpen: (open: boolean) => void;
   setQuitPromptAction: (action: QuitPromptAction) => void;
   setFilterText: (filterText: string) => void;
-  toggleArchived: () => void;
-  toggleProjectCollapsed: (projectId: number) => void;
+  setSidebarLayout: (layout: SidebarLayout) => void;
   showToast: (message: string, tone?: ToastTone, durationMs?: number) => void;
   clearToast: () => void;
   reset: () => void;
@@ -91,8 +89,10 @@ const initialAppState = {
   quitPromptOpen: false,
   quitPromptAction: "quit" as QuitPromptAction,
   filterText: "",
-  archivedExpanded: false,
-  collapsedProjects: {} as Record<number, boolean>,
+  sidebarLayout: {
+    width: 272, pinnedCollapsed: false, projectsCollapsed: false, independentCollapsed: false,
+    collapsedProjects: [], expandedProjects: [],
+  } as SidebarLayout,
   drafts: {} as Record<string, boolean>,
   unreadThreads: {} as Record<string, boolean>,
   toast: null as ToastMessage | null,
@@ -105,6 +105,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     set({
       settings,
       sidebarVisible: settings.sidebarVisible,
+      // A queued settings response can predate the latest drag or disclosure.
+      sidebarLayout: get().settings ? get().sidebarLayout : settings.sidebarLayout,
     }),
 
   setCodexProbe: (codexProbe) => set({ codexProbe }),
@@ -177,15 +179,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   setQuitPromptAction: (quitPromptAction) => set({ quitPromptAction }),
   setFilterText: (filterText) => set({ filterText }),
 
-  toggleArchived: () => set((state) => ({ archivedExpanded: !state.archivedExpanded })),
-
-  toggleProjectCollapsed: (projectId) =>
-    set((state) => ({
-      collapsedProjects: {
-        ...state.collapsedProjects,
-        [projectId]: !state.collapsedProjects[projectId],
-      },
-    })),
+  setSidebarLayout: (sidebarLayout) => set({ sidebarLayout }),
 
   setDraftPresent: (key, present) => {
     if (get().drafts[key] !== present) set((state) => ({ drafts: { ...state.drafts, [key]: present } }));

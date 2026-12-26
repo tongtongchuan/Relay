@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
+import { sidebarLists } from "../lib/sidebar";
 import { sessionScope } from "../lib/conversations";
 import type { useThreadActions } from "./useThreadActions";
 import type { Project, SessionSummary } from "../lib/ipc";
@@ -70,23 +71,14 @@ export function useShortcuts(actions: ReturnType<typeof useThreadActions>, enabl
         const index = Number(event.key) - 1;
         const projects =
           queryClient.getQueryData<Project[]>(queryKeys.projects) ?? [];
-        const recent = [...projects.map(({ id }) => id), null]
-          .flatMap((projectId) =>
-            (
-              queryClient.getQueryData<SessionSummary[]>(queryKeys.sessions(sessionScope(projectId))) ?? []
-            ).map((summary) => ({ projectId, summary })),
-          )
-          .filter(
-            ({ summary }) =>
-              summary.session.archivedAt == null && !summary.session.missing,
-          )
-          .sort(
-            (a, b) =>
-              (b.summary.updatedAt ?? b.summary.session.createdAt) -
-              (a.summary.updatedAt ?? a.summary.session.createdAt),
-          );
-        const target = recent[index];
-        if (target) actions.selectThread(target.projectId, target.summary.session.threadId);
+        const rows = (id: number | null) =>
+          queryClient.getQueryData<SessionSummary[]>(queryKeys.sessions(sessionScope(id))) ?? [];
+        const lists = sidebarLists(projects, Object.fromEntries(projects.map(({ id }) => [id, rows(id)])), rows(null));
+        const target = lists.unique[index]?.session;
+        if (target) {
+          app.setFilterText("");
+          actions.selectThread(target.projectId, target.threadId);
+        }
       }
     };
     window.addEventListener("compositionstart", onCompositionStart, true);

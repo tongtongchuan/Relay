@@ -366,6 +366,10 @@ impl Store {
         )? != 1 {
             return Err(CoreError::invalid_request("Submission changed"));
         }
+        tx.execute(
+            "UPDATE sessions SET last_sent_at=?1 WHERE thread_id=(SELECT thread_id FROM independent_starts WHERE submission_id=?2)",
+            params![super::now_ms(), id.to_string()],
+        )?;
         Self::consume_revision(&tx, revision)?;
         tx.commit()?;
         Ok(())

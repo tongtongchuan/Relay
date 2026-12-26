@@ -47,10 +47,9 @@ export function createThreadSync(
   function apply({ threadId, seq, event }: ThreadUpdate) {
     if (event.type === "snapshot") return applySnapshot(ipc, client, event.snapshot, seq);
     const outcome = useThreadStore.getState().applyEvent(threadId, seq, event);
-    if (
-      outcome === "applied" &&
-      (event.type === "titleChanged" || event.type === "archivedChanged")
-    ) {
+    // External archive changes also publish sessionsChanged for the owner,
+    // including when no live replica exists. Only advance the sequence here.
+    if (outcome === "applied" && event.type === "titleChanged") {
       const { projectId } = useThreadStore.getState().threads[threadId].snapshot;
       invalidateSessions(sessionScope(projectId));
     }
@@ -104,7 +103,8 @@ export function createThreadSync(
     // Stored edits are also published without a live runtime. They should
     // update an existing replica, never launch Codex for a closed thread.
     if (!recovery && !useThreadStore.getState().threads[threadId] &&
-        (update.event.type === "optionsChanged" || update.event.type === "queueChanged")) return;
+        (update.event.type === "optionsChanged" || update.event.type === "queueChanged" ||
+          update.event.type === "archivedChanged")) return;
     const outcome = apply(update);
     if (outcome === "gap") {
       if (!recovery) {
