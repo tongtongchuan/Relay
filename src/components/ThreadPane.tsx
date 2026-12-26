@@ -218,6 +218,14 @@ export function ThreadPane({
   }
 
   if (activeThreadId) {
+    const origin = currentSession?.session.forkedFrom;
+    const forkSource = origin ? sessions.find(({ session }) => session.threadId === origin && !session.missing) : undefined;
+    const sourceLink = forkSource ? {
+      forkSource,
+      onOpenSource: () => actions.selectThread(
+        forkSource.session.projectId, forkSource.session.threadId, currentSession?.session.forkPosition ?? undefined,
+      ),
+    } : {};
     if (currentSession?.session.missing) {
       return (
         <MissingThreadPane
@@ -235,6 +243,7 @@ export function ThreadPane({
       return (
         <ArchivedThreadPane
           key={activeThreadId}
+          {...sourceLink}
           session={currentSession}
           archivedAt={currentSession.session.archivedAt}
           onOpenUrl={openUrl}
@@ -281,6 +290,7 @@ export function ThreadPane({
         <ThreadHeader
           snapshot={snapshot}
           session={session}
+          {...sourceLink}
           project={project}
           onOpenFolder={() => void actions.ipc.shellOpenPath(sessionTarget(activeThreadId)).catch(toastError)}
           {...independentFolder}
@@ -326,6 +336,10 @@ export function ThreadPane({
           key={snapshot.threadId}
           visit={{ threadId: snapshot.threadId, saved: session?.session.readingState ?? null }}
           snapshot={snapshot}
+          onFork={snapshot.readOnly ? undefined : (point) => actions.forkThread(snapshot.threadId, point)}
+          onRefreshHistory={() => actions.resyncThread(snapshot.threadId)}
+          forkBusy={isActiveTurnStatus(snapshot.status) || !!snapshot.activeTurnId || snapshot.pendingRequests.length > 0}
+          sharedFolder={snapshot.directoryId != null}
           onOpenSubagent={(childThreadId) =>
             void actions.openSubagent(snapshot.threadId, childThreadId).catch(toastError)
           }
@@ -568,6 +582,8 @@ function ArchivedThreadPane({
 }: {
   session: SessionSummary;
   archivedAt: number;
+  forkSource?: SessionSummary;
+  onOpenSource?: () => void;
   onOpenUrl: (url: string) => void;
   project: Project | null;
   sidebarVisible: boolean;
@@ -595,7 +611,7 @@ function ArchivedThreadPane({
       ) : history.data.length ? (
         <Timeline
           visit={{ threadId: session.session.threadId, saved: session.session.readingState, archived: true }}
-          snapshot={{ items: history.data, pendingRequests: [], activeTurnId: null }}
+          snapshot={{ items: history.data, pendingRequests: [], activeTurnId: null, goal: null }}
           onOpenUrl={onOpenUrl}
         />
       ) : (

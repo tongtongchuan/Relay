@@ -11,6 +11,7 @@ import type {
   SessionScope,
   SidebarLayout,
   DraftInput,
+  ForkPoint,
   ItemPosition,
   PendingResponse,
   RelayIpc,
@@ -236,16 +237,19 @@ export function useThreadActions() {
   );
 
   const forkThread = useCallback(
-    async (threadId: string) => {
+    async (threadId: string, point?: ForkPoint) => {
       const { navigationRevision } = useAppStore.getState();
-      const snapshot = publishNewThread(await ipc.threadFork(threadId), navigationRevision);
+      const snapshot = publishNewThread(await ipc.threadFork(threadId, point), navigationRevision);
+      if (point?.boundary === "beforeInput") {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.draftTargets });
+      }
       const shared = snapshot.directoryId != null;
       useAppStore.getState().showToast(
         t(shared ? "directory.forkShared" : "sidebar.threadForked"), "success", shared ? 6500 : undefined,
       );
       return snapshot;
     },
-    [ipc, publishNewThread, t],
+    [ipc, publishNewThread, queryClient, t],
   );
 
   const removeFromNavigation = useCallback((threadId: string) => {

@@ -327,7 +327,8 @@ export function Sidebar({
       },
       {
         id: "fork",
-        label: t("sidebar.menu.fork"),
+        label: blocked ? t("fork.busy") : t("sidebar.menu.fork"),
+        disabled: !!blocked,
         icon: GitFork,
         onSelect: () => onForkThread(projectId, summary),
       },

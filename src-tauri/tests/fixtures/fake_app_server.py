@@ -689,7 +689,7 @@ def handle_request(request_id, method, params):
         respond(
             request_id,
             {
-                "userAgent": "relay-fake/0.179.0",
+                "userAgent": "relay-fake/0.178.0" if SCENARIO == "fork_old" else "Codex Desktop/0.179.0 (Linux)",
                 "codexHome": str(STATE_DIR),
                 "platformFamily": "unix",
                 "platformOs": sys.platform,
@@ -966,19 +966,52 @@ def handle_request(request_id, method, params):
         return
 
     if method == "thread/fork":
+        if SCENARIO == "fork_invalid_params":
+            respond_error(request_id, -32602, "unsupported fork field")
+            return
         source = load_thread(params.get("threadId"))
         if source is None:
             respond_error(request_id, -32004, "thread not found")
             return
+        turns = source.get("turns", [])
+        if "beforeTurnId" in params and "lastTurnId" in params:
+            respond_error(request_id, -32602, "conflicting fork boundaries")
+            return
+        boundary = params.get("beforeTurnId") or params.get("lastTurnId")
+        if boundary and SCENARIO != "fork_ignores_boundary":
+            index = next((i for i, turn in enumerate(turns) if turn["id"] == boundary), None)
+            if index is None or turns[index]["status"] == "inProgress":
+                respond_error(request_id, -32602, "invalid fork boundary")
+                return
+            turns = turns[:index + int("lastTurnId" in params)]
         cwd = params.get("cwd") or source.get("cwd") or os.getcwd()
         requested_roots = params.get("runtimeWorkspaceRoots")
         roots = list(requested_roots) if requested_roots is not None else [cwd]
         forked = new_thread(cwd, source.get("model"), roots)
         forked["forkedFromId"] = source["id"]
-        forked["preview"] = source.get("preview", "")
-        forked["turns"] = json.loads(json.dumps(source.get("turns", [])))
-        forked["turnCounter"] = source.get("turnCounter", 0)
+        forked["preview"] = first_user_text(turns[0]) if turns else ""
+        forked["turns"] = json.loads(json.dumps(turns))
+        forked["turnCounter"] = len(turns)
+        if source.get("goal"):
+            forked["goal"] = dict(source["goal"], threadId=forked["id"])
+            if not params.get("deferGoalContinuation"):
+                forked["status"] = {"type": "active", "activeFlags": []}
+        if SCENARIO == "fork_extra_item" and turns:
+            forked["turns"][-1]["items"].append({"type": "agentMessage", "id": "later", "text": "unexpected"})
+        if SCENARIO == "fork_changed_output":
+            forked["turns"][0]["items"][1]["output"] = "after"
+        if SCENARIO == "fork_agent_order":
+            item = forked["turns"][0]["items"][1]
+            item["agentsStates"] = dict(reversed(list(item["agentsStates"].items())))
         save_thread(forked)
+        if SCENARIO in ("fork_internal_error", "fork_delayed_reply"):
+            (STATE_DIR / "child-created").touch()
+            if SCENARIO == "fork_internal_error":
+                respond_error(request_id, -32603, "Internal error")
+                return
+            time.sleep(1)
+        if SCENARIO == "fork_lost_reply":
+            sys.exit(7)
         respond(
             request_id,
             {

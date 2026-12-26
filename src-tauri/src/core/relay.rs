@@ -10,10 +10,10 @@ use crate::core::events::{CoreEvent, CoreEventSink, ThreadEvent};
 use crate::core::history::HistorySnapshot;
 use crate::core::model::{
     AppSettings, Attachment, CodexDefaults, CodexProbe, CollaborationModeInfo, ConversationTarget,
-    DeliveryIntent, Draft, DraftInput, FileSearchResult, ModelInfo, PendingResponse, Project,
-    ProjectAddResult, ProjectSettingsUpdate, QueuedMessage, ReadingState, SendOutcome, Session,
-    SessionLocation, SessionScope, SessionSummary, SettingsUpdate, SidebarChange, SubmissionId,
-    ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem,
+    DeliveryIntent, Draft, DraftInput, FileSearchResult, ForkPoint, ModelInfo, PendingResponse,
+    Project, ProjectAddResult, ProjectSettingsUpdate, QueuedMessage, ReadingState, SendOutcome,
+    Session, SessionLocation, SessionScope, SessionSummary, SettingsUpdate, SidebarChange,
+    SubmissionId, ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem,
 };
 use crate::core::runtime::RuntimeService;
 use crate::core::search::Indexer;
@@ -482,6 +482,14 @@ impl RelayCore {
 
     pub async fn fork_thread(&self, thread_id: &str) -> CoreResult<ThreadSnapshot> {
         self.runtime.fork(thread_id).await
+    }
+
+    pub async fn fork_thread_at(
+        &self,
+        thread_id: &str,
+        point: ForkPoint,
+    ) -> CoreResult<ThreadSnapshot> {
+        self.runtime.fork_at(thread_id, Some(point)).await
     }
 
     pub async fn compact_thread(&self, thread_id: &str) -> CoreResult<()> {

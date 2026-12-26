@@ -49,7 +49,7 @@ export const commands = {
 	trashCandidate: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("trash_candidate", { threadId }, options),
 	directoryRelocate: (target: ConversationTarget, path: string, submissionId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("directory_relocate", { target, path, submissionId }, options),
 	threadCleanupMissing: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_cleanup_missing", { threadId }, options),
-	threadFork: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("thread_fork", { threadId }, options),
+	threadFork: (threadId: string, point: ForkPoint | null, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("thread_fork", { threadId, point }, options),
 	threadSetGoal: (threadId: string, objective: string, options?: InvokeOptions) => __TAURI_INVOKE<ThreadGoal_Serialize | null>("thread_set_goal", { threadId, objective }, options),
 	threadClearGoal: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_clear_goal", { threadId }, options),
 	subagentOpen: (parentThreadId: string, childThreadId: string, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("subagent_open", { parentThreadId, childThreadId }, options),
@@ -453,6 +453,17 @@ export type FirstRecovery_Serialize = {
 	threadId: string | null,
 	sessionApprovalPreset: ApprovalPreset | null,
 	canRetry: boolean,
+};
+
+/**
+ *  A whole-turn choice must be explicit. Never widen a message request if
+ *  history has changed since the timeline was rendered.
+ */
+export type ForkBoundary = "beforeInput" | "throughReply" | "beforeTurn" | "throughTurn";
+
+export type ForkPoint = {
+	position: ItemPosition,
+	boundary: ForkBoundary,
 };
 
 export type ItemPosition = {

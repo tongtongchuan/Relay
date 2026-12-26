@@ -8,6 +8,7 @@ import {
   ChevronRight,
   CircleHelp,
   FileDiff,
+  GitFork,
   Image as ImageIcon,
   ListTodo,
   MessageSquare,
@@ -26,20 +27,27 @@ import { cn } from "../lib/cn";
 import { formatDuration, prettyJson, timestampToMs } from "../lib/format";
 import type {
   Attachment,
-  SearchHit,
+  ForkPoint,
   PendingResponse,
+  SearchHit,
   ThreadSnapshot,
   TimelineItem,
 } from "../lib/ipc";
 import { DiffStats, FileDiffView } from "./FileDiffView";
+import { ForkDialog, type ForkSelection } from "./ForkDialog";
 import { MarkdownText } from "./MarkdownText";
 import { PendingRequestCard } from "./PendingRequestCard";
 import { CopyButton } from "./ui/CopyButton";
+import { Button } from "./ui/Button";
 import { Badge, type StatusTone } from "./ui/Status";
 
 export interface TimelineProps {
   visit?: TimelineVisit;
-  snapshot: Pick<ThreadSnapshot, "items" | "pendingRequests" | "activeTurnId">;
+  snapshot: Pick<ThreadSnapshot, "items" | "pendingRequests" | "activeTurnId" | "goal">;
+  onFork?: (point: ForkPoint) => Promise<ThreadSnapshot>;
+  onRefreshHistory?: () => Promise<ThreadSnapshot>;
+  forkBusy?: boolean;
+  sharedFolder?: boolean;
   onOpenSubagent?: (childThreadId: string) => void;
   onRespond?: (requestId: string, response: PendingResponse) => Promise<void>;
   onOpenUrl?: (url: string) => void;
@@ -471,8 +479,11 @@ const messageTime = new Intl.DateTimeFormat(undefined, {
   hourCycle: "h23",
 });
 
-export function Timeline({ snapshot, visit, onOpenSubagent, onRespond, onOpenUrl }: TimelineProps) {
+export function Timeline({
+  snapshot, visit, onOpenSubagent, onRespond, onOpenUrl, onFork, onRefreshHistory, forkBusy, sharedFolder,
+}: TimelineProps) {
   const { t } = useI18n();
+  const [selection, setSelection] = useState<ForkSelection | null>(null);
   const find = useFind(visit?.threadId);
   const { scrollerRef, showLatest, scrollToLatest, highlight, divider, automatic, history, hit } =
     useTimelinePosition(visit, snapshot.items, snapshot.activeTurnId, find.hit);
@@ -511,6 +522,12 @@ export function Timeline({ snapshot, visit, onOpenSubagent, onRespond, onOpenUrl
             const previous = items[index - 1];
             const next = items[index + 1];
             const user = item.kind.type === "userMessage";
+            const reply = item.kind.type === "assistantMessage" && !!item.kind.text;
+            const mode = user && previous?.turnId !== item.turnId ? "beforeInput"
+              : reply && next?.turnId !== item.turnId ? "throughReply" : "middle";
+            const blocked = forkBusy ? t("fork.busy")
+              : !item.turnId?.trim() || !item.id.trim() ? t("fork.position") : undefined;
+            const forkLabel = blocked ?? t(`fork.${mode}`);
             const start = !user && item.kind.type !== "contextCompaction" &&
               (!previous || previous.kind.type === "userMessage" || previous.turnId !== item.turnId);
             const end = !next || next.kind.type === "userMessage" || next.turnId !== item.turnId;
@@ -544,10 +561,26 @@ export function Timeline({ snapshot, visit, onOpenSubagent, onRespond, onOpenUrl
                     ) : null}
                   </div>
                 ) : null}
-                <TimelineItemView hit={index === highlight ? hit : undefined} item={item} onOpenSubagent={onOpenSubagent} onOpenUrl={onOpenUrl} />
-                {end && item.kind.type === "assistantMessage" && item.kind.text ? (
-                  <div className="row-tools mt-2 -ml-1.5 flex w-fit">
-                    <CopyButton label={t("timeline.copy")} text={item.kind.text} />
+                <TimelineItemView
+                  hit={index === highlight ? hit : undefined}
+                  item={item}
+                  onOpenSubagent={onOpenSubagent}
+                  onOpenUrl={onOpenUrl}
+                />
+                {(end && reply) || (onFork && (user || reply)) ? (
+                  <div className={cn("row-tools mt-1 flex w-fit", user ? "ml-auto -mr-1.5" : "-ml-1.5")}>
+                    {end && item.kind.type === "assistantMessage" && (
+                      <CopyButton label={t("timeline.copy")} text={item.kind.text} />
+                    )}
+                    {onFork && (
+                      <Button
+                        variant="ghost" size="icon-sm" className="text-muted"
+                        title={forkLabel} aria-label={forkLabel} disabled={!!blocked}
+                        onClick={() => setSelection({ item, mode })}
+                      >
+                        <GitFork className="size-[15px]" aria-hidden="true" />
+                      </Button>
+                    )}
                   </div>
                 ) : null}
               </article>
@@ -564,6 +597,17 @@ export function Timeline({ snapshot, visit, onOpenSubagent, onRespond, onOpenUrl
           ))}
         </div>
       </div>
+      {selection && onFork && (
+        <ForkDialog
+          selection={selection}
+          sharedFolder={sharedFolder}
+          activeGoal={snapshot.goal?.status === "active"}
+          blocked={forkBusy}
+          onClose={() => setSelection(null)}
+          onFork={onFork}
+          onRefreshHistory={onRefreshHistory}
+        />
+      )}
       {showLatest ? (
         <button
           type="button"

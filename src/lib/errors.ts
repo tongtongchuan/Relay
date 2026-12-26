@@ -67,6 +67,12 @@ const CODE_TO_KEY: Record<string, string> = {
   "thread.not_found": "error.threadNotFound",
   "thread.missing": "error.threadNotFound",
   "thread.history_incomplete": "error.historyIncomplete",
+  "fork.busy": "fork.busy",
+  "fork.position": "fork.position",
+  "fork.unsupported": "fork.unsupported",
+  "fork.unverified": "fork.unverified",
+  "fork.uncertain": "fork.uncertain",
+  "fork.created": "fork.created",
   "thread.not_ready": "error.threadNotReady",
   "thread.not_active": "error.threadNotActive",
   "thread.delivery_uncertain": "error.deliveryUncertain",
@@ -87,6 +93,9 @@ export function errorMessage(
 ): string {
   const normalized = normalizeError(error);
   const key = CODE_TO_KEY[normalized.code];
+  if ((normalized.code === "fork.created" || normalized.code === "fork.unverified") && normalized.detail) {
+    return t(key) + " " + normalized.detail;
+  }
   if (normalized.code === "project.path_invalid" && normalized.detail) {
     return t("error.projectPathInvalidDetail", { path: normalized.detail });
   }
