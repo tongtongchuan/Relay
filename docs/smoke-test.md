@@ -89,6 +89,14 @@ Use three disposable sibling folders A, B and C and a scripted app-server that l
 - During a turn, try `/compact` with Enter, Ctrl/Cmd+Enter and both delivery menu actions. Confirm each leaves the command in the editor and explains why it is rejected.
 - If a queued message shows **Delivery unknown**, check the timeline before resending. Confirm that Relay leaves it alone after restart and that clicking the label copies it into an empty editor for review.
 
+## Conversation export
+
+- In English and Chinese, open the sidebar menu of an unread thread while another thread is selected. Export to Markdown. Check that selection and unread state stay unchanged and all four optional fields start unchecked.
+- Export a long conversation with a table, quoted text, nested fences, task list and attachments. Compare the first and last turns and the attachment names. Archive it and repeat from the read-only header.
+- Filter **Archived** and select several rows. Export one row, then check that only its conversation was saved and that the filter and selection survived. Repeat and cancel the export.
+- Check each optional field independently. Export during streaming and check for one cutoff time and one copy of the partial reply. Verify queued work and drafts are absent.
+- Cancel the native picker, decline replacement, and try a read-only destination. Check for an intact original after each attempt. Then confirm replacement and open the UTF-8 file.
+
 ## Approvals, questions, archive, and layout
 
 - Trigger command, file, permissions, user-input, and MCP elicitation requests. Confirm choices come from Codex and responses unblock the turn.

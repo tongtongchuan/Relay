@@ -66,6 +66,7 @@ const CODE_TO_KEY: Record<string, string> = {
   "thread.start_uncertain": "error.startUncertain",
   "thread.not_found": "error.threadNotFound",
   "thread.missing": "error.threadNotFound",
+  "thread.history_incomplete": "error.historyIncomplete",
   "thread.not_ready": "error.threadNotReady",
   "thread.not_active": "error.threadNotActive",
   "thread.delivery_uncertain": "error.deliveryUncertain",

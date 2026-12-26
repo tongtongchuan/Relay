@@ -30,10 +30,22 @@ pub enum ReasoningPart {
 }
 
 #[derive(Debug, Clone)]
+pub enum DeltaKind {
+    Reply,
+    Plan,
+    Command,
+}
+
+#[derive(Debug, Clone)]
 pub enum MappedThreadEvent {
     None,
-    ItemUpsert(TimelineItem),
+    ItemUpsert {
+        item: TimelineItem,
+        envelope_start: Option<i64>,
+    },
     ItemDelta {
+        kind: DeltaKind,
+        turn_id: String,
         item_id: String,
         delta: String,
     },
@@ -218,7 +230,7 @@ pub fn map_goal(goal: Goal) -> ThreadGoal {
 
 pub fn map_history(thread: &Thread) -> Vec<TimelineItem> {
     let mut items = Vec::new();
-    for turn in &thread.turns {
+    for turn in thread.turns() {
         items.extend(map_turn_items(turn));
     }
     items
@@ -227,9 +239,21 @@ pub fn map_history(thread: &Thread) -> Vec<TimelineItem> {
 pub fn map_turn_items(turn: &Turn) -> Vec<TimelineItem> {
     let created_at = turn.started_at.unwrap_or(0).saturating_mul(1000);
     turn.items
+        .as_deref()
+        .unwrap_or_default()
         .iter()
-        .map(|item| map_item(&turn.id, item, created_at))
+        .map(|item| map_timed_item(&turn.id, item, None, created_at))
         .collect()
+}
+
+pub(super) fn map_timed_item(
+    turn_id: &str,
+    timed: &protocol::TimedItem,
+    envelope_start: Option<i64>,
+    turn_start: i64,
+) -> TimelineItem {
+    let start = envelope_start.or(timed.started_at_ms).unwrap_or(turn_start);
+    map_item(turn_id, &timed.body, start)
 }
 
 pub fn map_item(turn_id: &str, item: &ThreadItem, created_at: i64) -> TimelineItem {
@@ -246,37 +270,56 @@ fn map_item_kind(item: &ThreadItem) -> TimelineItemKind {
         ThreadItem::UserMessage { id, content, .. } => {
             let mut text_parts = Vec::new();
             let mut attachments = Vec::new();
-            for (index, input) in content.iter().enumerate() {
+            for (index, input) in content.iter().flatten().enumerate() {
                 match input {
                     UserInput::Text { text, .. } => text_parts.push(text.clone()),
-                    UserInput::LocalImage { path, .. } => attachments.push(Attachment {
-                        id: format!("image-{id}-{index}"),
-                        path: path.clone(),
-                        name: file_name(path),
-                        mime_type: Some("image/*".to_string()),
-                    }),
-                    UserInput::Image { url: Some(url), .. } => {
-                        attachments.push(Attachment {
-                            id: format!("image-{id}-{index}"),
-                            path: url.clone(),
-                            name: file_name(url),
-                            mime_type: Some("image/*".to_string()),
-                        });
+                    UserInput::LocalImage { path, .. } | UserInput::LocalAudio { path } => {
+                        attachments.push(media_attachment(
+                            id,
+                            index,
+                            path,
+                            matches!(input, UserInput::LocalAudio { .. }),
+                        ));
+                    }
+                    UserInput::Image { url, .. } | UserInput::Audio { url, .. } => {
+                        attachments.push(media_attachment(
+                            id,
+                            index,
+                            url.as_deref().unwrap_or_default(),
+                            matches!(input, UserInput::Audio { .. }),
+                        ));
                     }
                     UserInput::Mention { name, .. } | UserInput::Skill { name, .. } => {
-                        text_parts.push(format!("@{name}"));
+                        text_parts.push(format!(
+                            "@{}",
+                            display_name(name).unwrap_or_else(|| "file".into())
+                        ));
                     }
-                    _ => {}
                 }
             }
+            let mut text = text_parts.join("\n");
+            // Non-image files sent by build_user_input are trailing markers.
+            // Restore them as chips, keeping their filesystem paths out of prose.
+            let mut files = Vec::new();
+            while let Some((start, name, path)) = trailing_attachment(&text) {
+                files.push(Attachment {
+                    id: format!("file-{id}-{}", files.len()),
+                    path,
+                    name: Some(display_name(name).unwrap_or_else(|| "file".into())),
+                    mime_type: None,
+                });
+                text.truncate(start);
+            }
+            files.reverse();
+            files.append(&mut attachments);
             TimelineItemKind::UserMessage {
-                text: text_parts.join("\n"),
-                attachments,
+                text,
+                attachments: files,
             }
         }
-        ThreadItem::AgentMessage { text, .. } => {
-            TimelineItemKind::AssistantMessage { text: text.clone() }
-        }
+        ThreadItem::AgentMessage { text, .. } => TimelineItemKind::AssistantMessage {
+            text: text.clone().unwrap_or_default(),
+        },
         ThreadItem::Reasoning {
             summary, content, ..
         } => TimelineItemKind::Reasoning {
@@ -302,7 +345,7 @@ fn map_item_kind(item: &ThreadItem) -> TimelineItemKind {
         ThreadItem::FileChange {
             changes, status, ..
         } => TimelineItemKind::FileChange {
-            files: map_changes(changes),
+            files: map_changes(changes.as_deref().unwrap_or_default()),
             status: status.clone(),
         },
         ThreadItem::McpToolCall {
@@ -341,7 +384,9 @@ fn map_item_kind(item: &ThreadItem) -> TimelineItemKind {
                 .and_then(|value| serde_json::to_string(value).ok()),
             success: *success,
         },
-        ThreadItem::Plan { text, .. } => TimelineItemKind::Plan { text: text.clone() },
+        ThreadItem::Plan { text, .. } => TimelineItemKind::Plan {
+            text: text.clone().unwrap_or_default(),
+        },
         ThreadItem::ContextCompaction { .. } => TimelineItemKind::ContextCompaction,
         ThreadItem::CollabAgentToolCall {
             tool,
@@ -439,7 +484,7 @@ pub fn map_changes(changes: &[FileUpdateChange]) -> Vec<FileDiff> {
 pub(crate) enum HistoryUpdate {
     ItemStarted,
     ItemCompleted,
-    ItemDelta,
+    ItemDelta(DeltaKind),
     ReasoningDelta(ReasoningPart),
     FilePatch,
     PlanUpdated,
@@ -449,9 +494,9 @@ pub(crate) fn history_update(method: &str) -> Option<HistoryUpdate> {
     Some(match method {
         "item/started" => HistoryUpdate::ItemStarted,
         "item/completed" => HistoryUpdate::ItemCompleted,
-        "item/agentMessage/delta" | "item/plan/delta" | "item/commandExecution/outputDelta" => {
-            HistoryUpdate::ItemDelta
-        }
+        "item/agentMessage/delta" => HistoryUpdate::ItemDelta(DeltaKind::Reply),
+        "item/plan/delta" => HistoryUpdate::ItemDelta(DeltaKind::Plan),
+        "item/commandExecution/outputDelta" => HistoryUpdate::ItemDelta(DeltaKind::Command),
         "item/reasoning/summaryTextDelta" => HistoryUpdate::ReasoningDelta(ReasoningPart::Summary),
         "item/reasoning/textDelta" => HistoryUpdate::ReasoningDelta(ReasoningPart::Content),
         "item/fileChange/patchUpdated" => HistoryUpdate::FilePatch,
@@ -462,27 +507,30 @@ pub(crate) fn history_update(method: &str) -> Option<HistoryUpdate> {
 
 fn map_history_update(update: HistoryUpdate, params: &Value) -> CoreResult<MappedThreadEvent> {
     Ok(match update {
-        HistoryUpdate::ItemStarted => {
+        HistoryUpdate::ItemStarted | HistoryUpdate::ItemCompleted => {
             let notification: ItemNotification = serde_json::from_value(params.clone())?;
-            let created_at = notification.started_at_ms.unwrap_or_else(now_ms);
-            MappedThreadEvent::ItemUpsert(map_item(
-                &notification.turn_id,
-                &notification.item,
-                created_at,
-            ))
+            if !notification.item.body.has_body() {
+                return Err(crate::core::history::incomplete(
+                    "Missing notified item body",
+                ));
+            }
+            // A completion time is not a start. The runtime supplies the
+            // turn fallback when neither start timestamp was recorded.
+            MappedThreadEvent::ItemUpsert {
+                item: map_timed_item(
+                    &notification.turn_id,
+                    &notification.item,
+                    notification.started_at_ms,
+                    0,
+                ),
+                envelope_start: notification.started_at_ms,
+            }
         }
-        HistoryUpdate::ItemCompleted => {
-            let notification: ItemNotification = serde_json::from_value(params.clone())?;
-            let created_at = notification.completed_at_ms.unwrap_or_else(now_ms);
-            MappedThreadEvent::ItemUpsert(map_item(
-                &notification.turn_id,
-                &notification.item,
-                created_at,
-            ))
-        }
-        HistoryUpdate::ItemDelta => {
+        HistoryUpdate::ItemDelta(kind) => {
             let notification: protocol::DeltaNotification = serde_json::from_value(params.clone())?;
             MappedThreadEvent::ItemDelta {
+                kind,
+                turn_id: notification.turn_id,
                 item_id: notification.item_id,
                 delta: notification.delta,
             }
@@ -830,6 +878,74 @@ pub fn build_server_response(
             "Response kind does not match the pending request",
         )),
     }
+}
+
+fn trailing_attachment(text: &str) -> Option<(usize, &str, String)> {
+    // Older Relay versions wrote literal line breaks in Unix paths. Locate
+    // the opening marker first instead of assuming it starts on the last line.
+    let text = text.trim_end_matches(['\r', '\n']).strip_suffix(']')?;
+    let (prefix, marker) = text.rsplit_once("\n[Attachment: ").or_else(|| {
+        text.strip_prefix("[Attachment: ")
+            .map(|marker| ("", marker))
+    })?;
+    if marker.contains("]\n") || marker.contains("]\r\n") {
+        return None;
+    }
+    // Relay writes an absolute path. Both the name and path can contain " at ".
+    for (index, delimiter) in marker.match_indices(" at ") {
+        let path = &marker[index + delimiter.len()..];
+        if marker[..index].trim().is_empty() {
+            continue;
+        }
+        let decoded = path
+            .starts_with('"')
+            .then(|| serde_json::from_str::<String>(path).ok())
+            .flatten();
+        let path = decoded.as_deref().unwrap_or(path);
+        if path.starts_with('/')
+            || path.starts_with(r"\\")
+            || matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+            || path.starts_with("https://")
+            || path.starts_with("http://")
+        {
+            return Some((
+                prefix.trim_end_matches('\r').len(),
+                &marker[..index],
+                path.to_owned(),
+            ));
+        }
+    }
+    None
+}
+
+fn media_attachment(id: &str, index: usize, path: &str, audio: bool) -> Attachment {
+    let kind = if audio { "audio" } else { "image" };
+    Attachment {
+        id: format!("{kind}-{id}-{index}"),
+        path: path.to_owned(),
+        name: Some(display_name(path).unwrap_or_else(|| kind.into())),
+        mime_type: Some(format!("{kind}/*")),
+    }
+}
+
+pub(crate) fn display_name(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("data:") || s.eq_ignore_ascii_case("blob:"))
+    {
+        return None;
+    }
+    let name = if let Some((_, url)) = value.split_once("://") {
+        let (_, path) = url.split(['?', '#']).next()?.split_once('/')?;
+        percent_encoding::percent_decode_str(path.rsplit('/').next()?).decode_utf8_lossy()
+    } else {
+        // '#' and '?' can be part of a local directory or basename.
+        std::borrow::Cow::Borrowed(value)
+    };
+    let name = name.rsplit(['/', '\\']).next()?.trim();
+    (!matches!(name, "" | "." | "..") && !name.chars().any(char::is_control))
+        .then(|| name.to_owned())
 }
 
 pub fn file_name(path: &str) -> Option<String> {

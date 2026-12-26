@@ -2,6 +2,7 @@ import { ArchiveRestore, ArrowLeft, Copy, FolderOpen, MoreHorizontal, PanelLeftO
 
 import { primaryPath } from "../lib/conversations";
 import { useI18n } from "../i18n";
+import { useThreadExport } from "../hooks/useThreadExport";
 import type { Project, SessionSummary, ThreadSnapshot } from "../lib/ipc";
 import { useAppStore } from "../stores/appStore";
 import { NavigationButtons } from "./NavigationButtons";
@@ -38,6 +39,7 @@ export function ThreadHeader({
 }: ThreadHeaderProps) {
   const { t } = useI18n();
   const path = project ? primaryPath(project) : directoryPath;
+  const exportAction = useThreadExport();
   const archived = session?.session.archivedAt != null;
   const sharedFolder = directoryPath && session?.session.forkedFrom && session.session.directoryId != null;
   const threadId = snapshot?.threadId ?? session?.session.threadId;
@@ -118,7 +120,7 @@ export function ThreadHeader({
           {sharedFolder ? <span className="max-lg:hidden">{t("directory.shared")}</span> : null}
         </Button>
       )}
-      {path && onOpenFolder ? (
+      {(path && onOpenFolder) || threadId ? (
         <DropdownMenu
           label={t("thread.more")}
           trigger={
@@ -127,14 +129,17 @@ export function ThreadHeader({
             </Button>
           }
           items={[
-            { id: "open", label: t("sidebar.menu.openFolder"), icon: FolderOpen, onSelect: onOpenFolder },
-            { id: "path", label: t("thread.copyPath"), icon: Copy, onSelect: () => void copy(path) },
+            ...(path && onOpenFolder ? [
+              { id: "open", label: t("sidebar.menu.openFolder"), icon: FolderOpen, onSelect: onOpenFolder },
+              { id: "path", label: t("thread.copyPath"), icon: Copy, onSelect: () => void copy(path) },
+            ] : []),
             ...(onRelocate ? [{
               id: "locate", label: t("directory.locate"), icon: FolderOpen, onSelect: onRelocate,
             }] : []),
             ...(threadId ? [{
               id: "id", label: t("thread.copyId"), icon: Copy, onSelect: () => void copy(threadId),
             }] : []),
+            ...(threadId && !snapshot?.readOnly ? [exportAction(threadId, title)] : []),
             ...(archived && onDelete ? [{
               id: "delete", label: t("sidebar.menu.delete"), icon: Trash2,
               onSelect: onDelete, danger: true, separatorBefore: true,

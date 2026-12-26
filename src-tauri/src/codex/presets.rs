@@ -133,17 +133,19 @@ pub fn build_user_input(text: &str, attachments: &[Attachment]) -> Vec<UserInput
             if !text_value.is_empty() && !text_value.ends_with('\n') {
                 text_value.push('\n');
             }
-            text_value.push_str(&format!(
-                "[Attachment: {} at {}]",
-                attachment
-                    .name
-                    .as_deref()
-                    .or_else(|| Path::new(&attachment.path)
-                        .file_name()
-                        .and_then(|v| v.to_str()))
-                    .unwrap_or("file"),
-                attachment.path
-            ));
+            let name = attachment
+                .name
+                .as_deref()
+                .and_then(super::mapping::display_name)
+                .or_else(|| super::mapping::display_name(&attachment.path))
+                .unwrap_or_else(|| "file".into());
+            // Keep a path with line breaks inside a single, reversible marker.
+            let path = if attachment.path.contains(['\n', '\r']) {
+                serde_json::to_string(&attachment.path).expect("string serialization")
+            } else {
+                attachment.path.clone()
+            };
+            text_value.push_str(&format!("[Attachment: {name} at {path}]"));
         }
     }
 

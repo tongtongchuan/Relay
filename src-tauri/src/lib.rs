@@ -40,6 +40,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             shell::commands::drafts_clear,
             shell::commands::thread_open,
             shell::commands::thread_read_archived,
+            shell::export::thread_export,
             shell::commands::thread_start,
             shell::commands::thread_resync,
             shell::commands::thread_submit_draft,

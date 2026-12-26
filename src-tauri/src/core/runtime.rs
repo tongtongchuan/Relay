@@ -1,4 +1,5 @@
 mod delivery;
+mod history;
 mod independent;
 mod location;
 mod open;
@@ -17,7 +18,9 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, RwLock, watch};
 
 use crate::codex::engine::{HISTORY_TIMEOUT, goal_set_params, indexed_threads};
-use crate::codex::mapping::{self, IncomingServerRequest, MappedThreadEvent, ReasoningPart};
+use crate::codex::mapping::{
+    self, DeltaKind, IncomingServerRequest, MappedThreadEvent, ReasoningPart,
+};
 use crate::codex::presets;
 use crate::codex::protocol::{
     self, RpcId, ThreadGoalClearResponse, ThreadGoalGetResponse, ThreadGoalSetResponse,
@@ -33,6 +36,7 @@ use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::{
     AppNotification, CoreEvent, CoreEventSink, NotificationKind, ThreadEvent,
 };
+use crate::core::history::temporary_plan_id;
 use crate::core::model::{
     ApprovalPreset, Attachment, CodexDefaults, ConversationTarget, DeliveryIntent, Draft,
     DraftInput, ModelInfo, PendingRequest, PendingRequestKind, PendingResponse, QueuedMessage,
@@ -147,6 +151,8 @@ impl LocationLifetime {
 }
 
 struct OpenGate {
+    // Acknowledgements outlive a runtime when the rollout is still lagging.
+    acknowledged_inputs: SyncMutex<HashMap<String, usize>>,
     // Independent starts publish a session before registering its runtime.
     first_delivery: independent::PendingDelivery,
     lock: RwLock<()>,
@@ -165,6 +171,7 @@ impl OpenGate {
     fn new() -> Self {
         let (cancel, _) = watch::channel(0);
         Self {
+            acknowledged_inputs: SyncMutex::default(),
             first_delivery: independent::PendingDelivery::default(),
             lock: RwLock::new(()),
             publication: AsyncMutex::new(()),
@@ -222,6 +229,7 @@ struct RuntimeState {
     permissions_overridden: bool,
     goal: Option<ThreadGoal>,
     title: Option<String>,
+    history: history::HistoryState,
     items: Vec<TimelineItem>,
     pending: Vec<PendingRequest>,
     queue: Vec<QueuedMessage>,
@@ -476,7 +484,7 @@ impl RuntimeService {
             }
         };
 
-        if thread.turns.is_empty() && !resume.thread.turns.is_empty() {
+        if thread.turns().is_empty() && !resume.thread.turns().is_empty() {
             thread.turns = std::mem::take(&mut resume.thread.turns);
         }
         if thread.name.is_none() {
@@ -1527,6 +1535,32 @@ impl ThreadRuntime {
     }
 
     fn upsert_item(&self, state: &mut RuntimeState, mut item: TimelineItem) -> bool {
+        let turn_start = item
+            .turn_id
+            .as_deref()
+            .map(|id| state.history.turn_start(id))
+            .unwrap_or_default();
+        if item.created_at == 0 {
+            item.created_at = turn_start;
+        }
+        if matches!(item.kind, TimelineItemKind::Plan { .. })
+            && let Some(turn) = item.turn_id.as_ref()
+            && let placeholder = temporary_plan_id(turn)
+            && item.id != placeholder
+            && let Some(index) = state.items.iter().position(|existing| {
+                existing.turn_id == item.turn_id
+                    && existing.id == placeholder
+                    && matches!(existing.kind, TimelineItemKind::Plan { .. })
+            })
+        {
+            state.items.remove(index);
+            self.emit_state_event(
+                state,
+                ThreadEvent::TimelineItemRemove {
+                    item_id: placeholder,
+                },
+            );
+        }
         if matches!(item.kind, TimelineItemKind::ContextCompaction)
             && let Some(position) = state.items.iter().position(|existing| {
                 existing.id != item.id
@@ -1543,10 +1577,14 @@ impl ThreadRuntime {
             .iter_mut()
             .find(|existing| existing.id == item.id)
         {
-            if existing.kind == item.kind {
+            if let Some(start) = state.history.envelope_starts.get(&item.id) {
+                item.created_at = *start;
+            } else if existing.created_at != 0 && existing.created_at != turn_start {
+                item.created_at = existing.created_at;
+            }
+            if existing.kind == item.kind && existing.created_at == item.created_at {
                 return false;
             }
-            item.created_at = existing.created_at;
             if item.turn_id.is_none() {
                 item.turn_id = existing.turn_id.clone();
             }
@@ -1602,6 +1640,7 @@ impl ThreadRuntime {
                     break;
                 }
                 if matches!(&event, TransportEvent::Malformed { .. }) {
+                    runtime.state.lock().await.history.gap = true;
                     continue;
                 }
                 let _guard = runtime.op.lock().await;
@@ -1618,6 +1657,7 @@ impl ThreadRuntime {
         match event {
             TransportEvent::Lagged { dropped } => {
                 let mut state = self.state.lock().await;
+                state.history.gap = true;
                 let message = format!(
                     "Codex emitted {dropped} updates faster than Relay could consume. Resyncing."
                 );
@@ -1692,6 +1732,7 @@ impl ThreadRuntime {
             Ok(mapped) => mapped,
             Err(error) => {
                 log::warn!("dropping invalid Codex notification {method}: {error}");
+                self.state.lock().await.history.gap = true;
                 return;
             }
         };
@@ -1720,32 +1761,43 @@ impl ThreadRuntime {
                     Ok(false) => {}
                 }
             }
-            MappedThreadEvent::ItemUpsert(item) => {
+            MappedThreadEvent::ItemUpsert {
+                item,
+                envelope_start,
+            } => {
                 let mut state = self.state.lock().await;
+                if let Some(start) = envelope_start {
+                    state.history.envelope_starts.insert(item.id.clone(), start);
+                }
                 self.upsert_item(&mut state, item);
             }
-            MappedThreadEvent::ItemDelta { item_id, delta } => {
+            MappedThreadEvent::ItemDelta {
+                kind,
+                turn_id,
+                item_id,
+                delta,
+            } => {
                 let mut state = self.state.lock().await;
-                let mut changed = false;
-                if let Some(item) = state.items.iter_mut().find(|item| item.id == item_id) {
-                    match &mut item.kind {
-                        TimelineItemKind::AssistantMessage { text }
-                        | TimelineItemKind::Plan { text } => {
-                            text.push_str(&delta);
-                            changed = true;
+                let target = state
+                    .items
+                    .iter_mut()
+                    .find(|item| item.id == item_id && item.turn_id.as_deref() == Some(&turn_id))
+                    .and_then(|item| match (kind, &mut item.kind) {
+                        (DeltaKind::Reply, TimelineItemKind::AssistantMessage { text })
+                        | (DeltaKind::Plan, TimelineItemKind::Plan { text }) => Some(text),
+                        (DeltaKind::Command, TimelineItemKind::CommandExecution { output, .. }) => {
+                            Some(output.get_or_insert_with(String::new))
                         }
-                        TimelineItemKind::CommandExecution { output, .. } => {
-                            output.get_or_insert_with(String::new).push_str(&delta);
-                            changed = true;
-                        }
-                        _ => {}
-                    }
-                }
-                if changed {
+                        _ => None,
+                    });
+                if let Some(text) = target {
+                    text.push_str(&delta);
                     self.emit_state_event(
                         &mut state,
                         ThreadEvent::TimelineItemDelta { item_id, delta },
                     );
+                } else {
+                    state.history.gap = true;
                 }
             }
             MappedThreadEvent::ReasoningDelta {
@@ -1822,26 +1874,19 @@ impl ThreadRuntime {
             }
             MappedThreadEvent::PlanUpdated { turn_id, text } => {
                 let mut state = self.state.lock().await;
-                let id = state
-                    .items
-                    .iter()
-                    .rev()
-                    .find(|item| {
-                        item.turn_id.as_deref() == Some(turn_id.as_str())
-                            && matches!(item.kind, TimelineItemKind::Plan { .. })
-                    })
-                    .map(|item| item.id.clone())
-                    .unwrap_or_else(|| format!("plan-{turn_id}"));
-                let created_at = state
-                    .items
-                    .iter()
-                    .find(|item| item.id == id)
-                    .map(|item| item.created_at)
-                    .unwrap_or_else(mapping::now_ms);
+                let id = temporary_plan_id(&turn_id);
+                // Late progress updates must not overwrite a final plan item.
+                if state.items.iter().rev().any(|item| {
+                    item.turn_id.as_ref() == Some(&turn_id)
+                        && item.id != id
+                        && matches!(item.kind, TimelineItemKind::Plan { .. })
+                }) {
+                    return;
+                }
                 let item = TimelineItem {
                     id,
+                    created_at: state.history.turn_start(&turn_id),
                     turn_id: Some(turn_id),
-                    created_at,
                     kind: TimelineItemKind::Plan { text },
                 };
                 self.upsert_item(&mut state, item);
@@ -1975,10 +2020,22 @@ impl ThreadRuntime {
             {
                 return;
             }
-            for item in final_items {
+            state.history.record(&turn);
+            let mut order = HashMap::new();
+            for (rank, item) in final_items.into_iter().enumerate() {
+                order.insert(item.id.clone(), rank);
                 self.upsert_item(&mut state, item);
             }
-            let release_queue = state.finish_conversation(&turn) || !state.held_images.is_empty();
+            state.history.envelope_starts.clear();
+            if turn.items_view == protocol::ItemsView::Full
+                && state.reconcile_order(&turn.id, &order)
+            {
+                let seq = self.gate.seq.fetch_add(1, Ordering::SeqCst) + 1;
+                state.seq = seq;
+                self.emit_thread(seq, ThreadEvent::snapshot(self.build_snapshot(&state)));
+            }
+            let release_queue =
+                state.finish_conversation(&turn, &self.gate) || !state.held_images.is_empty();
             let had_pending = !state.pending.is_empty();
             if had_pending {
                 self.pending_raw.lock().clear();
@@ -2423,6 +2480,9 @@ impl ThreadRuntime {
         };
         let mut state = self.state.lock().await;
         state.items = mapping::map_history(&read.thread);
+        let mut history = history::HistoryState::from_thread(&read.thread);
+        history.gap |= state.history.gap && state.busy();
+        state.history = history;
         if read.thread.name.is_some() {
             state.title = read.thread.name.clone();
         }
@@ -2457,9 +2517,9 @@ impl ThreadRuntime {
         let release_queue = turn_ended
             && (read
                 .thread
-                .turns
+                .turns()
                 .last()
-                .is_some_and(|turn| state.finish_conversation(turn))
+                .is_some_and(|turn| state.finish_conversation(turn, &self.gate))
                 || !state.held_images.is_empty());
         if turn_ended {
             self.pending_raw.lock().clear();
@@ -2589,7 +2649,7 @@ fn live_lifecycle(
     thread: &protocol::Thread,
     previous_active_turn_id: Option<&str>,
 ) -> LifecycleState {
-    let last = thread.turns.last();
+    let last = thread.turns().last();
     match thread.status.as_ref() {
         Some(protocol::ThreadStatus::Active { active_flags }) => {
             let status = if active_flags.iter().any(|flag| flag == "waitingOnUserInput") {
@@ -2674,6 +2734,10 @@ fn new_session_state(
         Vec::new(),
         false,
     );
+    // A newly created thread has no unloaded prefix, even in paginated mode.
+    if thread.turns().is_empty() {
+        state.history = history::HistoryState::fresh();
+    }
     state.codex_approval_preset = mapping::thread_approval_hint(&response.permissions);
     state.runtime_roots_acknowledged = !response.runtime_workspace_roots.is_empty();
     (session, state)
@@ -2689,7 +2753,7 @@ fn state_from_thread(
     plan_mode_active: bool,
 ) -> RuntimeState {
     let permissions_overridden = options.approval_preset != ApprovalPreset::CodexDefault;
-    let lifecycle = terminal_lifecycle(thread.turns.last());
+    let lifecycle = terminal_lifecycle(thread.turns().last());
     RuntimeState {
         options,
         runtime_roots_acknowledged: false,
@@ -2700,6 +2764,7 @@ fn state_from_thread(
         permissions_overridden,
         goal,
         title: thread.name.clone(),
+        history: history::HistoryState::from_thread(thread),
         items: mapping::map_history(thread),
         pending: Vec::new(),
         queue,
@@ -2741,7 +2806,7 @@ async fn load_readonly_thread(
         .await;
     let location = open.current_location()?;
     if let Ok(response) = &read_result
-        && !response.thread.turns.is_empty()
+        && !response.thread.turns().is_empty()
     {
         return Ok((response.thread.clone(), location));
     }
@@ -2766,7 +2831,7 @@ async fn load_readonly_thread(
         return Err(error);
     }
     if let Ok(response) = resume_result {
-        if !response.thread.turns.is_empty() {
+        if !response.thread.turns().is_empty() {
             return Ok((response.thread, location));
         }
         if let Ok(read) = read_result {

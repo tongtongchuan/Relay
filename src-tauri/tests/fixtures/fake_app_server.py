@@ -280,6 +280,9 @@ def handle_turn_start(request_id, params):
         "completedAt": None,
         "durationMs": None,
     }
+    if SCENARIO == "history_timing":
+        turn["startedAt"] = 1700000000
+        turn["items"][0]["startedAtMs"] = turn["startedAt"] * 1000 + 123
     thread.setdefault("turns", []).append(turn)
     thread["status"] = {"type": "active", "activeFlags": []}
     if params.get("model"):
@@ -314,8 +317,52 @@ def handle_turn_start(request_id, params):
         while not (STATE_DIR / "release-ack").exists() and time.monotonic() < deadline:
             time.sleep(0.01)
 
+    if SCENARIO in ("history_unloaded_input", "history_orphan"):
+        ref = {"threadId": thread["id"], "turnId": turn_id}
+        unloaded = SCENARIO == "history_unloaded_input"
+        shown = dict(turn, itemsView="notLoaded", items=[]) if unloaded else turn
+        respond(request_id, {"turn": shown})
+        notify("turn/started", {"threadId": thread["id"], "turn": shown})
+        if not unloaded:
+            notify("item/agentMessage/delta", {**ref, "itemId": "missing", "delta": "lost"})
+            # A subsequent observable update lets the test wait for the orphan.
+            emit_assistant_stream(thread["id"], turn_id, "next")
+        deadline = time.monotonic() + 10
+        while not (STATE_DIR / "continue").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if unloaded:
+            notify("item/started", {**ref, "item": turn["items"][0]})
+            emit_assistant_stream(thread["id"], turn_id, "next")
+        else:
+            turn["items"].extend([
+                {"type": "agentMessage", "id": "missing", "text": "lost"},
+                {"type": "agentMessage", "id": "assistant-" + turn_id, "text": "next"},
+            ])
+            complete_turn(thread, turn)
+        return
+
     respond(request_id, {"turn": turn})
     notify("turn/started", {"threadId": thread["id"], "turn": turn})
+
+    if SCENARIO == "history_stream" or (SCENARIO == "history_reopen" and turn_number == 2):
+        ref = {"threadId": thread["id"], "turnId": turn_id}
+        notify("turn/plan/updated", {**ref, "plan": [{"step": "temporary", "status": "pending"}]})
+        notify("item/completed", {**ref, "item": {"type": "plan", "id": "real-plan", "text": "final plan"}})
+        notify("turn/plan/updated", {**ref, "plan": [{"step": "late update", "status": "completed"}]})
+        notify("item/started", {**ref, "item": {"type": "agentMessage", "id": "stream", "text": ""}})
+        notify("item/agentMessage/delta", {**ref, "itemId": "stream", "delta": "first"})
+        if SCENARIO == "history_reopen":
+            # Storage has an older version of the streamed reply.
+            turn["items"].append({"type": "agentMessage", "id": "stream", "text": "fir"})
+            save_thread(thread)
+            return
+        deadline = time.monotonic() + 8
+        while not (STATE_DIR / "continue").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        notify("item/agentMessage/delta", {**ref, "itemId": "stream", "delta": " second"})
+        turn["items"].append({"type": "agentMessage", "id": "stream", "text": "first second"})
+        complete_turn(thread, turn)
+        return
 
     if SCENARIO == "burst_then_exit":
         deadline = time.monotonic() + 4
@@ -519,6 +566,24 @@ def handle_turn_steer(request_id, params):
     turn["items"].append(user_item)
     save_thread(thread)
     respond(request_id, {"turnId": current["turnId"]})
+    if SCENARIO in ("history_lagging_completion", "history_full_completion"):
+        if SCENARIO == "history_lagging_completion":
+            (STATE_DIR / "delayed-input").write_text(json.dumps(turn["items"].pop()))
+        # Stream the reply before the completed turn supplies the item order.
+        complete_turn(thread, turn, assistant_text="reply")
+        return
+    if SCENARIO == "history_timing":
+        original = turn["items"][0]
+        notify("item/started", {**current, "item": original, "startedAtMs": turn["startedAt"] * 1000 + 456})
+        notify("item/completed", {**current, "item": original, "completedAtMs": now_ms()})
+        notify("turn/plan/updated", {**current, "plan": [{"step": "temporary", "status": "pending"}]})
+    if SCENARIO in ("history_steer", "history_steer_paginated"):
+        if len(turn["items"]) == 2:
+            return  # The first steer is persisted but has not been delivered to the UI.
+        notify("item/completed", {**current, "item": turn["items"][-2]})
+        deadline = time.monotonic() + 10
+        while not (STATE_DIR / "release-steer").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
     notify(
         "item/completed",
         {
@@ -644,6 +709,9 @@ def handle_request(request_id, method, params):
         requested_roots = params.get("runtimeWorkspaceRoots")
         roots = list(requested_roots) if requested_roots is not None else [cwd]
         thread = new_thread(cwd, params.get("model"), roots)
+        if SCENARIO in ("history_stream", "history_reopen", "history_steer_paginated"):
+            thread["historyMode"] = "paginated"
+            save_thread(thread)
         # Windows locks a process's cwd. Let offline-folder tests move it
         # while the simulated thread keeps its original working directory.
         if (STATE_DIR / "release-cwd").exists():
@@ -751,6 +819,75 @@ def handle_request(request_id, method, params):
             request_id,
             {"thread": public_thread(thread, include_turns=bool(params.get("includeTurns")))},
         )
+        return
+
+    if method in ("thread/turns/list", "thread/items/list"):
+        thread = load_thread(params["threadId"])
+        if not thread:
+            respond_error(request_id, -32004, "thread not found")
+            return
+        mode = thread.get("historyTest")
+        start = int(params.get("cursor", "opaque/0").split("/")[1])
+        if method == "thread/items/list":
+            if mode == "unsupported":
+                respond_error(request_id, -32601, "thread/items/list is not supported yet")
+                return
+            turn = next(t for t in thread["turns"] if t["id"] == params["turnId"])
+            rows = [{"turnId": turn["id"], "item": item, "outputDeferred": mode == "deferred"}
+                    for item in turn["items"]]
+            if mode == "missing_anchor":
+                rows = []
+            if mode == "envelope_time":
+                rows[-1]["startedAtMs"] = 1700000456000
+            limit = 1
+        else:
+            rows = list(thread["turns"])
+            if params["sortDirection"] == "desc":
+                rows.reverse()
+            view = params.get("itemsView", "summary")
+            if view == "full" and mode in ("partial", "deferred", "unsupported", "wrong_anchor", "missing_anchor"):
+                view = "summary"
+            if view == "full" and mode in ("empty_notloaded", "empty_continuation", "envelope_time"):
+                view = "notLoaded"
+            if view == "summary":
+                rows = [dict(t, itemsView=view, items=[{
+                    "id": t["items"][1]["id"],
+                    "type": "plan" if mode == "wrong_anchor" else "agentMessage",
+                    "text": "short",
+                }]) for t in rows]
+            elif view == "notLoaded":
+                rows = [dict(t, itemsView=view, items=[]) for t in rows]
+                if params["sortDirection"] == "asc":
+                    if mode == "wrong_probe":
+                        rows[0]["id"] = "different-first-turn"
+                    elif mode == "empty_probe":
+                        rows = []
+            else:
+                rows = [dict(t, itemsView=view) for t in rows]
+            limit = params["limit"]
+        end = start + limit
+        data = rows[start:end]
+        cursor = f"opaque/{end}" if end < len(rows) else None
+        if method == "thread/items/list" and mode == "empty_continuation" and start:
+            data = []
+            cursor = None
+        if start and mode == "failure":
+            respond_error(request_id, -32000, "failed to read next page")
+            return
+        if start and mode == "empty":
+            data = []
+        if start and mode == "cycle":
+            cursor = params["cursor"]
+        if start and mode == "missing":
+            data = data[1:]
+        if start and mode == "shrinking":
+            data.insert(0, dict(rows[start - 1], items=[]))
+        if mode == "slow":
+            time.sleep(5)
+        page = {"data": data, "nextCursor": cursor}
+        if thread.get("historyMode") == "paginated" and params.get("itemsView") == "notLoaded":
+            page["itemsRevision"] = "v2" if mode == "changed" and params["sortDirection"] == "desc" else "v1"
+        respond(request_id, page)
         return
 
     if method == "thread/list":

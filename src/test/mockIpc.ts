@@ -206,6 +206,7 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
     draftsClear: vi.fn(async () => undefined),
     threadOpen: vi.fn(async () => makeSnapshot()),
     threadReadArchived: vi.fn(async () => []),
+    threadExport: vi.fn(async () => true),
     threadStart: vi.fn<RelayIpc["threadStart"]>(async (target) => {
       if (target.kind === "newIndependent") return makeSnapshot({ projectId: null, directoryId: 1 });
       if (target.kind !== "newProject") throw new Error("Expected a new project conversation");

@@ -41,6 +41,7 @@ import { ArchiveModal, BatchToolbar } from "./ConversationBatch";
 import { useBatch, type BatchAction } from "../hooks/useBatch";
 import { OrderHandle, SidebarResize } from "./SidebarControls";
 import { useI18n } from "../i18n";
+import { useThreadExport } from "../hooks/useThreadExport";
 import type { ThreadReplica } from "../stores/threadStore";
 import { idleBlocker, isActiveTurnStatus, isWaiting, isWaitingStatus } from "../stores/threadStore";
 import { Button } from "./ui/Button";
@@ -145,6 +146,7 @@ export function Sidebar({
 }: SidebarProps) {
   const { t, locale } = useI18n();
   const draftBadge = <span className="shrink-0 text-[11px] font-medium text-accent-ink">{t("sidebar.draft")}</span>;
+  const exportAction = useThreadExport();
   const modifier = isMacPlatform() ? "⌘" : "Ctrl";
   const selectedRow = useRef<HTMLButtonElement>(null);
   const [clickedRow, setClickedRow] = useState<{ id: string; pinned: boolean } | null>(null);
@@ -339,6 +341,7 @@ export function Sidebar({
         icon: FolderOpen,
         onSelect: () => onOpenThreadFolder(session.threadId),
       },
+      exportAction(session.threadId, summary.title),
       {
         id: "archive",
         label: blocked ? t("sidebar.archiveBlocked", { reason: blocked }) : t("sidebar.menu.archive"),

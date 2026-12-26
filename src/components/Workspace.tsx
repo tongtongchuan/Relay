@@ -23,6 +23,7 @@ import { useAppStore } from "../stores/appStore";
 import { itemPosition, updateReading } from "../stores/reading";
 import { useThreadStore } from "../stores/threadStore";
 import { Sidebar } from "./Sidebar";
+import { ThreadExportProvider } from "./ThreadExportModal";
 import { ThreadPane } from "./ThreadPane";
 import { Button } from "./ui/Button";
 import { Modal } from "./ui/Modal";
@@ -47,6 +48,14 @@ function restorableSession(sessions: SessionSummary[] | undefined, threadId: str
 }
 
 export function Workspace({ dark = false }: { dark?: boolean }) {
+  return (
+    <ThreadExportProvider>
+      <WorkspaceContent dark={dark} />
+    </ThreadExportProvider>
+  );
+}
+
+function WorkspaceContent({ dark }: { dark: boolean }) {
   const { t, locale } = useI18n();
   const ipc = useIpc();
   const queryClient = useQueryClient();

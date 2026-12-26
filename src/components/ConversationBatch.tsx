@@ -1,8 +1,9 @@
-import { useState } from "react";
-import { Archive, ArchiveRestore, Trash2, X } from "lucide-react";
+import { useContext, useState } from "react";
+import { Archive, ArchiveRestore, FileDown, Trash2, X } from "lucide-react";
 
 import { useI18n } from "../i18n";
 import { useBatch, type BatchAction } from "../hooks/useBatch";
+import { ThreadExportContext } from "../hooks/useThreadExport";
 import type { Project, SessionSummary } from "../lib/ipc";
 import { Button } from "./ui/Button";
 import { Modal } from "./ui/Modal";
@@ -58,6 +59,7 @@ export function ArchiveModal({ rows, projects, onBatch, onClose, onPreview, onCl
   onCleanup: (projectId: number | null, summary: SessionSummary) => void;
 }) {
   const { t, locale } = useI18n();
+  const threadExport = useContext(ThreadExportContext);
   const [query, setQuery] = useState("");
   const [scope, setScope] = useState("all");
   const names = new Map(projects.map(({ id, displayName }) => [id, displayName]));
@@ -69,7 +71,7 @@ export function ArchiveModal({ rows, projects, onBatch, onClose, onPreview, onCl
   const batch = useBatch(filtered, onBatch, owner);
   const locked = batch.busy || !!batch.confirmation;
   return (
-    <Modal open size="lg" title={t("sidebar.archived")} closeLabel={t("common.close")}
+    <Modal open={!threadExport?.open} size="lg" title={t("sidebar.archived")} closeLabel={t("common.close")}
       onClose={batch.busy ? undefined : onClose} footer={<BatchToolbar batch={batch} />}>
       <div className="sticky top-0 z-10 flex gap-2 bg-panel pb-3">
         <input type="search" disabled={locked} placeholder={t("sidebar.searchArchive")} aria-label={t("sidebar.searchArchive")}
@@ -100,6 +102,14 @@ export function ArchiveModal({ rows, projects, onBatch, onClose, onPreview, onCl
               {session.codexArchivePending && <span className="text-xs text-warning">{t("sidebar.pendingSync")}</span>}
               <time dateTime={date.toISOString()} className="text-xs text-muted">{date.toLocaleString(locale)}</time>
             </button>
+            {!session.missing && threadExport && (
+              <Button variant="ghost" size="icon-sm" disabled={locked}
+                title={t("export.title")} aria-label={t("export.title")}
+                aria-description={[title || t("sidebar.untitled"), owner(session.projectId), session.threadId].join(" · ")}
+                onClick={() => threadExport.request({ threadId: session.threadId, title })}>
+                <FileDown className="size-4" aria-hidden="true" />
+              </Button>
+            )}
             {session.missing && <Button size="xs" disabled={locked}
               onClick={() => { onClose(); onCleanup(session.projectId, summary); }}>{t("sidebar.menu.cleanup")}</Button>}
           </div>

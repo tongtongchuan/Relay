@@ -7,6 +7,7 @@ use crate::codex::ProcessCodexEngine;
 use crate::core::catalog::CatalogService;
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::{CoreEvent, CoreEventSink, ThreadEvent};
+use crate::core::history::HistorySnapshot;
 use crate::core::model::{
     AppSettings, Attachment, CodexDefaults, CodexProbe, CollaborationModeInfo, ConversationTarget,
     DeliveryIntent, Draft, DraftInput, FileSearchResult, ModelInfo, PendingResponse, Project,
@@ -358,12 +359,39 @@ impl RelayCore {
         self.runtime.rename(thread_id, name).await
     }
 
-    pub async fn read_archived_thread(&self, thread_id: &str) -> CoreResult<Vec<TimelineItem>> {
+    fn history_archive_state(&self, thread_id: &str) -> CoreResult<bool> {
         let session = self.visible_session(thread_id)?;
-        if !session.is_archived() {
+        if session.missing {
+            return Err(CoreError::not_found("Thread", thread_id));
+        }
+        Ok(session.is_archived())
+    }
+
+    /// Cancellation drops the future, including the one-shot transport if paging.
+    pub async fn read_history(&self, thread_id: &str) -> CoreResult<HistorySnapshot> {
+        let archived = self.history_archive_state(thread_id)?;
+        self.read_visible_history(thread_id, archived).await
+    }
+
+    async fn read_visible_history(
+        &self,
+        thread_id: &str,
+        archived: bool,
+    ) -> CoreResult<HistorySnapshot> {
+        let history = self.runtime.history_snapshot(thread_id, archived).await?;
+        if self.history_archive_state(thread_id)? != archived {
+            return Err(crate::core::history::incomplete(
+                "Archive state changed during read",
+            ));
+        }
+        Ok(history)
+    }
+
+    pub async fn read_archived_thread(&self, thread_id: &str) -> CoreResult<Vec<TimelineItem>> {
+        if !self.history_archive_state(thread_id)? {
             return Err(CoreError::invalid_request("Thread is not archived"));
         }
-        self.engine.read_history(thread_id).await
+        Ok(self.read_visible_history(thread_id, true).await?.items)
     }
 
     pub async fn open_thread(&self, thread_id: &str) -> CoreResult<ThreadSnapshot> {

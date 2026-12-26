@@ -17,6 +17,7 @@ import type {
   SessionLocation,
   Draft,
   DraftInput,
+  ExportOptions,
   FileSearchResult,
   ModelInfo,
   PendingResponse,
@@ -61,6 +62,7 @@ export interface RelayIpc {
 
   threadOpen(threadId: string): Promise<ThreadSnapshot>;
   threadReadArchived(threadId: string): Promise<TimelineItem[]>;
+  threadExport(threadId: string, options: ExportOptions): Promise<boolean>;
   threadStart(target: ConversationTarget, input: DraftInput, revision: number): Promise<ThreadSnapshot>;
   threadResync(threadId: string): Promise<ThreadSnapshot>;
   threadSubmitDraft(threadId: string, revision: number, intent: DeliveryIntent): Promise<SendOutcome>;
@@ -136,6 +138,7 @@ export const tauriIpc: RelayIpc = {
 
   threadOpen: (threadId) => commands.threadOpen(threadId),
   threadReadArchived: (threadId) => commands.threadReadArchived(threadId),
+  threadExport: (threadId, options) => commands.threadExport(threadId, options),
   threadStart: (target, input, revision) => commands.threadStart(target, input, revision),
   threadResync: (threadId) => commands.threadResync(threadId),
   threadSubmitDraft: (id, revision, intent) => commands.threadSubmitDraft(id, revision, intent),
