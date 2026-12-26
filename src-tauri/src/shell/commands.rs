@@ -12,7 +12,7 @@ use crate::core::attachments::{MAX_ATTACHMENT_BYTES, check_size};
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{
     AppInfo, AppSettings, Attachment, CodexDefaults, CodexProbe, CollaborationModeInfo,
-    ConversationTarget, DeliveryIntent, Draft, DraftInput, FileSearchResult, ModelInfo,
+    ConversationTarget, DeliveryIntent, Draft, DraftInput, FileSearchResult, ForkPoint, ModelInfo,
     PendingResponse, Project, ProjectAddResult, ProjectSettingsUpdate, ReadingState,
     ReferenceSnapshot, SendOutcome, Session, SessionLocation, SessionScope, SessionSummary,
     SettingsUpdate, SidebarChange, SubmissionId, ThreadGoal, ThreadOptions, ThreadOptionsUpdate,
@@ -374,8 +374,12 @@ pub async fn directory_relocate(
 pub async fn thread_fork(
     state: State<'_, AppState>,
     thread_id: String,
+    point: Option<ForkPoint>,
 ) -> CoreResult<ThreadSnapshot> {
-    state.core.fork_thread(&thread_id).await
+    match point {
+        Some(point) => state.core.fork_thread_at(&thread_id, point).await,
+        None => state.core.fork_thread(&thread_id).await,
+    }
 }
 
 #[tauri::command]

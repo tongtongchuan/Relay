@@ -597,8 +597,12 @@ fn tracing_log(message: String) {
 }
 
 fn rpc_failure(method: &str, error: RpcError) -> RequestFailure {
+    // A fork can be saved before the server encounters an internal error.
+    // Only JSON-RPC parsing, method and parameter rejections prove that
+    // dispatch failed. An application error (even "not found") proves less.
+    let fork_may_exist = method == "thread/fork" && !matches!(error.code, -32700 | -32602..=-32600);
     let error = classify_rpc_error(method, error);
-    if error.code == codes::CODEX_PROCESS_EXITED {
+    if fork_may_exist || error.code == codes::CODEX_PROCESS_EXITED {
         RequestFailure::Uncertain(error)
     } else {
         RequestFailure::Rejected(error)
@@ -665,6 +669,26 @@ pub(crate) fn is_missing_thread_error_message(message: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_pre_dispatch_fork_errors_allow_retry() {
+        let failure = |code| {
+            rpc_failure(
+                "thread/fork",
+                RpcError {
+                    code,
+                    message: "thread not found".into(),
+                    data: None,
+                },
+            )
+        };
+        for code in [-32700, -32600, -32601, -32602] {
+            assert!(matches!(failure(code), RequestFailure::Rejected(_)));
+        }
+        for code in [-32603, -32004, -32001, -32000, 1] {
+            assert!(matches!(failure(code), RequestFailure::Uncertain(_)));
+        }
+    }
 
     #[test]
     fn classifies_rpc_errors_into_domain_codes() {

@@ -3,7 +3,7 @@
 //! These types intentionally cover only the fields Relay consumes. Unknown fields are
 //! ignored so newer app-server releases can add metadata without breaking Relay.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -263,10 +263,20 @@ pub struct ThreadReadParams {
     pub include_turns: Option<bool>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ThreadForkBoundary {
+    BeforeTurnId(String),
+    LastTurnId(String),
+}
+
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadForkParams {
     pub thread_id: String,
+    #[serde(flatten)]
+    pub boundary: Option<ThreadForkBoundary>,
+    pub defer_goal_continuation: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -656,7 +666,7 @@ pub enum ThreadItem {
         #[serde(default)]
         receiver_thread_ids: Vec<String>,
         #[serde(default)]
-        agents_states: HashMap<String, CollabAgentState>,
+        agents_states: BTreeMap<String, CollabAgentState>,
     },
     #[serde(rename = "subAgentActivity")]
     SubAgentActivity {

@@ -8,6 +8,7 @@ import {
   ChevronRight,
   CircleHelp,
   FileDiff,
+  GitFork,
   Image as ImageIcon,
   ListTodo,
   MessageSquare,
@@ -29,13 +30,15 @@ import { cn } from "../lib/cn";
 import { formatDuration, prettyJson, timestampToMs } from "../lib/format";
 import type {
   Attachment,
+  ForkPoint,
   ReferenceSnapshot,
-  SearchHit,
   PendingResponse,
+  SearchHit,
   ThreadSnapshot,
   TimelineItem,
 } from "../lib/ipc";
 import { DiffStats, FileDiffView } from "./FileDiffView";
+import { ForkDialog, type ForkSelection } from "./ForkDialog";
 import { MarkdownText } from "./MarkdownText";
 import { PendingRequestCard } from "./PendingRequestCard";
 import { messageText, useMessageSelection } from "../hooks/useMessageSelection";
@@ -47,7 +50,11 @@ import { Badge, type StatusTone } from "./ui/Status";
 export interface TimelineProps {
   visit?: TimelineVisit;
   onReference?: (row: Omit<ReferenceSnapshot, "title" | "projectName" | "threadId">) => void;
-  snapshot: Pick<ThreadSnapshot, "items" | "pendingRequests" | "activeTurnId">;
+  snapshot: Pick<ThreadSnapshot, "items" | "pendingRequests" | "activeTurnId" | "goal">;
+  onFork?: (point: ForkPoint) => Promise<ThreadSnapshot>;
+  onRefreshHistory?: () => Promise<ThreadSnapshot>;
+  forkBusy?: boolean;
+  sharedFolder?: boolean;
   onOpenSubagent?: (childThreadId: string) => void;
   onRespond?: (requestId: string, response: PendingResponse) => Promise<void>;
   onOpenUrl?: (url: string) => void;
@@ -489,8 +496,11 @@ const messageTime = new Intl.DateTimeFormat(undefined, {
   hourCycle: "h23",
 });
 
-export function Timeline({ snapshot, visit, onReference, onOpenSubagent, onRespond, onOpenUrl }: TimelineProps) {
+export function Timeline({
+  snapshot, visit, onReference, onOpenSubagent, onRespond, onOpenUrl, onFork, onRefreshHistory, forkBusy, sharedFolder,
+}: TimelineProps) {
   const { t } = useI18n();
+  const [selection, setSelection] = useState<ForkSelection | null>(null);
   const find = useFind(visit?.threadId);
   const { scrollerRef, showLatest, scrollToLatest, highlight, divider, automatic, history, hit } =
     useTimelinePosition(visit, snapshot.items, snapshot.activeTurnId, find.hit);
@@ -528,7 +538,14 @@ export function Timeline({ snapshot, visit, onReference, onOpenSubagent, onRespo
 
           {history.items.map((item, index, items) => {
             const previous = items[index - 1];
+            const next = items[index + 1];
             const user = item.kind.type === "userMessage";
+            const reply = item.kind.type === "assistantMessage" && !!item.kind.text;
+            const mode = user && previous?.turnId !== item.turnId ? "beforeInput"
+              : reply && next?.turnId !== item.turnId ? "throughReply" : "middle";
+            const blocked = forkBusy ? t("fork.busy")
+              : !item.turnId?.trim() || !item.id.trim() ? t("fork.position") : undefined;
+            const forkLabel = blocked ?? t(`fork.${mode}`);
             const start = !user && item.kind.type !== "contextCompaction" &&
               (!previous || previous.kind.type === "userMessage" || previous.turnId !== item.turnId);
             const { kind } = item;
@@ -581,22 +598,36 @@ export function Timeline({ snapshot, visit, onReference, onOpenSubagent, onRespo
                     ) : null}
                   </div>
                 ) : null}
-                <TimelineItemView hit={index === highlight ? hit : undefined} item={item} onOpenSubagent={onOpenSubagent} onOpenUrl={onOpenUrl} />
+                <TimelineItemView
+                  hit={index === highlight ? hit : undefined}
+                  item={item}
+                  onOpenSubagent={onOpenSubagent}
+                  onOpenUrl={onOpenUrl}
+                />
                 {kind.type === "userMessage" && kind.clientId && kind.text.includes(REFERENCE_LANGUAGE) && visit &&
                   <div className="flex max-h-28 flex-wrap justify-end overflow-y-auto">
                     <SentSources threadId={visit.threadId} clientId={kind.clientId} text={kind.text} />
                   </div>}
-                {copy && <div className="mt-1 h-7">
+                {(copy || (onFork && user)) && <div className="mt-1 h-7">
                   <div className={cn("flex w-fit items-center gap-1",
                     excerpt ? "rounded-lg border border-line bg-panel shadow-sm" : "row-tools",
                     excerpt && selected?.placement ? "absolute z-10" : user ? "ml-auto" : "-ml-1.5")}
                     style={excerpt ? selected?.placement : undefined} onMouseDown={(event) => event.preventDefault()}>
-                    <CopyButton label={t(excerpt ? "reference.copySelection" : user ? "reference.copyUser" :
-                      kind.type === "plan" ? "reference.copyPlan" : "timeline.copy")} text={excerpt?.text ?? copy} />
+                    {copy && <CopyButton label={t(excerpt ? "reference.copySelection" : user ? "reference.copyUser" :
+                      kind.type === "plan" ? "reference.copyPlan" : "timeline.copy")} text={excerpt?.text ?? copy} />}
                     {quote && <Button size="xs" variant="ghost" icon={Quote}
                       onClick={(event) => quote(event.currentTarget.closest("article")!)}>
                       {t(excerpt ? "reference.selection" : "reference.quote")}
                     </Button>}
+                    {!excerpt && onFork && (user || reply) && (
+                      <Button
+                        variant="ghost" size="icon-sm" className="text-muted"
+                        title={forkLabel} aria-label={forkLabel} disabled={!!blocked}
+                        onClick={() => setSelection({ item, mode })}
+                      >
+                        <GitFork className="size-[15px]" aria-hidden="true" />
+                      </Button>
+                    )}
                   </div>
                 </div>}
               </article>
@@ -613,6 +644,17 @@ export function Timeline({ snapshot, visit, onReference, onOpenSubagent, onRespo
           ))}
         </div>
       </div>
+      {selection && onFork && (
+        <ForkDialog
+          selection={selection}
+          sharedFolder={sharedFolder}
+          activeGoal={snapshot.goal?.status === "active"}
+          blocked={forkBusy}
+          onClose={() => setSelection(null)}
+          onFork={onFork}
+          onRefreshHistory={onRefreshHistory}
+        />
+      )}
       {showLatest ? (
         <button
           type="button"

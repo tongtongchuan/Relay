@@ -59,6 +59,24 @@ async function openFind(ipc: RelayIpc) {
   return container;
 }
 
+it("forks through a highlighted reply loaded from earlier history", async () => {
+  const recent = { ...item("a", "Later reply"), turnId: "next" };
+  const ipc = createMockIpc({
+    threadOpen: async () => makeSnapshot({ items: [recent] }),
+    threadHistory: async () => [item("earlier", "会议"), recent],
+    threadFind: async () => ({ total: 1, hits: [hit("earlier")] }),
+  });
+  await openFind(ipc);
+  const reply = await screen.findByTestId("timeline-item-earlier");
+  await waitFor(() => expect(reply.querySelector("mark")).toHaveTextContent("会议"));
+  fireEvent.click(within(reply).getByRole("button", { name: "Fork through this reply" }));
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Fork" }));
+  await waitFor(() => expect(ipc.threadFork).toHaveBeenCalledExactlyOnceWith("thread-1", {
+    position: { turnId: "t", itemId: "earlier" }, boundary: "throughReply",
+  }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+});
+
 it("loads shortened bodies once, preserving unrelated and subsequent live edits", async () => {
   const ipc = createMockIpc({
     threadOpen: async () => makeSnapshot({ items: [item("a", "short"), item("b", "…"), item("c", "live")] }),

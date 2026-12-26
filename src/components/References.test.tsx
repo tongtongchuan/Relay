@@ -162,7 +162,9 @@ it("quotes live Markdown and selection, excluding code labels, hidden links and 
   const editor = await findEditor();
   const user = await screen.findByTestId("timeline-item-u");
   fireEvent.change(editor, { target: { value: "continue" } });
+  expect(within(user).getByRole("button", { name: /Fork before this message/ })).toBeEnabled();
   fireEvent.click(within(user).getByRole("button", { name: "Quote" }));
+  expect(ipc.threadFork).not.toHaveBeenCalled();
   expect(await screen.findByText("visible notes.txt")).toBeVisible();
   selectText(screen.getByText("two").firstChild!, 0, 3);
   expect(button("Copy selection")).toBeVisible();

@@ -39,6 +39,9 @@ fn checked_directory(
     owner: &str,
     trash: &impl Trash,
 ) -> CoreResult<(PathBuf, DirectoryIdentity)> {
+    if super::forks::must_keep_files(conn, id)? {
+        return Err(unsafe_path());
+    }
     let (path, registered): (String, String) = conn.query_row(
         "SELECT path,identity FROM directories WHERE id=?1 AND trashed=0 AND source='relay' AND identity IS NOT NULL
          AND EXISTS (SELECT 1 FROM independent_starts WHERE directory_id=?1 AND phase='accepted')
@@ -526,6 +529,52 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn an_unconfirmed_fork_protects_files_even_after_a_later_success() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("test.sqlite");
+        let store = Store::open(&path).unwrap();
+        let work = root.path().join("work");
+        fs::create_dir(&work).unwrap();
+        store
+            .update_settings(&SettingsUpdate {
+                independent_root: Some(work.to_str().unwrap().into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let location = accepted(&store, uuid::Uuid::nil(), "first");
+        let bin = Bin {
+            destination: root.path().join("trash"),
+            available: true,
+            fail: false,
+        };
+        let id = location.directory_id().unwrap();
+        let first = store.visible_session("first").unwrap();
+        let allowed = || checked_directory(&store.conn.lock(), id, "first", &bin).is_ok();
+        let rejected = store.protect_fork(&first).unwrap();
+        assert!(!allowed());
+        store.fork_rejected(rejected).unwrap();
+        assert!(allowed());
+
+        let mut fork = Session::new("fork".into(), &location, ThreadOptions::default(), 2);
+        fork.forked_from = Some("first".into());
+        let register = || {
+            let guard = store.protect_fork(&first).unwrap();
+            store.insert_fork(&fork, None, guard).unwrap();
+            store.delete_session("fork").unwrap();
+        };
+        register();
+        assert!(allowed());
+        let _lost = store.protect_fork(&first).unwrap();
+        register();
+        assert!(!allowed());
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        store.delete_session("first").unwrap();
+        assert!(store.move_to_trash(id, &location.cwd, &bin).is_err());
+        assert!(!bin.destination.exists());
     }
 
     #[test]

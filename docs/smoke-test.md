@@ -38,6 +38,28 @@ Linux only offers recycling with an existing private, writable FreeDesktop home 
 
 The Linux 0.179.0 protocol probe used a temporary Codex profile, a read-only sandbox and a local offline model endpoint. It confirmed a turn acknowledgement and history item, single-root file search, whole-thread fork with the same cwd and parent ID, archive and unarchive. A separate oversized rejection left no rollout after restart. Relay reused the folder and the replacement turn recorded read-only access. The probes did not exercise a model response or a system trash service.
 
+## Forking at a message (P09)
+
+Use a disposable profile with an independent conversation and a project with two folders. For both, send two turns. Include a Steer and an intermediate reply in one turn. Leave a separate unsent draft in the original.
+
+- Fork at the final reply in the first turn. Check the new history ends at that reply. The sidebar Fork action should still include the entire conversation.
+- Fork at the first user message, then at the second turn's opening message. Restart before sending. The first fork should have empty history and the second should have one turn. Each editor should contain just the chosen input and its attachment chips. Check that nothing was sent and the source draft remains intact.
+- Open the fork menu on a Steer or intermediate reply. Cancel once. Then test each choice. One omits the entire turn and the other includes all of it. Neither choice should replay tools or copy the source queue, pending approvals, pin or unread state.
+- During a running turn or approval request, check that forking is unavailable and the original task continues. After a manual interrupt, verify an earlier completed turn is usable. With an active Goal, check that the new conversation stays idle through reopening until you send a message.
+- Rename the source and follow the updated link in the fork's header. Check the selected message is highlighted and Back returns to the fork. Archive the source and verify the link opens a read-only preview. Delete the source and check that the fork still shows its origin as unavailable.
+- In a legacy conversation, fork a newly completed reply with a live ID that differs from its saved ID. Choose Refresh history in the dialog. Check that the dialog closes without creating a fork. Select the reply again and confirm the fork.
+- Check the project fork's primary and additional folders. For independent forks, confirm the shared-folder warning and change a disposable file. Delete one fork and verify the original file and remaining conversation are usable. Repeat the recycle checks under Independent conversations.
+
+### Codex 0.179.0 observations on Linux
+
+The stdio app-server probes used temporary Codex homes, a read-only sandbox and a loopback model. For both legacy and paginated histories, `lastTurnId` included the named turn. `beforeTurnId` excluded it and all later turns, including when the selected turn was interrupted. Excluding the first turn produced an empty, resumable fork. Steer added another user item to the same turn. The protocol has no exact boundary inside a turn. Legacy live item IDs can differ from stored IDs, so refresh before retrying a position that cannot be resolved.
+
+With `deferGoalContinuation: true`, an active Goal was carried into the fork. No automatic turn started during the fork or after resuming it. A separate run through Relay's Rust interface used these same disposable sources. Before the first input, through the first reply and through the turn containing Steer, the reopened forks contained 0, 2 and 5 items respectively. All six were idle. The empty forks retained the first input as a draft.
+
+Relay checks the server version and reads the saved source and fork using the [history reader](history-export.md). It compares the saved items in order, including tool outputs omitted from the timeline. JSON object key order and item start timestamps may differ. A mismatched prefix or an inconclusive result stops registration.
+
+An internal server error or project removal during the request can hide a successful fork. Check the reported thread ID or the Codex conversation list before retrying. Relay disables recycling for an independent folder with an unconfirmed fork, even after restart. Review any such folder manually when it is no longer needed.
+
 ## Drafts, reading position and navigation (P04)
 
 - In an existing project thread, type Chinese text and an @ file path. Make a backward selection, paste an image and switch immediately to an independent thread. Type a different draft there. Check the Draft badges, switch back, close to the tray and quit. After restart, verify the last thread, text, image and selection. Repeat with each new-thread editor and during an app update.

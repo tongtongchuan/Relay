@@ -168,6 +168,24 @@ pub struct ItemPosition {
     pub item_id: String,
 }
 
+/// A whole-turn choice must be explicit. Never widen a message request if
+/// history has changed since the timeline was rendered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum ForkBoundary {
+    BeforeInput,
+    ThroughReply,
+    BeforeTurn,
+    ThroughTurn,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkPoint {
+    pub position: ItemPosition,
+    pub boundary: ForkBoundary,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadingState {

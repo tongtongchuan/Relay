@@ -26,6 +26,8 @@ export type {
   TextSelection,
   ReferenceSnapshot_Serialize as ReferenceSnapshot,
   ItemPosition,
+  ForkBoundary,
+  ForkPoint,
   Draft_Serialize as Draft,
   DraftInput_Serialize as DraftInput,
   DraftOptions_Serialize as DraftOptions,
