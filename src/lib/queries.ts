@@ -13,6 +13,7 @@ export const queryKeys = {
   settings: ["settings"] as const,
   projects: ["projects"] as const,
   sessions: (scope: SessionScope) => ["sessions", scope] as const,
+  threadMatches: (threadId: string | undefined) => ["search", "thread", threadId] as const,
   archivedHistory: (threadId: string, archivedAt: number) => ["archived-history", threadId, archivedAt] as const,
   locations: ["location"] as const,
   location: (target: ConversationTarget | null) => [...queryKeys.locations, target] as const,

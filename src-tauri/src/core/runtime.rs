@@ -885,10 +885,17 @@ impl RuntimeService {
         let gate = self.open_gate_for(thread_id);
         let _open_guard = gate.lock.read().await;
         let session = self.inner.store.visible_session(thread_id)?;
-        if let Some(runtime) = self.registered_runtime(thread_id).await {
-            runtime.rename(name).await?;
+        let published = if let Some(runtime) = self.registered_runtime(thread_id).await {
+            runtime.rename(name).await?
         } else {
             self.inner.engine.rename_thread(thread_id, name).await?;
+            false
+        };
+        // A live TitleChanged already queued this title. Offline and closing
+        // runtimes have no event, so queue it before SessionsChanged wakes the worker.
+        if !published && let Err(error) = self.inner.store.invalidate_search(thread_id, Some(name))
+        {
+            log::warn!("Could not index new title: {error}");
         }
         self.inner.event_sink.sessions_changed(session.scope());
         Ok(())
@@ -2369,7 +2376,7 @@ impl ThreadRuntime {
         )
     }
 
-    async fn rename(&self, name: &str) -> CoreResult<()> {
+    async fn rename(&self, name: &str) -> CoreResult<bool> {
         if self.read_only {
             return Err(CoreError::new(
                 codes::THREAD_READ_ONLY,
@@ -2393,7 +2400,11 @@ impl ThreadRuntime {
         }
         let mut state = self.state.lock().await;
         if self.closing.load(Ordering::SeqCst) {
-            return Ok(());
+            return Ok(false);
+        }
+        // Codex may already have published the name before replying.
+        if state.title.as_deref() == Some(name) {
+            return Ok(true);
         }
         state.title = Some(name.to_string());
         self.emit_state_event(
@@ -2402,7 +2413,7 @@ impl ThreadRuntime {
                 title: name.to_string(),
             },
         );
-        Ok(())
+        Ok(true)
     }
 
     async fn set_goal(&self, objective: &str) -> CoreResult<ThreadGoal> {

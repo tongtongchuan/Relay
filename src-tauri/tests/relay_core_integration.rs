@@ -5690,6 +5690,76 @@ async fn history_after_reopening_pages_the_compacted_prefix_and_keeps_only_the_l
 }
 
 #[tokio::test]
+async fn search_keeps_attachment_paths_out_of_titles_across_catalog_refreshes() {
+    use relay_lib::core::model::Attachment;
+    use relay_lib::core::search::{SearchCategory, SearchRequest};
+
+    let (h, path) = harness("complete").await;
+    let project = add_project(&h.core, &path).await;
+    let mut events = h.core.subscribe_events();
+    let file = path.join("private-folder").join("note.txt");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "test").unwrap();
+    let mut input = message("");
+    input.attachments.push(Attachment {
+        id: "file".into(),
+        name: Some("note.txt".into()),
+        path: file.to_str().unwrap().into(),
+        ..Default::default()
+    });
+    let id = h
+        .core
+        .start_thread(&ConversationTarget::project(project.id), input)
+        .await
+        .unwrap()
+        .thread_id;
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+    h.core.shutdown().await.unwrap();
+
+    let core = open_core(&h._dir, "complete");
+    let scope = SessionScope::Project {
+        project_id: project.id,
+    };
+    let search = |query: &str, category| {
+        core.search_conversations(&SearchRequest {
+            query: query.into(),
+            scope: Some(scope),
+            include_archived: false,
+            category,
+            offset: 0,
+        })
+        .unwrap()
+    };
+    let titles = || search("private-folder", SearchCategory::Conversations);
+    core.list_sessions(scope, true).await.unwrap();
+    let worker = tokio::spawn({
+        let core = core.clone();
+        async move { core.run_search_index().await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while titles().pending > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    worker.abort();
+    assert_eq!(titles().failed, 0);
+    assert!(titles().groups.is_empty());
+    core.list_sessions(scope, true).await.unwrap();
+    assert!(titles().groups.is_empty());
+    assert_eq!(search("note.txt", SearchCategory::Messages).groups.len(), 1);
+
+    // An explicit offline rename is searchable immediately, even without a worker.
+    let title = "[Attachment: note.txt at /private-folder/note.txt]";
+    core.rename_thread(&id, title).await.unwrap();
+    assert_eq!(titles().groups[0].title, title);
+    core.list_sessions(scope, true).await.unwrap();
+    assert_eq!(titles().groups[0].title, title);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn search_indexes_completed_turns_and_rebuilds_archives_without_opening_them() {
     use relay_lib::core::search::{SearchAction, SearchCategory, SearchRequest};
     use serde_json::json;

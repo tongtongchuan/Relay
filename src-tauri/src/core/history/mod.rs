@@ -9,8 +9,10 @@ use super::model::{TimelineItem, TimelineItemKind};
 use crate::codex::{mapping, protocol};
 use std::collections::{HashMap, HashSet};
 
+pub(crate) const TEMPORARY_PLAN_PREFIX: &str = "plan-";
+
 pub(crate) fn temporary_plan_id(turn_id: &str) -> String {
-    format!("plan-{turn_id}")
+    format!("{TEMPORARY_PLAN_PREFIX}{turn_id}")
 }
 
 pub(crate) fn incomplete(reason: &str) -> CoreError {

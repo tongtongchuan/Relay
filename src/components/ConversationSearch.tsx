@@ -5,6 +5,8 @@ import { useSettledQuery, useThreadMatches } from "../hooks/useSearch";
 import { useThreadActions } from "../hooks/useThreadActions";
 import { useI18n } from "../i18n";
 import { sessionScope } from "../lib/conversations";
+import { trimSearch } from "../lib/highlight";
+import { FIND_PAGE_SIZE, SEARCH_PAGE_SIZE } from "../lib/ipc";
 import type { Project, SearchAction, SearchExcerpt, SearchGroup, SearchHit, SearchRequest } from "../lib/ipc";
 import { useIpc } from "../lib/ipc/context";
 import { cacheSession } from "../lib/queries";
@@ -63,7 +65,7 @@ function ResultGroup({ group, query, owner, onSelect }: {
               </button>
             ))}
             <Paging offset={offset} more={offset + matches.data.hits.length < matches.data.total}
-              step={50} change={setOffset} />
+              step={FIND_PAGE_SIZE} change={setOffset} />
           </>}
       </div>}
     </div>
@@ -107,6 +109,7 @@ export function ConversationPicker({ projects, onSelect, onRequestChange }: {
     refetchInterval: ({ state }) => state.data?.pending && !state.data.paused ? 800 : false,
   });
   const page = results.data;
+  const query = trimSearch(request.query);
   const control = useMutation({
     mutationFn: (action: SearchAction) => ipc.searchIndex(action),
     onSuccess: () => client.invalidateQueries({ queryKey: ["search"] }),
@@ -160,16 +163,16 @@ export function ConversationPicker({ projects, onSelect, onRequestChange }: {
         {control.isError && t("search.failed")}
       </div>
       <div ref={list} className="h-[min(40vh,26rem)] overflow-y-auto overscroll-contain" key={JSON.stringify(request)}>
-        {!request.query.trim() && !!page?.groups.length && <p className="px-3 pb-1 text-xs text-muted">{t("search.recent")}</p>}
+        {!query && !!page?.groups.length && <p className="px-3 pb-1 text-xs text-muted">{t("search.recent")}</p>}
         {page && !page.groups.length && !page.pending && !page.failed && !page.paused &&
-          <p className="py-12 text-center text-sm text-muted">{t(request.query.trim() ? "search.none" : "search.noRecent")}</p>}
+          <p className="py-12 text-center text-sm text-muted">{t(query ? "search.none" : "search.noRecent")}</p>}
         {page?.groups.map((group) => (
-          <ResultGroup key={group.threadId ?? "project-" + group.projectId} group={group} query={request.query}
+          <ResultGroup key={group.threadId ?? "project-" + group.projectId} group={group} query={query}
             owner={!group.threadId ? t("search.project") : group.projectId == null ? t("sidebar.independent")
               : projects.find((project) => project.id === group.projectId)?.displayName ?? ""}
             onSelect={onSelect} />
         ))}
-        {page && <Paging offset={request.offset} step={20} more={page.hasMore} change={(offset) => update({ offset })} />}
+        {page && <Paging offset={request.offset} step={SEARCH_PAGE_SIZE} more={page.hasMore} change={(offset) => update({ offset })} />}
       </div>
       <div className="mt-2 flex items-center gap-1 border-t border-line pt-2 text-xs text-muted">
         <span className="mr-auto">{t("search.keys")}</span>

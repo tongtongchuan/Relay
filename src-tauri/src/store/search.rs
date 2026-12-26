@@ -7,8 +7,8 @@ use crate::core::errors::{CoreError, CoreResult};
 use crate::core::history::HistorySnapshot;
 use crate::core::model::{SessionScope, SessionSummary};
 use crate::core::search::{
-    FindPage, SearchAction, SearchCategory, SearchGroup, SearchPage, SearchRequest, SearchText,
-    fold, title_match,
+    FindPage, SEARCH_PAGE_SIZE, SearchAction, SearchCategory, SearchGroup, SearchPage,
+    SearchRequest, SearchText, fold, title_match,
 };
 
 #[derive(Clone)]
@@ -94,12 +94,8 @@ impl Store {
                     [],
                 )?;
             }
-            SearchAction::Pause | SearchAction::Resume => {}
-        }
-        if action == SearchAction::Pause {
-            super::set_setting(&tx, "search_paused", "1")?;
-        } else {
-            super::delete_setting(&tx, "search_paused")?;
+            SearchAction::Pause => super::set_setting(&tx, "search_paused", "1")?,
+            SearchAction::Resume => super::delete_setting(&tx, "search_paused")?,
         }
         tx.commit()?;
         Ok(())
@@ -306,8 +302,14 @@ fn search(conn: &Connection, req: &SearchRequest, needle: &str) -> CoreResult<Se
         let mut stmt = conn.prepare(&format!(
             "SELECT s.thread_id,s.project_id,s.archived_at IS NOT NULL,t.title,t.state,s.last_opened_at
              FROM visible_sessions s JOIN search_threads t USING(thread_id) WHERE {SCOPE}
-             ORDER BY s.last_opened_at DESC, coalesce(s.last_sent_at,s.created_at) DESC,s.thread_id"))?;
-        let mut rows = stmt.query(params![req.include_archived, any_owner, project])?;
+             ORDER BY CASE WHEN ?4 THEN s.last_opened_at END DESC,
+                      coalesce(s.last_sent_at,s.created_at) DESC,s.thread_id"))?;
+        let mut rows = stmt.query(params![
+            req.include_archived,
+            any_owner,
+            project,
+            needle.is_empty()
+        ])?;
         while let Some(row) = rows.next()? {
             let state = row.get::<_, String>(4)?;
             match state.as_str() {
@@ -359,7 +361,7 @@ fn search(conn: &Connection, req: &SearchRequest, needle: &str) -> CoreResult<Se
         }
         if skip > 0 {
             skip -= 1;
-        } else if page.groups.len() == 20 {
+        } else if page.groups.len() == SEARCH_PAGE_SIZE {
             page.has_more = true;
             break;
         } else {

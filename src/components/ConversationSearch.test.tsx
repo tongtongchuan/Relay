@@ -1,8 +1,9 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
+import { useCoreEvents } from "../hooks/useCoreEvents";
 import { useShortcuts } from "../hooks/useShortcuts";
 import { useThreadActions } from "../hooks/useThreadActions";
-import type { RelayIpc, SearchGroup, SearchHit, SearchPage, TimelineItem } from "../lib/ipc";
+import type { CoreEvent, RelayIpc, SearchGroup, SearchHit, SearchPage, TimelineItem } from "../lib/ipc";
 import { useAppStore } from "../stores/appStore";
 import { useThreadStore } from "../stores/threadStore";
 import { createMockIpc, makeSession, makeSessionSummary, makeSnapshot, sampleSettings } from "../test/mockIpc";
@@ -11,6 +12,7 @@ import { gate } from "../test/workspace";
 import { Workspace } from "./Workspace";
 
 function App() {
+  useCoreEvents();
   useShortcuts(useThreadActions(), true);
   return <Workspace />;
 }
@@ -45,6 +47,119 @@ beforeEach(() => {
   useAppStore.getState().reset();
   useThreadStore.getState().reset();
   useAppStore.getState().setSettings(sampleSettings);
+});
+
+async function openFind(ipc: RelayIpc) {
+  const { container } = renderWithProviders(<App />, { ipc });
+  fireEvent.click(await screen.findByText("Fix the failing test"));
+  await screen.findByTestId("timeline-item-a", {}, { timeout: 4000 });
+  fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+  const input = screen.getByRole("textbox", { name: "Find in conversation" });
+  fireEvent.change(input, { target: { value: "会议" } });
+  return container;
+}
+
+it("loads shortened bodies once, preserving unrelated and subsequent live edits", async () => {
+  const ipc = createMockIpc({
+    threadOpen: async () => makeSnapshot({ items: [item("a", "short"), item("b", "…"), item("c", "live")] }),
+    threadHistory: vi.fn(async () => [item("a", "short 会议"), item("b", "会**议**"), item("c", "older text")]),
+    threadFind: async () => ({ total: 2, hits: [hit("a", 5), hit("b")] }),
+  });
+  await openFind(ipc);
+  await screen.findByText("1 / 2");
+  const first = screen.getByTestId("timeline-item-a");
+  await waitFor(() => expect(first.querySelector("mark")).toHaveTextContent("会议"));
+  expect(screen.getByTestId("timeline-item-c")).toHaveTextContent("live");
+  fireEvent.keyDown(screen.getByRole("textbox", { name: "Find in conversation" }), { key: "Enter" });
+  expect(screen.getByTestId("timeline-item-b").querySelectorAll("mark")).toHaveLength(2);
+  act(() => useThreadStore.getState().applyEvent("thread-1", 2, {
+    type: "timelineItemUpsert", item: item("a", "short 会议 updated"),
+  }));
+  expect(first).toHaveTextContent("short 会议 updated");
+  expect(ipc.threadHistory).toHaveBeenCalledOnce();
+});
+
+it("keeps edits that arrived while a global jump was reading full history", async () => {
+  const blocked = gate();
+  const ipc = createMockIpc({
+    threadOpen: async () => makeSnapshot({ items: [item("a", "short")] }),
+    threadHistory: vi.fn(async () => {
+      await blocked.wait;
+      return [item("prefix", "earlier"), item("a", "short 会议 old reply")];
+    }),
+    searchConversations: async () => page({ groups: [{ ...group, first: hit("a", 5) }] }),
+  });
+  renderWithProviders(<App />, { ipc });
+  await waitFor(() => expect(useAppStore.getState().activeProjectId).toBe(1));
+  fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+  const dialog = within(screen.getByRole("dialog"));
+  fireEvent.change(dialog.getByRole("textbox"), { target: { value: "会议" } });
+  fireEvent.click(await dialog.findByText("Notes"));
+  await waitFor(() => expect(ipc.threadHistory).toHaveBeenCalledOnce());
+  act(() => useThreadStore.getState().applyEvent("thread-1", 2, {
+    type: "timelineItemDelta", itemId: "a", delta: " 会议 new",
+  }));
+  await act(async () => blocked.release());
+  await screen.findByTestId("timeline-item-prefix");
+  const row = screen.getByTestId("timeline-item-a");
+  expect(row).toHaveTextContent("short 会议 new");
+  expect(row.querySelector("mark")).toHaveTextContent("会议");
+});
+
+it.each([["\uFEFF", 3], ["\u0085", 2]] as const)(
+  "uses Rust's compact offset after %j without requesting full history", async (separator, offset) => {
+    const ipc = createMockIpc({
+      threadOpen: async () => makeSnapshot({ items: [item("a", "ab" + separator + "会议")] }),
+      threadFind: async () => ({ total: 1, hits: [hit("a", offset)] }),
+    });
+    const container = await openFind(ipc);
+    await screen.findByText("1 / 1");
+    expect(container.querySelector("article mark")).toHaveTextContent("会议");
+    expect(ipc.threadHistory).not.toHaveBeenCalled();
+  },
+);
+
+it("batches streamed changes and follows a temporary Plan through replacement and removal", async () => {
+  let emit!: (event: CoreEvent) => void;
+  let hits: SearchHit[] = [];
+  const reply = item("a", "short");
+  const plan = (id: string): TimelineItem => ({ ...item(id, ""), kind: { type: "plan", text: "会议" } });
+  const ipc = createMockIpc({
+    subscribe: async (listener) => { emit = listener; return () => undefined; },
+    threadOpen: async () => makeSnapshot({ items: [reply], status: "running", activeTurnId: "t" }),
+    threadFind: vi.fn(async () => ({ total: hits.length, hits })),
+    threadHistory: async () => [item("a", "short 会议"), plan("plan-t")],
+  });
+  const container = await openFind(ipc);
+  await screen.findByText("No matches");
+  let seq = 1;
+  const send = (event: Extract<CoreEvent, { type: "thread" }>["event"]) =>
+    emit({ type: "thread", threadId: "thread-1", seq: ++seq, event });
+  hits = [hit("a", 5)];
+  act(() => {
+    send({ type: "timelineItemDelta", itemId: "a", delta: " 会" });
+    send({ type: "timelineItemDelta", itemId: "a", delta: "议" });
+  });
+  await screen.findByText("1 / 1");
+  expect(container.querySelector("article mark")).toHaveTextContent("会议");
+  expect(ipc.threadFind).toHaveBeenCalledTimes(2);
+  hits = [hit("a", 5), hit("plan-t")];
+  act(() => send({ type: "timelineItemUpsert", item: plan("plan-t") }));
+  await screen.findByText("1 / 2");
+  fireEvent.keyDown(screen.getByRole("textbox", { name: "Find in conversation" }), { key: "Enter" });
+  expect(screen.getByTestId("plan-plan-t").querySelector("mark")).toHaveTextContent("会议");
+  hits = [hit("a", 5), hit("final")];
+  act(() => {
+    send({ type: "timelineItemRemove", itemId: "plan-t" });
+    send({ type: "timelineItemUpsert", item: plan("final") });
+  });
+  await waitFor(() => expect(screen.getByTestId("plan-final").querySelector("mark")).toHaveTextContent("会议"));
+  expect(screen.queryByTestId("plan-plan-t")).toBeNull();
+  hits = [hit("a", 5)];
+  act(() => send({ type: "timelineItemRemove", itemId: "final" }));
+  await screen.findByText("1 / 1");
+  expect(screen.queryByTestId("plan-final")).toBeNull();
+  expect(screen.queryByTestId("plan-plan-t")).toBeNull();
 });
 
 it("debounces literal search, isolates stale responses and exposes index controls without a false empty state", async () => {

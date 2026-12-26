@@ -11,7 +11,10 @@ type Node = {
   children?: Node[];
 };
 
-const compact = (text: string) => text.replace(/\s/gu, "");
+// Rust trim() and char::is_whitespace use Unicode White_Space. JS \s
+// includes U+FEFF and omits U+0085, which would shift UTF-16 offsets.
+export const trimSearch = (text: string) => text.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+const compact = (text: string) => text.replace(/\p{White_Space}/gu, "");
 const textNode = (value: string): Node => ({ type: "text", value });
 
 export function highlightMatch(hit: SearchHit) {
@@ -40,7 +43,7 @@ export function highlightMatch(hit: SearchHit) {
       let first = -1;
       let last = -1;
       for (let i = 0; i < value.length && index < to; i++) {
-        if (/\s/u.test(value[i])) continue;
+        if (/\p{White_Space}/u.test(value[i])) continue;
         if (index++ < from) continue;
         if (first < 0) first = i;
         last = i + 1;

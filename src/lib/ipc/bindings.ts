@@ -112,6 +112,13 @@ export const tauriEvents = {
 	dragLeave: makeEvent<null>("tauri://drag-leave"),
 };
 
+/* Constants */
+export const FIND_PAGE_SIZE = 50 as const;
+
+export const SEARCH_PAGE_SIZE = 20 as const;
+
+export const TEMPORARY_PLAN_PREFIX = "plan-" as const;
+
 /* Types */
 export type AppInfo = {
 	version: string,

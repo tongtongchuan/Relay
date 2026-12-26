@@ -381,12 +381,7 @@ impl RelayCore {
     }
 
     pub async fn rename_thread(&self, thread_id: &str, name: &str) -> CoreResult<()> {
-        self.runtime.rename(thread_id, name).await?;
-        if let Err(error) = self.store.invalidate_search(thread_id, Some(name.trim())) {
-            log::warn!("Could not index new title: {error}");
-        }
-        self.indexer.wake.notify_one();
-        Ok(())
+        self.runtime.rename(thread_id, name).await
     }
 
     fn history_archive_state(&self, thread_id: &str) -> CoreResult<bool> {

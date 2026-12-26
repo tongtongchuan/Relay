@@ -154,6 +154,59 @@ fn literal_search_uses_display_offsets_and_scopes_before_grouping() {
 }
 
 #[test]
+fn retry_and_rebuild_leave_the_queue_paused_until_resume() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    setup(&store, root.path().to_str().unwrap(), "a");
+    store
+        .fail_search_job(&store.next_search_job().unwrap().unwrap())
+        .unwrap();
+    store.change_index(SearchAction::Pause).unwrap();
+    for action in [SearchAction::Retry, SearchAction::Rebuild] {
+        store.change_index(action).unwrap();
+        let page = store.search(&request("")).unwrap();
+        assert!(page.paused);
+        assert_eq!((page.pending, page.failed), (1, 0));
+        assert!(store.next_search_job().unwrap().is_none());
+    }
+    store.change_index(SearchAction::Resume).unwrap();
+    assert!(store.next_search_job().unwrap().is_some());
+}
+
+#[test]
+fn visits_reorder_recent_threads_but_neither_title_nor_body_matches() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    setup(&store, root.path().to_str().unwrap(), "a");
+    let mut session = store.visible_session("a").unwrap();
+    for (id, created, sent) in [("b", 2, Some(4)), ("c", 3, None), ("d", 4, None)] {
+        session.thread_id = id.into();
+        session.created_at = created;
+        session.last_sent_at = sent;
+        store.insert_session(&session).unwrap();
+    }
+    while let Some(job) = store.next_search_job().unwrap() {
+        store
+            .index_history(&job, &sample(&job.thread_id, "body"))
+            .unwrap();
+    }
+    store.touch_session_opened("c", 9).unwrap();
+    store.touch_session_opened("a", 10).unwrap();
+    let ids = |term| {
+        store
+            .search(&request(term))
+            .unwrap()
+            .groups
+            .into_iter()
+            .map(|group| group.thread_id.unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(""), ["a", "c"]);
+    assert_eq!(ids("notes"), ["b", "d", "c", "a"]);
+    assert_eq!(ids("body"), ["b", "d", "c", "a"]);
+}
+
+#[test]
 fn stale_jobs_are_rejected_even_after_restore_rebuild_and_reregistration() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().to_str().unwrap();

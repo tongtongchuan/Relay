@@ -10,6 +10,9 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::model::SessionScope;
 pub(crate) use worker::Indexer;
 
+pub(crate) const SEARCH_PAGE_SIZE: usize = 20;
+pub(crate) const FIND_PAGE_SIZE: usize = 50;
+
 #[derive(Clone, Copy, Debug, Deserialize, Type, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum SearchCategory {
@@ -158,7 +161,7 @@ impl SearchText<'_> {
             if preview && page.total > 1 {
                 break;
             }
-            if page.total <= offset || page.hits.len() >= 50 {
+            if page.total <= offset || page.hits.len() >= FIND_PAGE_SIZE {
                 continue;
             }
             let (from, to) = original_range(self.display, self.folded, i, i + needle.len());

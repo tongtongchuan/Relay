@@ -94,7 +94,7 @@ export function useTimelinePosition(
 
   const anchor = findHit ?? initial.anchor;
   const history = useSearchHistory(archived ? undefined : threadId, replicaItems, anchor);
-  const { items, waiting } = history;
+  const { items, waiting, loadBody } = history;
   const target = anchor ? positionIndex(items, anchor) : -1;
   const jump = scroll.searched ? findHit : initial.jump;
   const highlight = jump && jump !== "bottom" ? target : -1;
@@ -174,6 +174,12 @@ export function useTimelinePosition(
           useAppStore.getState().showToast(t("timeline.positionMissing"));
         }
         const mark = rows[index].querySelector("mark");
+        // The same ID can refer to a summary. Check the rendered occurrence
+        // because Markdown source offsets differ from visible text offsets.
+        if (hit && target >= 0 && !mark && loadBody) {
+          loadBody();
+          return;
+        }
         const offset = mark ? Math.round(node.clientHeight * 0.3) : target >= 0 && !findHit ? initial.offset : 20;
         node.scrollTop += (mark ?? rows[index]).getBoundingClientRect().top - top() - offset;
         const overflow = mark?.closest("pre, table")?.closest(".overflow-x-auto");
@@ -213,7 +219,7 @@ export function useTimelinePosition(
       window.removeEventListener("focus", remember);
       document.removeEventListener("visibilitychange", remember);
     };
-  }, [items, anchor, findHit, waiting, replicaItems, activeTurnId, threadId, archived, ipc, initial, target, automatic, pendingDivider, needsResync, dialogs, t]);
+  }, [items, anchor, findHit, hit, waiting, loadBody, replicaItems, activeTurnId, threadId, archived, ipc, initial, target, automatic, pendingDivider, needsResync, dialogs, t]);
 
   const scrollToLatest = () => {
     const node = scrollerRef.current;

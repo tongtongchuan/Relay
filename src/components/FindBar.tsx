@@ -25,7 +25,7 @@ export function FindBar({ find }: { find: ReturnType<typeof useFind> }) {
         <input ref={input} value={find.text} aria-label={t("search.find")} placeholder={t("search.find")}
           onChange={(event) => find.change(event.target.value)} className="h-8 min-w-0 bg-transparent text-sm outline-none" />
         <span className="whitespace-nowrap text-xs text-muted tabular-nums" role="status">
-          {find.failed ? t("search.failed") : find.pending ? t("common.loading") : find.text.trim()
+          {find.failed ? t("search.failed") : find.pending ? t("common.loading") : find.query
             ? find.total ? `${find.current + 1} / ${find.total}` : t("search.none") : null}
         </span>
       </label>
