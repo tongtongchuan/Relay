@@ -149,12 +149,18 @@ impl HistorySnapshot {
             .ok_or_else(|| incomplete("Active turn is not yet persisted"))?;
         // Never drop a persisted prompt while replacing the active turn with
         // the frozen version. A later storage read cannot date it to this cut.
-        let input = |item: &TimelineItem| {
+        let input = |item: &&TimelineItem| {
             item.turn_id.as_deref() == Some(active)
                 && matches!(item.kind, TimelineItemKind::UserMessage { .. })
         };
-        if self.items.iter().any(input) && !live.items.iter().any(input) {
-            return Err(incomplete("Active turn is missing its input"));
+        let mut frozen = live.items.iter().filter(input);
+        for stored in self.items.iter().filter(input) {
+            if frozen
+                .next()
+                .is_none_or(|item| item.id != stored.id || item.kind != stored.kind)
+            {
+                return Err(incomplete("Active turn inputs changed during read"));
+            }
         }
         self.turns.truncate(index);
         let prefix: HashSet<_> = self.turns.iter().map(|t| t.id.as_str()).collect();

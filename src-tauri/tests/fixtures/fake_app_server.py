@@ -563,6 +563,13 @@ def handle_turn_steer(request_id, params):
     turn["items"].append(user_item)
     save_thread(thread)
     respond(request_id, {"turnId": current["turnId"]})
+    if SCENARIO in ("history_steer", "history_steer_paginated"):
+        if len(turn["items"]) == 2:
+            return  # The first steer is persisted but has not been delivered to the UI.
+        notify("item/completed", {**current, "item": turn["items"][-2]})
+        deadline = time.monotonic() + 10
+        while not (STATE_DIR / "release-steer").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
     notify(
         "item/completed",
         {
@@ -688,7 +695,7 @@ def handle_request(request_id, method, params):
         requested_roots = params.get("runtimeWorkspaceRoots")
         roots = list(requested_roots) if requested_roots is not None else [cwd]
         thread = new_thread(cwd, params.get("model"), roots)
-        if SCENARIO in ("history_stream", "history_reopen"):
+        if SCENARIO in ("history_stream", "history_reopen", "history_steer_paginated"):
             thread["historyMode"] = "paginated"
             save_thread(thread)
         # Windows locks a process's cwd. Let offline-folder tests move it
@@ -814,14 +821,20 @@ def handle_request(request_id, method, params):
             turn = next(t for t in thread["turns"] if t["id"] == params["turnId"])
             rows = [{"turnId": turn["id"], "item": item, "outputDeferred": mode == "deferred"}
                     for item in turn["items"]]
+            if mode == "missing_anchor":
+                rows = []
+            if mode == "envelope_time":
+                rows[-1]["startedAtMs"] = 1700000456000
             limit = 1
         else:
             rows = list(thread["turns"])
             if params["sortDirection"] == "desc":
                 rows.reverse()
             view = params.get("itemsView", "summary")
-            if view == "full" and mode in ("partial", "deferred", "unsupported", "wrong_anchor"):
+            if view == "full" and mode in ("partial", "deferred", "unsupported", "wrong_anchor", "missing_anchor"):
                 view = "summary"
+            if view == "full" and mode in ("empty_notloaded", "empty_continuation", "envelope_time"):
+                view = "notLoaded"
             if view == "summary":
                 rows = [dict(t, itemsView=view, items=[{
                     "id": t["items"][1]["id"],
@@ -841,6 +854,9 @@ def handle_request(request_id, method, params):
         end = start + limit
         data = rows[start:end]
         cursor = f"opaque/{end}" if end < len(rows) else None
+        if method == "thread/items/list" and mode == "empty_continuation" and start:
+            data = []
+            cursor = None
         if start and mode == "failure":
             respond_error(request_id, -32000, "failed to read next page")
             return

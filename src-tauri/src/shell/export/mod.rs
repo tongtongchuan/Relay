@@ -1,5 +1,6 @@
 mod file;
 mod markdown;
+mod references;
 
 use serde::{Deserialize, Serialize};
 use specta::Type;

@@ -1,6 +1,6 @@
 use std::{borrow::Cow, fmt::Write, sync::LazyLock};
 
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use regex::Regex;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -39,22 +39,63 @@ fn redact(text: &str) -> Cow<'_, str> {
     CREDENTIAL.replace_all(text, "[redacted]")
 }
 
+fn redact_typescript(text: &str) -> Cow<'_, str> {
+    static ANNOTATION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[\w$]+[ \t]*:[ \t]*(?:string|number|boolean|unknown|any|never|bigint|symbol)(?:\[\])?[})]?$")
+            .expect("primitive type annotation")
+    });
+    CREDENTIAL.replace_all(text, |capture: &regex::Captures<'_>| {
+        let matched = &capture[0];
+        if ANNOTATION.is_match(matched) {
+            matched.to_owned()
+        } else {
+            "[redacted]".to_owned()
+        }
+    })
+}
+
 fn redact_markdown(text: String) -> String {
     if !CREDENTIAL.is_match(&text) {
         return text;
-    }
-    if !text.contains('|') {
-        return redact(&text).into_owned();
     }
     // Only real cell boundaries stop header redaction. Pipes inside a log
     // or an escaped cell can be part of the credential itself.
     let mut out = String::with_capacity(text.len());
     let mut start = 0;
     for (event, range) in Parser::new_ext(&text, Options::ENABLE_TABLES).into_offset_iter() {
-        if matches!(event, Event::Start(Tag::TableCell)) {
-            out.push_str(&redact(&text[start..range.start]));
-            start = range.end;
-            out.push_str(&redact(&text[range]));
+        match event {
+            Event::Start(Tag::TableCell) | Event::End(TagEnd::TableCell) => {
+                let boundary = if matches!(event, Event::Start(_)) {
+                    range.start
+                } else {
+                    range.end
+                };
+                out.push_str(&redact(&text[start..boundary]));
+                start = boundary;
+            }
+            Event::Code(_) if CREDENTIAL.is_match(&text[range.clone()]) => {
+                let ticks = text[range.clone()]
+                    .bytes()
+                    .take_while(|&b| b == b'`')
+                    .count();
+                let inside = range.start + ticks..range.end - ticks;
+                out.push_str(&redact(&text[start..range.start]));
+                out.push_str(&text[range.start..inside.start]);
+                out.push_str(&redact(&text[inside.clone()]));
+                out.push_str(&text[inside.end..range.end]);
+                start = range.end;
+            }
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(language)))
+                if matches!(
+                    language.split_whitespace().next(),
+                    Some("ts" | "tsx" | "typescript")
+                ) =>
+            {
+                out.push_str(&redact(&text[start..range.start]));
+                start = range.end;
+                out.push_str(&redact_typescript(&text[range]));
+            }
+            _ => {}
         }
     }
     out.push_str(&redact(&text[start..]));
@@ -91,7 +132,9 @@ fn fence(out: &mut String, language: &str, value: &str) {
     writeln!(out, "{marker}\n").unwrap();
 }
 
-fn body(out: &mut String, value: &str) {
+fn body(out: &mut String, value: &str, number: usize) {
+    let scoped = super::references::scope(value, number);
+    let value = scoped.as_ref();
     out.push_str(value);
     if !value.ends_with('\n') {
         out.push('\n')
@@ -133,7 +176,7 @@ pub(super) fn render(
         )
         .unwrap();
     }
-    for item in &history.items {
+    for (index, item) in history.items.iter().enumerate() {
         let heading = |out: &mut String, name: &str| {
             writeln!(out, "## {name}\n").unwrap();
             if opts.timestamps
@@ -147,7 +190,7 @@ pub(super) fn render(
             Kind::UserMessage { text, attachments } => {
                 heading(&mut out, tr("User", "用户"));
                 if !text.is_empty() {
-                    body(&mut out, text)
+                    body(&mut out, text, index + 1)
                 }
                 for name in attachments.iter().filter_map(attachment_name) {
                     writeln!(out, "- **{}** {}", tr("Attachment", "附件"), label(&name)).unwrap();
@@ -158,19 +201,19 @@ pub(super) fn render(
             }
             Kind::AssistantMessage { text } => {
                 heading(&mut out, "Codex");
-                body(&mut out, text);
+                body(&mut out, text, index + 1);
             }
             Kind::Plan { text } => {
                 heading(&mut out, "Plan");
-                body(&mut out, text);
+                body(&mut out, text, index + 1);
             }
             Kind::Reasoning { summary, content } if opts.reasoning => {
                 heading(&mut out, tr("Reasoning", "思考记录"));
                 if !summary.is_empty() {
-                    body(&mut out, summary)
+                    body(&mut out, summary, index + 1)
                 }
                 if !content.is_empty() && content != summary {
-                    body(&mut out, content)
+                    body(&mut out, content, index + 1)
                 }
             }
             Kind::CommandExecution {

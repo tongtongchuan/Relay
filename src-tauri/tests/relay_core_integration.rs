@@ -5194,6 +5194,8 @@ async fn history_pages_without_opening_and_rejects_gaps_and_invisible_sessions()
         "wrong_probe",
         "empty_probe",
         "wrong_anchor",
+        "missing_anchor",
+        "empty_continuation",
         "slow",
     ] {
         thread["historyTest"] = mode.into();
@@ -5231,6 +5233,136 @@ async fn history_pages_without_opening_and_rejects_gaps_and_invisible_sessions()
         core.read_history(&id).await.unwrap_err().code,
         codes::SESSION_NOT_FOUND
     );
+}
+
+async fn wait_for_history_input(events: &mut broadcast::Receiver<CoreEvent>, id: &str, body: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let CoreEvent::Thread {
+                thread_id, event, ..
+            } = events.recv().await.unwrap()
+                && thread_id == id
+                && let ThreadEvent::TimelineItemUpsert { item } = *event
+                && matches!(item.kind, TimelineItemKind::UserMessage { text, .. } if text == body)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn history_waits_for_every_acknowledged_steer_in_cached_and_paged_turns() {
+    use std::fs;
+    for (scenario, paged) in [("history_steer", false), ("history_steer_paginated", true)] {
+        let (h, dir) = harness(scenario).await;
+        let project = add_project(&h.core, &dir).await;
+        let mut events = h.core.subscribe_events();
+        let state = h._dir.path().join("state");
+        if !paged {
+            fs::write(state.join("hold"), "").unwrap();
+        }
+        let id = h
+            .core
+            .start_thread(
+                &ConversationTarget::project(project.id),
+                message(if paged { "before" } else { "original" }),
+            )
+            .await
+            .unwrap()
+            .thread_id;
+        let turn = if paged {
+            wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+            h.core.shutdown().await.unwrap();
+            h.core.open_thread(&id).await.unwrap();
+            fs::write(state.join("hold"), "").unwrap();
+            h.core.send_message(&id, "original", &[]).await.unwrap();
+            "turn-2"
+        } else {
+            "turn-1"
+        };
+        events = h.core.subscribe_events();
+        let before = h.core.read_history(&id).await.unwrap();
+        h.core
+            .steer_message(&id, "first steer", &[], turn)
+            .await
+            .unwrap();
+        assert!(
+            fs::read_to_string(state.join(format!("{id}.json")))
+                .unwrap()
+                .contains("first steer")
+        );
+        assert_eq!(
+            h.core.read_history(&id).await.unwrap_err().code,
+            codes::HISTORY_INCOMPLETE
+        );
+        h.core
+            .steer_message(&id, "second steer", &[], turn)
+            .await
+            .unwrap();
+        wait_for_history_input(&mut events, &id, "first steer").await;
+        assert_eq!(
+            h.core.read_history(&id).await.unwrap_err().code,
+            codes::HISTORY_INCOMPLETE
+        );
+        fs::write(state.join("release-steer"), "").unwrap();
+        wait_for_history_input(&mut events, &id, "second steer").await;
+        let after = h.core.read_history(&id).await.unwrap();
+        assert_eq!(before.fragments().last().unwrap().display, "original");
+        assert_eq!(
+            after
+                .fragments()
+                .iter()
+                .filter(|f| f.turn_id == turn)
+                .map(|f| f.display.as_str())
+                .collect::<Vec<_>>(),
+            ["original", "first steer", "second steer"]
+        );
+        h.core.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn history_preserves_item_start_across_reopen_and_accepts_empty_item_pages() {
+    use serde_json::json;
+    use std::fs;
+    let (h, dir) = harness("complete").await;
+    let project = add_project(&h.core, &dir).await;
+    let mut events = h.core.subscribe_events();
+    let id = h
+        .core
+        .start_thread(&ConversationTarget::project(project.id), message("prompt"))
+        .await
+        .unwrap()
+        .thread_id;
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+    h.core.shutdown().await.unwrap();
+    let path = h._dir.path().join("state").join(format!("{id}.json"));
+    let mut thread: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    thread["turns"][0]["startedAt"] = json!(1700000000);
+    thread["turns"][0]["items"][1]["startedAtMs"] = json!(1700000123000_i64);
+    fs::write(&path, thread.to_string()).unwrap();
+    let cold = h.core.read_history(&id).await.unwrap();
+    assert_eq!(cold.items[0].created_at, 1700000000000);
+    assert_eq!(cold.items[1].created_at, 1700000123000);
+    h.core.open_thread(&id).await.unwrap();
+    assert_eq!(h.core.read_history(&id).await.unwrap().items, cold.items);
+    h.core.shutdown().await.unwrap();
+    thread["historyMode"] = json!("paginated");
+    thread["historyTest"] = json!("envelope_time");
+    fs::write(&path, thread.to_string()).unwrap();
+    assert_eq!(
+        h.core.read_history(&id).await.unwrap().items[1].created_at,
+        1700000456000
+    );
+    thread["turns"][0]["items"] = json!([]);
+    thread["historyTest"] = json!("empty_notloaded");
+    fs::write(&path, thread.to_string()).unwrap();
+    let empty = h.core.read_history(&id).await.unwrap();
+    assert!(empty.items.is_empty());
+    assert_eq!(empty.turns, cold.turns);
 }
 
 async fn wait_for_history_delta(events: &mut broadcast::Receiver<CoreEvent>, id: &str) {

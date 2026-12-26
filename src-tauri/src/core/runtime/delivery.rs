@@ -111,6 +111,7 @@ impl RuntimeState {
         }
         self.history.gap |= self.missing_submitted_input();
         self.conversation_turn = None;
+        self.acknowledged_inputs = 0;
         true
     }
 }
@@ -284,10 +285,22 @@ impl ThreadRuntime {
             input: presets::build_user_input(text, attachments),
             expected_turn_id: expected_turn_id.to_owned(),
         };
-        let _: TurnSteerResponse = self
+        let response: TurnSteerResponse = self
             .submit("turn/steer", serde_json::to_value(params)?)
             .await
             .map_err(delivery_error)?;
+        {
+            // The op lock orders notifications after this acknowledgement.
+            // Several steers may be accepted before the first user item arrives.
+            let mut state = self.state.lock().await;
+            state.acknowledged_inputs = state
+                .acknowledged_inputs
+                .max(state.observed_inputs(expected_turn_id))
+                + 1;
+            if response.turn_id != expected_turn_id {
+                state.history.gap = true;
+            }
+        }
         self.record_send()
     }
 
@@ -642,6 +655,7 @@ impl ThreadRuntime {
         if let Some(plan_mode) = submitted_plan_mode {
             state.plan_mode_active = plan_mode;
             state.conversation_turn = id.clone();
+            state.acknowledged_inputs = 1;
         } else if state.active_turn_id.is_some() && state.active_turn_id != id {
             return;
         }

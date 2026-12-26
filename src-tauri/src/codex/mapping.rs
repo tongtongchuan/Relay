@@ -239,8 +239,18 @@ pub fn map_turn_items(turn: &Turn) -> Vec<TimelineItem> {
         .as_deref()
         .unwrap_or_default()
         .iter()
-        .map(|item| map_item(&turn.id, item, created_at))
+        .map(|item| map_timed_item(&turn.id, item, None, created_at))
         .collect()
+}
+
+pub(super) fn map_timed_item(
+    turn_id: &str,
+    timed: &protocol::TimedItem,
+    envelope_start: Option<i64>,
+    turn_start: i64,
+) -> TimelineItem {
+    let start = envelope_start.or(timed.started_at_ms).unwrap_or(turn_start);
+    map_item(turn_id, &timed.body, start)
 }
 
 pub fn map_item(turn_id: &str, item: &ThreadItem, created_at: i64) -> TimelineItem {
@@ -288,27 +298,14 @@ fn map_item_kind(item: &ThreadItem) -> TimelineItemKind {
             // Non-image files sent by build_user_input are trailing markers.
             // Restore them as chips, keeping their filesystem paths out of prose.
             let mut files = Vec::new();
-            while let Some(marker) = text
-                .trim_end_matches(['\r', '\n'])
-                .lines()
-                .next_back()
-                .and_then(|line| line.strip_prefix("[Attachment: "))
-                .and_then(|line| line.strip_suffix(']'))
-            {
-                let Some((name, path)) = attachment_marker(marker) else {
-                    break;
-                };
+            while let Some((start, name, path)) = trailing_attachment(&text) {
                 files.push(Attachment {
                     id: format!("file-{id}-{}", files.len()),
-                    path: path.to_owned(),
+                    path,
                     name: Some(display_name(name).unwrap_or_else(|| "file".into())),
                     mime_type: None,
                 });
-                let prefix = text
-                    .trim_end_matches(['\r', '\n'])
-                    .rsplit_once('\n')
-                    .map_or("", |(prefix, _)| prefix.trim_end_matches('\r'));
-                text.truncate(prefix.len());
+                text.truncate(start);
             }
             files.reverse();
             files.append(&mut attachments);
@@ -509,21 +506,18 @@ fn map_history_update(update: HistoryUpdate, params: &Value) -> CoreResult<Mappe
     Ok(match update {
         HistoryUpdate::ItemStarted | HistoryUpdate::ItemCompleted => {
             let notification: ItemNotification = serde_json::from_value(params.clone())?;
-            if !notification.item.has_body() {
+            if !notification.item.body.has_body() {
                 return Err(crate::core::history::incomplete(
                     "Missing notified item body",
                 ));
             }
-            let created_at = if matches!(update, HistoryUpdate::ItemStarted) {
-                notification.started_at_ms
-            } else {
-                notification.completed_at_ms
-            }
-            .unwrap_or_else(now_ms);
-            MappedThreadEvent::ItemUpsert(map_item(
+            // A completion time is not a start. The runtime supplies the
+            // turn fallback when neither start timestamp was recorded.
+            MappedThreadEvent::ItemUpsert(map_timed_item(
                 &notification.turn_id,
                 &notification.item,
-                created_at,
+                notification.started_at_ms,
+                0,
             ))
         }
         HistoryUpdate::ItemDelta(kind) => {
@@ -880,20 +874,39 @@ pub fn build_server_response(
     }
 }
 
-fn attachment_marker(marker: &str) -> Option<(&str, &str)> {
+fn trailing_attachment(text: &str) -> Option<(usize, &str, String)> {
+    // Older Relay versions wrote literal line breaks in Unix paths. Locate
+    // the opening marker first instead of assuming it starts on the last line.
+    let text = text.trim_end_matches(['\r', '\n']).strip_suffix(']')?;
+    let (prefix, marker) = text.rsplit_once("\n[Attachment: ").or_else(|| {
+        text.strip_prefix("[Attachment: ")
+            .map(|marker| ("", marker))
+    })?;
+    if marker.contains("]\n") || marker.contains("]\r\n") {
+        return None;
+    }
     // Relay writes an absolute path. Both the name and path can contain " at ".
     for (index, delimiter) in marker.match_indices(" at ") {
         let path = &marker[index + delimiter.len()..];
         if marker[..index].trim().is_empty() {
             continue;
         }
+        let decoded = path
+            .starts_with('"')
+            .then(|| serde_json::from_str::<String>(path).ok())
+            .flatten();
+        let path = decoded.as_deref().unwrap_or(path);
         if path.starts_with('/')
             || path.starts_with(r"\\")
             || matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
             || path.starts_with("https://")
             || path.starts_with("http://")
         {
-            return Some((&marker[..index], path));
+            return Some((
+                prefix.trim_end_matches('\r').len(),
+                &marker[..index],
+                path.to_owned(),
+            ));
         }
     }
     None

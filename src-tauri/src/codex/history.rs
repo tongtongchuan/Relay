@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use super::engine::{HISTORY_TIMEOUT, ProcessCodexEngine};
 use super::mapping;
-use super::protocol::{HistoryMode, ItemsView, ThreadItem, ThreadReadResponse, ThreadStatus, Turn};
+use super::protocol::{HistoryMode, ItemsView, ThreadReadResponse, ThreadStatus, TimedItem, Turn};
 use super::transport::Transport;
 use crate::core::errors::CoreResult;
 use crate::core::history::{HistorySnapshot, TurnBoundary, incomplete};
@@ -213,16 +213,17 @@ fn map_item(raw: Value, turn: &TurnBoundary, time: Option<i64>) -> CoreResult<Ti
     if raw["outputDeferred"] == true || raw["id"].as_str().is_none_or(str::is_empty) {
         return Err(incomplete("Incomplete item"));
     }
-    let created = time
-        .or_else(|| raw["startedAtMs"].as_i64())
-        .or(turn.started_at_ms)
-        .unwrap_or_default();
     let id = raw["id"].as_str().unwrap_or_default().to_owned();
-    let body = serde_json::from_value::<ThreadItem>(raw)?;
-    if !body.has_body() {
+    let timed = serde_json::from_value::<TimedItem>(raw)?;
+    if !timed.body.has_body() {
         return Err(incomplete("Missing item body"));
     }
-    let mut item = mapping::map_item(&turn.id, &body, created);
+    let mut item = mapping::map_timed_item(
+        &turn.id,
+        &timed,
+        time,
+        turn.started_at_ms.unwrap_or_default(),
+    );
     // Unknown kinds are never searched/exported. Preserve their actual ID for boundaries.
     item.id = id;
     Ok(item)
@@ -262,9 +263,8 @@ async fn read_items(
             items.push(map_item(raw, turn, entry["startedAtMs"].as_i64())?);
         }
     }
-    if items.is_empty() {
-        return Err(incomplete("No items for partial turn"));
-    }
+    // A single terminal page with no anchors is a valid empty turn.
+    // Pages::next rejects empty continuations and non-terminal empty pages.
     if anchors.next().is_some() {
         return Err(incomplete("Item page missing a summary anchor"));
     }

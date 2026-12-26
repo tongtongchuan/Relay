@@ -393,6 +393,185 @@ fn only_trailing_markers_with_absolute_locations_become_attachments() {
 }
 
 #[test]
+fn separate_messages_keep_distinct_reference_links_and_footnotes() {
+    use crate::core::model::TimelineItemKind;
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    let mut history = sample();
+    let snippet = "```md\n[doc][link] [^1]\n\n[link]: https://code.example\n[^1]: untouched\n```";
+    let body = |host: &str| {
+        format!(
+            "[doc][link] [Link][] [link] [^1] `[doc][link] [^1]`\n\n[Link]: https://{host}.example\n\n[^1]: {host} note\n\n{snippet}"
+        )
+    };
+    history.items.truncate(2);
+    history.items[0].kind = TimelineItemKind::UserMessage {
+        text: body("first"),
+        attachments: vec![],
+    };
+    history.items[1].kind = TimelineItemKind::AssistantMessage {
+        text: body("second"),
+    };
+    let md = render(&history, &ExportOptions::default(), En);
+    assert_eq!(md.matches(snippet).count(), 2, "{md}");
+    assert_eq!(md.matches("`[doc][link] [^1]`").count(), 2);
+    let mut urls = Vec::new();
+    let mut notes = Vec::new();
+    let mut references = Vec::new();
+    for event in Parser::new_ext(&md, Options::ENABLE_FOOTNOTES) {
+        match event {
+            Event::Start(Tag::Link { dest_url, .. }) => urls.push(dest_url.into_string()),
+            Event::Start(Tag::FootnoteDefinition(label)) => notes.push(label.into_string()),
+            Event::FootnoteReference(label) => references.push(label.into_string()),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        urls,
+        [["https://first.example"; 3], ["https://second.example"; 3]].concat(),
+        "{md}"
+    );
+    assert_eq!(notes.len(), 2);
+    assert_ne!(notes[0], notes[1]);
+    assert_eq!(notes, references);
+}
+
+#[test]
+fn credentials_in_code_keep_inline_delimiters_and_typescript_annotations() {
+    use pulldown_cmark::{Event, Parser};
+    let mut history = sample();
+    history.items[0].kind = crate::core::model::TimelineItemKind::AssistantMessage {
+        text: "```ts\ntype Input = { token: string }\nconst config = { token: 'secret-value' }\n```\n\nthis is `password: test` in code, ``API_KEY=more-secret`` after".into(),
+    };
+    let md = render(&history, &ExportOptions::default(), En);
+    assert!(md.contains("type Input = { token: string }"), "{md}");
+    assert!(
+        !md.contains("secret-value")
+            && !md.contains("more-secret")
+            && !md.contains("password: test")
+    );
+    assert!(
+        md.contains("this is `[redacted]` in code, ``[redacted]`` after"),
+        "{md}"
+    );
+    assert_eq!(
+        Parser::new(&md)
+            .filter(|event| matches!(event, Event::Code(value) if value.as_ref()=="[redacted]"))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn paginated_cut_rejects_a_later_steer_even_if_the_initial_input_matches() {
+    let mut saved = sample();
+    let live = sample();
+    let mut later = saved.items[0].clone();
+    later.id = "later".into();
+    saved.items.push(later);
+    assert_eq!(
+        saved.with_live_turn(live, "turn").unwrap_err().code,
+        crate::core::errors::codes::HISTORY_INCOMPLETE
+    );
+}
+
+#[test]
+fn item_notifications_prefer_envelope_then_item_start_over_completion() {
+    for (outer, expected) in [(Some(350), 350), (None, 200)] {
+        let event = mapping::map_notification(
+            "item/completed",
+            &json!({
+                "threadId":"thread", "turnId":"turn","completedAtMs": 999, "startedAtMs": outer,
+                "item":{"type":"agentMessage","id":"a","text":"done","startedAtMs":200}
+            }),
+        )
+        .unwrap();
+        let mapping::MappedThreadEvent::ItemUpsert(item) = event else {
+            panic!()
+        };
+        assert_eq!(item.created_at, expected);
+    }
+}
+
+#[test]
+fn escaped_table_code_maps_hits_on_each_side_of_the_pipe() {
+    let mut history = sample();
+    history.items[0].kind = crate::core::model::TimelineItemKind::AssistantMessage {
+        text: "| A |\n|---|\n| `a\\|b\\|🧭` |".into(),
+    };
+    let fragment = &history.fragments()[0];
+    assert_eq!(fragment.display, "A\na|b|🧭");
+    for (shown, raw) in [("a", "a"), ("|", r"\|"), ("b", "b"), ("🧭", "🧭")] {
+        let start = fragment.display.find(shown).unwrap();
+        let hit = fragment.source_ranges(start..start + shown.len()).unwrap();
+        assert_eq!(hit.len(), 1);
+        assert_eq!(&fragment.source[hit[0].clone()], raw);
+    }
+}
+
+#[test]
+fn multiline_attachment_paths_never_become_search_or_export_text() {
+    use crate::codex::presets::build_user_input;
+    use crate::core::model::Attachment;
+    let file = Attachment {
+        name: Some("notes.txt".into()),
+        path: "/private/folder\n2/notes.txt".into(),
+        ..Default::default()
+    };
+    let current = json!(build_user_input("read this", std::slice::from_ref(&file)));
+    assert_eq!(current[0]["text"].as_str().unwrap().lines().count(), 2);
+    let legacy = json!([{"type":"text","text":format!("read this\n[Attachment: notes.txt at {}]", file.path)}]);
+    for content in [legacy, current] {
+        let user = serde_json::from_value(json!({"type":"userMessage","id":"u","content":content}))
+            .unwrap();
+        let mut history = sample();
+        history.items = vec![mapping::map_item("turn", &user, 0)];
+        let crate::core::model::TimelineItemKind::UserMessage { attachments, .. } =
+            &history.items[0].kind
+        else {
+            panic!()
+        };
+        assert_eq!(attachments[0].path, file.path);
+        assert_eq!(
+            history
+                .fragments()
+                .iter()
+                .map(|f| f.display.as_str())
+                .collect::<Vec<_>>(),
+            ["read this", "notes.txt"]
+        );
+        let md = render(&history, &ExportOptions::default(), En);
+        assert!(!md.contains("private") && !md.contains("folder") && md.contains("notes.txt"));
+    }
+}
+
+#[tokio::test]
+async fn pasted_unicode_image_name_survives_storage_submission_and_reopen() {
+    use crate::codex::presets::build_user_input;
+    use crate::shell::commands::store_attachment_bytes;
+    let dir = tempfile::tempdir().unwrap();
+    let image = store_attachment_bytes(dir.path(), "会议.png", b"private-bytes".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(
+        std::path::Path::new(&image.path).file_name().unwrap(),
+        "会议.png"
+    );
+    let input = build_user_input("read this", &[image]);
+    let turn: Turn = serde_json::from_value(json!({
+        "id":"turn","status":"completed","items":[{"id":"u","type":"userMessage","content":input}]
+    }))
+    .unwrap();
+    drop(dir);
+    let mut history = sample();
+    history.items = mapping::map_turn_items(&turn);
+    assert_eq!(history.fragments()[1].display, "会议.png");
+    let md = render(&history, &ExportOptions::default(), En);
+    assert!(
+        md.contains("会议.png") && !md.contains("private-bytes") && !md.contains("attachments/")
+    );
+}
+
+#[test]
 fn read_only_destination_is_preserved_even_in_a_writable_directory() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("locked.md");

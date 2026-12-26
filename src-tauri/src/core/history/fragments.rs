@@ -150,6 +150,7 @@ fn visible_text(source: &str) -> (String, Vec<TextSpan>) {
     let mut spans = Vec::new();
     let mut separator = None;
     for (event, mut range) in Parser::new_ext(source, options).into_offset_iter() {
+        let inline_code = matches!(event, Event::Code(_));
         let text = match event {
             // Match remark-gfm's singleTilde: false. pulldown-cmark reports
             // both delimiters with the range of the whole struck passage.
@@ -207,6 +208,38 @@ fn visible_text(source: &str) -> (String, Vec<TextSpan>) {
         }
         let start = display.len();
         display.push_str(&text);
+        // GFM removes one escape before a pipe even inside table code.
+        // Keep the escape atomic without broadening adjacent search hits.
+        if inline_code && range.len() != text.len() {
+            let raw = &source[range.clone()];
+            if raw.len() == text.len() + raw.matches(r"\|").count() {
+                let mut from = range.start;
+                let mut offset = start;
+                for (index, _) in raw.match_indices(r"\|") {
+                    let at = range.start + index;
+                    if from < at {
+                        spans.push(TextSpan {
+                            display: offset..offset + (at - from),
+                            source: from..at,
+                        });
+                        offset += at - from;
+                    }
+                    spans.push(TextSpan {
+                        display: offset..offset + 1,
+                        source: at..at + 2,
+                    });
+                    offset += 1;
+                    from = at + 2;
+                }
+                if from < range.end {
+                    spans.push(TextSpan {
+                        display: offset..display.len(),
+                        source: from..range.end,
+                    });
+                }
+                continue;
+            }
+        }
         spans.push(TextSpan {
             display: start..display.len(),
             source: range,

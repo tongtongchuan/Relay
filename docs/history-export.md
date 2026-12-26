@@ -20,11 +20,12 @@ A disposable Relay database also exercised the Rust reader against the same CLI.
 | `thread/turns/list` | Defaults to descending summaries. The sample summary omitted reasoning. Explicit ascending `full` returned 205 legacy turns in seven pages of up to 32, before and after archiving. |
 | `thread/items/list` | Legacy history returned -32601. Paginated history returned item envelopes in ascending order. With limit 1, passing the opaque next cursor retrieved the reply after the input. Archive reads preserved the unread position and revision. |
 | Output deferral | With command deferral requested, `thread/items/list` set `outputDeferred: true` on the outer `ThreadListEntry` and returned null output. The nested `commandExecution` item has no such field in 0.179.0. Omitting deferral and requesting full turns both returned the saved output. |
+| Local image | A synthetic `会议.png` retained its Unicode basename in `thread/read`, full turn pages and item pages. Codex persists the local path without a separate display name. A name already lost to an older paste operation cannot be reconstructed. |
 | Running turn | A streamed reply delta was visible to the runtime while all three read APIs still returned only the persisted user input. After completion the reply appeared once. |
 
 The adapter requests full turns and uses per-turn item pages for incomplete views. It checks the initial paginated turn header, reverse turn order, summary item IDs and types, and item revisions when supplied. Legacy threads can lack a revision. No API can reconstruct output that Codex never persisted, nor detect a record silently omitted by every view. Unexpected deferred output, inconsistent views and broken cursor chains fail closed.
 
-An acknowledged user submission must appear in the frozen turn before export. A delayed input notification can make the next attempt succeed. An unassignable reply, plan or command delta invalidates the live cut until the gap can be resolved from storage. Empty historical turns and Codex-initiated compactions do not require a user message.
+Every acknowledged start and Steer must have its own user item in the frozen turn. The persisted inputs must agree with the frozen input sequence before the stored prefix is attached. If a notification is delayed or storage has advanced past the snapshot, retry the export. An unassignable reply, plan or command delta invalidates the live cut until the gap can be resolved from storage. Empty historical turns and Codex-initiated compactions do not require a user message.
 
 ## Markdown example
 
@@ -48,4 +49,4 @@ An acknowledged user submission must appear in the frozen turn before export. A 
 - [ ] 发送摘要
 ````
 
-An in-progress export includes an RFC 3339 cutoff. Optional timestamps use available item times with a turn-start fallback. Optional tool entries include the name and status, with commands and their saved output in separate fences. Raw MCP payloads, settings, permissions, queue and draft records stay outside the file. Recognizable credential patterns are masked, but user-authored prose and selected tool logs can contain other sensitive information. Review the file before sharing.
+An in-progress export includes an RFC 3339 cutoff. Timestamps prefer the envelope start, then the item's own start and finally the turn start. Link references and footnotes are scoped to their message. Optional tool entries include the name and status, with commands and their saved output in separate fences. Raw MCP payloads, settings, permissions, queue and draft records stay outside the file. Recognizable credential patterns are masked, but user-authored prose and selected tool logs can contain other sensitive information. Review the file before sharing.

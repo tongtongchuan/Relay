@@ -233,6 +233,8 @@ struct RuntimeState {
     status: ThreadLifecycleStatus,
     active_turn_id: Option<String>,
     conversation_turn: Option<String>,
+    // One user item per accepted turn/start or turn/steer. Kept across resync.
+    acknowledged_inputs: usize,
     last_interrupted: bool,
     last_error: Option<String>,
     plan_mode_active: bool,
@@ -1532,6 +1534,14 @@ impl ThreadRuntime {
     }
 
     fn upsert_item(&self, state: &mut RuntimeState, mut item: TimelineItem) -> bool {
+        let turn_start = item
+            .turn_id
+            .as_deref()
+            .map(|id| state.history.turn_start(id))
+            .unwrap_or_default();
+        if item.created_at == 0 {
+            item.created_at = turn_start;
+        }
         if matches!(item.kind, TimelineItemKind::Plan { .. })
             && let Some(turn) = item.turn_id.as_ref()
             && let placeholder = temporary_plan_id(turn)
@@ -1566,10 +1576,12 @@ impl ThreadRuntime {
             .iter_mut()
             .find(|existing| existing.id == item.id)
         {
-            if existing.kind == item.kind {
+            if existing.created_at != 0 && existing.created_at != turn_start {
+                item.created_at = existing.created_at;
+            }
+            if existing.kind == item.kind && existing.created_at == item.created_at {
                 return false;
             }
-            item.created_at = existing.created_at;
             if item.turn_id.is_none() {
                 item.turn_id = existing.turn_id.clone();
             }
@@ -2745,6 +2757,7 @@ fn state_from_thread(
         status: lifecycle.status,
         active_turn_id: None,
         conversation_turn: None,
+        acknowledged_inputs: 0,
         last_interrupted: lifecycle.last_interrupted,
         last_error: lifecycle.last_error,
         plan_mode_active,

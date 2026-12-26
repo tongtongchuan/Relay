@@ -473,7 +473,7 @@ pub struct Turn {
     #[serde(default)]
     pub items_view: ItemsView,
     #[serde(default)]
-    pub items: Option<Vec<ThreadItem>>,
+    pub items: Option<Vec<TimedItem>>,
     #[serde(default)]
     pub status: String,
     #[serde(default)]
@@ -538,6 +538,15 @@ pub struct CollabAgentState {
     pub status: String,
     #[serde(default)]
     pub message: Option<String>,
+}
+
+/// Codex records start time alongside the tagged fields of every item kind.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimedItem {
+    pub started_at_ms: Option<i64>,
+    #[serde(flatten)]
+    pub body: ThreadItem,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -921,7 +930,7 @@ pub struct ThreadGoalClearResponse {
 pub struct ItemNotification {
     pub thread_id: String,
     pub turn_id: String,
-    pub item: ThreadItem,
+    pub item: TimedItem,
     #[serde(default)]
     pub started_at_ms: Option<i64>,
     #[serde(default)]

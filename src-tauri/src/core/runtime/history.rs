@@ -7,7 +7,7 @@ use crate::core::model::TimelineItemKind;
 fn has_item_bodies(turn: &Turn) -> bool {
     turn.items
         .as_ref()
-        .is_some_and(|items| items.iter().all(|item| item.has_body()))
+        .is_some_and(|items| items.iter().all(|item| item.body.has_body()))
 }
 
 // The UI replica flattens turns. Keep just their headers, including empty
@@ -19,6 +19,15 @@ pub(super) struct HistoryState {
 }
 
 impl HistoryState {
+    pub(super) fn turn_start(&self, id: &str) -> i64 {
+        self.turns
+            .iter()
+            .rev()
+            .find(|turn| turn.id == id)
+            .and_then(|turn| turn.started_at_ms)
+            .unwrap_or_default()
+    }
+
     pub(super) fn fresh() -> Self {
         Self {
             turns: Vec::new(),
@@ -75,15 +84,24 @@ impl HistoryState {
 }
 
 impl RuntimeState {
-    // Only a Relay-acknowledged turn/start promises a user item. A Codex
-    // compaction or an empty historical turn has no such requirement.
-    pub(super) fn missing_submitted_input(&self) -> bool {
-        self.conversation_turn.as_ref().is_some_and(|turn| {
-            !self.items.iter().rev().any(|item| {
-                item.turn_id.as_ref() == Some(turn)
+    pub(super) fn observed_inputs(&self, turn: &str) -> usize {
+        self.items
+            .iter()
+            .filter(|item| {
+                item.turn_id.as_deref() == Some(turn)
                     && matches!(item.kind, TimelineItemKind::UserMessage { .. })
             })
-        })
+            .map(|item| item.id.as_str())
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    }
+
+    // Each acknowledged start and steer promises a distinct user item.
+    // Codex compactions and empty historical turns have no such requirement.
+    pub(super) fn missing_submitted_input(&self) -> bool {
+        self.conversation_turn
+            .as_ref()
+            .is_some_and(|turn| self.observed_inputs(turn) < self.acknowledged_inputs)
     }
 
     fn capture(&self, id: &str) -> CoreResult<HistorySnapshot> {

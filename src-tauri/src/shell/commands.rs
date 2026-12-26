@@ -416,7 +416,7 @@ pub async fn attachment_save(
     store_attachment_bytes(&state.app_data_dir, &file_name, bytes).await
 }
 
-async fn store_attachment_bytes(
+pub(super) async fn store_attachment_bytes(
     app_data_dir: &Path,
     file_name: &str,
     bytes: Vec<u8>,
@@ -437,32 +437,38 @@ async fn store_attachment_bytes(
     Ok(Attachment {
         id,
         path: path.to_string_lossy().into_owned(),
-        name: Some(file_name.to_string()),
+        name: Some(safe_name),
         mime_type: guess_mime_type(&extension).map(str::to_string),
     })
 }
 
 fn sanitize_file_name(file_name: &str) -> String {
-    let base = Path::new(file_name)
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or("attachment.bin");
+    // localImage stores only the path. Keep the portable Unicode basename
+    // so that the same display name survives a Codex history round trip.
+    let base = file_name.rsplit(['/', '\\']).next().unwrap_or_default();
     let sanitized: String = base
         .chars()
         .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | ' ') {
-                ch
-            } else {
+            if ch.is_control()
+                || r#"<>:"/\|?*"#.contains(ch)
+                || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            {
                 '_'
+            } else {
+                ch
             }
         })
-        .take(120)
         .collect();
-    let trimmed = sanitized.trim().trim_matches('.');
+    let trimmed = sanitized.trim_matches([' ', '.']);
     if trimmed.is_empty() {
         "attachment.bin".to_string()
     } else {
-        trimmed.to_string()
+        let (stem, extension) = trimmed
+            .rfind('.')
+            .filter(|index| trimmed.len() - index <= 16)
+            .map_or((trimmed, ""), |index| trimmed.split_at(index));
+        let end = stem.floor_char_boundary(200 - extension.len());
+        format!("{}{extension}", &stem[..end])
     }
 }
 
