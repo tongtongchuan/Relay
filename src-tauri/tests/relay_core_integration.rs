@@ -1203,7 +1203,7 @@ async fn check_approval_burst(fail_recovery: bool) {
                 Ok(CoreEvent::Thread { event, .. })
                     if matches!(event.as_ref(), ThreadEvent::TitleChanged { title } if title == "after burst") => break,
                 Ok(CoreEvent::Thread { event, .. })
-                    if matches!(event.as_ref(), ThreadEvent::Notice { message } if message.contains("transient history read failure")) => recovery_notice = true,
+                    if matches!(event.as_ref(), ThreadEvent::Notice { message, .. } if message.contains("transient history read failure")) => recovery_notice = true,
                 Err(broadcast::error::RecvError::Closed) => panic!("event stream closed"),
                 _ => {}
             }

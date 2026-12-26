@@ -195,12 +195,12 @@ describe("useCoreEvents", () => {
     expect(ipc.threadResync).toHaveBeenCalledTimes(1);
 
     await act(async () => emit({
-      type: "thread", threadId, seq: 4, event: { type: "notice", message: "Ready" },
+      type: "thread", threadId, seq: 4, event: { type: "notice", message: "Ready", willRetry: false },
     }));
     expect(ipc.threadResync).toHaveBeenCalledTimes(2);
     expect(useThreadStore.getState().threads[threadId]).toMatchObject({
       snapshot: { seq: 4, title: "Recovered" },
-      notice: "Ready",
+      notice: { message: "Ready", willRetry: false },
       needsResync: false,
       lastError: null,
     });

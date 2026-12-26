@@ -25,6 +25,16 @@ fn thread_approval(preset: ApprovalPreset) -> Option<ThreadApproval> {
     })
 }
 
+/// Codex trusts the folder of a thread that starts with write access, without asking and
+/// for good. It then runs the programs named in the folder's own `.codex/config.toml`.
+/// So every thread starts as read only, and each turn carries the chosen sandbox.
+fn start_read_only(approval: ThreadApproval) -> ThreadApproval {
+    ThreadApproval {
+        sandbox: SandboxMode::ReadOnly,
+        ..approval
+    }
+}
+
 pub fn thread_overrides(options: &ThreadOptions) -> ThreadOverrides {
     ThreadOverrides {
         model: options.model.clone(),
@@ -34,7 +44,7 @@ pub fn thread_overrides(options: &ThreadOptions) -> ThreadOverrides {
             .map(|model_reasoning_effort| ThreadConfig {
                 model_reasoning_effort,
             }),
-        approval: thread_approval(options.approval_preset),
+        approval: thread_approval(options.approval_preset).map(start_read_only),
     }
 }
 
@@ -145,7 +155,7 @@ pub fn build_user_input(text: &str, attachments: &[Attachment]) -> Vec<UserInput
     input
 }
 
-fn is_image_attachment(attachment: &Attachment) -> bool {
+pub(crate) fn is_image_attachment(attachment: &Attachment) -> bool {
     attachment
         .mime_type
         .as_deref()
@@ -190,6 +200,35 @@ mod tests {
             permissions.sandbox = turn["sandboxPolicy"].clone();
             assert_eq!(thread_approval_hint(&permissions), Some(preset));
         }
+    }
+
+    #[test]
+    fn threads_start_read_only_and_turns_carry_the_chosen_sandbox() {
+        use serde_json::to_value;
+
+        for (preset, sandbox) in [
+            (ApprovalPreset::ReadOnly, "readOnly"),
+            (ApprovalPreset::WorkspaceWrite, "workspaceWrite"),
+            (ApprovalPreset::AutoReview, "workspaceWrite"),
+            (ApprovalPreset::FullAccess, "dangerFullAccess"),
+        ] {
+            let options = ThreadOptions {
+                approval_preset: preset,
+                ..Default::default()
+            };
+            let start = to_value(thread_overrides(&options)).unwrap();
+            let turn = to_value(turn_approval(preset, "/tmp/p")).unwrap();
+            assert_eq!(start["sandbox"], "read-only", "{preset:?}");
+            assert_eq!(turn["sandboxPolicy"]["type"], sandbox, "{preset:?}");
+            assert_eq!(start["approvalPolicy"], turn["approvalPolicy"]);
+            assert_eq!(start["approvalsReviewer"], turn["approvalsReviewer"]);
+        }
+
+        let default = ThreadOptions {
+            approval_preset: ApprovalPreset::CodexDefault,
+            ..Default::default()
+        };
+        assert!(thread_overrides(&default).approval.is_none());
     }
 
     #[test]

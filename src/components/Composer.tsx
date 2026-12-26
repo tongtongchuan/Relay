@@ -33,6 +33,7 @@ import type {
   Draft,
   FileSearchResult,
   ModelInfo,
+  QueuedMessage,
   ThreadSnapshot,
 } from "../lib/ipc";
 import { useIpc } from "../lib/ipc/context";
@@ -76,11 +77,14 @@ export interface ComposerProps {
   snapshot: ThreadSnapshot | null;
   draft?: Draft | null;
   defaults?: CodexDefaults;
+  defaultsPending?: boolean;
   models?: ModelInfo[];
   collaborationModes?: CollaborationModeInfo[];
   defaultApprovalPreset?: ApprovalPreset;
   archived?: boolean;
 }
+
+const noModels: ModelInfo[] = [];
 
 function detectMention(value: string, caret: number): MentionState | null {
   const before = value.slice(0, caret);
@@ -96,7 +100,8 @@ export function Composer({
   snapshot,
   draft,
   defaults,
-  models = [],
+  defaultsPending = false,
+  models: knownModels,
   collaborationModes,
   defaultApprovalPreset = "codexDefault",
   archived = false,
@@ -107,12 +112,13 @@ export function Composer({
   const queryClient = useQueryClient();
   const isDraft = snapshot == null;
   const draftLoading = isDraft && draft === undefined;
+  const models = knownModels ?? noModels;
   const input = useComposerInteraction(target, snapshot, draft ?? null, archived);
   const { text, attachments } = input.value;
   const options = snapshot?.options ?? input.value.options;
   const {
     running, busyAction, deliveryBusy, inlineError, dismissError, removingQueueId, removeQueueItem,
-    pickImage, pasteImages, changeOptions, changeGoal, stopTurn,
+    pickImage, pasteImages, removeAttachment, changeOptions, changeGoal, stopTurn,
   } = input;
   const [goalEditing, setGoalEditing] = useState(false);
   const [goalDraft, setGoalDraft] = useState(snapshot?.goal?.objective ?? "");
@@ -175,7 +181,7 @@ export function Composer({
     );
   };
   const visibleModels = useMemo(() => models.filter((model) => !model.hidden), [models]);
-  const { modelValue, modelLabel, reasoningOptions, effort, deliveryOptions, changeModel } =
+  const { modelValue, modelLabel, reasoningOptions, supportsImages, effort, deliveryOptions, changeModel } =
     resolveComposerModel(models, options, snapshot, defaults);
   const effortLabel = (id: string) => {
     const key = `composer.effort.${id}`;
@@ -204,6 +210,24 @@ export function Composer({
   const planBlocked = isDraft && planMode && !planAvailable;
   const hasContent = text.trim().length > 0 || attachments.length > 0;
   const controlsDisabled = draftLoading || archived || busyAction !== null;
+  // Codex would drop images for a text-only model without a word.
+  const modelPending = !knownModels || (isDraft && !options?.model && defaultsPending);
+  const textOnly = !modelPending && supportsImages === false;
+  const holdsImages = attachments.length > 0 && (modelPending || textOnly);
+  // A turn at work keeps its model. Only the backend knows whether that one reads images.
+  const canAddImages = running || !textOnly;
+  const queueNote = (item: QueuedMessage) => {
+    if (textOnly && item.attachments.length > 0 && !item.deliveryUncertain) return "composer.queueNeedsImages";
+    if (!item.heldForImages) return null;
+    if (!supportsImages) return "composer.queueNeedsImages";
+    // The chosen model can take it, but Codex goes on with the goal on the previous one.
+    if (snapshot?.goal?.status === "active") return "composer.queueWaitsForGoal";
+    return running ? null : "composer.queueNeedsImages";
+  };
+  const queueHint = (item: QueuedMessage) => {
+    const note = queueNote(item);
+    return item.deliveryUncertain ? "composer.uncertainHint" : note ? `${note}Hint` : "composer.queueHint";
+  };
 
   const updateMentionFromCaret = (value: string, caret: number) => {
     const next = canSearch ? detectMention(value, caret) : null;
@@ -217,16 +241,23 @@ export function Composer({
   };
 
   const submit = async (intent?: "send" | "queue" | "steer") => {
-    if (planBlocked || retryBlocked) return;
+    if (planBlocked || retryBlocked || (holdsImages && intent !== "steer")) return;
     if (await input.submit(intent, deliveryOptions)) updateMentionFromCaret("", 0);
   };
 
   const onPaste = (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const files = Array.from(event.clipboardData?.items ?? [])
+    const items = Array.from(event.clipboardData?.items ?? []);
+    const files = items
       .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
       .map((item) => item.getAsFile())
       .filter((file): file is File => file != null);
     if (files.length === 0) return;
+    // Office programs copy text together with a picture of it. The text is pasted as usual.
+    if (textOnly && items.some((item) => item.type === "text/plain")) return;
+    if (!canAddImages) {
+      if (!holdsImages) input.showError(t("composer.noImages"));
+      return;
+    }
     event.preventDefault();
     pasteImages(files);
   };
@@ -315,7 +346,7 @@ export function Composer({
           label: t("composer.queue"),
           icon: ListPlus,
           shortcut: "Enter",
-          disabled: !hasContent || deliveryBusy || archived,
+          disabled: !hasContent || deliveryBusy || archived || holdsImages,
           onSelect: () => void submit("queue"),
         },
         {
@@ -431,7 +462,7 @@ export function Composer({
           {snapshot.queue.map((item) => (
             <span
               key={item.id}
-              title={`${item.text}\n${t(item.deliveryUncertain ? "composer.uncertainHint" : "composer.queueHint")}`}
+              title={`${item.text}\n${t(queueHint(item))}`}
               className="inline-flex max-w-[260px] items-center gap-1 rounded-md bg-panel-2 py-0.5 pl-2.5 pr-1 text-[11px] text-ink-soft"
             >
               {item.deliveryUncertain && (
@@ -449,6 +480,9 @@ export function Composer({
                   {t("composer.uncertainDelivery")}
                 </button>
               )}
+              {queueNote(item) ? (
+                <span className="shrink-0 text-warning">{t(queueNote(item)!)}</span>
+              ) : null}
               <span className="truncate">{truncateMiddle(item.text || t("timeline.attachment"), 64)}</span>
               <button
                 type="button"
@@ -525,11 +559,7 @@ export function Composer({
                   type="button"
                   aria-label={t("composer.removeAttachment")}
                   disabled={archived}
-                  onClick={() => {
-                    input.edit(({ attachments }) => ({
-                      attachments: attachments.filter((item) => item.id !== attachment.id),
-                    }));
-                  }}
+                  onClick={() => removeAttachment(attachment.id)}
                   className="rounded p-0.5 text-muted hover:bg-panel-3 hover:text-ink"
                 >
                   <X className="h-3 w-3" aria-hidden="true" />
@@ -577,8 +607,8 @@ export function Composer({
             <Button
               variant="ghost"
               size="icon"
-              disabled={archived || busyAction !== null}
-              title={t("composer.addImage")}
+              disabled={archived || busyAction !== null || !canAddImages}
+              title={t(canAddImages ? "composer.addImage" : "composer.noImages")}
               aria-label={t("composer.addImage")}
               onClick={() => void pickImage()}
             >
@@ -683,7 +713,7 @@ export function Composer({
                 aria-label={sendLabel}
                 aria-keyshortcuts="Enter"
                 title={`${sendLabel} (Enter) · ${sendHint}`}
-                disabled={archived || deliveryBusy || planBlocked || retryBlocked || !hasContent}
+                disabled={archived || deliveryBusy || planBlocked || retryBlocked || holdsImages || !hasContent}
                 onClick={() => void submit()}
               >
                 {busyAction === "send" || busyAction === "queue" || busyAction === "compact" ? (
@@ -717,6 +747,14 @@ export function Composer({
       </div>
       {planBlocked && collaborationModes ? (
         <div role="alert" className="text-xs text-warning">{t("composer.draftPlanUnavailable")}</div>
+      ) : null}
+      {holdsImages ? (
+        <div
+          role={modelPending ? "status" : "alert"}
+          className={cn("text-xs", modelPending ? "text-muted" : "text-warning")}
+        >
+          {t(modelPending ? "composer.checkingImages" : "composer.noImages")}
+        </div>
       ) : null}
       {inlineError ? (
         <div

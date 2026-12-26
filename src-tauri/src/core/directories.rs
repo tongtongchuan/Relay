@@ -15,7 +15,7 @@ impl SessionLocation {
             }
         };
         let canonical = normalize_directory(&self.cwd).map_err(invalid)?;
-        if canonical != self.cwd
+        if !is_same_path(&self.cwd, &canonical)
             || self
                 .directory
                 .as_ref()
@@ -32,6 +32,15 @@ impl SessionLocation {
         }
         Ok(&self.cwd)
     }
+}
+
+/// Windows and macOS find a name whatever its case but report the spelling on
+/// disk, so after a case-only rename the stored path still names the same folder.
+/// Elsewhere two spellings are two folders.
+fn is_same_path(stored: &str, canonical: &str) -> bool {
+    stored == canonical
+        || (cfg!(any(windows, target_os = "macos"))
+            && stored.to_lowercase() == canonical.to_lowercase())
 }
 
 /// Canonicalizes a directory for storage and deduplication across platforms.
@@ -268,7 +277,101 @@ pub(crate) fn directory_title(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::strip_windows_verbatim_prefix;
+    use std::path::Path;
+
+    use super::{SessionLocation, normalize_directory, strip_windows_verbatim_prefix};
+    use crate::core::errors::codes;
+    use crate::core::model::SessionScope;
+
+    /// A temporary folder under its canonical name, as a stored path would be.
+    fn temp_root() -> (tempfile::TempDir, String) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = normalize_directory(temp.path().to_str().unwrap()).unwrap();
+        (temp, root)
+    }
+
+    fn location(path: &Path) -> SessionLocation {
+        let cwd = path.to_str().unwrap().to_owned();
+        SessionLocation {
+            scope: SessionScope::Independent,
+            roots: vec![cwd.clone()],
+            cwd,
+            folder_revision: None,
+            directory: None,
+        }
+    }
+
+    fn assert_changed(location: &SessionLocation) {
+        let error = location.checked_cwd().unwrap_err();
+        assert_eq!(error.code, codes::PROJECT_PATH_INVALID);
+        assert_eq!(error.message, "Working directory has changed");
+    }
+
+    #[cfg(unix)]
+    fn link_directory(target: &Path, link: &Path) {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    /// A junction, unlike a symbolic link, needs no special rights.
+    #[cfg(windows)]
+    fn link_directory(target: &Path, link: &Path) {
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([link, target])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "mklink failed: {output:?}");
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn accepts_a_folder_or_parent_renamed_only_in_case() {
+        for (before, after) in [("Parent/Report", "Parent/report"), ("Parent", "parent")] {
+            let (_temp, root) = temp_root();
+            let root = Path::new(&root);
+            let folder = root.join("Parent").join("Report");
+            std::fs::create_dir_all(&folder).unwrap();
+            let location = location(&folder);
+
+            std::fs::rename(root.join(before), root.join(after)).unwrap();
+
+            // The system now reports another spelling than the stored one.
+            assert_ne!(normalize_directory(&location.cwd).unwrap(), location.cwd);
+            assert_eq!(location.checked_cwd().unwrap(), location.cwd);
+        }
+    }
+
+    #[test]
+    fn refuses_a_folder_replaced_by_a_link_to_another() {
+        let (_temp, root) = temp_root();
+        let root = Path::new(&root);
+        let folder = root.join("project");
+        let other = root.join("other");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let location = location(&folder);
+        assert_eq!(location.checked_cwd().unwrap(), location.cwd);
+
+        std::fs::rename(&folder, root.join("moved")).unwrap();
+        link_directory(&other, &folder);
+        assert_changed(&location);
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    #[test]
+    fn refuses_a_link_to_a_folder_whose_name_differs_only_in_case() {
+        let (_temp, root) = temp_root();
+        let root = Path::new(&root);
+        let folder = root.join("Report");
+        let sibling = root.join("report");
+        std::fs::create_dir(&folder).unwrap();
+        let location = location(&folder);
+
+        std::fs::rename(&folder, root.join("moved")).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        link_directory(&sibling, &folder);
+        assert_changed(&location);
+    }
 
     #[test]
     fn recycling_requires_birth_time_and_the_registered_identity() {

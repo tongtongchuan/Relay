@@ -110,6 +110,9 @@ pub fn tray_tooltip(language: ShellLanguage, pending: usize) -> String {
     }
 }
 
+/// How Codex begins its message when the connection breaks during an answer.
+const CONNECTION_LOST: &str = "stream disconnected before completion: ";
+
 pub fn notification_copy(
     language: ShellLanguage,
     notification: &AppNotification,
@@ -132,6 +135,19 @@ pub fn notification_copy(
     } else {
         notification.title.clone()
     };
+
+    // The page shows the same text, see `src/lib/codexNotice.ts`.
+    if notification.kind == NotificationKind::TurnFailed
+        && let Some(reason) = notification.body.strip_prefix(CONNECTION_LOST)
+    {
+        let body = match language {
+            ShellLanguage::ZhCn => format!("回答还没完成，连接就断开了：{reason}"),
+            ShellLanguage::En => {
+                format!("The connection was lost before the answer was complete: {reason}")
+            }
+        };
+        return (title, body);
+    }
 
     let body = match (language, notification.body.as_str()) {
         (ShellLanguage::ZhCn, "The turn finished.") => "回合已结束。".to_string(),
@@ -188,6 +204,31 @@ mod tests {
         assert_eq!(
             notification_copy(ShellLanguage::ZhCn, &fallback),
             ("回合已完成".to_string(), "回合已结束。".to_string())
+        );
+
+        let lost = AppNotification {
+            kind: NotificationKind::TurnFailed,
+            thread_id: "thread-1".to_string(),
+            title: "Fix build".to_string(),
+            body: "stream disconnected before completion: error sending request".to_string(),
+            request_id: None,
+        };
+        assert_eq!(
+            notification_copy(ShellLanguage::ZhCn, &lost).1,
+            "回答还没完成，连接就断开了：error sending request"
+        );
+        assert_eq!(
+            notification_copy(ShellLanguage::En, &lost).1,
+            "The connection was lost before the answer was complete: error sending request"
+        );
+        // The body of a completed turn is the answer itself.
+        let answer = AppNotification {
+            kind: NotificationKind::TurnCompleted,
+            ..lost
+        };
+        assert_eq!(
+            notification_copy(ShellLanguage::ZhCn, &answer).1,
+            answer.body
         );
 
         let specific = AppNotification {

@@ -207,6 +207,11 @@ def complete_turn(thread, turn, status="completed", assistant_text=None, error=N
         thread["preview"] = first_user_text(turn)
     save_thread(thread)
     notify("turn/completed", {"threadId": thread["id"], "turn": turn})
+    if (STATE_DIR / "complete-goal").exists():
+        thread["goal"]["status"] = "complete"
+        save_thread(thread)
+        goal = {"threadId": thread["id"], "turnId": turn["id"], "goal": thread["goal"]}
+        notify("thread/goal/updated", goal)
 
 
 active = None
@@ -335,6 +340,8 @@ def handle_turn_start(request_id, params):
         "hold_first", "steer_complete", "lag_index", "lost_queue_reply", "duplicate_completion",
         "delayed_start", "approval_burst",
     ):
+        return
+    if (STATE_DIR / "hold").exists():
         return
 
     if SCENARIO == "approval" and first_user_text(turn) == "stream-burst":
@@ -474,6 +481,17 @@ def handle_turn_start(request_id, params):
         )
         complete_turn(thread, turn, assistant_text="Patched")
         return
+
+    if SCENARIO == "retry":
+        notify(
+            "error",
+            {
+                "threadId": thread["id"],
+                "turnId": turn_id,
+                "error": {"message": "Reconnecting... 1/5"},
+                "willRetry": True,
+            },
+        )
 
     text = first_user_text(turn)
     complete_turn(thread, turn, assistant_text=f"Echo: {text}")
@@ -852,6 +870,14 @@ def handle_request(request_id, method, params):
         thread.setdefault("turns", []).append(turn)
         save_thread(thread)
         respond(request_id, {})
+        if (STATE_DIR / "hold").exists():
+            started = {**turn, "status": "inProgress", "items": [], "completedAt": None}
+            notify("turn/started", {"threadId": thread["id"], "turn": started})
+            deadline = time.monotonic() + 5
+            while (STATE_DIR / "hold").exists() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            if (STATE_DIR / "lose-completion").exists():
+                return
         notify(
             "item/completed",
             {
@@ -892,6 +918,9 @@ def handle_request(request_id, method, params):
         return
 
     if method == "model/list":
+        if (STATE_DIR / "no-models").exists():
+            respond_error(request_id, -32603, "simulated model list failure")
+            return
         respond(
             request_id,
             {
@@ -915,6 +944,7 @@ def handle_request(request_id, method, params):
                         "model": "gpt-5-mini",
                         "displayName": "GPT-5 mini",
                         "description": "Fixture compact model",
+                        "inputModalities": ["text"],
                         "defaultReasoningEffort": "low",
                         "supportedReasoningEfforts": [
                             {"reasoningEffort": "low", "description": "Fast"}

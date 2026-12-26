@@ -17,8 +17,8 @@ use super::mapping;
 use super::process::CodexLaunch;
 use super::protocol::{
     CollaborationModeListResponse, FuzzyFileSearchParams, FuzzyFileSearchResponse, ModelListParams,
-    ModelListResponse, ThreadForkParams, ThreadForkResponse, ThreadGoalSetParams, ThreadIdParams,
-    ThreadListParams, ThreadListResponse, ThreadNameSetParams, ThreadReadParams,
+    ModelListResponse, SandboxMode, ThreadForkParams, ThreadForkResponse, ThreadGoalSetParams,
+    ThreadIdParams, ThreadListParams, ThreadListResponse, ThreadNameSetParams, ThreadReadParams,
     ThreadReadResponse,
 };
 use super::resolver;
@@ -133,7 +133,12 @@ impl ProcessCodexEngine {
         Ok(mapping::map_defaults(&response["config"]))
     }
 
-    pub async fn fork_thread(&self, thread_id: &str, cwd: &str) -> CoreResult<ThreadForkResponse> {
+    pub async fn fork_thread(
+        &self,
+        thread_id: &str,
+        cwd: &str,
+        sandbox: Option<SandboxMode>,
+    ) -> CoreResult<ThreadForkResponse> {
         let transport = self.spawn_initialized(Some(PathBuf::from(cwd))).await?;
         let result = transport
             .request::<ThreadForkResponse>(
@@ -141,6 +146,7 @@ impl ProcessCodexEngine {
                 serde_json::to_value(ThreadForkParams {
                     thread_id: thread_id.to_string(),
                     cwd: Some(cwd.to_string()),
+                    sandbox,
                     // The new runtime immediately performs the authoritative read.
                     exclude_turns: Some(true),
                 })?,
@@ -180,6 +186,34 @@ impl ProcessCodexEngine {
         let _ = transport.close().await;
         result
     }
+}
+
+/// Lists the models on a running app-server.
+pub(crate) async fn request_models(
+    transport: &Transport,
+    include_hidden: bool,
+) -> CoreResult<Vec<ModelInfo>> {
+    let mut models = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..50 {
+        let response: ModelListResponse = transport
+            .request(
+                "model/list",
+                serde_json::to_value(ModelListParams {
+                    include_hidden: Some(include_hidden),
+                    cursor: cursor.clone(),
+                    limit: Some(100),
+                })?,
+                Some(CATALOG_TIMEOUT),
+            )
+            .await?;
+        models.extend(response.data.into_iter().map(mapping::map_model));
+        match response.next_cursor {
+            Some(next) if !next.is_empty() => cursor = Some(next),
+            _ => break,
+        }
+    }
+    Ok(models)
 }
 
 #[async_trait]
@@ -258,30 +292,7 @@ impl CodexCatalog for ProcessCodexEngine {
 
     async fn list_models(&self) -> CoreResult<Vec<ModelInfo>> {
         let transport = self.spawn_initialized(None).await?;
-        let result = async {
-            let mut models = Vec::new();
-            let mut cursor: Option<String> = None;
-            for _ in 0..50 {
-                let response: ModelListResponse = transport
-                    .request(
-                        "model/list",
-                        serde_json::to_value(ModelListParams {
-                            include_hidden: Some(false),
-                            cursor: cursor.clone(),
-                            limit: Some(100),
-                        })?,
-                        Some(CATALOG_TIMEOUT),
-                    )
-                    .await?;
-                models.extend(response.data.into_iter().map(mapping::map_model));
-                match response.next_cursor {
-                    Some(next) if !next.is_empty() => cursor = Some(next),
-                    _ => break,
-                }
-            }
-            Ok::<_, CoreError>(models)
-        }
-        .await;
+        let result = request_models(&transport, false).await;
         let _ = transport.close().await;
         result
     }

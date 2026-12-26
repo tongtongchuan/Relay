@@ -10,7 +10,7 @@ use relay_lib::codex::{CodexCatalog, ProcessCodexEngine};
 use relay_lib::core::errors::{CoreError, codes};
 use relay_lib::core::events::{CoreEvent, CoreEventSink, NotificationKind, ThreadEvent};
 use relay_lib::core::model::{
-    ApprovalPreset, CodexProbe, ConversationTarget, DraftApproval, DraftInput, DraftOptions,
+    ApprovalPreset, Attachment, CodexProbe, ConversationTarget, DraftApproval, DraftInput, DraftOptions,
     PendingRequestKind, PendingResponse, ProjectAddResult, QuestionAnswer, SendOutcome,
     SessionScope, SettingsUpdate, ThreadLifecycleStatus, ThreadOptions, ThreadSnapshot,
     TimelineItemKind,
@@ -697,6 +697,487 @@ async fn compact_is_intercepted_and_leaves_one_marker() {
     harness.runtime.close_all().await.unwrap();
 }
 
+const TEXT_ONLY: &str = "gpt-5-mini";
+
+fn image() -> Attachment {
+    Attachment {
+        id: "image".into(),
+        path: "/tmp/image.png".into(),
+        name: Some("image.png".into()),
+        mime_type: Some("image/png".into()),
+    }
+}
+
+fn sent_images(request: &Value) -> usize {
+    let input = request["params"]["input"].as_array().unwrap();
+    input
+        .iter()
+        .filter(|item| item["type"] == "localImage")
+        .count()
+}
+
+async fn start_with_model(harness: &Harness, model: &str) -> String {
+    let options = DraftOptions {
+        model: Some(model.into()),
+        ..Default::default()
+    };
+    start_with_options(harness, options).await
+}
+
+async fn start_with_options(harness: &Harness, options: DraftOptions) -> String {
+    let draft = DraftInput {
+        options,
+        ..message("first")
+    };
+    let started = harness
+        .runtime
+        .start_thread(&ConversationTarget::project(harness.project_id), draft)
+        .await
+        .unwrap();
+    wait_snapshot(&harness.runtime, &started.thread_id, "active turn", |s| {
+        s.active_turn_id.is_some()
+    })
+    .await;
+    started.thread_id
+}
+
+async fn choose_model(harness: &Harness, thread_id: &str, model: &str) {
+    let options = ThreadOptions {
+        model: Some(model.into()),
+        ..Default::default()
+    };
+    harness
+        .runtime
+        .set_options(thread_id, options)
+        .await
+        .unwrap();
+}
+
+fn notices(harness: &Harness) -> Vec<(String, bool)> {
+    let events = harness.sink.events().into_iter();
+    events
+        .filter_map(|event| match event {
+            CoreEvent::Thread { event, .. } => match *event {
+                ThreadEvent::Notice {
+                    message,
+                    will_retry,
+                } => Some((message, will_retry)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_notice_says_whether_codex_tries_again() {
+    let harness = harness("retry").await;
+    let started = harness
+        .runtime
+        .start_thread(
+            &ConversationTarget::project(harness.project_id),
+            message("hello"),
+        )
+        .await
+        .unwrap();
+    wait_snapshot(&harness.runtime, &started.thread_id, "idle", |s| {
+        s.status == ThreadLifecycleStatus::Idle && !assistant_texts(s).is_empty()
+    })
+    .await;
+    assert_eq!(
+        notices(&harness),
+        [("Reconnecting... 1/5".to_string(), true)]
+    );
+    harness.runtime.close_all().await.unwrap();
+}
+
+// Codex drops images for a model that reads text only, without telling anybody.
+#[tokio::test]
+async fn a_first_message_with_images_needs_a_model_that_reads_them() {
+    let harness = harness("complete").await;
+    let draft = |model: &str| DraftInput {
+        attachments: vec![image()],
+        options: DraftOptions {
+            model: Some(model.into()),
+            ..Default::default()
+        },
+        ..message("look")
+    };
+    harness
+        .store
+        .save_draft(
+            &ConversationTarget::project(harness.project_id),
+            draft(TEXT_ONLY),
+            now_ms(),
+        )
+        .unwrap();
+
+    let error = harness
+        .runtime
+        .start_thread(
+            &ConversationTarget::project(harness.project_id),
+            draft(TEXT_ONLY),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, codes::IMAGES_UNSUPPORTED);
+    assert!(requests(&harness.log_path, "turn/start").is_empty());
+    let kept = harness
+        .store
+        .get_draft(&ConversationTarget::project(harness.project_id))
+        .unwrap();
+    assert_eq!(kept.unwrap().input.attachments, vec![image()]);
+
+    harness
+        .runtime
+        .start_thread(
+            &ConversationTarget::project(harness.project_id),
+            draft("gpt-5"),
+        )
+        .await
+        .unwrap();
+    let turns = requests(&harness.log_path, "turn/start");
+    assert_eq!(turns.iter().map(sent_images).collect::<Vec<_>>(), [1]);
+    harness.runtime.close_all().await.unwrap();
+}
+
+// A new model applies to the next turn, so steering depends on the one at work.
+#[tokio::test]
+async fn steering_with_images_checks_the_model_of_the_active_turn() {
+    for (active, chosen, delivered) in [(TEXT_ONLY, "gpt-5", false), ("gpt-5", TEXT_ONLY, true)] {
+        let harness = harness("hold_first").await;
+        let thread_id = start_with_model(&harness, active).await;
+        choose_model(&harness, &thread_id, chosen).await;
+
+        let result = harness
+            .runtime
+            .steer(&thread_id, "look", &[image()], "turn-1")
+            .await;
+        let steers = requests(&harness.log_path, "turn/steer");
+        if delivered {
+            result.unwrap();
+            assert_eq!(steers.iter().map(sent_images).collect::<Vec<_>>(), [1]);
+        } else {
+            assert_eq!(result.unwrap_err().code, codes::TURN_IMAGES_UNSUPPORTED);
+            assert!(steers.is_empty());
+            harness
+                .runtime
+                .steer(&thread_id, "text only", &[], "turn-1")
+                .await
+                .unwrap();
+        }
+        harness.runtime.close_all().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn queued_images_wait_for_a_model_that_reads_them() {
+    let harness = harness("hold_first").await;
+    let thread_id = start_with_model(&harness, "gpt-5").await;
+    for (text, attachments) in [("look", vec![image()]), ("plain", vec![])] {
+        harness
+            .runtime
+            .send(&thread_id, text, &attachments)
+            .await
+            .unwrap();
+    }
+    choose_model(&harness, &thread_id, TEXT_ONLY).await;
+    harness.runtime.interrupt(&thread_id).await.unwrap();
+
+    // The text goes ahead. The image stays, and the thread is not in error.
+    let waiting = wait_snapshot(&harness.runtime, &thread_id, "text delivered", |s| {
+        s.status == ThreadLifecycleStatus::Idle
+            && assistant_texts(s).iter().any(|text| text == "Echo: plain")
+    })
+    .await;
+    assert_eq!(waiting.queue.len(), 1);
+    assert_eq!(waiting.queue[0].attachments, vec![image()]);
+    assert!(waiting.queue[0].held_for_images);
+    assert!(!waiting.queue[0].delivery_uncertain);
+    assert_eq!(waiting.last_error, None);
+
+    // Another edit does not release it, a model that reads images does. Without a chosen
+    // model, Codex goes on with the last one.
+    choose_model(&harness, &thread_id, TEXT_ONLY).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let default = ThreadOptions::default();
+    harness
+        .runtime
+        .set_options(&thread_id, default)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(requests(&harness.log_path, "turn/start").len(), 2);
+    choose_model(&harness, &thread_id, "gpt-5").await;
+    wait_snapshot(&harness.runtime, &thread_id, "image delivered", |s| {
+        s.status == ThreadLifecycleStatus::Idle && s.queue.is_empty()
+    })
+    .await;
+    let turns = requests(&harness.log_path, "turn/start");
+    assert_eq!(turns.iter().map(sent_images).collect::<Vec<_>>(), [0, 0, 1]);
+    harness.runtime.close_all().await.unwrap();
+}
+
+async fn wait_image_delivered(harness: &Harness, thread_id: &str) {
+    wait_snapshot(&harness.runtime, thread_id, "image delivered", |s| {
+        s.queue.is_empty()
+    })
+    .await;
+    let turns = requests(&harness.log_path, "turn/start");
+    assert_eq!(sent_images(turns.last().unwrap()), 1);
+}
+
+/// A thread that is idle and keeps an image in the queue for lack of a suitable model.
+async fn start_with_held_image(harness: &Harness) -> String {
+    let thread_id = start_with_model(harness, "gpt-5").await;
+    harness
+        .runtime
+        .send(&thread_id, "look", &[image()])
+        .await
+        .unwrap();
+    choose_model(harness, &thread_id, TEXT_ONLY).await;
+    harness.runtime.interrupt(&thread_id).await.unwrap();
+    wait_snapshot(&harness.runtime, &thread_id, "held image", |s| {
+        s.active_turn_id.is_none() && s.queue.iter().any(|item| item.held_for_images)
+    })
+    .await;
+    thread_id
+}
+
+#[tokio::test]
+async fn images_follow_the_model_that_codex_keeps() {
+    let harness = harness("complete").await;
+    let runtime = &harness.runtime;
+    let started = runtime
+        .start_thread(
+            &ConversationTarget::project(harness.project_id),
+            message("first"),
+        )
+        .await
+        .unwrap();
+    let thread_id = started.thread_id;
+    let idle = |s: &ThreadSnapshot| s.status == ThreadLifecycleStatus::Idle;
+    wait_snapshot(runtime, &thread_id, "first turn", idle).await;
+    choose_model(&harness, &thread_id, TEXT_ONLY).await;
+    runtime.send(&thread_id, "plain", &[]).await.unwrap();
+    wait_snapshot(runtime, &thread_id, "second turn", idle).await;
+
+    // Back to "Codex default": Relay names no model, so Codex goes on with the last one.
+    runtime
+        .set_options(&thread_id, ThreadOptions::default())
+        .await
+        .unwrap();
+    let snapshot = runtime.snapshot(&thread_id).await.unwrap();
+    assert_eq!(snapshot.effective_model.as_deref(), Some(TEXT_ONLY));
+    let refused = runtime.send(&thread_id, "look", &[image()]).await;
+    assert_eq!(refused.unwrap_err().code, codes::IMAGES_UNSUPPORTED);
+
+    std::fs::write(harness.state_dir.join("hold"), "").unwrap();
+    runtime.send(&thread_id, "again", &[]).await.unwrap();
+    let refused = runtime
+        .steer(&thread_id, "look", &[image()], "turn-3")
+        .await;
+    assert_eq!(refused.unwrap_err().code, codes::TURN_IMAGES_UNSUPPORTED);
+    runtime.close_all().await.unwrap();
+}
+
+// Relay does not start a compaction as a turn of its own, so its end releases no queue.
+#[tokio::test]
+async fn held_images_go_out_after_a_turn_that_relay_did_not_start() {
+    for lost in [false, true] {
+        let harness = harness("hold_first").await;
+        let thread_id = start_with_held_image(&harness).await;
+        let hold = harness.state_dir.join("hold");
+        std::fs::write(&hold, "").unwrap();
+        if lost {
+            std::fs::write(harness.state_dir.join("lose-completion"), "").unwrap();
+        }
+        harness
+            .runtime
+            .send(&thread_id, "/compact", &[])
+            .await
+            .unwrap();
+        wait_snapshot(&harness.runtime, &thread_id, "compaction", |s| {
+            s.active_turn_id.is_some()
+        })
+        .await;
+        choose_model(&harness, &thread_id, "gpt-5").await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        std::fs::remove_file(&hold).unwrap();
+        if lost {
+            harness.runtime.resync_thread(&thread_id).await.unwrap();
+        }
+        wait_image_delivered(&harness, &thread_id).await;
+        harness.runtime.close_all().await.unwrap();
+    }
+}
+
+/// A goal, a turn on the text-only model, and an image queued for the other one. In the
+/// scenario "steer_complete" a steer ends the turn.
+async fn start_goal_with_queued_image(harness: &Harness, plan_mode: bool) -> String {
+    let options = DraftOptions {
+        model: Some(TEXT_ONLY.into()),
+        plan_mode,
+        ..Default::default()
+    };
+    let thread_id = start_with_options(harness, options).await;
+    harness.runtime.set_goal(&thread_id, "Ship").await.unwrap();
+    choose_model(harness, &thread_id, "gpt-5").await;
+    harness
+        .runtime
+        .send(&thread_id, "look", &[image()])
+        .await
+        .unwrap();
+    thread_id
+}
+
+// After a turn Codex goes on with a goal by itself, on the model that it keeps. It adds a
+// message that arrives then to that turn, whichever model the message names.
+#[tokio::test]
+async fn queued_images_wait_while_a_goal_goes_on_with_a_text_only_model() {
+    let harness = harness("steer_complete").await;
+    let thread_id = start_goal_with_queued_image(&harness, false).await;
+    harness
+        .runtime
+        .steer(&thread_id, "finish", &[], "turn-1")
+        .await
+        .unwrap();
+    wait_snapshot(&harness.runtime, &thread_id, "held image", |s| {
+        s.active_turn_id.is_none() && s.queue.iter().any(|item| item.held_for_images)
+    })
+    .await;
+    assert_eq!(requests(&harness.log_path, "turn/start").len(), 1);
+
+    harness.runtime.clear_goal(&thread_id).await.unwrap();
+    wait_image_delivered(&harness, &thread_id).await;
+    harness.runtime.close_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn queued_images_go_out_when_the_goal_ends() {
+    let harness = harness("steer_complete").await;
+    let thread_id = start_goal_with_queued_image(&harness, false).await;
+    // Codex says so after the end of the turn.
+    std::fs::write(harness.state_dir.join("complete-goal"), "").unwrap();
+    harness
+        .runtime
+        .steer(&thread_id, "finish", &[], "turn-1")
+        .await
+        .unwrap();
+    wait_image_delivered(&harness, &thread_id).await;
+    harness.runtime.close_all().await.unwrap();
+}
+
+// The goal stays active, but Codex waits for the user.
+#[tokio::test]
+async fn queued_images_go_out_after_a_stop_and_after_plan_mode() {
+    for plan_mode in [false, true] {
+        let harness = harness("steer_complete").await;
+        let thread_id = start_goal_with_queued_image(&harness, plan_mode).await;
+        let runtime = &harness.runtime;
+        if plan_mode {
+            runtime.steer(&thread_id, "finish", &[], "turn-1").await
+        } else {
+            runtime.interrupt(&thread_id).await
+        }
+        .unwrap();
+        wait_image_delivered(&harness, &thread_id).await;
+        runtime.close_all().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn steering_checks_every_model_that_may_go_on_with_a_goal() {
+    let harness = harness("steer_complete").await;
+    let runtime = &harness.runtime;
+    let thread_id = start_with_model(&harness, TEXT_ONLY).await;
+    runtime.set_goal(&thread_id, "Ship").await.unwrap();
+    choose_model(&harness, &thread_id, "gpt-5").await;
+    runtime.send(&thread_id, "queued", &[]).await.unwrap();
+    std::fs::write(harness.state_dir.join("hold"), "").unwrap();
+    runtime
+        .steer(&thread_id, "finish", &[], "turn-1")
+        .await
+        .unwrap();
+    wait_snapshot(runtime, &thread_id, "queued text", |s| {
+        s.active_turn_id.as_deref() == Some("turn-2")
+    })
+    .await;
+
+    let refused = runtime
+        .steer(&thread_id, "look", &[image()], "turn-2")
+        .await;
+    assert_eq!(refused.unwrap_err().code, codes::TURN_IMAGES_UNSUPPORTED);
+    runtime.close_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn queued_text_goes_out_although_the_models_cannot_be_read() {
+    let harness = harness("hold_first").await;
+    let thread_id = start_with_model(&harness, "gpt-5").await;
+    for (text, attachments) in [("look", vec![image()]), ("plain", vec![])] {
+        harness
+            .runtime
+            .send(&thread_id, text, &attachments)
+            .await
+            .unwrap();
+    }
+    let broken = harness.state_dir.join("no-models");
+    std::fs::write(&broken, "").unwrap();
+    harness.runtime.interrupt(&thread_id).await.unwrap();
+    let waiting = wait_snapshot(&harness.runtime, &thread_id, "text delivered", |s| {
+        s.status == ThreadLifecycleStatus::Idle
+            && assistant_texts(s).iter().any(|text| text == "Echo: plain")
+    })
+    .await;
+    assert_eq!(waiting.queue.len(), 1);
+    assert!(waiting.queue[0].held_for_images);
+    assert_eq!(waiting.last_error, None);
+    // One notice, after the text: the page drops notices when a turn starts.
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while notices(&harness).is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let notices = notices(&harness);
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].0.contains("simulated model list failure") && !notices[0].1);
+
+    // The next edit asks again.
+    std::fs::remove_file(&broken).unwrap();
+    choose_model(&harness, &thread_id, "gpt-5").await;
+    wait_image_delivered(&harness, &thread_id).await;
+    harness.runtime.close_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn editing_the_options_after_an_exit_keeps_its_reason() {
+    // The fixture exits when the second turn starts, here with the queued text.
+    let harness = harness("lost_queue_reply").await;
+    let thread_id = start_with_model(&harness, "gpt-5").await;
+    for (text, attachments) in [("look", vec![image()]), ("plain", vec![])] {
+        harness
+            .runtime
+            .send(&thread_id, text, &attachments)
+            .await
+            .unwrap();
+    }
+    choose_model(&harness, &thread_id, TEXT_ONLY).await;
+    harness.runtime.interrupt(&thread_id).await.unwrap();
+    let exited = wait_snapshot(&harness.runtime, &thread_id, "process exit", |s| {
+        s.last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("exited unexpectedly"))
+    })
+    .await;
+
+    choose_model(&harness, &thread_id, "gpt-5").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let edited = harness.runtime.snapshot(&thread_id).await.unwrap();
+    assert_eq!(edited.last_error, exited.last_error);
+    assert!(notices(&harness).is_empty());
+    harness.runtime.close_all().await.unwrap();
+}
+
 #[tokio::test]
 async fn goal_fork_and_plan_mode_round_trip() {
     let harness = harness("complete").await;
@@ -832,6 +1313,44 @@ async fn goal_fork_and_plan_mode_round_trip() {
     harness.runtime.close_all().await.unwrap();
 }
 
+// A fork is a new thread, see `presets::thread_overrides`.
+#[tokio::test]
+async fn forks_start_read_only_unless_codex_decides() {
+    let harness = harness("complete").await;
+    for (preset, sandbox) in [
+        (ApprovalPreset::CodexDefault, None),
+        (ApprovalPreset::WorkspaceWrite, Some("read-only")),
+        (ApprovalPreset::FullAccess, Some("read-only")),
+    ] {
+        let options = DraftOptions {
+            approval_preset: Some(DraftApproval::Preset(preset)),
+            ..Default::default()
+        };
+        let draft = DraftInput {
+            options,
+            ..message("original")
+        };
+        let original = harness
+            .runtime
+            .start_thread(&ConversationTarget::project(harness.project_id), draft)
+            .await
+            .unwrap();
+        wait_snapshot(
+            &harness.runtime,
+            &original.thread_id,
+            "original idle",
+            |s| s.status == ThreadLifecycleStatus::Idle,
+        )
+        .await;
+        let forked = harness.runtime.fork(&original.thread_id).await.unwrap();
+        assert_eq!(forked.options.approval_preset, preset);
+        let forks = requests(&harness.log_path, "thread/fork");
+        let params = &forks.last().unwrap()["params"];
+        assert_eq!(params.get("sandbox").and_then(Value::as_str), sandbox);
+    }
+    harness.runtime.close_all().await.unwrap();
+}
+
 #[tokio::test]
 async fn first_turn_uses_submitted_options_and_reopening_keeps_them() {
     let harness = harness("complete").await;
@@ -880,7 +1399,8 @@ async fn first_turn_uses_submitted_options_and_reopening_keeps_them() {
         starts[0]["params"]["config"]["model_reasoning_effort"],
         "high"
     );
-    assert_eq!(starts[0]["params"]["sandbox"], "workspace-write");
+    // The chosen sandbox goes with every turn, see `presets::thread_overrides`.
+    assert_eq!(starts[0]["params"]["sandbox"], "read-only");
     assert_eq!(
         requests(&harness.log_path, "collaborationMode/list").len(),
         1
@@ -996,8 +1516,8 @@ async fn only_an_explicit_approval_selection_overrides_the_app_default() {
         })
         .unwrap();
     for (preset, expected) in [
-        (Some(ApprovalPreset::ReadOnly), "read-only"),
-        (None, "workspace-write"),
+        (Some(ApprovalPreset::ReadOnly), "readOnly"),
+        (None, "workspaceWrite"),
     ] {
         let options = DraftOptions {
             thinking: Some("high".into()),
@@ -1019,8 +1539,13 @@ async fn only_an_explicit_approval_selection_overrides_the_app_default() {
             snapshot.options.approval_preset,
             preset.unwrap_or(ApprovalPreset::WorkspaceWrite)
         );
-        let starts = requests(&harness.log_path, "thread/start");
-        assert_eq!(starts.last().unwrap()["params"]["sandbox"], expected);
+        wait_snapshot(&harness.runtime, &snapshot.thread_id, "first turn", |s| {
+            s.status == ThreadLifecycleStatus::Idle
+        })
+        .await;
+        let turns = requests(&harness.log_path, "turn/start");
+        let policy = &turns.last().unwrap()["params"]["sandboxPolicy"];
+        assert_eq!(policy["type"], expected);
     }
     harness.runtime.close_all().await.unwrap();
 }

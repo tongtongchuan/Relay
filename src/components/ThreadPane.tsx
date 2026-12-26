@@ -11,6 +11,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { independentTarget, primaryPath, projectTarget, sessionTarget } from "../lib/conversations";
 import type { useThreadActions } from "../hooks/useThreadActions";
 import { useI18n } from "../i18n";
+import { codexNotice } from "../lib/codexNotice";
 import { errorMessage } from "../lib/errors";
 import type {
   ApprovalPreset,
@@ -54,10 +55,11 @@ function Timeline(props: TimelineProps) {
 export interface ThreadPaneProps {
   project: Project | null;
   sessions: SessionSummary[];
-  models: ModelInfo[];
+  models?: ModelInfo[];
   collaborationModes: CollaborationModeInfo[] | undefined;
   draft: Draft | null | undefined;
   defaults?: CodexDefaults;
+  defaultsPending?: boolean;
   defaultApprovalPreset: ApprovalPreset;
   actions: ReturnType<typeof useThreadActions>;
   onRequestDeleteThread: (threadId: string, currentTitle: string) => void;
@@ -71,6 +73,7 @@ export function ThreadPane({
   collaborationModes,
   draft,
   defaults,
+  defaultsPending,
   defaultApprovalPreset,
   actions,
   onRequestDeleteThread,
@@ -243,7 +246,7 @@ export function ThreadPane({
               onDismiss={() => useThreadStore.getState().clearError(snapshot.threadId)}
               dismissLabel={t("thread.errorDismiss")}
             >
-              {targetReplica.lastError}
+              {codexNotice(targetReplica.lastError, t)}
             </Banner>
           ) : null}
           {targetReplica.notice ? (
@@ -252,7 +255,7 @@ export function ThreadPane({
               onDismiss={() => useThreadStore.getState().clearNotice(snapshot.threadId)}
               dismissLabel={t("thread.noticeDismiss")}
             >
-              {targetReplica.notice}
+              {codexNotice(targetReplica.notice.message, t, targetReplica.notice.willRetry)}
             </Banner>
           ) : null}
         </div>
@@ -330,6 +333,7 @@ export function ThreadPane({
             snapshot={null}
             draft={draft}
             defaults={defaults}
+            defaultsPending={defaultsPending}
             models={models}
             collaborationModes={collaborationModes}
             defaultApprovalPreset={defaultApprovalPreset}

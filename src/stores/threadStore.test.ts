@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
-import type { PendingRequest, ThreadEvent, TimelineItem } from "../lib/ipc";
+import type { PendingRequest, ThreadEvent, ThreadLifecycleStatus, TimelineItem } from "../lib/ipc";
 import { makeSnapshot } from "../test/mockIpc";
 import {
   createThreadReplica,
@@ -35,6 +35,28 @@ describe("thread event reducer", () => {
     expect(result.outcome).toBe("gap");
     expect(result.replica.needsResync).toBe(true);
     expect(result.replica.snapshot.items).toHaveLength(0);
+  });
+
+  it("drops a notice about a retry once the connection is back or the turn has ended", () => {
+    const after = (willRetry: boolean, event: ThreadEvent) => {
+      const message = "Codex says something";
+      const replica = createThreadReplica(makeSnapshot({ seq: 1, status: "running", items: [assistantItem] }));
+      const noticed = reduceThreadEvent(replica, 2, { type: "notice", message, willRetry }).replica;
+      expect(noticed.notice).toEqual({ message, willRetry });
+      return reduceThreadEvent(noticed, 3, event).replica.notice;
+    };
+    const status = (value: ThreadLifecycleStatus): ThreadEvent =>
+      ({ type: "statusChanged", status: value, activeTurnId: null, error: null });
+    expect(after(true, { type: "timelineItemDelta", itemId: "item-1", delta: "lo" })).toBeNull();
+    expect(after(true, { type: "timelineItemUpsert", item: assistantItem })).toBeNull();
+    for (const ended of ["idle", "interrupted", "error"] as const) {
+      expect(after(true, status(ended))).toBeNull();
+      expect(after(false, status(ended))).not.toBeNull();
+    }
+    for (const active of ["starting", "waitingApproval", "waitingInput"] as const) {
+      expect(after(true, status(active))).not.toBeNull();
+    }
+    expect(after(true, { type: "titleChanged", title: "New" })).not.toBeNull();
   });
 
   it("reduces timeline upserts, deltas, status, approvals, options, title, queue and goal", () => {
@@ -72,7 +94,7 @@ describe("thread event reducer", () => {
       {
         type: "queueChanged",
         items: [
-          { id: 1, threadId: "thread-1", text: "later", attachments: [], createdAt: 20, orderIndex: 1, deliveryUncertain: false },
+          { id: 1, threadId: "thread-1", text: "later", attachments: [], createdAt: 20, orderIndex: 1, deliveryUncertain: false, heldForImages: false },
         ],
       },
       {

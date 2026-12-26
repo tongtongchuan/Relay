@@ -445,6 +445,9 @@ pub struct QueuedMessage {
     pub references: Vec<ReferenceSnapshot>,
     #[serde(default)]
     pub delivery_uncertain: bool,
+    /// The model that would get this message cannot read its images.
+    #[serde(default)]
+    pub held_for_images: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -565,6 +568,7 @@ pub struct ModelInfo {
     pub supported_reasoning_efforts: Vec<ReasoningEffortOption>,
     pub is_default: bool,
     pub hidden: bool,
+    pub supports_images: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]

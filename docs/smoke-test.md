@@ -56,6 +56,7 @@ The Linux 0.179.0 protocol probe used a temporary Codex profile, a read-only san
 - Open a reply with a wide Markdown table, task list, code block, and web link. Confirm horizontal scrolling stays inside the table and code block, copying the reply preserves Markdown, copying code omits the fence, and the link opens in the system browser.
 - Change model, reasoning effort, approval preset, and plan mode; confirm changes persist and apply on the next turn.
 - While running, queue a message, steer another, remove a queued chip, interrupt, and confirm queued messages merge into one turn after completion.
+- With one model that reads images and one that reads text only: attach an image, switch to the text-only model and confirm that the message is held with a reason, also right after a restart. Steer a text-only turn with an image and confirm that it is refused. Queue an image, switch to the text-only model and confirm that the image waits in the queue with a note, then goes out after you switch back.
 - Restart with queued messages present and confirm they are retained but not auto-sent.
 - Archive and restore a thread with queued messages. Run `/compact` while idle and check that it leaves those messages queued.
 - During a turn, try `/compact` with Enter, Ctrl/Cmd+Enter and both delivery menu actions. Confirm each leaves the command in the editor and explains why it is rejected.
@@ -75,5 +76,6 @@ The Linux 0.179.0 protocol probe used a temporary Codex profile, a read-only san
 
 - Verify light, dark, and system themes; Simplified Chinese, English, and system language; and fixed keyboard shortcuts.
 - Verify default approval preset only affects newly created sessions.
+- Add a folder that Codex does not know yet and whose `.codex/config.toml` defines an MCP server with a harmless command, for example one that creates a file. Start a session there with "Workspace write" and another with "Full access". Confirm the command does not run and Codex's own `config.toml` gets no `trust_level` for that folder.
 - Check the updater panel reports the current version and handles both up-to-date and update-available responses.
 - With a turn running, install an available update and confirm Relay warns, stops all Codex processes, installs, and relaunches without auto-resuming the turn.
