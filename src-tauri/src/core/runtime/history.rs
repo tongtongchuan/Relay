@@ -148,9 +148,9 @@ impl RuntimeService {
     pub(crate) async fn history_snapshot(
         &self,
         id: &str,
-        archived: bool,
+        persisted_only: bool,
     ) -> CoreResult<HistorySnapshot> {
-        let runtime = if archived {
+        let runtime = if persisted_only {
             None
         } else {
             self.live_runtime(id).await

@@ -13,6 +13,8 @@ import { Badge, StatusDot } from "./ui/Status";
 export interface ThreadHeaderProps {
   snapshot?: ThreadSnapshot;
   session?: SessionSummary | null;
+  forkSource?: SessionSummary;
+  onOpenSource?: () => void;
   project?: Project | null;
   sidebarVisible: boolean;
   onShowSidebar: () => void;
@@ -27,6 +29,8 @@ export interface ThreadHeaderProps {
 export function ThreadHeader({
   snapshot,
   session,
+  forkSource,
+  onOpenSource,
   project,
   sidebarVisible,
   onShowSidebar,
@@ -88,6 +92,20 @@ export function ThreadHeader({
       ) : null}
       <div className="min-w-0 flex-1">
         <h1 className="truncate text-sm font-semibold" title={title}>{title}</h1>
+        {session?.session.forkedFrom && (
+          forkSource && onOpenSource ? (
+            <button
+              type="button"
+              className="block max-w-full truncate text-xs text-accent-ink hover:underline"
+              title={forkSource.title}
+              onClick={onOpenSource}
+            >
+              {t("fork.source", { title: forkSource.title || t("thread.untitled") })}
+            </button>
+          ) : (
+            <div className="truncate text-xs text-muted">{t("fork.sourceUnavailable")}</div>
+          )
+        )}
         {snapshot?.parentThreadId && snapshot.readOnly ? (
           <div className="truncate text-xs text-muted">
             {t("thread.parentThread")}: {snapshot.parentThreadId.slice(0, 8)}

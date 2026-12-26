@@ -1,4 +1,5 @@
 mod delivery;
+mod fork;
 mod history;
 mod independent;
 mod location;
@@ -892,74 +893,6 @@ impl RuntimeService {
         }
         self.inner.event_sink.sessions_changed(session.scope());
         Ok(())
-    }
-
-    pub async fn fork(&self, thread_id: &str) -> CoreResult<ThreadSnapshot> {
-        // Serialize publication with relocation, which locks all sibling
-        // runtimes. A delete cannot pass its sharing check during a fork.
-        let independent = if self
-            .inner
-            .store
-            .visible_session(thread_id)?
-            .directory_id
-            .is_some()
-        {
-            Some(self.inner.independent.lock().await)
-        } else {
-            None
-        };
-        let gate = self.open_gate_for(thread_id);
-        let _source = gate.lock.read().await;
-        let lifetime = self.target_lifetime(&ConversationTarget::session(thread_id))?;
-        let session = self.inner.store.visible_session(thread_id)?;
-        let location = &lifetime.location;
-        validate_location(location)?;
-        let sandbox = presets::thread_overrides(&session.options)
-            .approval
-            .map(|approval| approval.sandbox);
-        let response = lifetime
-            .run(self.inner.engine.fork_thread(
-                thread_id,
-                location.checked_cwd()?,
-                &location.available_roots,
-                sandbox,
-            ))
-            .await?;
-        if let Err(error) =
-            ensure_response_roots(&location.available_roots, &response.runtime_workspace_roots)
-        {
-            if !response.thread.id.trim().is_empty() && response.thread.id != thread_id {
-                let _ = self.inner.engine.delete_thread(&response.thread.id).await;
-            }
-            return Err(error);
-        }
-        let new_thread_id = response.thread.id.clone();
-        if new_thread_id.trim().is_empty() || new_thread_id == thread_id {
-            return Err(CoreError::new(
-                codes::CODEX_PROTOCOL_ERROR,
-                "Codex did not return a forked thread id",
-            ));
-        }
-        let now = mapping::now_ms();
-        let forked_session = Session {
-            forked_from: Some(thread_id.to_owned()),
-            ..Session::new(
-                new_thread_id.clone(),
-                location,
-                session.options.clone(),
-                now,
-            )
-        };
-        {
-            let _guard = self.inner.runtimes.lock().await;
-            lifetime.check()?;
-            self.inner.store.insert_session(&forked_session)?;
-        }
-        drop(_source);
-        drop(independent);
-        let result = lifetime.run(self.open_thread(&new_thread_id)).await;
-        self.inner.event_sink.sessions_changed(session.scope());
-        result
     }
 
     pub async fn set_goal(&self, thread_id: &str, objective: &str) -> CoreResult<ThreadGoal> {

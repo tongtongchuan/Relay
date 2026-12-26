@@ -263,10 +263,20 @@ pub struct ThreadReadParams {
     pub include_turns: Option<bool>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ThreadForkBoundary {
+    BeforeTurnId(String),
+    LastTurnId(String),
+}
+
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadForkParams {
     pub thread_id: String,
+    #[serde(flatten)]
+    pub boundary: Option<ThreadForkBoundary>,
+    pub defer_goal_continuation: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

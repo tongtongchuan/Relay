@@ -19,6 +19,7 @@ import type {
   DraftInput,
   ExportOptions,
   FileSearchResult,
+  ForkPoint,
   ModelInfo,
   PendingResponse,
   Project,
@@ -77,7 +78,7 @@ export interface RelayIpc {
   threadDelete(threadId: string, options: { trashPath?: string; onlyIfIdle?: boolean }): Promise<string | null>;
   trashCandidate(threadId: string): Promise<string | null>;
   directoryRelocate(target: ConversationTarget, path: string, submissionId?: string): Promise<void>;
-  threadFork(threadId: string): Promise<ThreadSnapshot>;
+  threadFork(threadId: string, point?: ForkPoint): Promise<ThreadSnapshot>;
   threadSetGoal(threadId: string, objective: string): Promise<ThreadGoal | null>;
   threadClearGoal(threadId: string): Promise<void>;
   subagentOpen(parentThreadId: string, childThreadId: string): Promise<ThreadSnapshot>;
@@ -155,7 +156,7 @@ export const tauriIpc: RelayIpc = {
   threadDelete: (threadId, { trashPath, onlyIfIdle }) => commands.threadDelete(threadId, trashPath ?? null, !!onlyIfIdle),
   trashCandidate: (threadId) => commands.trashCandidate(threadId),
   directoryRelocate: (target, path, submissionId) => voidCommand(commands.directoryRelocate(target, path, submissionId ?? null)),
-  threadFork: (threadId) => commands.threadFork(threadId),
+  threadFork: (threadId, point) => commands.threadFork(threadId, point ?? null),
   threadSetGoal: (threadId, objective) => commands.threadSetGoal(threadId, objective),
   threadClearGoal: (threadId) => voidCommand(commands.threadClearGoal(threadId)),
   subagentOpen: (parentThreadId, childThreadId) =>

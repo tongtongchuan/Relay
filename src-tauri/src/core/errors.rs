@@ -24,6 +24,12 @@ pub mod codes {
     pub const SESSION_NOT_FOUND: &str = "thread.not_found";
     pub const SESSION_MISSING: &str = "thread.missing";
     pub const HISTORY_INCOMPLETE: &str = "thread.history_incomplete";
+    pub const FORK_BUSY: &str = "fork.busy";
+    pub const FORK_POSITION: &str = "fork.position";
+    pub const FORK_UNSUPPORTED: &str = "fork.unsupported";
+    pub const FORK_UNVERIFIED: &str = "fork.unverified";
+    pub const FORK_UNCERTAIN: &str = "fork.uncertain";
+    pub const FORK_CREATED: &str = "fork.created";
     pub const THREAD_NOT_READY: &str = "thread.not_ready";
     pub const THREAD_NOT_ACTIVE: &str = "thread.not_active";
     pub const DELIVERY_UNCERTAIN: &str = "thread.delivery_uncertain";

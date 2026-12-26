@@ -763,11 +763,20 @@ async fn compact_leaves_restored_messages_queued() {
 async fn unindexed_fork_remains_openable_after_runtime_closes() {
     let (harness, project_dir) = harness("lag_index").await;
     let core = &harness.core;
+    let mut events = core.subscribe_events();
     let project = add_project(core, &project_dir).await;
     let parent = core
         .start_thread(&ConversationTarget::project(project.id), message("first"))
         .await
         .unwrap();
+    // This fixture keeps the first turn running until explicitly stopped.
+    core.interrupt_thread(&parent.thread_id).await.unwrap();
+    wait_for_status(
+        &mut events,
+        &parent.thread_id,
+        ThreadLifecycleStatus::Interrupted,
+    )
+    .await;
     let fork = core.fork_thread(&parent.thread_id).await.unwrap();
     core.shutdown().await.unwrap();
 
@@ -4782,6 +4791,14 @@ async fn codex_without_multi_root_capability_reports_clear_limit_and_preserves_s
     );
     h.restart("drop_runtime_roots").await;
 
+    let error = h.core.fork_thread(&single.thread_id).await.unwrap_err();
+    assert_eq!(error.code, codes::PROJECT_MULTI_ROOT_UNSUPPORTED);
+    assert_eq!(h.count_rpc("thread/delete"), 1);
+    assert!(
+        h.requests_for_thread("thread/delete", &single.thread_id)
+            .is_empty()
+    );
+
     let error = h.core.open_thread(&single.thread_id).await.unwrap_err();
     assert_eq!(error.code, codes::PROJECT_MULTI_ROOT_UNSUPPORTED);
     assert!(h.core.visible_session(&single.thread_id).is_ok());
@@ -5687,4 +5704,272 @@ async fn history_after_reopening_pages_the_compacted_prefix_and_keeps_only_the_l
         codes::HISTORY_INCOMPLETE
     );
     core.shutdown().await.unwrap();
+}
+
+mod forks {
+    use super::*;
+    use relay_lib::core::model::{
+        Attachment, ForkBoundary, ForkPoint, ItemPosition, SidebarChange,
+    };
+
+    fn point(turn: usize, item: &str, boundary: ForkBoundary) -> ForkPoint {
+        ForkPoint {
+            position: ItemPosition {
+                turn_id: format!("turn-{turn}"),
+                item_id: item.into(),
+            },
+            boundary,
+        }
+    }
+
+    async fn project_thread(scenario: &str) -> (Harness, String) {
+        let (h, path) = harness(scenario).await;
+        let project = add_project(&h.core, &path).await;
+        let mut events = h.core.subscribe_events();
+        let id = h
+            .core
+            .start_thread(&ConversationTarget::project(project.id), message("first"))
+            .await
+            .unwrap()
+            .thread_id;
+        wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+        (h, id)
+    }
+
+    #[tokio::test]
+    async fn reply_and_input_exclude_later_turns_and_preserve_the_source() {
+        let (h, id) = project_thread("complete").await;
+        let mut events = h.core.subscribe_events();
+        h.core.send_message(&id, "second", &[]).await.unwrap();
+        wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+        h.core.set_goal(&id, "Finish later").await.unwrap();
+        h.core
+            .change_sidebar(&SidebarChange::Pin {
+                thread_id: id.clone(),
+                pinned: true,
+            })
+            .unwrap();
+        let original = h.core.visible_session(&id).unwrap();
+        let source = ConversationTarget::session(&id);
+        let draft = h
+            .core
+            .save_draft(&source, message("private draft"))
+            .await
+            .unwrap();
+        let items = h.core.read_history(&id).await.unwrap().items;
+        let reply = point(1, "assistant-turn-1", ForkBoundary::ThroughReply);
+        let input = point(2, "user-turn-2", ForkBoundary::BeforeInput);
+        for p in [reply, input] {
+            let fork = h.core.fork_thread_at(&id, p.clone()).await.unwrap();
+            let session = h.core.visible_session(&fork.thread_id).unwrap();
+            assert_eq!(session.project_id, original.project_id);
+            assert_eq!(session.forked_from.as_ref(), Some(&id));
+            assert_eq!(session.fork_position.as_ref(), Some(&p.position));
+            assert!(
+                session.pin_order.is_none()
+                    && session.last_sent_at.is_none()
+                    && session.reading_state.is_none()
+            );
+            assert!(fork.pending_requests.is_empty() && fork.queue.is_empty());
+            assert_eq!(fork.status, ThreadLifecycleStatus::Idle);
+            assert_eq!(fork.goal.unwrap().objective, "Finish later");
+            assert_eq!(fork.items.len(), 2);
+            assert_eq!(fork.items[1].id, "assistant-turn-1");
+            let carried = h
+                .core
+                .get_draft(&ConversationTarget::session(&fork.thread_id))
+                .await
+                .unwrap();
+            let params = &h.requests_for_thread("thread/fork", &id).pop().unwrap()["params"];
+            assert_eq!(params["deferGoalContinuation"], true);
+            if p.boundary == ForkBoundary::BeforeInput {
+                assert_eq!(params["beforeTurnId"], "turn-2");
+                assert!(params.get("lastTurnId").is_none());
+                assert_eq!(carried.unwrap().input, message("second"));
+            } else {
+                assert_eq!(params["lastTurnId"], "turn-1");
+                assert!(params.get("beforeTurnId").is_none());
+                assert!(carried.is_none());
+            }
+            assert!(
+                !h.requests_for_thread("thread/turns/list", &fork.thread_id)
+                    .is_empty()
+            );
+        }
+        assert_eq!(h.core.visible_session(&id).unwrap(), original);
+        assert_eq!(h.core.read_history(&id).await.unwrap().items, items);
+        assert_eq!(h.core.get_draft(&source).await.unwrap(), Some(draft));
+        assert_eq!(h.count_rpc("turn/start"), 2);
+        h.core.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn first_input_survives_restart_in_an_empty_shared_folder_fork() {
+        let (mut h, root) = harness("complete").await;
+        h.set_root(&root).await;
+        let mut events = h.core.subscribe_events();
+        let image = h._dir.path().join("image.png");
+        std::fs::write(&image, b"fixture").unwrap();
+        let mut input = independent_input();
+        input.attachments.push(Attachment {
+            id: "a".into(),
+            path: image.to_str().unwrap().into(),
+            ..Default::default()
+        });
+        h.core
+            .save_draft(&ConversationTarget::NewIndependent, input.clone())
+            .await
+            .unwrap();
+        let source = h
+            .core
+            .start_thread(&ConversationTarget::NewIndependent, input.clone())
+            .await
+            .unwrap();
+        let id = &source.thread_id;
+        wait_for_status(&mut events, id, ThreadLifecycleStatus::Idle).await;
+        let location = h
+            .core
+            .resolve_target(&ConversationTarget::session(id))
+            .unwrap()
+            .unwrap();
+        let file = Path::new(&location.cwd).join("keep.txt");
+        std::fs::write(&file, "shared").unwrap();
+        let p = point(1, "user-turn-1", ForkBoundary::BeforeInput);
+        let fork = h.core.fork_thread_at(id, p.clone()).await.unwrap();
+        assert!(fork.items.is_empty());
+        assert_eq!(fork.directory_id, source.directory_id);
+        assert!(h.core.trash_candidate(id).unwrap().is_none());
+        assert!(h.core.trash_candidate(&fork.thread_id).unwrap().is_none());
+        h.restart("complete").await;
+        let target = ConversationTarget::session(&fork.thread_id);
+        let draft = h.core.get_draft(&target).await.unwrap().unwrap();
+        assert_eq!(draft.input.text, input.text);
+        assert_eq!(draft.input.attachments[0].path, input.attachments[0].path);
+        assert!(draft.input.submission_id.is_none());
+        assert_eq!(draft.input.options, DraftOptions::default());
+        assert!(
+            h.core
+                .open_thread(&fork.thread_id)
+                .await
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        assert_eq!(h.count_rpc("turn/start"), 1);
+        assert_eq!(h.count_rpc("thread/start"), 1);
+        assert_eq!(
+            h.core
+                .visible_session(&fork.thread_id)
+                .unwrap()
+                .fork_position,
+            Some(p.position)
+        );
+        h.core.delete_thread(&fork.thread_id).await.unwrap();
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "shared");
+        assert_eq!(h.core.open_thread(id).await.unwrap().items.len(), 2);
+        h.core.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn running_and_intermediate_messages_never_silently_widen_a_fork() {
+        let (h, path) = harness("steer_complete").await;
+        let project = add_project(&h.core, &path).await;
+        let mut events = h.core.subscribe_events();
+        let id = h
+            .core
+            .start_thread(&ConversationTarget::project(project.id), message("first"))
+            .await
+            .unwrap()
+            .thread_id;
+        let start = point(1, "user-turn-1", ForkBoundary::BeforeInput);
+        assert_eq!(
+            h.core.fork_thread_at(&id, start).await.unwrap_err().code,
+            codes::FORK_BUSY
+        );
+        assert_eq!(
+            h.core.fork_thread(&id).await.unwrap_err().code,
+            codes::FORK_BUSY
+        );
+        assert_eq!(h.count_rpc("turn/interrupt"), 0);
+        h.core
+            .steer_message(&id, "clarify", &[], "turn-1")
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+        let steer = "user-turn-1-steer-1";
+        for invalid in [
+            point(1, steer, ForkBoundary::BeforeInput),
+            point(1, "assistant-turn-1", ForkBoundary::BeforeInput),
+            point(1, "missing", ForkBoundary::ThroughTurn),
+            point(2, "user-turn-1", ForkBoundary::BeforeTurn),
+        ] {
+            assert_eq!(
+                h.core.fork_thread_at(&id, invalid).await.unwrap_err().code,
+                codes::FORK_POSITION
+            );
+        }
+        assert_eq!(h.count_rpc("thread/fork"), 0);
+        for (choice, count) in [
+            (ForkBoundary::BeforeTurn, 0),
+            (ForkBoundary::ThroughTurn, 3),
+        ] {
+            let fork = h
+                .core
+                .fork_thread_at(&id, point(1, steer, choice))
+                .await
+                .unwrap();
+            assert_eq!(fork.items.len(), count);
+            assert!(
+                h.core
+                    .get_draft(&ConversationTarget::session(&fork.thread_id))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(h.count_rpc("turn/start"), 1);
+        assert_eq!(h.count_rpc("turn/steer"), 1);
+        h.core.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn incompatible_incomplete_or_uncertain_forks_are_never_opened_or_retried() {
+        for (scenario, expected) in [
+            ("fork_old", codes::FORK_UNSUPPORTED),
+            ("fork_ignores_boundary", codes::FORK_UNVERIFIED),
+            ("fork_extra_item", codes::FORK_UNVERIFIED),
+            ("fork_lost_reply", codes::FORK_UNCERTAIN),
+            ("complete", codes::FORK_CREATED),
+        ] {
+            let (h, id) = project_thread(scenario).await;
+            let db = rusqlite::Connection::open(h._dir.path().join("relay.sqlite")).unwrap();
+            db.execute_batch(
+                "CREATE TRIGGER reject_draft BEFORE INSERT ON drafts
+                BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;",
+            )
+            .unwrap();
+            let p = if scenario == "fork_extra_item" {
+                point(1, "assistant-turn-1", ForkBoundary::ThroughReply)
+            } else {
+                point(1, "user-turn-1", ForkBoundary::BeforeInput)
+            };
+            let error = h.core.fork_thread_at(&id, p).await.unwrap_err();
+            assert_eq!(error.code, expected, "{scenario}: {error:?}");
+            if expected == codes::FORK_CREATED {
+                assert!(error.detail.unwrap().starts_with("thread-"));
+            }
+            assert_eq!(
+                h.count_rpc("thread/fork"),
+                usize::from(scenario != "fork_old")
+            );
+            assert_eq!(h.count_rpc("thread/resume"), 0);
+            assert_eq!(h.count_rpc("turn/start"), 1);
+            let rows: i64 = db
+                .query_row("SELECT count(*) FROM sessions", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(rows, 1);
+            assert!(h.core.visible_session(&id).is_ok());
+            h.core.shutdown().await.unwrap();
+        }
+    }
 }

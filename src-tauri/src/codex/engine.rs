@@ -18,12 +18,12 @@ use super::mapping;
 use super::process::CodexLaunch;
 use super::protocol::{
     CollaborationModeListResponse, FuzzyFileSearchParams, FuzzyFileSearchResponse, ModelListParams,
-    ModelListResponse, SandboxMode, ThreadForkParams, ThreadForkResponse, ThreadGoalSetParams,
-    ThreadIdParams, ThreadListParams, ThreadListResponse, ThreadNameSetParams, ThreadReadParams,
-    ThreadReadResponse,
+    ModelListResponse, SandboxMode, ThreadForkBoundary, ThreadForkParams, ThreadForkResponse,
+    ThreadGoalSetParams, ThreadIdParams, ThreadListParams, ThreadListResponse, ThreadNameSetParams,
+    ThreadReadParams, ThreadReadResponse,
 };
 use super::resolver;
-use super::transport::{Transport, TransportConfig};
+use super::transport::{RequestFailure, Transport, TransportConfig};
 
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const HISTORY_TIMEOUT: Duration = Duration::from_secs(120);
@@ -149,24 +149,61 @@ impl ProcessCodexEngine {
         cwd: &str,
         roots: &[String],
         sandbox: Option<SandboxMode>,
+        boundary: Option<ThreadForkBoundary>,
     ) -> CoreResult<ThreadForkResponse> {
-        let transport = self.spawn_initialized(Some(PathBuf::from(cwd))).await?;
+        let transport = self.spawn_app_server(Some(PathBuf::from(cwd))).await?;
+        // Older servers can silently ignore unknown fields. Check the actual
+        // fork process before relying on its Goal deferral or turn boundaries.
+        let hello = transport.initialize().await?;
+        let version = hello["userAgent"]
+            .as_str()
+            // The product can contain spaces, e.g. "Codex Desktop/0.179.0".
+            .and_then(|ua| ua.split_once('/'))
+            .and_then(|(_, suffix)| suffix.split_whitespace().next())
+            .and_then(resolver::parse_version);
+        let unsupported = || {
+            CoreError::new(
+                codes::FORK_UNSUPPORTED,
+                "This Codex version cannot guarantee an idle fork at the requested boundary",
+            )
+        };
+        if version
+            .is_none_or(|v| !resolver::version_at_least(&v, crate::core::model::MIN_CODEX_VERSION))
+        {
+            return Err(unsupported());
+        }
         let result = transport
-            .request::<ThreadForkResponse>(
+            .request_with_outcome(
                 "thread/fork",
                 serde_json::to_value(ThreadForkParams {
                     thread_id: thread_id.to_string(),
+                    boundary,
+                    defer_goal_continuation: true,
                     cwd: Some(cwd.to_string()),
                     runtime_workspace_roots: Some(roots.to_vec()),
                     sandbox,
-                    // The new runtime immediately performs the authoritative read.
                     exclude_turns: Some(true),
                 })?,
                 Some(CATALOG_TIMEOUT),
             )
             .await;
         let _ = transport.close().await;
-        result
+        let uncertain = || {
+            CoreError::new(
+                codes::FORK_UNCERTAIN,
+                "Codex may have created a fork. Check before retrying.",
+            )
+        };
+        match result {
+            Ok(value) => serde_json::from_value(value).map_err(|_| uncertain()),
+            Err(RequestFailure::Uncertain(error)) => {
+                Err(uncertain().with_detail(error.to_string()))
+            }
+            Err(RequestFailure::Rejected(error)) if error.code == codes::CODEX_PROTOCOL_ERROR => {
+                Err(unsupported().with_detail(error.to_string()))
+            }
+            Err(RequestFailure::Rejected(error)) => Err(error),
+        }
     }
 
     async fn request_one_shot(
