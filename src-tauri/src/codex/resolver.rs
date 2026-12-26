@@ -85,6 +85,14 @@ impl ResolvedExecutable {
     async fn direct(path: PathBuf) -> Self {
         #[cfg(unix)]
         {
+            // Leave bare probe names to PATH lookup. Inspecting a matching
+            // file in the current directory could select a different shim.
+            if path.file_name() == Some(path.as_os_str()) {
+                return Self {
+                    path,
+                    search_path: None,
+                };
+            }
             let inherited = std::env::var_os("PATH");
             Self::with_node(path, inherited, login_shell_path()).await
         }
@@ -105,20 +113,25 @@ impl ResolvedExecutable {
         // PATH for native executables, other scripts and working installs.
         let mut dirs: Vec<_> = inherited.iter().flat_map(std::env::split_paths).collect();
         let mut search_path = None;
-        if is_node_shim(&path) && !dirs.iter().any(|dir| is_executable_file(&dir.join("node"))) {
+        let has_node = |dir: &Path| dir.is_absolute() && is_executable_file(&dir.join("node"));
+        if is_node_shim(&path) && !dirs.iter().any(|dir| has_node(dir)) {
             let bin = if let Some(dir) = path.parent()
-                && dir.is_absolute()
-                && is_executable_file(&dir.join("node"))
+                && has_node(dir)
             {
                 Some(dir.to_owned())
             } else {
-                login.await.and_then(|value| {
-                    std::env::split_paths(&value)
-                        .find(|dir| dir.is_absolute() && is_executable_file(&dir.join("node")))
-                })
+                login
+                    .await
+                    .and_then(|value| std::env::split_paths(&value).find(|dir| has_node(dir)))
             };
             if let Some(bin) = bin {
-                dirs.push(bin);
+                // Relative and empty entries can refer to the project at
+                // launch. Keep their order, but prefer the known interpreter.
+                let index = dirs
+                    .iter()
+                    .position(|dir| dir.is_relative())
+                    .unwrap_or(dirs.len());
+                dirs.insert(index, bin);
                 search_path = std::env::join_paths(dirs).ok();
             }
         }
@@ -137,27 +150,38 @@ impl ResolvedExecutable {
 
 #[cfg(unix)]
 fn is_node_shim(path: &Path) -> bool {
-    use std::io::Read;
+    use std::io::{BufRead, BufReader, Read};
 
-    const SHEBANG: &[u8] = b"#!/usr/bin/env node";
-    let mut prefix = [0; SHEBANG.len()];
-    std::fs::File::open(path)
-        .and_then(|mut file| file.read_exact(&mut prefix))
-        .is_ok()
-        && prefix.as_slice() == SHEBANG
+    const LIMIT: usize = 512;
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut line = Vec::new();
+    let mut reader = BufReader::new(file.take((LIMIT + 1) as u64));
+    if reader.read_until(b'\n', &mut line).is_err() || line.len() > LIMIT {
+        return false;
+    }
+    let Some(command) = line.strip_prefix(b"#!") else {
+        return false;
+    };
+    let words = command
+        .split(|byte| matches!(*byte, b' ' | b'\t' | b'\n'))
+        .filter(|word| !word.is_empty());
+    words.eq([b"/usr/bin/env".as_slice(), b"node"])
 }
 
 pub(crate) async fn resolve_for_launch(
     custom_path: Option<&str>,
 ) -> CoreResult<ResolvedExecutable> {
-    if let Some(custom) = custom_path.filter(|value| !value.trim().is_empty()) {
-        let expanded = expand_tilde(custom.trim());
-        if let Some(found) = candidate_path(&expanded) {
-            return Ok(ResolvedExecutable::direct(found).await);
-        }
-    }
-
-    if let Some(found) = find_on_path(std::env::var_os("PATH").as_deref()) {
+    let custom = custom_path
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| candidate_path(&expand_tilde(value)));
+    if let Some(found) = custom.or_else(|| find_on_path(std::env::var_os("PATH").as_deref())) {
+        // Anchor a discovered file before switching cwd, without resolving
+        // the shim symlink away from a sibling Node installation.
+        #[cfg(unix)]
+        let found = std::path::absolute(found)?;
         return Ok(ResolvedExecutable::direct(found).await);
     }
 
@@ -179,6 +203,7 @@ pub(crate) async fn resolve_for_launch(
         })?;
     #[cfg(unix)]
     {
+        let path = std::path::absolute(path)?;
         let inherited = std::env::var_os("PATH");
         let login = std::future::ready(login_path);
         Ok(ResolvedExecutable::with_node(path, inherited, login).await)
@@ -320,12 +345,9 @@ async fn login_shell_path() -> Option<OsString> {
         .ok()?
         .ok()?;
     if output.status.success() && !output.stdout.is_empty() {
-        // Never add project-relative entries to a child whose cwd can vary.
-        let path = OsString::from_vec(output.stdout);
-        let absolute = std::env::split_paths(&path).filter(|dir| dir.is_absolute());
-        std::env::join_paths(absolute)
-            .ok()
-            .filter(|p| !p.is_empty())
+        // Codex discovery accepts relative entries. Only an absolute Node
+        // directory can be added to a child's PATH.
+        Some(OsString::from_vec(output.stdout))
     } else {
         None
     }
@@ -614,5 +636,59 @@ sys.exit(2)
 
         fake_script(desktop.path(), "node", "#!/bin/sh\nexit 0\n");
         assert!(resolve(script).await.search_path.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn matches_only_complete_env_node_shebangs() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("codex");
+        for line in [
+            "#!/usr/bin/env  node\n",
+            "#! \t/usr/bin/env\tnode \t\n",
+            "#!/usr/bin/env node",
+        ] {
+            std::fs::write(&file, line).unwrap();
+            assert!(is_node_shim(&file), "{line:?}");
+        }
+        for line in [
+            "#!/usr/bin/env node-custom\n",
+            "#!/usr/bin/env node extra\n",
+            "#!/usr/bin/env\nnode\n",
+            "#!/usr/bin/envnode\n",
+            "#!/bin/sh\n#!/usr/bin/env node\n",
+        ] {
+            std::fs::write(&file, line).unwrap();
+            assert!(!is_node_shim(&file), "{line:?}");
+        }
+        let long = format!("#!/usr/bin/env node{}extra\n", " ".repeat(512));
+        std::fs::write(&file, long).unwrap();
+        assert!(!is_node_shim(&file));
+        std::fs::write(&file, b"#!/usr/bin/env node\n\xff").unwrap();
+        assert!(is_node_shim(&file));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn absolute_node_fallback_precedes_relative_entries() {
+        let cli = tempfile::tempdir().unwrap();
+        let desktop = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let shim = fake_script(cli.path(), "codex", "#!/usr/bin/env node\n");
+        fake_script(runtime.path(), "node", "#!/bin/sh\nexit 0\n");
+        let relative = Path::new("tools");
+        let empty = Path::new("");
+        let paths = [desktop.path(), relative, empty, cli.path()];
+        let inherited = Some(std::env::join_paths(paths).unwrap());
+        let login = std::env::join_paths([relative, runtime.path()]).unwrap();
+        let resolve = || {
+            let shell = std::future::ready(Some(login.clone()));
+            ResolvedExecutable::with_node(shim.clone(), inherited.clone(), shell)
+        };
+        let expected = [desktop.path(), runtime.path(), relative, empty, cli.path()];
+        let expected = std::env::join_paths(expected).unwrap();
+        assert_eq!(resolve().await.search_path, Some(expected));
+        fake_script(cli.path(), "node", "#!/bin/sh\nexit 0\n");
+        assert!(resolve().await.search_path.is_none());
     }
 }
