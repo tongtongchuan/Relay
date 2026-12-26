@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -72,34 +73,118 @@ pub fn version_at_least(current: &str, minimum: &str) -> bool {
 }
 
 pub async fn resolve_executable(custom_path: Option<&str>) -> CoreResult<PathBuf> {
+    Ok(resolve_for_launch(custom_path).await?.path)
+}
+
+pub(crate) struct ResolvedExecutable {
+    path: PathBuf,
+    search_path: Option<OsString>,
+}
+
+impl ResolvedExecutable {
+    async fn direct(path: PathBuf) -> Self {
+        #[cfg(unix)]
+        {
+            let inherited = std::env::var_os("PATH");
+            Self::with_node(path, inherited, login_shell_path()).await
+        }
+        #[cfg(windows)]
+        Self {
+            path,
+            search_path: None,
+        }
+    }
+
+    #[cfg(unix)]
+    async fn with_node(
+        path: PathBuf,
+        inherited: Option<OsString>,
+        login: impl Future<Output = Option<OsString>>,
+    ) -> Self {
+        // Only fix npm shims missing their interpreter. Preserve the desktop
+        // PATH for native executables, other scripts and working installs.
+        let mut dirs: Vec<_> = inherited.iter().flat_map(std::env::split_paths).collect();
+        let mut search_path = None;
+        if is_node_shim(&path) && !dirs.iter().any(|dir| is_executable_file(&dir.join("node"))) {
+            let bin = if let Some(dir) = path.parent()
+                && dir.is_absolute()
+                && is_executable_file(&dir.join("node"))
+            {
+                Some(dir.to_owned())
+            } else {
+                login.await.and_then(|value| {
+                    std::env::split_paths(&value)
+                        .find(|dir| dir.is_absolute() && is_executable_file(&dir.join("node")))
+                })
+            };
+            if let Some(bin) = bin {
+                dirs.push(bin);
+                search_path = std::env::join_paths(dirs).ok();
+            }
+        }
+        Self { path, search_path }
+    }
+
+    fn prepare(&self, mut launch: CodexLaunch) -> CodexLaunch {
+        launch.search_path = self.search_path.clone();
+        launch
+    }
+
+    pub(crate) fn app_server(&self, cwd: Option<PathBuf>) -> CodexLaunch {
+        self.prepare(CodexLaunch::app_server(self.path.clone(), cwd))
+    }
+}
+
+#[cfg(unix)]
+fn is_node_shim(path: &Path) -> bool {
+    use std::io::Read;
+
+    const SHEBANG: &[u8] = b"#!/usr/bin/env node";
+    let mut prefix = [0; SHEBANG.len()];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut prefix))
+        .is_ok()
+        && prefix.as_slice() == SHEBANG
+}
+
+pub(crate) async fn resolve_for_launch(
+    custom_path: Option<&str>,
+) -> CoreResult<ResolvedExecutable> {
     if let Some(custom) = custom_path.filter(|value| !value.trim().is_empty()) {
         let expanded = expand_tilde(custom.trim());
         if let Some(found) = candidate_path(&expanded) {
-            return Ok(found);
+            return Ok(ResolvedExecutable::direct(found).await);
         }
     }
 
     if let Some(found) = find_on_path(std::env::var_os("PATH").as_deref()) {
-        return Ok(found);
+        return Ok(ResolvedExecutable::direct(found).await);
     }
 
     #[cfg(not(target_os = "windows"))]
-    if let Some(login_path) = login_shell_path().await
-        && let Some(found) = find_on_path(Some(login_path.as_os_str()))
+    let login_path = login_shell_path().await;
+    #[cfg(windows)]
+    let login_path: Option<OsString> = None;
+    let path = find_on_path(login_path.as_deref())
+        .or_else(|| {
+            common_locations()
+                .iter()
+                .find_map(|dir| candidate_path(dir))
+        })
+        .ok_or_else(|| {
+            CoreError::new(
+                codes::CODEX_MISSING,
+                "Codex CLI was not found. Install codex-cli 0.179.0 or newer.",
+            )
+        })?;
+    #[cfg(unix)]
     {
-        return Ok(found);
+        let inherited = std::env::var_os("PATH");
+        let login = std::future::ready(login_path);
+        Ok(ResolvedExecutable::with_node(path, inherited, login).await)
     }
-
-    for candidate in common_locations() {
-        if let Some(found) = candidate_path(&candidate) {
-            return Ok(found);
-        }
-    }
-
-    Err(CoreError::new(
-        codes::CODEX_MISSING,
-        "Codex CLI was not found. Install codex-cli 0.179.0 or newer.",
-    ))
+    #[cfg(windows)]
+    Ok(ResolvedExecutable::direct(path).await)
 }
 
 fn expand_tilde(path: &str) -> PathBuf {
@@ -222,7 +307,9 @@ fn common_locations() -> Vec<PathBuf> {
 }
 
 #[cfg(not(target_os = "windows"))]
-async fn login_shell_path() -> Option<std::ffi::OsString> {
+async fn login_shell_path() -> Option<OsString> {
+    use std::os::unix::ffi::OsStringExt;
+
     let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
     let output = Command::new(shell)
         .args(["-lc", "printf %s \"$PATH\""])
@@ -233,9 +320,12 @@ async fn login_shell_path() -> Option<std::ffi::OsString> {
         .ok()?
         .ok()?;
     if output.status.success() && !output.stdout.is_empty() {
-        Some(std::ffi::OsString::from(
-            String::from_utf8_lossy(&output.stdout).into_owned(),
-        ))
+        // Never add project-relative entries to a child whose cwd can vary.
+        let path = OsString::from_vec(output.stdout);
+        let absolute = std::env::split_paths(&path).filter(|dir| dir.is_absolute());
+        std::env::join_paths(absolute)
+            .ok()
+            .filter(|p| !p.is_empty())
     } else {
         None
     }
@@ -245,11 +335,16 @@ async fn login_shell_path() -> Option<std::ffi::OsString> {
 /// `codex login status` output is informational only because Codex also supports API keys and
 /// custom provider authentication without a CLI login.
 pub async fn probe_executable(executable: &Path) -> CodexProbe {
-    let version_launch = CodexLaunch::for_executable(
-        executable.to_path_buf(),
+    probe_resolved(&ResolvedExecutable::direct(executable.to_owned()).await).await
+}
+
+pub(crate) async fn probe_resolved(resolved: &ResolvedExecutable) -> CodexProbe {
+    let executable = &resolved.path;
+    let version_launch = resolved.prepare(CodexLaunch::for_executable(
+        executable.clone(),
         vec!["--version".to_string()],
         None,
-    );
+    ));
     let version_output = match run_capture(&version_launch, PROBE_TIMEOUT).await {
         Ok(output) => output,
         Err(error) => {
@@ -282,11 +377,11 @@ pub async fn probe_executable(executable: &Path) -> CodexProbe {
         );
     }
 
-    let login_launch = CodexLaunch::for_executable(
-        executable.to_path_buf(),
+    let login_launch = resolved.prepare(CodexLaunch::for_executable(
+        executable.clone(),
         vec!["login".to_string(), "status".to_string()],
         None,
-    );
+    ));
     let login_status = match run_capture(&login_launch, PROBE_TIMEOUT).await {
         Ok(output) => {
             let login_text = output.combined();
@@ -308,7 +403,7 @@ pub async fn probe_executable(executable: &Path) -> CodexProbe {
     };
 
     let transport = match Transport::spawn(TransportConfig {
-        launch: CodexLaunch::app_server(executable.to_path_buf(), None),
+        launch: resolved.app_server(None),
         stderr_log: None,
     })
     .await
@@ -354,6 +449,16 @@ mod tests {
     const FAKE_CODEX_SCRIPT: &str = r#"import json
 import sys
 
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
+    get_console = ctypes.windll.kernel32.GetConsoleWindow
+    get_console.restype = wintypes.HWND
+    visible = ctypes.windll.user32.IsWindowVisible
+    visible.argtypes = [wintypes.HWND]
+    if visible(get_console()):
+        sys.exit("Codex has a visible console")
+
 arg = sys.argv[1] if len(sys.argv) > 1 else ""
 if arg == "--version":
     print("codex-cli 0.179.0")
@@ -385,14 +490,19 @@ sys.exit(2)
 
     #[cfg(unix)]
     fn fake_codex_executable(directory: &std::path::Path) -> std::path::PathBuf {
+        fake_script(
+            directory,
+            "codex",
+            &format!("#!/usr/bin/env python3\n{FAKE_CODEX_SCRIPT}"),
+        )
+    }
+
+    #[cfg(unix)]
+    fn fake_script(directory: &Path, name: &str, contents: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
 
-        let path = directory.join("codex");
-        std::fs::write(
-            &path,
-            format!("#!/usr/bin/env python3\n{FAKE_CODEX_SCRIPT}"),
-        )
-        .expect("write fake codex");
+        let path = directory.join(name);
+        std::fs::write(&path, contents).expect("write fake script");
         let mut permissions = std::fs::metadata(&path)
             .expect("fake codex metadata")
             .permissions();
@@ -444,5 +554,65 @@ sys.exit(2)
         assert_eq!(probe.status, CodexProbeStatus::Ready, "{probe:?}");
         assert!(probe.app_server_ready);
         assert_eq!(probe.login_status.as_deref(), Some("Not logged in"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn login_path_reaches_probes_and_app_server_in_a_project() {
+        let cli = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let shim = fake_script(
+            cli.path(),
+            "codex",
+            &format!("#!/usr/bin/env node\n{FAKE_CODEX_SCRIPT}"),
+        );
+        let desktop = tempfile::tempdir().unwrap();
+        let python = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("python3"))
+            .find(|path| is_executable_file(path))
+            .unwrap();
+        std::os::unix::fs::symlink(python, desktop.path().join("python3")).unwrap();
+        fake_script(runtime.path(), "node", "#!/bin/sh\nexec python3 \"$@\"\n");
+        let login = std::env::join_paths([cli.path(), runtime.path()]).unwrap();
+        let inherited = desktop.path().as_os_str().to_owned();
+        let login = std::future::ready(Some(login));
+        let resolved = ResolvedExecutable::with_node(shim, Some(inherited), login).await;
+
+        let probe = probe_resolved(&resolved).await;
+        assert_eq!(probe.status, CodexProbeStatus::Ready, "{probe:?}");
+        assert_eq!(probe.login_status.as_deref(), Some("Not logged in"));
+        let transport = Transport::spawn(TransportConfig {
+            launch: resolved.app_server(Some(project.path().to_owned())),
+            stderr_log: None,
+        })
+        .await
+        .unwrap();
+        transport.initialize().await.unwrap();
+        transport.close().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sibling_node_only_extends_path_for_a_missing_interpreter() {
+        let bin = tempfile::tempdir().unwrap();
+        let desktop = tempfile::tempdir().unwrap();
+        let inherited = Some(desktop.path().as_os_str().to_owned());
+        let script = fake_codex_executable(bin.path());
+        fake_script(bin.path(), "node", "#!/bin/sh\nexit 0\n");
+        let missing = tempfile::tempdir().unwrap();
+        let resolve = |path| {
+            let login = std::future::ready(Some(missing.path().as_os_str().to_owned()));
+            ResolvedExecutable::with_node(path, inherited.clone(), login)
+        };
+        assert!(resolve(script.clone()).await.search_path.is_none());
+
+        fake_script(bin.path(), "codex", "#!/usr/bin/env node\n");
+        let launch = resolve(script.clone()).await.app_server(None);
+        let expected = std::env::join_paths([desktop.path(), bin.path()]).unwrap();
+        assert_eq!(launch.search_path, Some(expected));
+
+        fake_script(desktop.path(), "node", "#!/bin/sh\nexit 0\n");
+        assert!(resolve(script).await.search_path.is_none());
     }
 }

@@ -68,7 +68,7 @@ impl ProcessCodexEngine {
         if let Some(probe) = &self.probe_override {
             return probe.clone();
         }
-        let executable = match resolver::resolve_executable(self.custom_path().as_deref()).await {
+        let executable = match resolver::resolve_for_launch(self.custom_path().as_deref()).await {
             Ok(executable) => executable,
             Err(error) => {
                 let status = if error.code == codes::CODEX_MISSING {
@@ -85,7 +85,7 @@ impl ProcessCodexEngine {
                 );
             }
         };
-        resolver::probe_executable(&executable).await
+        resolver::probe_resolved(&executable).await
     }
 
     pub async fn spawn_app_server(&self, cwd: Option<PathBuf>) -> CoreResult<Transport> {
@@ -101,8 +101,8 @@ impl ProcessCodexEngine {
             .await;
         }
 
-        let executable = resolver::resolve_executable(self.custom_path().as_deref()).await?;
-        let launch = CodexLaunch::app_server(executable, cwd);
+        let executable = resolver::resolve_for_launch(self.custom_path().as_deref()).await?;
+        let launch = executable.app_server(cwd);
         Transport::spawn(TransportConfig {
             launch,
             stderr_log: self.stderr_log.clone(),
