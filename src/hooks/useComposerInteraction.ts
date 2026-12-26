@@ -120,6 +120,11 @@ export function useComposerInteraction(
     return sent && input.clearIfCurrent();
   }
 
+  function dismissError() {
+    setInlineError(null);
+    input.dismissInputError();
+  }
+
   function attach(files: Promise<Attachment | null>[]) {
     setInlineError(null);
     input.attach(files);
@@ -162,13 +167,15 @@ export function useComposerInteraction(
     busyAction,
     deliveryBusy,
     inlineError: inlineError ?? input.inputError,
-    dismissError: () => {
-      setInlineError(null);
-      input.dismissInputError();
-    },
+    showError: setInlineError,
+    dismissError,
     submit,
     pickImage,
     pasteImages,
+    removeAttachment: (id: string) => {
+      dismissError();
+      input.edit(({ attachments }) => ({ attachments: attachments.filter((item) => item.id !== id) }));
+    },
     removingQueueId,
     removeQueueItem,
     stopTurn: () => snapshot && running && run("stop", () => actions.interrupt(snapshot.threadId)),
@@ -178,6 +185,7 @@ export function useComposerInteraction(
         return run("options", () => actions.setOptions(snapshot, patch));
       }
       if (archived || busyAction) return;
+      dismissError();
       input.edit(({ options }) => ({ options: { ...draftDefaults, ...options, ...patch } }));
     },
     changeGoal: (objective: string) => snapshot && run("goal", () => objective

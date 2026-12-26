@@ -163,6 +163,8 @@ pub enum ThreadEvent {
     },
     Notice {
         message: String,
+        // Codex is trying again by itself.
+        will_retry: bool,
     },
 }
 

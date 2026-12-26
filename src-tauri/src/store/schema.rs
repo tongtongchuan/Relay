@@ -312,15 +312,15 @@ mod tests {
         let queue = store.list_queue("thread").unwrap();
         assert_eq!(queue.len(), 2);
         assert!(queue.iter().all(|item| !item.delivery_uncertain));
-        let batch = store.claim_queue("thread").unwrap().unwrap();
+        let batch = store.claim_queue("thread", &[]).unwrap().unwrap();
         assert_eq!(batch.text, "first\n\nsecond");
         assert_eq!(batch.attachments, vec![image]);
         store.release_queue(batch).unwrap();
-        let claimed = store.claim_queue("thread").unwrap().unwrap();
+        let claimed = store.claim_queue("thread", &[]).unwrap().unwrap();
         drop(store);
 
         let reopened = Store::open(&path).unwrap();
-        assert!(reopened.claim_queue("thread").unwrap().is_none());
+        assert!(reopened.claim_queue("thread", &[]).unwrap().is_none());
         let queue = reopened.list_queue("thread").unwrap();
         assert_eq!(queue.len(), 2);
         assert!(queue.iter().all(|item| item.delivery_uncertain));

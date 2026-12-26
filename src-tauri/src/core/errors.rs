@@ -25,6 +25,8 @@ pub mod codes {
     pub const IO_ERROR: &str = "io.error";
     pub const ATTACHMENT_INVALID: &str = "attachment.invalid";
     pub const ATTACHMENT_TOO_LARGE: &str = "attachment.too_large";
+    pub const IMAGES_UNSUPPORTED: &str = "attachment.images_unsupported";
+    pub const TURN_IMAGES_UNSUPPORTED: &str = "attachment.images_unsupported_by_turn";
     pub const UPDATER_UNAVAILABLE: &str = "updater.unavailable";
     pub const UPDATER_CONFIRM_REQUIRED: &str = "updater.confirmation_required";
 }

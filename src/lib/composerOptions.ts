@@ -65,6 +65,8 @@ export function resolveComposerModel(
     modelValue: override && model && !model.hidden ? model.id : override ?? "",
     modelLabel: snapshot || defaults || override ? model?.displayName ?? id : undefined,
     reasoningOptions: model?.supportedReasoningEfforts ?? [],
+    // Unknown for a model that is not in the list.
+    supportsImages: model?.supportsImages,
     ...resolveEffort(model, options, inherited, !snapshot),
     changeModel,
   };

@@ -68,6 +68,7 @@ export const sampleModels: ModelInfo[] = [
     ],
     isDefault: true,
     hidden: false,
+    supportsImages: true,
   },
 ];
 
@@ -185,7 +186,7 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
       attachments: [],
       createdAt: Date.now(),
       orderIndex: 1,
-      deliveryUncertain: false,
+      deliveryUncertain: false, heldForImages: false,
     })),
     threadQueueRemove: vi.fn(async () => undefined),
     threadInterrupt: vi.fn(async () => undefined),

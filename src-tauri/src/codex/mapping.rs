@@ -173,6 +173,7 @@ pub fn map_model(model: protocol::Model) -> ModelInfo {
             .collect(),
         is_default: model.is_default,
         hidden: model.hidden,
+        supports_images: model.input_modalities.iter().any(|kind| kind == "image"),
     }
 }
 
@@ -866,6 +867,23 @@ fn command_choice(index: usize, value: &Value) -> CoreResult<ApprovalChoice> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_reads_images_unless_codex_says_otherwise() {
+        for (modalities, expected) in [
+            (Some(vec!["text", "image"]), true),
+            (Some(vec!["text"]), false),
+            // An older Codex does not report them.
+            (None, true),
+        ] {
+            let mut model = serde_json::json!({ "id": "m", "model": "m" });
+            if let Some(modalities) = &modalities {
+                model["inputModalities"] = serde_json::json!(modalities);
+            }
+            let model: protocol::Model = serde_json::from_value(model).unwrap();
+            assert_eq!(map_model(model).supports_images, expected, "{modalities:?}");
+        }
+    }
 
     #[test]
     fn configured_model_and_effort_are_independent_of_catalog_defaults() {

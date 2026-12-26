@@ -180,6 +180,7 @@ fn shutting_down_error() -> CoreError {
 
 struct RuntimeState {
     options: ThreadOptions,
+    /// What Codex uses when a turn names no model: the model of the last turn.
     thread_model: Option<String>,
     thread_reasoning_effort: Option<String>,
     codex_approval_preset: Option<ApprovalPreset>,
@@ -194,6 +195,10 @@ struct RuntimeState {
     last_interrupted: bool,
     last_error: Option<String>,
     plan_mode_active: bool,
+    /// The models that may be at work on the turn that Relay started last.
+    turn_models: Vec<Option<String>>,
+    /// Queued messages that wait for a model that reads images.
+    held_images: Vec<i64>,
     seq: u64,
 }
 
@@ -721,6 +726,10 @@ impl RuntimeService {
                 self.inner
                     .event_sink
                     .sessions_changed(runtime.location.scope);
+            }
+            // Delivery takes the lock of this edit, so it can only follow later.
+            if !runtime.state.lock().await.held_images.is_empty() {
+                tokio::spawn(async move { runtime.release_held_images().await });
             }
             return Ok(update);
         }
@@ -1406,13 +1415,25 @@ impl ThreadRuntime {
                 let message = format!(
                     "Codex emitted {dropped} updates faster than Relay could consume. Resyncing."
                 );
-                self.emit_state_event(&mut state, ThreadEvent::Notice { message });
+                self.emit_state_event(
+                    &mut state,
+                    ThreadEvent::Notice {
+                        message,
+                        will_retry: false,
+                    },
+                );
                 drop(state);
                 if let Err(error) = self.resync_locked().await {
                     // A failed history read says nothing about the active turn.
                     let message = format!("Failed to refresh Codex history: {error}");
                     let mut state = self.state.lock().await;
-                    self.emit_state_event(&mut state, ThreadEvent::Notice { message });
+                    self.emit_state_event(
+                        &mut state,
+                        ThreadEvent::Notice {
+                            message,
+                            will_retry: false,
+                        },
+                    );
                 }
             }
             TransportEvent::Notification { method, params } => {
@@ -1642,6 +1663,8 @@ impl ThreadRuntime {
                 }
                 state.goal = goal.clone();
                 self.emit_state_event(&mut state, ThreadEvent::GoalChanged { goal });
+                drop(state);
+                self.release_held_images_locked().await;
             }
             MappedThreadEvent::PendingResolved(request_id) => {
                 self.remove_pending_locked(&request_id).await;
@@ -1679,11 +1702,8 @@ impl ThreadRuntime {
                 self.emit_state_event(
                     &mut state,
                     ThreadEvent::Notice {
-                        message: if will_retry {
-                            format!("{message} (retrying)")
-                        } else {
-                            message
-                        },
+                        message,
+                        will_retry,
                     },
                 );
             }
@@ -1711,7 +1731,7 @@ impl ThreadRuntime {
             for item in final_items {
                 self.upsert_item(&mut state, item);
             }
-            let release_queue = state.finish_conversation(&turn);
+            let release_queue = state.finish_conversation(&turn) || !state.held_images.is_empty();
             let had_pending = !state.pending.is_empty();
             if had_pending {
                 self.pending_raw.lock().clear();
@@ -2109,6 +2129,8 @@ impl ThreadRuntime {
         let mut state = self.state.lock().await;
         state.goal = None;
         self.emit_state_event(&mut state, ThreadEvent::GoalChanged { goal: None });
+        drop(state);
+        self.release_held_images_locked().await;
         Ok(())
     }
 
@@ -2165,11 +2187,12 @@ impl ThreadRuntime {
         state.last_error = lifecycle.last_error;
         let turn_ended = had_active_turn && state.active_turn_id.is_none();
         let release_queue = turn_ended
-            && read
+            && (read
                 .thread
                 .turns
                 .last()
-                .is_some_and(|turn| state.finish_conversation(turn));
+                .is_some_and(|turn| state.finish_conversation(turn))
+                || !state.held_images.is_empty());
         if turn_ended {
             self.pending_raw.lock().clear();
             state.pending.clear();
@@ -2376,6 +2399,8 @@ fn state_from_thread(
         last_interrupted: lifecycle.last_interrupted,
         last_error: lifecycle.last_error,
         plan_mode_active,
+        turn_models: Vec::new(),
+        held_images: Vec::new(),
         seq: 0,
     }
 }
