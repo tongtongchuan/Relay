@@ -26,6 +26,10 @@ export const commands = {
 	draftsClear: (target: ConversationTarget, options?: InvokeOptions) => __TAURI_INVOKE<null>("drafts_clear", { target }, options),
 	threadOpen: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("thread_open", { threadId }, options),
 	threadReadArchived: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<TimelineItem_Serialize[]>("thread_read_archived", { threadId }, options),
+	searchConversations: (request: SearchRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<SearchPage_Serialize>("search_conversations", { request }, options),
+	searchIndex: (action: SearchAction, options?: InvokeOptions) => __TAURI_INVOKE<null>("search_index", { action }, options),
+	threadFind: (threadId: string, query: string, offset: number, options?: InvokeOptions) => __TAURI_INVOKE<FindPage_Serialize>("thread_find", { threadId, query, offset }, options),
+	threadHistory: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<TimelineItem_Serialize[]>("thread_history", { threadId }, options),
 	/**
 	 * The webview supplies neither a file path nor arbitrary bytes. Only the
 	 * native picker grants a destination. False means the user cancelled.
@@ -107,6 +111,13 @@ export const tauriEvents = {
 	/** The drag operation left a window or was cancelled. */
 	dragLeave: makeEvent<null>("tauri://drag-leave"),
 };
+
+/* Constants */
+export const FIND_PAGE_SIZE = 50 as const;
+
+export const SEARCH_PAGE_SIZE = 20 as const;
+
+export const TEMPORARY_PLAN_PREFIX = "plan-" as const;
 
 /* Types */
 export type AppInfo = {
@@ -414,6 +425,18 @@ export type FileSearchResult_Serialize = {
 	indices: number[] | null,
 };
 
+export type FindPage = FindPage_Serialize | FindPage_Deserialize;
+
+export type FindPage_Deserialize = {
+	total: number,
+	hits: SearchHit_Deserialize[],
+};
+
+export type FindPage_Serialize = {
+	total: number,
+	hits: SearchHit_Serialize[],
+};
+
 export type FirstDelivery = "reserved" | "allocated" | "starting" | "created" | "uncertain" | "accepted";
 
 export type FirstRecovery = FirstRecovery_Serialize | FirstRecovery_Deserialize;
@@ -649,6 +672,98 @@ export type ReferenceSnapshot_Serialize = {
 	selection: TextSelection | null,
 	author: string,
 	text: string,
+};
+
+export type SearchAction = "rebuild" | "pause" | "resume" | "retry";
+
+export type SearchCategory = "all" | "conversations" | "projects" | "messages";
+
+export type SearchExcerpt = {
+	before: string,
+	text: string,
+	after: string,
+};
+
+export type SearchGroup = SearchGroup_Serialize | SearchGroup_Deserialize;
+
+export type SearchGroup_Deserialize = {
+	projectId?: number | null,
+	threadId?: string | null,
+	archived: boolean,
+	title: string,
+	titleMatch?: SearchExcerpt | null,
+	first?: SearchHit_Deserialize | null,
+	moreHits: boolean,
+};
+
+export type SearchGroup_Serialize = {
+	projectId: number | null,
+	threadId: string | null,
+	archived: boolean,
+	title: string,
+	titleMatch: SearchExcerpt | null,
+	first: SearchHit_Serialize | null,
+	moreHits: boolean,
+};
+
+export type SearchHit = SearchHit_Serialize | SearchHit_Deserialize;
+
+export type SearchHit_Deserialize = {
+	turnId: string,
+	itemId: string,
+	attachmentIndex?: number | null,
+	/**  UTF-16 offsets into the fragment, independent of the clipped excerpt. */
+	start: number,
+	end: number,
+	compactStart: number,
+	excerpt: SearchExcerpt,
+};
+
+export type SearchHit_Serialize = {
+	turnId: string,
+	itemId: string,
+	attachmentIndex: number | null,
+	/**  UTF-16 offsets into the fragment, independent of the clipped excerpt. */
+	start: number,
+	end: number,
+	compactStart: number,
+	excerpt: SearchExcerpt,
+};
+
+export type SearchPage = SearchPage_Serialize | SearchPage_Deserialize;
+
+export type SearchPage_Deserialize = {
+	groups: SearchGroup_Deserialize[],
+	hasMore: boolean,
+	pending: number,
+	failed: number,
+	paused: boolean,
+};
+
+export type SearchPage_Serialize = {
+	groups: SearchGroup_Serialize[],
+	hasMore: boolean,
+	pending: number,
+	failed: number,
+	paused: boolean,
+};
+
+export type SearchRequest = SearchRequest_Serialize | SearchRequest_Deserialize;
+
+export type SearchRequest_Deserialize = {
+	query: string,
+	scope?: SessionScope | null,
+	includeArchived: boolean,
+	category: SearchCategory,
+	offset: number,
+};
+
+export type SearchRequest_Serialize = {
+	query: string,
+	scope: SessionScope | null,
+	includeArchived: boolean,
+	category: SearchCategory,
+	offset: number,
 };
 
 export type SendOutcome = SendOutcome_Serialize | SendOutcome_Deserialize;

@@ -34,11 +34,41 @@ export function useCoreEvents() {
 
     const threads = createThreadSync(ipc, queryClient, invalidateSessions);
 
+    // Batch a burst of edits without waiting for a continuous stream to stop.
+    // Let an in-flight read finish before requesting the next cut.
+    let findTimer: ReturnType<typeof setTimeout> | undefined;
+    let scheduledThread: string | undefined;
+    const refreshFind = (threadId: string) => {
+      if (findTimer && scheduledThread === threadId) return;
+      clearTimeout(findTimer);
+      scheduledThread = threadId;
+      findTimer = setTimeout(() => {
+        findTimer = undefined;
+        const { activeThreadId, findRequest } = useAppStore.getState();
+        if (!findRequest || activeThreadId !== threadId) return;
+        const filters = { queryKey: queryKeys.threadMatches(threadId) };
+        if (queryClient.isFetching(filters)) refreshFind(threadId);
+        else void queryClient.invalidateQueries(filters);
+      }, 200);
+    };
+
     const handleCoreEvent = (event: CoreEvent) => {
       if (!active) return;
+      const { searchOpen, findRequest, activeThreadId } = useAppStore.getState();
+      if ((searchOpen || findRequest) && (
+        event.type === "sessionsChanged" || (event.type === "catalogChanged" && event.catalog === "projects") ||
+        (event.type === "thread" && (event.event.type === "snapshot" || event.event.type === "titleChanged"))
+      )) {
+        void queryClient.invalidateQueries({ queryKey: ["search"] });
+      }
       switch (event.type) {
         case "thread":
           threads.receive(event);
+          if (findRequest && event.threadId === activeThreadId &&
+              (event.event.type === "timelineItemDelta" || event.event.type === "timelineItemUpsert" ||
+               event.event.type === "timelineItemRemove")) {
+            refreshFind(event.threadId);
+          }
           break;
         case "sessionsChanged":
           invalidateSessions(event.scope);
@@ -101,6 +131,7 @@ export function useCoreEvents() {
 
     return () => {
       active = false;
+      clearTimeout(findTimer);
       unlisteners.forEach((unlisten) => unlisten());
       threads.dispose();
     };

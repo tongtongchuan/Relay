@@ -2,7 +2,12 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use crate::core::errors::{CoreError, CoreResult};
 
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
+pub(super) const FRAGMENTS: &str = include_str!("search_fragments.sql");
+const SEARCH: &str = concat!(
+    include_str!("search.sql"),
+    include_str!("search_fragments.sql")
+);
 const APPLICATION_ID: i64 = 0x524C4159; // RLAY
 const INITIAL_SCHEMA: &str = include_str!("schema.sql");
 // A newer edit can replace a draft before its delivery is acknowledged.
@@ -37,16 +42,20 @@ fn initialize_schema(conn: &mut Connection, schema: &str) -> CoreResult<()> {
         (0, 0) if !tx.prepare("SELECT 1 FROM sqlite_schema")?.exists([])? => {
             tx.execute_batch(schema)?;
             tx.execute_batch(HELD_DRAFTS)?;
+            tx.execute_batch(SEARCH)?;
             tx.pragma_update(None, "application_id", APPLICATION_ID)?;
             tx.pragma_update(None, "user_version", VERSION)?;
         }
-        (APPLICATION_ID, 1 | VERSION) => {
+        (APPLICATION_ID, 1..=VERSION) => {
             // SQLite's integrity checks do not detect a missing column, index
             // or constraint. Let SQLite parse the DDL, without touching user data.
             let reference = Connection::open_in_memory()?;
             reference.execute_batch(INITIAL_SCHEMA)?;
-            if version == VERSION {
+            if version >= 2 {
                 reference.execute_batch(HELD_DRAFTS)?;
+            }
+            if version >= 3 {
+                reference.execute_batch(SEARCH)?;
             }
             if definitions(&tx)? != definitions(&reference)? {
                 return Err(CoreError::internal("Unexpected Relay database structure"));
@@ -58,6 +67,9 @@ fn initialize_schema(conn: &mut Connection, schema: &str) -> CoreResult<()> {
             }
             if version == 1 {
                 tx.execute_batch(HELD_DRAFTS)?;
+            }
+            if version < 3 {
+                tx.execute_batch(SEARCH)?;
                 tx.pragma_update(None, "user_version", VERSION)?;
             }
         }
@@ -90,6 +102,33 @@ mod tests {
     use crate::store::{DATABASE_FILENAME, Store};
     use rusqlite::params;
     use std::fs;
+
+    #[test]
+    fn v2_sessions_are_queued_without_importing_missing_threads() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(INITIAL_SCHEMA).unwrap();
+        conn.execute_batch(HELD_DRAFTS).unwrap();
+        conn.pragma_update(None, "application_id", APPLICATION_ID)
+            .unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+        conn.execute_batch(
+            "INSERT INTO directories(id,path,source) VALUES (1,'sample','user');
+             INSERT INTO sessions(thread_id,directory_id,created_at,missing)
+                VALUES ('a',1,1,0),('b',1,2,1);",
+        )
+        .unwrap();
+        initialize(&mut conn, true).unwrap();
+        initialize(&mut conn, true).unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT group_concat(thread_id) FROM search_threads WHERE state='pending'",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            "a"
+        );
+    }
 
     #[test]
     fn opening_v1_keeps_the_editor_and_adds_recovery_without_queueing() {

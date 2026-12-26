@@ -35,6 +35,10 @@ interface AppStoreState {
   activeSubagent: ActiveSubagentRef | null;
   subagentStack: ActiveSubagentRef[];
   sidebarVisible: boolean;
+  searchOpen: boolean;
+  findRequest: number;
+  setSearchOpen: (open: boolean) => void;
+  setFindOpen: (open: boolean) => void;
   settingsOpen: boolean;
   quitPromptOpen: boolean;
   quitPromptAction: QuitPromptAction;
@@ -85,6 +89,8 @@ const initialAppState = {
   activeSubagent: null as ActiveSubagentRef | null,
   subagentStack: [] as ActiveSubagentRef[],
   sidebarVisible: true,
+  searchOpen: false,
+  findRequest: 0,
   settingsOpen: false,
   quitPromptOpen: false,
   quitPromptAction: "quit" as QuitPromptAction,
@@ -121,6 +127,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const push = current && mode === "push" && !canReuseVisit(current, destination);
     return {
       destination,
+      findRequest: 0,
       navigationRevision: state.navigationRevision + 1,
       activeProjectId: "projectId" in destination ? destination.projectId : null,
       activeThreadId: "threadId" in destination ? destination.threadId : null,
@@ -169,6 +176,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   setSidebarVisible: (sidebarVisible) => set({ sidebarVisible }),
 
   toggleSidebar: () => set((state) => ({ sidebarVisible: !state.sidebarVisible })),
+
+  setSearchOpen: (searchOpen) => set({ searchOpen }),
+  setFindOpen: (open) => set((state) => ({ findRequest: open ? state.findRequest + 1 : 0 })),
 
   setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
   setQuitPromptOpen: (quitPromptOpen) =>

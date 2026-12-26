@@ -1,11 +1,19 @@
-import { isValidElement, memo, useId, useMemo, type ComponentProps } from "react";
+import { isValidElement, memo, useId, useMemo, type ReactNode, type ComponentProps } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 
+import { highlightMatch } from "../lib/highlight";
+import type { SearchHit } from "../lib/ipc";
 import { useI18n } from "../i18n";
 import { CopyButton } from "./ui/CopyButton";
 import "./MarkdownText.css";
+
+function plainCode(node: ReactNode): string {
+  if (Array.isArray(node)) return node.map(plainCode).join("");
+  if (isValidElement<{ children: ReactNode }>(node)) return plainCode(node.props.children);
+  return String(node ?? "");
+}
 
 function CodeBlock({ children }: ComponentProps<"pre">) {
   const { t } = useI18n();
@@ -15,7 +23,7 @@ function CodeBlock({ children }: ComponentProps<"pre">) {
 
   const language = children.props.className?.replace(/^language-/, "");
   // The Markdown renderer appends a newline even when a fence is still streaming.
-  const code = String(children.props.children ?? "").replace(/\n$/, "");
+  const code = plainCode(children.props.children).replace(/\n$/, "");
   return (
     <div className="overflow-hidden rounded-lg bg-code-bg">
       <div className="flex items-center justify-between gap-2 py-1 pr-1.5 pl-3 font-mono text-xs text-muted">
@@ -23,19 +31,20 @@ function CodeBlock({ children }: ComponentProps<"pre">) {
         <CopyButton label={t("timeline.copyCode")} text={code} />
       </div>
       <pre className="overflow-x-auto px-3 pb-3 font-mono text-[13px] leading-relaxed">
-        <code className={children.props.className}>{code}</code>
+        <code className={children.props.className}>{typeof children.props.children === "string" ? code : children.props.children}</code>
       </pre>
     </div>
   );
 }
 
 interface MarkdownTextProps {
+  hit?: SearchHit;
   text: string;
   onOpenUrl?: (url: string) => void;
 }
 
 // A delta for the latest message should not reparse the rest of the conversation.
-export const MarkdownText = memo(function MarkdownText({ text, onOpenUrl }: MarkdownTextProps) {
+export const MarkdownText = memo(function MarkdownText({ text, onOpenUrl, hit }: MarkdownTextProps) {
   const { t } = useI18n();
   const prefix = useId() + "-";
   const components = useMemo<Components>(() => ({
@@ -79,6 +88,7 @@ export const MarkdownText = memo(function MarkdownText({ text, onOpenUrl }: Mark
   return (
     <div className="markdown-body">
       <Markdown
+        rehypePlugins={hit ? [highlightMatch(hit)] : []}
         remarkPlugins={[[remarkGfm, { singleTilde: false }], remarkBreaks]}
         remarkRehypeOptions={{
           clobberPrefix: prefix,

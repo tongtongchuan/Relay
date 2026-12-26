@@ -1,6 +1,7 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useSearchHistory } from "./useSearch";
 import { useI18n } from "../i18n";
-import type { ItemPosition, ReadingState, TimelineItem } from "../lib/ipc";
+import type { SearchHit, ItemPosition, ReadingState, TimelineItem } from "../lib/ipc";
 import { useIpc } from "../lib/ipc/context";
 import { useAppStore } from "../stores/appStore";
 import { useThreadStore } from "../stores/threadStore";
@@ -10,6 +11,10 @@ export interface TimelineVisit {
   threadId: string;
   saved: ReadingState | null;
   archived?: boolean;
+}
+
+function isSearchHit(position: ItemPosition): position is SearchHit {
+  return "compactStart" in position;
 }
 
 // Prefer another item of the same turn. If the turn itself disappeared,
@@ -43,7 +48,7 @@ function visible(node: HTMLElement) {
 
 // Reset positioning for a visit without remounting pending answers and cards.
 export function useTimelinePosition(
-  visit: TimelineVisit | undefined, items: TimelineItem[], activeTurnId: string | null,
+  visit: TimelineVisit | undefined, replicaItems: TimelineItem[], activeTurnId: string | null, findHit?: SearchHit,
 ) {
   const { t } = useI18n();
   const ipc = useIpc();
@@ -70,15 +75,30 @@ export function useTimelinePosition(
   const firstUnread = useAppStore((s) => readingFor(s).firstUnread);
   const lastRead = useAppStore((s) => readingFor(s).lastRead);
   const dialogs = useAppStore((s) => s.settingsOpen || s.quitPromptOpen);
-  const [scroll, setScroll] = useState({ visit: initial, showLatest: !!initial.anchor });
-  const showLatest = scroll.visit === initial ? scroll.showLatest : !!initial.anchor;
+  const [scroll, setScroll] = useState({
+    visit: initial, showLatest: !!initial.anchor, findHit, searched: !!findHit,
+  });
+  if (scroll.visit !== initial || scroll.findHit !== findHit) {
+    const sameVisit = scroll.visit === initial;
+    setScroll({
+      visit: initial, findHit,
+      searched: !!findHit || (sameVisit && scroll.searched),
+      showLatest: !!findHit || (sameVisit ? scroll.showLatest : !!initial.anchor),
+    });
+  }
+  const { showLatest } = scroll;
   const following = useRef(!initial.anchor);
   const restoring = useRef(!!initial.anchor);
   const corrected = useRef<number | null>(null);
   const warned = useRef(false);
 
-  const target = initial.anchor ? positionIndex(items, initial.anchor) : -1;
-  const highlight = initial.jump && initial.jump !== "bottom" ? target : -1;
+  const anchor = findHit ?? initial.anchor;
+  const history = useSearchHistory(archived ? undefined : threadId, replicaItems, anchor);
+  const { items, waiting, loadBody } = history;
+  const target = anchor ? positionIndex(items, anchor) : -1;
+  const jump = scroll.searched ? findHit : initial.jump;
+  const highlight = jump && jump !== "bottom" ? target : -1;
+  const hit = jump && jump !== "bottom" && isSearchHit(jump) ? jump : undefined;
   // Keep only the boundary actually seen in this visit. Manual read and
   // subsequent replies must never resurrect an old saved divider.
   const [seen, setSeen] = useState<{ visit: typeof initial; first: ItemPosition; last: ItemPosition }>();
@@ -93,6 +113,16 @@ export function useTimelinePosition(
     corrected.current = null;
     warned.current = false;
   }, [initial]);
+
+  useLayoutEffect(() => {
+    if (!findHit) return;
+    following.current = false;
+    restoring.current = true;
+    corrected.current = null;
+    warned.current = false;
+    // Closing Find or editing the query leaves the viewport at the last hit.
+    return () => { restoring.current = false; };
+  }, [findHit]);
 
   useLayoutEffect(() => {
     const node = scrollerRef.current;
@@ -119,7 +149,7 @@ export function useTimelinePosition(
       const latestVisible = bottom || rows[items.length - 1].getBoundingClientRect().bottom <= top() + node.clientHeight;
       const replica = useThreadStore.getState().threads[threadId];
       const read = latestVisible && !archived && !activeTurnId && visible(node)
-        && !replica?.needsResync && (!replica || replica.snapshot.items === items)
+        && !replica?.needsResync && (!replica || replica.snapshot.items === replicaItems)
         && useAppStore.getState().activeThreadId === threadId;
       const latest = itemPosition(items.at(-1));
       const first = itemPosition(items[pendingDivider]);
@@ -134,16 +164,28 @@ export function useTimelinePosition(
     };
 
     const align = () => {
+      if (waiting) return;
       if (following.current) {
         node.scrollTop = node.scrollHeight;
-      } else if (restoring.current && initial.anchor && items.length) {
-        const index = target >= 0 ? target : nearest(items, initial.anchor, initial.index);
+      } else if (restoring.current && anchor && items.length) {
+        const index = target >= 0 ? target : nearest(items, anchor, initial.index);
         if (target < 0 && !warned.current) {
           warned.current = true;
           useAppStore.getState().showToast(t("timeline.positionMissing"));
         }
-        const offset = target >= 0 ? initial.offset : 20;
-        node.scrollTop += rows[index].getBoundingClientRect().top - top() - offset;
+        const mark = rows[index].querySelector("mark");
+        // The same ID can refer to a summary. Check the rendered occurrence
+        // because Markdown source offsets differ from visible text offsets.
+        if (hit && target >= 0 && !mark && loadBody) {
+          loadBody();
+          return;
+        }
+        const offset = mark ? Math.round(node.clientHeight * 0.3) : target >= 0 && !findHit ? initial.offset : 20;
+        node.scrollTop += (mark ?? rows[index]).getBoundingClientRect().top - top() - offset;
+        const overflow = mark?.closest("pre, table")?.closest(".overflow-x-auto");
+        if (mark && overflow) {
+          overflow.scrollLeft += mark.getBoundingClientRect().left - overflow.getBoundingClientRect().left - 24;
+        }
       } else {
         return;
       }
@@ -156,7 +198,7 @@ export function useTimelinePosition(
       restoring.current = false;
       following.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48;
       const showLatest = !following.current;
-      setScroll((prev) => prev.visit === initial && prev.showLatest === showLatest ? prev : { visit: initial, showLatest });
+      setScroll((prev) => prev.showLatest === showLatest ? prev : { ...prev, showLatest });
       remember();
     };
     const stopCorrection = () => { restoring.current = false; };
@@ -177,7 +219,7 @@ export function useTimelinePosition(
       window.removeEventListener("focus", remember);
       document.removeEventListener("visibilitychange", remember);
     };
-  }, [items, activeTurnId, threadId, archived, ipc, initial, target, automatic, pendingDivider, needsResync, dialogs, t]);
+  }, [items, anchor, findHit, hit, waiting, loadBody, replicaItems, activeTurnId, threadId, archived, ipc, initial, target, automatic, pendingDivider, needsResync, dialogs, t]);
 
   const scrollToLatest = () => {
     const node = scrollerRef.current;
@@ -187,8 +229,8 @@ export function useTimelinePosition(
     corrected.current = null;
     node.scrollTop = node.scrollHeight;
     node.dispatchEvent(new Event("scroll"));
-    setScroll({ visit: initial, showLatest: false });
+    setScroll((prev) => ({ ...prev, showLatest: false }));
   };
 
-  return { scrollerRef, showLatest, scrollToLatest, highlight, divider, automatic };
+  return { history, hit, scrollerRef, showLatest, scrollToLatest, highlight, divider, automatic };
 }

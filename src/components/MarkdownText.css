@@ -98,3 +98,9 @@
     font-size: 0.88em;
   }
 }
+
+mark {
+  color: #382300;
+  background-color: #ffe187;
+  border-radius: 2px;
+}

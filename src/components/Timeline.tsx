@@ -19,11 +19,14 @@ import {
 } from "lucide-react";
 
 import { useTimelinePosition, type TimelineVisit } from "../hooks/useTimelinePosition";
+import { useFind } from "../hooks/useSearch";
+import { FindBar } from "./FindBar";
 import { useI18n } from "../i18n";
 import { cn } from "../lib/cn";
 import { formatDuration, prettyJson, timestampToMs } from "../lib/format";
 import type {
   Attachment,
+  SearchHit,
   PendingResponse,
   ThreadSnapshot,
   TimelineItem,
@@ -71,6 +74,7 @@ function CollapsibleCard({
   meta,
   actions,
   defaultOpen = false,
+  reveal,
   children,
   testId,
 }: {
@@ -81,10 +85,16 @@ function CollapsibleCard({
   meta?: ReactNode;
   actions?: ReactNode;
   defaultOpen?: boolean;
+  reveal?: SearchHit;
   children: ReactNode;
   testId?: string;
 }) {
   const [open, setOpen] = useState(defaultOpen);
+  const [revealed, setRevealed] = useState<SearchHit>();
+  if (reveal !== revealed) {
+    setRevealed(reveal);
+    if (reveal) setOpen(true);
+  }
   const files = variant === "files";
   return (
     <div data-testid={testId}>
@@ -117,30 +127,37 @@ function CollapsibleCard({
   );
 }
 
-function AttachmentChips({ attachments }: { attachments: Attachment[] }) {
+function AttachmentChips({ attachments, hit }: { attachments: Attachment[]; hit?: SearchHit }) {
   if (attachments.length === 0) return null;
   return (
     <div className="flex flex-wrap gap-1.5">
-      {attachments.map((attachment) => (
-        <span
-          key={attachment.id}
-          className="inline-flex min-w-0 items-center gap-1 text-xs text-muted"
-          title={attachment.path}
-        >
-          <Paperclip className="size-3.5 shrink-0" aria-hidden="true" />
-          <span className="truncate">{attachment.name || attachment.path.split(/[\\/]/).pop()}</span>
-        </span>
-      ))}
+      {attachments.map((attachment, index) => {
+        const name = attachment.name || attachment.path.split(/[\\/]/).pop() || "";
+        return (
+          <span
+            key={attachment.id}
+            className="inline-flex min-w-0 items-center gap-1 text-xs text-muted"
+            title={attachment.path}
+          >
+            <Paperclip className="size-3.5 shrink-0" aria-hidden="true" />
+            <span className="break-all">{hit?.attachmentIndex === index
+              ? <>{name.slice(0, hit.start)}<mark>{name.slice(hit.start, hit.end)}</mark>{name.slice(hit.end)}</>
+              : name}</span>
+          </span>
+        );
+      })}
     </div>
   );
 }
 
 function TimelineItemView({
   item,
+  hit,
   onOpenSubagent,
   onOpenUrl,
 }: {
   item: TimelineItem;
+  hit?: SearchHit;
 } & Pick<TimelineProps, "onOpenSubagent" | "onOpenUrl">) {
   const { t } = useI18n();
   const { kind } = item;
@@ -149,13 +166,13 @@ function TimelineItemView({
     case "userMessage":
       return (
         <div className="ml-auto w-fit max-w-[86%] space-y-2 max-lg:max-w-[90%] rounded-2xl border border-line bg-rail/70 px-4 py-2.5 text-[15px] leading-[1.75]">
-          {kind.text && <MarkdownText text={kind.text} onOpenUrl={onOpenUrl} />}
-          <AttachmentChips attachments={kind.attachments} />
+          {kind.text && <MarkdownText hit={hit?.attachmentIndex == null ? hit : undefined} text={kind.text} onOpenUrl={onOpenUrl} />}
+          <AttachmentChips hit={hit} attachments={kind.attachments} />
         </div>
       );
     case "assistantMessage":
       return kind.text ? (
-        <MarkdownText text={kind.text} onOpenUrl={onOpenUrl} />
+        <MarkdownText hit={hit?.attachmentIndex == null ? hit : undefined} text={kind.text} onOpenUrl={onOpenUrl} />
       ) : (
         <div className="flex items-center gap-1 py-1 text-muted">
           <span className="size-1.5 rounded-full bg-accent relay-pulse" />
@@ -318,12 +335,13 @@ function TimelineItemView({
     case "plan":
       return (
         <CollapsibleCard
+          reveal={hit}
           icon={ListTodo}
           title={t("timeline.plan")}
           defaultOpen
           testId={`plan-${item.id}`}
         >
-          <MarkdownText text={kind.text} onOpenUrl={onOpenUrl} />
+          <MarkdownText hit={hit?.attachmentIndex == null ? hit : undefined} text={kind.text} onOpenUrl={onOpenUrl} />
         </CollapsibleCard>
       );
     case "contextCompaction":
@@ -455,8 +473,9 @@ const messageTime = new Intl.DateTimeFormat(undefined, {
 
 export function Timeline({ snapshot, visit, onOpenSubagent, onRespond, onOpenUrl }: TimelineProps) {
   const { t } = useI18n();
-  const { scrollerRef, showLatest, scrollToLatest, highlight, divider, automatic } =
-    useTimelinePosition(visit, snapshot.items, snapshot.activeTurnId);
+  const find = useFind(visit?.threadId);
+  const { scrollerRef, showLatest, scrollToLatest, highlight, divider, automatic, history, hit } =
+    useTimelinePosition(visit, snapshot.items, snapshot.activeTurnId, find.hit);
   const latest = t(automatic ? "timeline.newMessages" : "timeline.latest");
 
   const respond =
@@ -465,7 +484,7 @@ export function Timeline({ snapshot, visit, onOpenSubagent, onRespond, onOpenUrl
       throw new Error("Pending responses are unavailable");
     });
 
-  return (
+  const timeline = (
     <div className="relative min-h-0 flex-1">
       <div
         ref={scrollerRef}
@@ -474,7 +493,7 @@ export function Timeline({ snapshot, visit, onOpenSubagent, onRespond, onOpenUrl
         data-testid="timeline-scroller"
       >
         <div className="thread-column flex flex-col gap-3.5">
-          {snapshot.items.length === 0 && snapshot.pendingRequests.length === 0 ? (
+          {history.items.length === 0 && snapshot.pendingRequests.length === 0 ? (
             <div className="flex flex-col items-center justify-center px-4 py-16 text-center">
               <div className="flex h-11 w-11 items-center justify-center text-muted">
                 <MessageSquare className="h-5 w-5" aria-hidden="true" />
@@ -488,7 +507,7 @@ export function Timeline({ snapshot, visit, onOpenSubagent, onRespond, onOpenUrl
             </div>
           ) : null}
 
-          {snapshot.items.map((item, index, items) => {
+          {history.items.map((item, index, items) => {
             const previous = items[index - 1];
             const next = items[index + 1];
             const user = item.kind.type === "userMessage";
@@ -497,7 +516,7 @@ export function Timeline({ snapshot, visit, onOpenSubagent, onRespond, onOpenUrl
             const end = !next || next.kind.type === "userMessage" || next.turnId !== item.turnId;
             return (
               <article
-                key={item.id}
+                key={JSON.stringify([item.turnId, item.id])}
                 data-timeline-index={index}
                 data-highlighted={index === highlight || undefined}
                 data-testid={`timeline-item-${item.id}`}
@@ -525,7 +544,7 @@ export function Timeline({ snapshot, visit, onOpenSubagent, onRespond, onOpenUrl
                     ) : null}
                   </div>
                 ) : null}
-                <TimelineItemView item={item} onOpenSubagent={onOpenSubagent} onOpenUrl={onOpenUrl} />
+                <TimelineItemView hit={index === highlight ? hit : undefined} item={item} onOpenSubagent={onOpenSubagent} onOpenUrl={onOpenUrl} />
                 {end && item.kind.type === "assistantMessage" && item.kind.text ? (
                   <div className="row-tools mt-2 -ml-1.5 flex w-fit">
                     <CopyButton label={t("timeline.copy")} text={item.kind.text} />
@@ -557,5 +576,14 @@ export function Timeline({ snapshot, visit, onOpenSubagent, onRespond, onOpenUrl
         </button>
       ) : null}
     </div>
+  );
+
+  return (
+    <>
+      {find.request ? <FindBar find={find} /> : null}
+      {history.waiting && <div className="text-center text-sm text-muted" role="status">{t("common.loading")}</div>}
+      {history.failed && <button type="button" onClick={() => void history.retry()}>{t("thread.refreshHistory")}</button>}
+      {timeline}
+    </>
   );
 }

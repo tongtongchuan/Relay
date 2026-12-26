@@ -2851,6 +2851,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "dirs",
+ "icu_normalizer",
  "log",
  "objc2-foundation",
  "parking_lot",
@@ -2875,6 +2876,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "unicode-segmentation",
  "uuid",
  "windows-sys 0.61.2",
 ]

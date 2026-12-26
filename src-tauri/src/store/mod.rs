@@ -3,6 +3,7 @@ mod drafts;
 mod independent;
 mod queue;
 mod schema;
+mod search;
 mod sidebar;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod staging;
@@ -606,6 +607,12 @@ impl Store {
                 delete_setting(&tx, "last_thread_id")?;
             } else {
                 set_setting(&tx, "last_thread_id", trimmed)?;
+                // Switching to a cached replica bypasses thread_open.
+                tx.execute(
+                    "UPDATE sessions SET last_opened_at=?2 WHERE thread_id=?1
+                    AND thread_id IN (SELECT thread_id FROM visible_sessions WHERE missing=0)",
+                    params![trimmed, now_ms()],
+                )?;
             }
         }
 

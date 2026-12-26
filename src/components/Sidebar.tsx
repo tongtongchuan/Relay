@@ -11,6 +11,7 @@ import {
   ChevronRight,
   Clock3,
   Folder,
+  ListFilter,
   FolderOpen,
   FolderPlus,
   GitFork,
@@ -31,6 +32,7 @@ import {
   X,
 } from "lucide-react";
 
+import { useAppStore } from "../stores/appStore";
 import { isUnread } from "../stores/reading";
 import { primaryPath, independentTarget, projectTarget, sessionTarget, targetKey } from "../lib/conversations";
 import { cn } from "../lib/cn";
@@ -544,8 +546,14 @@ export function Sidebar({
           <kbd aria-hidden="true" className="row-tools ml-auto font-sans text-[11px] font-normal text-muted">{modifier} N</kbd>
         </Button>
 
+        <Button variant="ghost" className="reveal-row mt-0.5 w-full justify-start gap-3 px-1.5 text-[13.5px] text-ink"
+          aria-keyshortcuts="Control+K Meta+K" onClick={() => useAppStore.getState().setSearchOpen(true)}>
+          <Search className="size-4 text-muted" aria-hidden="true" />
+          {t("search.title")}
+          <kbd aria-hidden="true" className="row-tools ml-auto font-sans text-[11px] font-normal text-muted">{modifier} K</kbd>
+        </Button>
         <div className="reveal-row relative mt-0.5">
-          <Search
+          <ListFilter
             className="pointer-events-none absolute left-[7px] top-1/2 size-4 -translate-y-1/2 text-muted"
             aria-hidden="true"
           />
@@ -560,7 +568,7 @@ export function Sidebar({
                 event.currentTarget.blur();
               }
             }}
-            placeholder={t("sidebar.searchPlaceholder")}
+            placeholder={t("search.sidebarFilter")}
             aria-label={t("sidebar.searchPlaceholder")}
             aria-keyshortcuts="/"
             className="h-9 w-full rounded-lg bg-transparent pr-8 pl-[35px] text-[13.5px] text-ink outline-none transition-colors placeholder:text-ink-soft hover:bg-panel-2 focus:bg-panel-2"
