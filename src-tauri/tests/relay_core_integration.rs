@@ -10,8 +10,8 @@ use relay_lib::core::errors::codes;
 use relay_lib::core::events::{CoreEvent, ThreadEvent};
 use relay_lib::core::model::{
     ApprovalPreset, CodexProbe, ConversationTarget, DraftApproval, DraftInput, DraftOptions,
-    Project, ProjectAddResult, SendOutcome, SessionScope, ThreadLifecycleStatus, ThreadOptions,
-    TimelineItemKind,
+    Project, ProjectAddResult, ProjectFolderEdit, ProjectSettingsUpdate, SendOutcome, SessionScope,
+    ThreadLifecycleStatus, ThreadOptions, TimelineItemKind,
 };
 use relay_lib::core::{RelayCore, RelayCoreConfig};
 use relay_lib::shell::events::{BridgeUpdate, EventBridge};
@@ -24,6 +24,37 @@ struct Harness {
 }
 
 impl Harness {
+    fn messages(&self) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(self._dir.path().join("fake-codex.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter_map(|entry| entry.get("message").cloned())
+            .collect()
+    }
+
+    fn request_messages(&self, method: &str) -> Vec<serde_json::Value> {
+        self.messages()
+            .into_iter()
+            .filter(|message| {
+                message.get("method").and_then(serde_json::Value::as_str) == Some(method)
+                    && message.get("id").is_some()
+            })
+            .collect()
+    }
+
+    fn requests_for_thread(&self, method: &str, thread_id: &str) -> Vec<serde_json::Value> {
+        self.request_messages(method)
+            .into_iter()
+            .filter(|message| {
+                message["params"]
+                    .get("threadId")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(thread_id)
+            })
+            .collect()
+    }
+
     fn last_turn_start(&self) -> serde_json::Value {
         let log = std::fs::read_to_string(self._dir.path().join("fake-codex.jsonl")).unwrap();
         let last_start = log
@@ -1782,11 +1813,17 @@ async fn paused_delivery_plan_check() -> (Harness, String) {
     )
     .await
     .unwrap();
+    release_turn_and_wait_for_plan(&h, id).await;
+    (h, first.thread_id)
+}
+
+async fn release_turn_and_wait_for_plan(h: &Harness, id: &str) {
+    let state = h._dir.path().join("state");
     std::fs::remove_file(state.join("release-plan")).unwrap();
-    let mut events = core.subscribe_events();
+    let mut events = h.core.subscribe_events();
     std::fs::write(state.join("release-turn"), "").unwrap();
     wait_for_status(&mut events, id, ThreadLifecycleStatus::Idle).await;
-    // Separate the option edit's validation from auto-delivery's second lookup.
+    // Separate initial Plan validation from auto-delivery's second lookup.
     let log = h._dir.path().join("fake-codex.jsonl");
     tokio::time::timeout(Duration::from_secs(3), async {
         while std::fs::read_to_string(&log)
@@ -1800,7 +1837,6 @@ async fn paused_delivery_plan_check() -> (Harness, String) {
     })
     .await
     .unwrap();
-    (h, first.thread_id)
 }
 
 #[tokio::test]
@@ -2229,6 +2265,7 @@ async fn independent_zero_projects_restart_double_send_and_shared_fork_lifetime(
         input.attachments[0].path
     );
     assert_eq!(turn["params"]["collaborationMode"]["mode"], "plan");
+    fs::write(path.join("README.md"), "notes").unwrap();
     assert_eq!(
         h.core.search_files(&session, "README").await.unwrap()[0].root,
         location.cwd
@@ -3075,5 +3112,1603 @@ async fn one_project_draft_revision_cannot_start_two_conversations() {
     assert_eq!(duplicate.unwrap_err().code, codes::THREAD_NOT_READY);
     assert!(h.core.held_drafts(&target).unwrap().is_empty());
     assert_eq!(h.core.get_draft(&target).await.unwrap(), Some(newer));
+    h.core.shutdown().await.unwrap();
+}
+
+fn normalized_dir(path: &Path) -> String {
+    relay_lib::core::directories::normalize_directory(path.to_str().unwrap()).unwrap()
+}
+
+async fn add_extra_folder(h: &Harness, project: &Project, make_primary: bool) -> Project {
+    let extra = h._dir.path().join("extra");
+    std::fs::create_dir(&extra).unwrap();
+    h.core
+        .update_project_settings(ProjectSettingsUpdate {
+            project_id: project.id,
+            display_name: project.display_name.clone(),
+            expected_folder_revision: project.folder_revision,
+            folders: vec![
+                folder_edit(
+                    Some(&project.primary_folder_id),
+                    &project.folders[0].path,
+                    !make_primary,
+                ),
+                folder_edit(None, normalized_dir(&extra), make_primary),
+            ],
+        })
+        .await
+        .unwrap()
+}
+
+fn folder_edit(id: Option<&str>, path: impl Into<String>, primary: bool) -> ProjectFolderEdit {
+    ProjectFolderEdit {
+        id: id.map(str::to_owned),
+        path: path.into(),
+        primary,
+    }
+}
+
+fn edit_folders(project: &Project, primary_index: usize) -> ProjectSettingsUpdate {
+    ProjectSettingsUpdate {
+        project_id: project.id,
+        display_name: project.display_name.clone(),
+        expected_folder_revision: project.folder_revision,
+        folders: project
+            .folders
+            .iter()
+            .enumerate()
+            .map(|(index, folder)| {
+                folder_edit(Some(&folder.id), &folder.path, index == primary_index)
+            })
+            .collect(),
+    }
+}
+
+async fn wait_for_pause(state: &Path) {
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while !state.join("paused").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn wait_for_turn_requests(
+    h: &Harness,
+    thread_id: &str,
+    count: usize,
+) -> Vec<serde_json::Value> {
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let requests = h.requests_for_thread("turn/start", thread_id);
+            if requests.len() >= count {
+                return requests;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {count} turn/start for {thread_id}"))
+}
+
+// The fixture logs turn/start before replying. The preceding turn may still
+// appear idle while the queued turn is awaiting acknowledgement.
+async fn wait_for_idle_and_empty_queue(core: &Arc<RelayCore>, thread_id: &str) {
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            if core.open_thread(thread_id).await.is_ok_and(|snapshot| {
+                snapshot.status == ThreadLifecycleStatus::Idle && snapshot.queue.is_empty()
+            }) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {thread_id} to finish and drain its queue"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn project_rename_keeps_trailing_spaces_in_folder_paths() {
+    let (h, path) = harness("complete").await;
+    let spaced = path.with_file_name("project ");
+    std::fs::create_dir(&spaced).unwrap();
+    let project = add_project(&h.core, &spaced).await;
+    let saved = h
+        .core
+        .update_project_settings(ProjectSettingsUpdate {
+            project_id: project.id,
+            display_name: "  New name  ".into(),
+            expected_folder_revision: project.folder_revision,
+            folders: vec![folder_edit(
+                Some(&project.primary_folder_id),
+                &project.folders[0].path,
+                true,
+            )],
+        })
+        .await
+        .unwrap();
+    assert_eq!(saved.display_name, "New name");
+    assert_eq!(saved.folders, project.folders);
+    assert_eq!(saved.folder_revision, project.folder_revision);
+    h.core.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn project_rename_rejects_redirected_folder_until_explicit_relocation() {
+    let (h, path) = harness("complete").await;
+    let project = add_project(&h.core, &path).await;
+    let other = h._dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::rename(&path, h._dir.path().join("moved")).unwrap();
+    std::os::unix::fs::symlink(&other, &path).unwrap();
+    let mut update = ProjectSettingsUpdate {
+        project_id: project.id,
+        display_name: "New name".into(),
+        expected_folder_revision: project.folder_revision,
+        folders: vec![folder_edit(
+            Some(&project.primary_folder_id),
+            &project.folders[0].path,
+            true,
+        )],
+    };
+    let error = h
+        .core
+        .update_project_settings(update.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, codes::PROJECT_PATH_INVALID);
+    assert_eq!(error.detail.as_ref(), Some(&project.folders[0].path));
+    assert_eq!(
+        h.core.list_projects().await.unwrap(),
+        std::slice::from_ref(&project)
+    );
+    update.folders[0].path = normalized_dir(&other);
+    let relocated = h.core.update_project_settings(update).await.unwrap();
+    assert_eq!(relocated.primary_folder_id, project.primary_folder_id);
+    assert_eq!(relocated.folders[0].path, normalized_dir(&other));
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_settings_validate_atomically_and_allow_shared_folders() {
+    use std::fs;
+    let (h, project_dir) = harness("complete").await;
+    let core = &h.core;
+    let project = add_project(core, &project_dir).await;
+    assert_eq!(project.folder_revision, 1);
+    assert_eq!(project.folders.len(), 1);
+    let primary_id = project.primary_folder_id.clone();
+    let primary = project.folders[0].path.clone();
+    assert_eq!(primary, normalized_dir(&project_dir));
+
+    let extra = h._dir.path().join("extra");
+    let nested = h._dir.path().join("nested");
+    fs::create_dir(&extra).unwrap();
+    fs::create_dir(&nested).unwrap();
+    let extra = normalized_dir(&extra);
+    let nested = normalized_dir(&nested);
+
+    let saved = core
+        .update_project_settings(ProjectSettingsUpdate {
+            project_id: project.id,
+            display_name: "  Research project  ".into(),
+            expected_folder_revision: 1,
+            folders: vec![
+                folder_edit(Some(&primary_id), primary.clone(), true),
+                folder_edit(None, extra.clone(), false),
+                folder_edit(None, nested.clone(), false),
+            ],
+        })
+        .await
+        .unwrap();
+    assert_eq!(saved.display_name, "Research project");
+    assert_eq!(saved.folder_revision, 2);
+    assert_eq!(saved.primary_folder_id, primary_id);
+    assert_eq!(
+        saved
+            .folders
+            .iter()
+            .map(|folder| folder.path.as_str())
+            .collect::<Vec<_>>(),
+        vec![primary.as_str(), extra.as_str(), nested.as_str()]
+    );
+    assert_eq!(saved.folders[0].id, primary_id);
+    assert_ne!(saved.folders[1].id, saved.folders[2].id);
+    let location = core
+        .resolve_target(&ConversationTarget::project(project.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        location.roots,
+        vec![primary.clone(), extra.clone(), nested.clone()]
+    );
+    assert_eq!(location.available_roots, location.roots);
+    assert!(location.unavailable_roots.is_empty());
+    assert_eq!(location.cwd, primary);
+    assert_eq!(location.folder_revision, Some(2));
+
+    // A stale page cannot overwrite the committed revision nor partially apply.
+    let stale = core
+        .update_project_settings(ProjectSettingsUpdate {
+            project_id: project.id,
+            display_name: "Stale".into(),
+            expected_folder_revision: 1,
+            folders: vec![folder_edit(Some(&primary_id), primary.clone(), true)],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(stale.code, codes::PROJECT_CONFLICT);
+    let committed = core
+        .list_projects()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|item| item.id == project.id)
+        .unwrap();
+    assert_eq!(committed.display_name, "Research project");
+
+    // Same canonical path is rejected, including dot segments and symlinks.
+    let duplicate = core
+        .update_project_settings(ProjectSettingsUpdate {
+            project_id: project.id,
+            display_name: "Duplicate".into(),
+            expected_folder_revision: 2,
+            folders: vec![
+                folder_edit(Some(&primary_id), primary.clone(), true),
+                folder_edit(Some(&saved.folders[1].id), extra.clone(), false),
+                folder_edit(None, format!("{extra}/."), false),
+            ],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(duplicate.code, codes::PROJECT_ALREADY_EXISTS);
+
+    #[cfg(unix)]
+    {
+        let alias = h._dir.path().join("extra-alias");
+        std::os::unix::fs::symlink(&extra, &alias).unwrap();
+        let duplicate = core
+            .update_project_settings(ProjectSettingsUpdate {
+                project_id: project.id,
+                display_name: "Duplicate alias".into(),
+                expected_folder_revision: 2,
+                folders: vec![
+                    folder_edit(Some(&primary_id), primary.clone(), true),
+                    folder_edit(Some(&saved.folders[1].id), extra.clone(), false),
+                    folder_edit(None, alias.to_str().unwrap(), false),
+                ],
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(duplicate.code, codes::PROJECT_ALREADY_EXISTS);
+    }
+
+    let missing = h._dir.path().join("missing");
+    let invalid = core
+        .update_project_settings(ProjectSettingsUpdate {
+            project_id: project.id,
+            display_name: "Invalid".into(),
+            expected_folder_revision: 2,
+            folders: vec![
+                folder_edit(Some(&primary_id), primary.clone(), true),
+                folder_edit(None, missing.to_str().unwrap(), false),
+            ],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(invalid.code, codes::PROJECT_PATH_INVALID);
+    assert_eq!(invalid.detail.as_deref(), missing.to_str());
+
+    for (display_name, folders) in [
+        (
+            "No primary",
+            vec![
+                folder_edit(Some(&primary_id), primary.clone(), false),
+                folder_edit(Some(&saved.folders[1].id), extra.clone(), false),
+            ],
+        ),
+        (
+            "Two primaries",
+            vec![
+                folder_edit(Some(&primary_id), primary.clone(), true),
+                folder_edit(Some(&saved.folders[1].id), extra.clone(), true),
+            ],
+        ),
+        ("No folders", Vec::new()),
+        (
+            "Empty name",
+            vec![folder_edit(Some(&primary_id), primary.clone(), true)],
+        ),
+    ] {
+        let error = core
+            .update_project_settings(ProjectSettingsUpdate {
+                project_id: project.id,
+                display_name: if display_name == "Empty name" {
+                    "  ".into()
+                } else {
+                    display_name.into()
+                },
+                expected_folder_revision: 2,
+                folders,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, codes::INVALID_REQUEST, "{display_name}");
+    }
+    // None of the rejected saves changed the committed state.
+    let unchanged = core
+        .list_projects()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|item| item.id == project.id)
+        .unwrap();
+    assert_eq!(unchanged.folder_revision, 2);
+    assert_eq!(unchanged.folders.len(), 3);
+
+    // Renaming only does not advance the folder revision.
+    let renamed = core
+        .update_project_settings(ProjectSettingsUpdate {
+            project_id: project.id,
+            display_name: "Only renamed".into(),
+            expected_folder_revision: 2,
+            folders: saved
+                .folders
+                .iter()
+                .map(|folder| {
+                    folder_edit(
+                        Some(&folder.id),
+                        folder.path.clone(),
+                        folder.id == primary_id,
+                    )
+                })
+                .collect(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(renamed.display_name, "Only renamed");
+    assert_eq!(renamed.folder_revision, 2);
+
+    // A shared folder may belong to another project as well.
+    let ProjectAddResult::Added { project: shared } = core.add_project(&extra, None).await.unwrap()
+    else {
+        panic!("expected a new project sharing the extra folder");
+    };
+    assert_ne!(shared.id, project.id);
+    assert_eq!(shared.folders.len(), 1);
+    assert_eq!(shared.folders[0].path, extra);
+    assert_eq!(core.list_projects().await.unwrap().len(), 2);
+
+    // Switching primary preserves folder ids and updates the resolved cwd.
+    let snapshot_after_switch = core
+        .update_project_settings(ProjectSettingsUpdate {
+            project_id: project.id,
+            display_name: "Only renamed".into(),
+            expected_folder_revision: 2,
+            folders: vec![
+                folder_edit(Some(&primary_id), primary.clone(), false),
+                folder_edit(Some(&renamed.folders[1].id), extra.clone(), true),
+                folder_edit(Some(&renamed.folders[2].id), nested.clone(), false),
+            ],
+        })
+        .await
+        .unwrap();
+    assert_eq!(snapshot_after_switch.folder_revision, 3);
+    assert_eq!(
+        snapshot_after_switch.primary_folder_id,
+        renamed.folders[1].id
+    );
+    assert_eq!(snapshot_after_switch.folders[0].id, primary_id);
+    let location = core
+        .resolve_target(&ConversationTarget::project(project.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(location.cwd, extra);
+    assert_eq!(location.folder_revision, Some(3));
+
+    // Removing the former primary after selecting another primary keeps disk files.
+    let removed_old = core
+        .update_project_settings(ProjectSettingsUpdate {
+            project_id: project.id,
+            display_name: "Only renamed".into(),
+            expected_folder_revision: 3,
+            folders: vec![
+                folder_edit(Some(&renamed.folders[1].id), extra.clone(), true),
+                folder_edit(Some(&renamed.folders[2].id), nested.clone(), false),
+            ],
+        })
+        .await
+        .unwrap();
+    assert_eq!(removed_old.folder_revision, 4);
+    assert_eq!(removed_old.folders.len(), 2);
+    assert!(Path::new(&primary).is_dir());
+    let location = core
+        .resolve_target(&ConversationTarget::project(project.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(location.cwd, extra);
+    assert_eq!(location.roots, vec![extra.clone(), nested.clone()]);
+    assert_eq!(location.available_roots, location.roots);
+
+    // Codex defaults are read with the new primary folder.
+    let defaults = core
+        .codex_defaults(&ConversationTarget::project(project.id))
+        .await
+        .unwrap();
+    assert_eq!(defaults.model.as_deref(), Some("gpt-5-mini"));
+    let reads = h.request_messages("config/read");
+    assert_eq!(reads.last().unwrap()["params"]["cwd"], extra);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn multi_root_search_returns_unique_absolute_paths_and_sends_exact_reference_text() {
+    use std::fs;
+    let (h, project_dir) = harness("complete").await;
+    let core = &h.core;
+    let project = add_project(core, &project_dir).await;
+    let primary = project.folders[0].path.clone();
+    let extra = h._dir.path().join("extra");
+    let extra_sub = extra.join("sub");
+    fs::create_dir_all(&extra_sub).unwrap();
+    let extra = normalized_dir(&extra);
+    let extra_sub = normalized_dir(&extra_sub);
+    for dir in [&primary, &extra, &extra_sub] {
+        fs::write(Path::new(dir).join("same.md"), "notes").unwrap();
+    }
+    fs::write(Path::new(&primary).join("报告 2026.md"), "primary report").unwrap();
+    fs::write(Path::new(&extra_sub).join("报告 2026.md"), "extra report").unwrap();
+    #[cfg(unix)]
+    fs::write(Path::new(&primary).join("quote\"name.txt"), "quote").unwrap();
+    core.update_project_settings(ProjectSettingsUpdate {
+        project_id: project.id,
+        display_name: project.display_name.clone(),
+        expected_folder_revision: 1,
+        folders: vec![
+            folder_edit(Some(&project.primary_folder_id), primary.clone(), true),
+            folder_edit(None, extra.clone(), false),
+            folder_edit(None, extra_sub.clone(), false),
+        ],
+    })
+    .await
+    .unwrap();
+
+    let target = ConversationTarget::project(project.id);
+    let same = core.search_files(&target, "same").await.unwrap();
+    assert_eq!(same.len(), 3);
+    let mut absolute = same
+        .iter()
+        .map(|file| file.absolute_path.clone())
+        .collect::<Vec<_>>();
+    absolute.sort();
+    absolute.dedup();
+    assert_eq!(absolute.len(), 3);
+    let nested_hit = same
+        .iter()
+        .find(|file| file.absolute_path == Path::new(&extra_sub).join("same.md").to_str().unwrap())
+        .unwrap();
+    assert_eq!(nested_hit.root, extra_sub);
+    assert_eq!(nested_hit.path, "same.md");
+    let primary_hit = same
+        .iter()
+        .find(|file| file.absolute_path == Path::new(&primary).join("same.md").to_str().unwrap())
+        .unwrap();
+    assert_eq!(primary_hit.root, primary);
+    assert_eq!(primary_hit.path, "same.md");
+    let search_request = h.request_messages("fuzzyFileSearch").pop().unwrap();
+    assert_eq!(
+        search_request["params"]["roots"],
+        serde_json::json!([primary, extra, extra_sub])
+    );
+
+    let report = core.search_files(&target, "报告 2026").await.unwrap();
+    assert_eq!(report.len(), 2);
+    assert!(report.iter().any(|file| {
+        file.file_name == "报告 2026.md"
+            && file.root == extra_sub
+            && file.path == "报告 2026.md"
+            && file.absolute_path == Path::new(&extra_sub).join("报告 2026.md").to_str().unwrap()
+    }));
+    #[cfg(unix)]
+    {
+        let quoted = core.search_files(&target, "quote").await.unwrap();
+        assert_eq!(quoted.len(), 1);
+        assert_eq!(quoted[0].file_name, "quote\"name.txt");
+        assert_eq!(
+            quoted[0].absolute_path,
+            Path::new(&primary)
+                .join("quote\"name.txt")
+                .to_str()
+                .unwrap()
+        );
+    }
+
+    // A session in the project resolves the same multi-root scope.
+    let mut events = core.subscribe_events();
+    let snapshot = core
+        .start_thread(
+            &target,
+            DraftInput {
+                text: "start".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let thread_id = snapshot.thread_id.clone();
+    wait_for_status(&mut events, &thread_id, ThreadLifecycleStatus::Idle).await;
+    core.search_files(&ConversationTarget::session(&thread_id), "same")
+        .await
+        .unwrap();
+    let session_search = h.request_messages("fuzzyFileSearch").pop().unwrap();
+    assert_eq!(
+        session_search["params"]["roots"],
+        serde_json::json!([primary, extra, extra_sub])
+    );
+
+    // @ references are plain forwarded text; ensure exact quoted paths reach Codex.
+    let reference = format!(
+        "@\"{}\"",
+        Path::new(&extra_sub).join("报告 2026.md").display()
+    );
+    core.save_draft(
+        &target,
+        DraftInput {
+            text: format!("read {reference}"),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    core.send_message(&thread_id, &format!("read {reference}"), &[])
+        .await
+        .unwrap();
+    wait_for_turn_requests(&h, &thread_id, 2).await;
+    wait_for_idle_and_empty_queue(core, &thread_id).await;
+    let turn = h.last_turn_start();
+    let input = &turn["message"]["params"]["input"][0]["text"];
+    assert_eq!(input.as_str(), Some(format!("read {reference}").as_str()));
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn every_permission_preset_uses_all_project_roots_across_lifecycle() {
+    use std::fs;
+    let (mut h, project_dir) = harness("complete").await;
+    let project = add_project(&h.core, &project_dir).await;
+    let primary = project.folders[0].path.clone();
+    let saved = add_extra_folder(&h, &project, false).await;
+    let extra = saved.folders[1].path.clone();
+    let roots = vec![primary.clone(), extra.clone()];
+
+    let presets = [
+        (ApprovalPreset::CodexDefault, None),
+        (
+            ApprovalPreset::ReadOnly,
+            Some(("readOnly", "on-request", "user")),
+        ),
+        (
+            ApprovalPreset::WorkspaceWrite,
+            Some(("workspaceWrite", "on-request", "user")),
+        ),
+        (
+            ApprovalPreset::AutoReview,
+            Some(("workspaceWrite", "on-request", "auto_review")),
+        ),
+        (
+            ApprovalPreset::FullAccess,
+            Some(("dangerFullAccess", "never", "user")),
+        ),
+    ];
+    let hold = h._dir.path().join("state").join("hold");
+    let mut events = h.core.subscribe_events();
+    let mut threads = Vec::new();
+    for (preset, expected) in presets {
+        let assert_request = |params: &serde_json::Value, turn: bool| {
+            assert_eq!(params["cwd"], primary, "{preset:?}");
+            assert_eq!(
+                params["runtimeWorkspaceRoots"],
+                serde_json::json!(roots),
+                "{preset:?}"
+            );
+            if let Some((sandbox, policy, reviewer)) = expected {
+                assert_eq!(params["approvalPolicy"], policy, "{preset:?}");
+                assert_eq!(params["approvalsReviewer"], reviewer, "{preset:?}");
+                if turn {
+                    let actual = &params["sandboxPolicy"];
+                    assert_eq!(actual["type"], sandbox, "{preset:?}");
+                    if sandbox == "workspaceWrite" {
+                        assert_eq!(
+                            actual["writableRoots"],
+                            serde_json::json!(roots),
+                            "{preset:?}"
+                        );
+                    } else {
+                        assert!(actual.get("writableRoots").is_none(), "{preset:?}");
+                    }
+                } else {
+                    assert_eq!(params["sandbox"], "read-only", "{preset:?}");
+                }
+            } else {
+                for key in [
+                    "sandbox",
+                    "sandboxPolicy",
+                    "approvalPolicy",
+                    "approvalsReviewer",
+                ] {
+                    assert!(params.get(key).is_none(), "unexpected {key} for {preset:?}");
+                }
+            }
+        };
+        fs::write(&hold, "").unwrap();
+        let snapshot = h
+            .core
+            .start_thread(
+                &ConversationTarget::project(project.id),
+                DraftInput {
+                    text: format!("start {preset:?}"),
+                    options: DraftOptions {
+                        approval_preset: Some(DraftApproval::Preset(preset)),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let thread_id = snapshot.thread_id.clone();
+        wait_for_status(&mut events, &thread_id, ThreadLifecycleStatus::Running).await;
+        let start = h.request_messages("thread/start").pop().unwrap();
+        assert_request(&start["params"], false);
+        let first_turns = h.requests_for_thread("turn/start", &thread_id);
+        assert_eq!(first_turns.len(), 1, "{preset:?}");
+        assert_request(&first_turns[0]["params"], true);
+
+        // Queue delivery when the turn ends uses the same roots and preset.
+        h.core
+            .queue_message(&thread_id, &format!("queued {preset:?}"), &[], "turn-1")
+            .await
+            .unwrap();
+        fs::remove_file(&hold).unwrap();
+        h.core.interrupt_thread(&thread_id).await.unwrap();
+        let turns = wait_for_turn_requests(&h, &thread_id, 2).await;
+        let queued = &turns[1]["params"];
+        assert_request(queued, true);
+        assert!(
+            queued["input"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("queued")
+        );
+        wait_for_idle_and_empty_queue(&h.core, &thread_id).await;
+
+        // A direct send also carries every root and the selected preset.
+        h.core
+            .send_message(&thread_id, &format!("direct {preset:?}"), &[])
+            .await
+            .unwrap();
+        let turns = wait_for_turn_requests(&h, &thread_id, 3).await;
+        assert_request(&turns[2]["params"], true);
+        wait_for_idle_and_empty_queue(&h.core, &thread_id).await;
+        threads.push((thread_id, preset));
+    }
+
+    // Resume and fork after a process restart both receive the full folder scope.
+    h.restart("complete").await;
+    for (thread_id, preset) in &threads {
+        let snapshot = h.core.open_thread(thread_id).await.unwrap();
+        assert_eq!(snapshot.folder_revision, Some(2), "{preset:?}");
+        let resume = h
+            .requests_for_thread("thread/resume", thread_id)
+            .pop()
+            .unwrap();
+        assert_eq!(resume["params"]["cwd"], primary, "{preset:?}");
+        assert_eq!(
+            resume["params"]["runtimeWorkspaceRoots"],
+            serde_json::json!(roots),
+            "{preset:?}"
+        );
+        if *preset == ApprovalPreset::CodexDefault {
+            assert!(resume["params"].get("sandbox").is_none(), "{preset:?}");
+        } else {
+            assert_eq!(resume["params"]["sandbox"], "read-only", "{preset:?}");
+        }
+
+        let forked = h.core.fork_thread(thread_id).await.unwrap();
+        assert_eq!(forked.project_id, Some(project.id), "{preset:?}");
+        assert_eq!(forked.folder_revision, Some(2), "{preset:?}");
+        let fork = h
+            .requests_for_thread("thread/fork", thread_id)
+            .pop()
+            .unwrap();
+        assert_eq!(fork["params"]["cwd"], primary, "{preset:?}");
+        assert_eq!(
+            fork["params"]["runtimeWorkspaceRoots"],
+            serde_json::json!(roots),
+            "{preset:?}"
+        );
+        if *preset == ApprovalPreset::CodexDefault {
+            assert!(fork["params"].get("sandbox").is_none(), "{preset:?}");
+        } else {
+            assert_eq!(fork["params"]["sandbox"], "read-only", "{preset:?}");
+        }
+    }
+
+    // Opening a subagent shares the root thread's resolved folder scope even
+    // when it takes the resume path for an empty child rollout.
+    let (first_thread, _) = &threads[0];
+    h.add_child(first_thread);
+    let child_path = h._dir.path().join("state").join("thread-child.json");
+    let mut child: serde_json::Value =
+        serde_json::from_slice(&fs::read(&child_path).unwrap()).unwrap();
+    child["turns"] = serde_json::json!([]);
+    fs::write(&child_path, child.to_string()).unwrap();
+    let subagent = h
+        .core
+        .open_subagent(first_thread, "thread-child")
+        .await
+        .unwrap();
+    assert!(subagent.read_only);
+    assert_eq!(subagent.folder_revision, Some(2));
+    let child_resume = h
+        .requests_for_thread("thread/resume", "thread-child")
+        .pop()
+        .unwrap();
+    assert_eq!(child_resume["params"]["cwd"], primary);
+    assert_eq!(
+        child_resume["params"]["runtimeWorkspaceRoots"],
+        serde_json::json!(roots)
+    );
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn unavailable_folders_are_excluded_relocated_and_never_widen_access() {
+    use std::fs;
+    let (h, project_dir) = harness("complete").await;
+    let core = &h.core;
+    let project = add_project(core, &project_dir).await;
+    let primary = project.folders[0].path.clone();
+    let saved = add_extra_folder(&h, &project, false).await;
+    let extra = saved.folders[1].path.clone();
+    assert_eq!(saved.folder_revision, 2);
+    let extra_id = saved.folders[1].id.clone();
+    fs::write(Path::new(&primary).join("README.md"), "readme").unwrap();
+
+    // An offline extra folder is reported and excluded, while primary still works.
+    let parked = h._dir.path().join("extra-parked");
+    fs::rename(&extra, &parked).unwrap();
+    let location = core
+        .resolve_target(&ConversationTarget::project(project.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(location.roots, vec![primary.clone(), extra.clone()]);
+    assert_eq!(location.available_roots, vec![primary.clone()]);
+    assert_eq!(location.unavailable_roots, vec![extra.clone()]);
+    core.search_files(&ConversationTarget::project(project.id), "README")
+        .await
+        .unwrap();
+    let search = h.request_messages("fuzzyFileSearch").pop().unwrap();
+    assert_eq!(search["params"]["roots"], serde_json::json!([primary]));
+
+    fs::write(h._dir.path().join("state/release-cwd"), "").unwrap();
+    let mut events = core.subscribe_events();
+    let snapshot = core
+        .start_thread(
+            &ConversationTarget::project(project.id),
+            DraftInput {
+                text: "start with offline extra".into(),
+                options: DraftOptions {
+                    approval_preset: Some(DraftApproval::Preset(ApprovalPreset::WorkspaceWrite)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let thread_id = snapshot.thread_id.clone();
+    wait_for_status(&mut events, &thread_id, ThreadLifecycleStatus::Idle).await;
+    let start = h.request_messages("thread/start").pop().unwrap();
+    assert_eq!(
+        start["params"]["runtimeWorkspaceRoots"],
+        serde_json::json!([primary])
+    );
+    let first_turn = &h.requests_for_thread("turn/start", &thread_id)[0]["params"];
+    assert_eq!(
+        first_turn["runtimeWorkspaceRoots"],
+        serde_json::json!([primary])
+    );
+    assert_eq!(
+        first_turn["sandboxPolicy"]["writableRoots"],
+        serde_json::json!([primary])
+    );
+
+    // Restoring the folder makes it available again on the next turn.
+    fs::rename(&parked, &extra).unwrap();
+    core.send_message(&thread_id, "after extra returns", &[])
+        .await
+        .unwrap();
+    let turns = wait_for_turn_requests(&h, &thread_id, 2).await;
+    assert_eq!(
+        turns[1]["params"]["runtimeWorkspaceRoots"],
+        serde_json::json!([primary, extra])
+    );
+    assert_eq!(
+        turns[1]["params"]["sandboxPolicy"]["writableRoots"],
+        serde_json::json!([primary, extra])
+    );
+    wait_for_idle_and_empty_queue(core, &thread_id).await;
+    let turns_before_missing_primary = h.requests_for_thread("turn/start", &thread_id).len();
+
+    // Primary going offline blocks execution instead of silently falling back to extra.
+    let primary_parked = h._dir.path().join("primary-parked");
+    fs::rename(&primary, &primary_parked).unwrap();
+    let location = core
+        .resolve_target(&ConversationTarget::project(project.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(location.cwd, primary);
+    assert!(location.unavailable_roots.contains(&primary));
+    let error = core
+        .send_message(&thread_id, "blocked while primary missing", &[])
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, codes::PROJECT_PATH_INVALID);
+    assert_eq!(error.detail.as_deref(), Some(primary.as_str()));
+    assert_eq!(
+        h.requests_for_thread("turn/start", &thread_id).len(),
+        turns_before_missing_primary
+    );
+    let search_error = core
+        .search_files(&ConversationTarget::project(project.id), "README")
+        .await
+        .unwrap_err();
+    assert_eq!(search_error.code, codes::PROJECT_PATH_INVALID);
+
+    // Relocating the primary folder keeps its id and restores availability.
+    let replacement_dir = h._dir.path().join("primary-replacement");
+    fs::create_dir(&replacement_dir).unwrap();
+    let replacement = normalized_dir(&replacement_dir);
+    let recovered = core
+        .update_project_settings(ProjectSettingsUpdate {
+            project_id: project.id,
+            display_name: project.display_name.clone(),
+            expected_folder_revision: 2,
+            folders: vec![
+                folder_edit(Some(&project.primary_folder_id), replacement.clone(), true),
+                folder_edit(Some(&extra_id), extra.clone(), false),
+            ],
+        })
+        .await
+        .unwrap();
+    assert_eq!(recovered.folder_revision, 3);
+    assert_eq!(recovered.primary_folder_id, project.primary_folder_id);
+    let location = core
+        .resolve_target(&ConversationTarget::project(project.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(location.cwd, replacement);
+    assert_eq!(
+        location.available_roots,
+        vec![replacement.clone(), extra.clone()]
+    );
+    assert!(location.unavailable_roots.is_empty());
+    core.send_message(&thread_id, "after primary relocation", &[])
+        .await
+        .unwrap();
+    let turns = wait_for_turn_requests(&h, &thread_id, turns_before_missing_primary + 1).await;
+    let moved = &turns.last().unwrap()["params"];
+    assert_eq!(moved["cwd"], replacement);
+    assert_eq!(
+        moved["runtimeWorkspaceRoots"],
+        serde_json::json!([replacement, extra])
+    );
+    assert_eq!(
+        moved["sandboxPolicy"]["writableRoots"],
+        serde_json::json!([replacement, extra])
+    );
+    wait_for_idle_and_empty_queue(core, &thread_id).await;
+    assert!(primary_parked.is_dir());
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_queue_rechecks_both_root_lists_after_plan_lookup() {
+    let (h, path) = harness("slow_plan").await;
+    let single = add_project(&h.core, &path).await;
+    let project = add_extra_folder(&h, &single, false).await;
+    let primary = &project.folders[0].path;
+    let state = h._dir.path().join("state");
+    std::fs::write(state.join("release-plan"), "").unwrap();
+    let mut input = message("first");
+    input.options.plan_mode = true;
+    input.options.approval_preset = Some(DraftApproval::Preset(ApprovalPreset::WorkspaceWrite));
+    let first = h
+        .core
+        .start_thread(&ConversationTarget::project(project.id), input)
+        .await
+        .unwrap();
+    let id = &first.thread_id;
+    h.core
+        .queue_message(id, "queued", &[], "turn-1")
+        .await
+        .unwrap();
+    release_turn_and_wait_for_plan(&h, id).await;
+    h.core
+        .update_project_settings(ProjectSettingsUpdate {
+            project_id: project.id,
+            display_name: project.display_name.clone(),
+            expected_folder_revision: project.folder_revision,
+            folders: vec![folder_edit(Some(&project.primary_folder_id), primary, true)],
+        })
+        .await
+        .unwrap();
+    assert!(Path::new(&project.folders[1].path).is_dir());
+    std::fs::write(state.join("release-plan"), "").unwrap();
+    let turns = wait_for_turn_requests(&h, id, 2).await;
+    let params = &turns[1]["params"];
+    assert_eq!(params["cwd"], *primary);
+    assert_eq!(
+        params["runtimeWorkspaceRoots"],
+        serde_json::json!([primary])
+    );
+    assert_eq!(
+        params["sandboxPolicy"]["writableRoots"],
+        serde_json::json!([primary])
+    );
+    wait_for_idle_and_empty_queue(&h.core, id).await;
+    assert!(h.core.open_thread(id).await.unwrap().queue.is_empty());
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_queue_releases_claim_if_primary_changes_during_plan_lookup() {
+    let (h, id) = paused_delivery_plan_check().await;
+    let project = h.core.list_projects().await.unwrap().pop().unwrap();
+    let changed = add_extra_folder(&h, &project, true).await;
+    let mut events = h.core.subscribe_events();
+    std::fs::write(h._dir.path().join("state/release-plan"), "").unwrap();
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Error).await;
+    assert_eq!(h.count_rpc("turn/start"), 1);
+    let snapshot = h.core.open_thread(&id).await.unwrap();
+    assert_eq!(snapshot.queue.len(), 1);
+    assert_eq!(snapshot.queue[0].text, "keep me");
+    assert!(!snapshot.queue[0].delivery_uncertain);
+
+    h.core.send_message(&id, "retry", &[]).await.unwrap();
+    let turns = wait_for_turn_requests(&h, &id, 3).await;
+    for turn in &turns[1..] {
+        assert_eq!(turn["params"]["cwd"], changed.folders[1].path);
+        assert_eq!(
+            turn["params"]["collaborationMode"]["settings"]["model"],
+            "gpt-5-mini"
+        );
+    }
+    assert_eq!(turns[2]["params"]["input"][0]["text"], "keep me");
+    wait_for_idle_and_empty_queue(&h.core, &id).await;
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_resume_rechecks_roots_after_initialization_and_unarchive() {
+    for (pause, switch_primary) in [
+        ("initialize", false),
+        ("thread/unarchive", false),
+        ("initialize", true),
+    ] {
+        let (mut h, path) = harness("complete").await;
+        let project = add_project(&h.core, &path).await;
+        let project = add_extra_folder(&h, &project, false).await;
+        let target = ConversationTarget::project(project.id);
+        let id = h
+            .core
+            .start_thread(&target, message("first"))
+            .await
+            .unwrap()
+            .thread_id;
+        wait_for_idle_and_empty_queue(&h.core, &id).await;
+        h.restart("paused_cwd").await;
+        let state = h._dir.path().join("state");
+        std::fs::write(state.join("pause"), pause).unwrap();
+        let change = async {
+            wait_for_pause(&state).await;
+            let mut update = edit_folders(&project, usize::from(switch_primary));
+            if !switch_primary {
+                update.folders.pop();
+            }
+            let saved = h.core.update_project_settings(update).await.unwrap();
+            std::fs::write(state.join("release"), "").unwrap();
+            saved
+        };
+        let (result, saved) = tokio::join!(h.core.open_thread(&id), change);
+        let resumes = h.requests_for_thread("thread/resume", &id);
+        if switch_primary {
+            assert!(resumes.is_empty());
+            assert_eq!(result.unwrap_err().code, codes::THREAD_NOT_READY);
+            let retry = h.core.open_thread(&id).await.unwrap();
+            assert_eq!(retry.project_cwd.as_ref(), Some(&project.folders[1].path));
+        } else {
+            assert_eq!(resumes.len(), if pause == "initialize" { 1 } else { 2 });
+            assert_eq!(
+                resumes.last().unwrap()["params"]["runtimeWorkspaceRoots"],
+                serde_json::json!([project.folders[0].path])
+            );
+            assert_eq!(result.unwrap().folder_revision, Some(saved.folder_revision));
+        }
+        h.core.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn project_start_omits_extra_that_goes_offline_during_initialization() {
+    let (h, path) = harness("paused_cwd").await;
+    let project = add_project(&h.core, &path).await;
+    let project = add_extra_folder(&h, &project, false).await;
+    let target = ConversationTarget::project(project.id);
+    let state = h._dir.path().join("state");
+    std::fs::write(state.join("pause"), "initialize").unwrap();
+    let offline = async {
+        wait_for_pause(&state).await;
+        std::fs::rename(&project.folders[1].path, h._dir.path().join("offline")).unwrap();
+        std::fs::write(state.join("release"), "").unwrap();
+    };
+    let (result, ()) = tokio::join!(h.core.start_thread(&target, message("first")), offline);
+    result.unwrap();
+    for method in ["thread/start", "turn/start"] {
+        let request = h.request_messages(method).pop().unwrap();
+        assert_eq!(
+            request["params"]["runtimeWorkspaceRoots"],
+            serde_json::json!([project.folders[0].path])
+        );
+    }
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_codex_default_requires_new_runtime_before_manual_or_queued_delivery() {
+    for queued in [false, true] {
+        let (h, path) = harness("folder_defaults").await;
+        let project = add_project(&h.core, &path).await;
+        let project = add_extra_folder(&h, &project, false).await;
+        let hold = h._dir.path().join("state/hold");
+        if queued {
+            std::fs::write(&hold, "").unwrap();
+        }
+        let mut events = h.core.subscribe_events();
+        let first = h
+            .core
+            .start_thread(&ConversationTarget::project(project.id), message("first"))
+            .await
+            .unwrap();
+        assert_eq!(first.options.approval_preset, ApprovalPreset::CodexDefault);
+        assert_eq!(
+            first.codex_approval_preset,
+            Some(ApprovalPreset::WorkspaceWrite)
+        );
+        let id = &first.thread_id;
+        let target = ConversationTarget::session(id);
+        let draft = message("manual");
+        h.core.save_draft(&target, draft.clone()).await.unwrap();
+        if queued {
+            h.core
+                .queue_message(id, "still queued", &[], "turn-1")
+                .await
+                .unwrap();
+        } else {
+            wait_for_idle_and_empty_queue(&h.core, id).await;
+        }
+        h.core
+            .update_project_settings(edit_folders(&project, 1))
+            .await
+            .unwrap();
+        if queued {
+            std::fs::remove_file(&hold).unwrap();
+            h.core.interrupt_thread(id).await.unwrap();
+            wait_for_status(&mut events, id, ThreadLifecycleStatus::Error).await;
+        } else {
+            let err = h.core.send_message(id, "manual", &[]).await.unwrap_err();
+            assert_eq!(err.code, codes::PROJECT_REOPEN_REQUIRED);
+        }
+        assert_eq!(h.count_rpc("turn/start"), 1);
+        assert_eq!(
+            h.core.get_draft(&target).await.unwrap().unwrap().input,
+            draft
+        );
+        if queued {
+            let reopened = h.core.open_thread(id).await.unwrap();
+            assert_eq!(
+                reopened.codex_approval_preset,
+                Some(ApprovalPreset::ReadOnly)
+            );
+            assert_eq!(reopened.queue[0].text, "still queued");
+            assert!(!reopened.queue[0].delivery_uncertain);
+        }
+        // Retrying the manual send must also reopen without an explicit open.
+        h.core.send_message(id, "manual", &[]).await.unwrap();
+        wait_for_idle_and_empty_queue(&h.core, id).await;
+        assert_eq!(h.count_rpc("turn/start"), if queued { 3 } else { 2 });
+        let resume = h.request_messages("thread/resume").pop().unwrap();
+        assert_eq!(resume["params"]["cwd"], project.folders[1].path);
+        assert!(resume["params"].get("sandbox").is_none());
+        for turn in h.request_messages("turn/start").iter().skip(1) {
+            assert_eq!(turn["params"]["cwd"], project.folders[1].path);
+            assert!(turn["params"].get("sandboxPolicy").is_none());
+        }
+        h.core.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn project_reopen_after_primary_switch_refreshes_inherited_plan_settings() {
+    let (mut h, path) = harness("folder_defaults").await;
+    let project = add_project(&h.core, &path).await;
+    let project = add_extra_folder(&h, &project, false).await;
+    let target = ConversationTarget::project(project.id);
+    let mut first = message("first");
+    first.options.plan_mode = true;
+    let id = h.core.start_thread(&target, first).await.unwrap().thread_id;
+    wait_for_idle_and_empty_queue(&h.core, &id).await;
+    h.core
+        .update_project_settings(edit_folders(&project, 1))
+        .await
+        .unwrap();
+    h.restart("folder_defaults").await;
+    let reopened = h.core.open_thread(&id).await.unwrap();
+    assert_eq!(reopened.options.model, None);
+    assert_eq!(reopened.options.thinking, None);
+    h.core.send_message(&id, "next", &[]).await.unwrap();
+    let next = h.last_turn_start();
+    let params = &next["message"]["params"];
+    assert_eq!(params["cwd"], project.folders[1].path);
+    assert_eq!(
+        params["collaborationMode"]["settings"]["model"],
+        "gpt-5-mini"
+    );
+    assert_eq!(
+        params["collaborationMode"]["settings"]["reasoning_effort"],
+        "xhigh"
+    );
+    assert_eq!(reopened.effective_model.as_deref(), Some("gpt-5-mini"));
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_config_failure_keeps_history_readable_and_retries_before_sending() {
+    let (mut h, path) = harness("folder_defaults").await;
+    let project = add_project(&h.core, &path).await;
+    let target = ConversationTarget::project(project.id);
+    let id = h
+        .core
+        .start_thread(&target, message("first"))
+        .await
+        .unwrap()
+        .thread_id;
+    wait_for_idle_and_empty_queue(&h.core, &id).await;
+    add_extra_folder(&h, &project, true).await;
+    h.restart("folder_defaults").await;
+    let offline = h._dir.path().join("state/no-config");
+    std::fs::write(&offline, "").unwrap();
+    let history = h.core.open_thread(&id).await.unwrap();
+    assert!(!history.items.is_empty());
+    assert!(h.core.send_message(&id, "retry", &[]).await.is_err());
+    assert_eq!(h.count_rpc("turn/start"), 1);
+    std::fs::remove_file(offline).unwrap();
+    h.core.send_message(&id, "retry", &[]).await.unwrap();
+    assert_eq!(
+        h.last_turn_start()["message"]["params"]["model"],
+        "gpt-5-mini"
+    );
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_manual_send_rechecks_primary_after_image_lookup() {
+    let (h, path) = harness("complete").await;
+    let project = add_project(&h.core, &path).await;
+    let mut input = message("first");
+    input.options.approval_preset = Some(DraftApproval::Preset(ApprovalPreset::ReadOnly));
+    let first = h
+        .core
+        .start_thread(&ConversationTarget::project(project.id), input)
+        .await
+        .unwrap();
+    let id = first.thread_id;
+    wait_for_idle_and_empty_queue(&h.core, &id).await;
+    let state = h._dir.path().join("state");
+    std::fs::write(state.join("pause-models"), "").unwrap();
+    let images = [relay_lib::core::model::Attachment {
+        id: "image".into(),
+        path: path.join("image.png").display().to_string(),
+        ..Default::default()
+    }];
+    std::fs::write(&images[0].path, b"fixture").unwrap();
+    let send = h.core.send_message(&id, "image", &images);
+    let change = async {
+        wait_for_rpc(&h, "model/list").await;
+        let changed = add_extra_folder(&h, &project, true).await;
+        std::fs::write(state.join("release"), "").unwrap();
+        changed
+    };
+    let (result, changed) = tokio::join!(send, change);
+    assert_eq!(result.unwrap_err().code, codes::THREAD_NOT_READY);
+    let error = h
+        .core
+        .send_message(&id, "image", &images)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, codes::IMAGES_UNSUPPORTED);
+    assert_eq!(h.count_rpc("turn/start"), 1);
+    h.core.send_message(&id, "text", &[]).await.unwrap();
+    let turn = h.last_turn_start();
+    let params = &turn["message"]["params"];
+    assert_eq!(params["cwd"], changed.folders[1].path);
+    assert_eq!(params["model"], "gpt-5-mini");
+    assert_eq!(params["effort"], "xhigh");
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_primary_switch_refreshes_inherited_plan_settings_only() {
+    for (model, effort) in [
+        (None, None),
+        (Some("gpt-5"), None),
+        (None, Some("low")),
+        (Some("gpt-5"), Some("high")),
+    ] {
+        let (h, path) = harness("complete").await;
+        let project = add_project(&h.core, &path).await;
+        let mut input = message("first plan");
+        input.options.approval_preset = Some(DraftApproval::Preset(ApprovalPreset::ReadOnly));
+        input.options.plan_mode = true;
+        input.options.model = model.map(str::to_owned);
+        input.options.thinking = effort.map(str::to_owned);
+        let first = h
+            .core
+            .start_thread(&ConversationTarget::project(project.id), input)
+            .await
+            .unwrap();
+        let id = &first.thread_id;
+        wait_for_idle_and_empty_queue(&h.core, id).await;
+        let changed = add_extra_folder(&h, &project, true).await;
+        h.core.send_message(id, "next plan", &[]).await.unwrap();
+        let turn = h.last_turn_start();
+        let params = &turn["message"]["params"];
+        assert_eq!(params["cwd"], changed.folders[1].path);
+        let settings = &params["collaborationMode"]["settings"];
+        assert_eq!(settings["model"], model.unwrap_or("gpt-5-mini"));
+        let inherited = if model.is_some() { "medium" } else { "xhigh" };
+        assert_eq!(settings["reasoning_effort"], effort.unwrap_or(inherited));
+        assert_eq!(params["effort"], settings["reasoning_effort"]);
+        wait_for_idle_and_empty_queue(&h.core, id).await;
+        let snapshot = h.core.open_thread(id).await.unwrap();
+        assert_eq!(snapshot.options, first.options);
+        assert_eq!(
+            snapshot.project_cwd.as_ref(),
+            Some(&changed.folders[1].path)
+        );
+        assert_eq!(
+            snapshot.effective_model.as_deref(),
+            settings["model"].as_str()
+        );
+        assert_eq!(
+            snapshot.effective_reasoning_effort.as_deref(),
+            settings["reasoning_effort"].as_str()
+        );
+        h.core.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn live_project_changes_apply_to_queued_and_next_deliveries_without_touching_active_turn() {
+    use std::fs;
+    let (h, project_dir) = harness("steer_complete").await;
+    let core = &h.core;
+    let project = add_project(core, &project_dir).await;
+    let primary = project.folders[0].path.clone();
+    let saved = add_extra_folder(&h, &project, false).await;
+    let extra = saved.folders[1].path.clone();
+    let third_dir = h._dir.path().join("third");
+    fs::create_dir(&third_dir).unwrap();
+    let third = normalized_dir(&third_dir);
+    let extra_id = saved.folders[1].id.clone();
+
+    let mut events = core.subscribe_events();
+    let snapshot = core
+        .start_thread(
+            &ConversationTarget::project(project.id),
+            DraftInput {
+                text: "first held turn".into(),
+                options: DraftOptions {
+                    approval_preset: Some(DraftApproval::Preset(ApprovalPreset::WorkspaceWrite)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let thread_id = snapshot.thread_id.clone();
+    assert_eq!(snapshot.folder_revision, Some(2));
+    wait_for_status(&mut events, &thread_id, ThreadLifecycleStatus::Running).await;
+    let initial = &h.requests_for_thread("turn/start", &thread_id)[0]["params"];
+    assert_eq!(initial["cwd"], primary);
+    assert_eq!(
+        initial["runtimeWorkspaceRoots"],
+        serde_json::json!([primary, extra])
+    );
+    core.queue_message(&thread_id, "queued after live change", &[], "turn-1")
+        .await
+        .unwrap();
+
+    // Change the primary and add a third folder while the first turn is active.
+    let changed = core
+        .update_project_settings(ProjectSettingsUpdate {
+            project_id: project.id,
+            display_name: project.display_name.clone(),
+            expected_folder_revision: 2,
+            folders: vec![
+                folder_edit(Some(&project.primary_folder_id), primary.clone(), false),
+                folder_edit(Some(&extra_id), extra.clone(), true),
+                folder_edit(None, third.clone(), false),
+            ],
+        })
+        .await
+        .unwrap();
+    assert_eq!(changed.folder_revision, 3);
+    assert_eq!(h.requests_for_thread("turn/start", &thread_id).len(), 1);
+    // Steer stays inside the active turn and does not carry new roots.
+    core.steer_message(&thread_id, "steer active", &[], "turn-1")
+        .await
+        .unwrap();
+    let steer = h
+        .requests_for_thread("turn/steer", &thread_id)
+        .pop()
+        .unwrap();
+    assert_eq!(steer["params"]["expectedTurnId"], "turn-1");
+    assert!(steer["params"].get("runtimeWorkspaceRoots").is_none());
+
+    // The fixture completes the held turn after steering, releasing the queue.
+    let turns = wait_for_turn_requests(&h, &thread_id, 2).await;
+    let queued = &turns[1]["params"];
+    assert_eq!(queued["cwd"], extra);
+    assert_eq!(
+        queued["runtimeWorkspaceRoots"],
+        serde_json::json!([primary, extra, third])
+    );
+    assert_eq!(
+        queued["sandboxPolicy"]["writableRoots"],
+        serde_json::json!([primary, extra, third])
+    );
+    assert!(
+        queued["input"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("queued after live change")
+    );
+    wait_for_idle_and_empty_queue(core, &thread_id).await;
+    let snapshot = core.open_thread(&thread_id).await.unwrap();
+    assert_eq!(snapshot.folder_revision, Some(3));
+
+    // Removing a folder narrows authorization on the following manual turn.
+    core.update_project_settings(ProjectSettingsUpdate {
+        project_id: project.id,
+        display_name: project.display_name.clone(),
+        expected_folder_revision: 3,
+        folders: vec![
+            folder_edit(Some(&project.primary_folder_id), primary.clone(), false),
+            folder_edit(Some(&extra_id), extra.clone(), true),
+        ],
+    })
+    .await
+    .unwrap();
+    core.send_message(&thread_id, "after third removed", &[])
+        .await
+        .unwrap();
+    let turns = wait_for_turn_requests(&h, &thread_id, 3).await;
+    let narrowed = &turns[2]["params"];
+    assert_eq!(narrowed["cwd"], extra);
+    assert_eq!(
+        narrowed["runtimeWorkspaceRoots"],
+        serde_json::json!([primary, extra])
+    );
+    assert_eq!(
+        narrowed["sandboxPolicy"]["writableRoots"],
+        serde_json::json!([primary, extra])
+    );
+    wait_for_idle_and_empty_queue(core, &thread_id).await;
+
+    // Removing the former primary excludes it too and leaves the disk folder alone.
+    let final_project = core
+        .update_project_settings(ProjectSettingsUpdate {
+            project_id: project.id,
+            display_name: project.display_name.clone(),
+            expected_folder_revision: 4,
+            folders: vec![folder_edit(Some(&extra_id), extra.clone(), true)],
+        })
+        .await
+        .unwrap();
+    assert_eq!(final_project.folder_revision, 5);
+    core.send_message(&thread_id, "after old primary removed", &[])
+        .await
+        .unwrap();
+    let turns = wait_for_turn_requests(&h, &thread_id, 4).await;
+    let final_turn = &turns[3]["params"];
+    assert_eq!(final_turn["cwd"], extra);
+    assert_eq!(
+        final_turn["runtimeWorkspaceRoots"],
+        serde_json::json!([extra])
+    );
+    assert_eq!(
+        final_turn["sandboxPolicy"]["writableRoots"],
+        serde_json::json!([extra])
+    );
+    wait_for_idle_and_empty_queue(core, &thread_id).await;
+    assert!(Path::new(&primary).is_dir());
+    assert!(Path::new(&third).is_dir());
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_primary_blocks_queue_delivery_and_preserves_queue_until_relocation() {
+    use std::fs;
+    let (h, project_dir) = harness("slow_plan").await;
+    let core = &h.core;
+    let project = add_project(core, &project_dir).await;
+    let primary = project.folders[0].path.clone();
+    let saved = add_extra_folder(&h, &project, false).await;
+    let extra = saved.folders[1].path.clone();
+    let extra_id = saved.folders[1].id.clone();
+
+    fs::write(h._dir.path().join("state/release-cwd"), "").unwrap();
+    let mut events = core.subscribe_events();
+    let snapshot = core
+        .start_thread(
+            &ConversationTarget::project(project.id),
+            DraftInput {
+                text: "first turn".into(),
+                options: DraftOptions {
+                    approval_preset: Some(DraftApproval::Preset(ApprovalPreset::WorkspaceWrite)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let thread_id = snapshot.thread_id.clone();
+    wait_for_status(&mut events, &thread_id, ThreadLifecycleStatus::Running).await;
+    core.queue_message(&thread_id, "keep this queued", &[], "turn-1")
+        .await
+        .unwrap();
+
+    let parked = h._dir.path().join("primary-parked");
+    fs::rename(&primary, &parked).unwrap();
+    fs::write(h._dir.path().join("state").join("release-turn"), "").unwrap();
+    wait_for_status(&mut events, &thread_id, ThreadLifecycleStatus::Error).await;
+    assert_eq!(h.requests_for_thread("turn/start", &thread_id).len(), 1);
+    let snapshot = core.open_thread(&thread_id).await.unwrap();
+    assert_eq!(snapshot.queue.len(), 1);
+    assert_eq!(snapshot.queue[0].text, "keep this queued");
+    assert!(snapshot.last_error.is_some());
+
+    // Relocating the primary recovers execution and later delivers the retained queue.
+    let replacement_dir = h._dir.path().join("primary-replacement");
+    fs::create_dir(&replacement_dir).unwrap();
+    let replacement = normalized_dir(&replacement_dir);
+    core.update_project_settings(ProjectSettingsUpdate {
+        project_id: project.id,
+        display_name: project.display_name.clone(),
+        expected_folder_revision: 2,
+        folders: vec![
+            folder_edit(Some(&project.primary_folder_id), replacement.clone(), true),
+            folder_edit(Some(&extra_id), extra.clone(), false),
+        ],
+    })
+    .await
+    .unwrap();
+    core.send_message(&thread_id, "manual after relocation", &[])
+        .await
+        .unwrap();
+    let turns = wait_for_turn_requests(&h, &thread_id, 3).await;
+    assert_eq!(turns[1]["params"]["cwd"], replacement);
+    assert_eq!(
+        turns[1]["params"]["runtimeWorkspaceRoots"],
+        serde_json::json!([replacement, extra])
+    );
+    assert!(
+        turns[1]["params"]["input"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("manual after relocation")
+    );
+    assert_eq!(turns[2]["params"]["cwd"], replacement);
+    assert_eq!(
+        turns[2]["params"]["runtimeWorkspaceRoots"],
+        serde_json::json!([replacement, extra])
+    );
+    assert!(
+        turns[2]["params"]["input"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("keep this queued")
+    );
+    wait_for_idle_and_empty_queue(core, &thread_id).await;
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn codex_without_multi_root_capability_reports_clear_limit_and_preserves_session() {
+    let (mut h, project_dir) = harness("drop_runtime_roots").await;
+    let project = add_project(&h.core, &project_dir).await;
+    let primary = project.folders[0].path.clone();
+    let mut events = h.core.subscribe_events();
+    let single = h
+        .core
+        .start_thread(
+            &ConversationTarget::project(project.id),
+            message("single root still works"),
+        )
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &single.thread_id, ThreadLifecycleStatus::Idle).await;
+
+    let saved = add_extra_folder(&h, &project, false).await;
+    let extra = saved.folders[1].path.clone();
+    let target = ConversationTarget::session(&single.thread_id);
+    let input = message("keep my draft");
+    h.core.save_draft(&target, input.clone()).await.unwrap();
+    let error = h
+        .core
+        .send_message(&single.thread_id, &input.text, &[])
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, codes::PROJECT_MULTI_ROOT_UNSUPPORTED);
+    assert_eq!(h.count_rpc("turn/start"), 1);
+    assert_eq!(
+        h.core.get_draft(&target).await.unwrap().unwrap().input,
+        input
+    );
+    h.restart("drop_runtime_roots").await;
+
+    let error = h.core.open_thread(&single.thread_id).await.unwrap_err();
+    assert_eq!(error.code, codes::PROJECT_MULTI_ROOT_UNSUPPORTED);
+    assert!(h.core.visible_session(&single.thread_id).is_ok());
+    assert_eq!(
+        h.core
+            .resolve_target(&ConversationTarget::session(&single.thread_id))
+            .unwrap()
+            .unwrap()
+            .roots,
+        vec![primary, extra]
+    );
+
+    h.core
+        .save_draft(
+            &ConversationTarget::project(project.id),
+            message("new multi-root draft"),
+        )
+        .await
+        .unwrap();
+    let error = h
+        .core
+        .start_thread(
+            &ConversationTarget::project(project.id),
+            message("cannot start unsupported multi-root"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, codes::PROJECT_MULTI_ROOT_UNSUPPORTED);
+    let draft = h
+        .core
+        .get_draft(&ConversationTarget::project(project.id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(draft.input.text, "new multi-root draft");
     h.core.shutdown().await.unwrap();
 }

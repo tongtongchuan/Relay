@@ -1,7 +1,9 @@
 mod delivery;
 mod independent;
+mod location;
 mod open;
 
+use location::{ensure_response_roots, validate_location};
 use open::OpenOperation;
 
 use std::collections::{HashMap, HashSet};
@@ -10,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use parking_lot::Mutex as SyncMutex;
+use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, RwLock, watch};
 
@@ -32,10 +34,10 @@ use crate::core::events::{
     AppNotification, CoreEvent, CoreEventSink, NotificationKind, ThreadEvent,
 };
 use crate::core::model::{
-    ApprovalPreset, Attachment, ConversationTarget, DeliveryIntent, Draft, DraftInput,
-    PendingRequest, PendingRequestKind, PendingResponse, QueuedMessage, SendOutcome, Session,
-    SessionLocation, SessionScope, ThreadGoal, ThreadLifecycleStatus, ThreadOptions,
-    ThreadOptionsUpdate, ThreadSnapshot, TimelineItem, TimelineItemKind,
+    ApprovalPreset, Attachment, CodexDefaults, ConversationTarget, DeliveryIntent, Draft,
+    DraftInput, ModelInfo, PendingRequest, PendingRequestKind, PendingResponse, QueuedMessage,
+    SendOutcome, Session, SessionLocation, SessionScope, ThreadGoal, ThreadLifecycleStatus,
+    ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem, TimelineItemKind,
     validate_reference_delivery,
 };
 use crate::store::Store;
@@ -195,8 +197,20 @@ fn shutting_down_error() -> CoreError {
     CoreError::new(codes::THREAD_NOT_READY, "Relay is shutting down")
 }
 
+#[derive(Clone)]
+enum ResumeDefaults {
+    Unchanged,
+    Pending(CodexDefaults),
+    Retry,
+}
+
 struct RuntimeState {
     options: ThreadOptions,
+    /// A single-root start/resume can succeed on servers that omit the echo.
+    runtime_roots_acknowledged: bool,
+    // A resumed thread can report the previous primary's last model. Keep the
+    // new defaults separate until Codex acknowledges the first delivery.
+    resumed_defaults: ResumeDefaults,
     /// What Codex uses when a turn names no model: the model of the last turn.
     thread_model: Option<String>,
     thread_reasoning_effort: Option<String>,
@@ -229,7 +243,7 @@ struct PendingEntry {
 
 struct ThreadRuntime {
     thread_id: String,
-    location: SessionLocation,
+    location: SyncRwLock<SessionLocation>,
     ancestors: Vec<String>,
     read_only: bool,
     store: Arc<Store>,
@@ -299,7 +313,7 @@ impl RuntimeService {
             self.catalog.projects_remove(project_id)?;
             projects.remove(project_id);
             runtimes
-                .extract_if(|_, runtime| runtime.location.scope.project_id() == Some(project_id))
+                .extract_if(|_, runtime| runtime.scope().project_id() == Some(project_id))
                 .map(|(_, runtime)| {
                     runtime.closing.store(true, Ordering::SeqCst);
                     runtime
@@ -360,6 +374,7 @@ impl RuntimeService {
                 "Unarchive this thread before opening it",
             ));
         }
+        validate_location(location)?;
 
         let transport = self
             .inner
@@ -370,17 +385,22 @@ impl RuntimeService {
         // Initialization and archive reconciliation both yield. Validate the
         // directory again for each request, including the retry after unarchive.
         let resume_thread = async || {
+            let location = open.current_location()?;
             let params = ThreadResumeParams {
                 thread_id: thread_id.to_string(),
                 overrides: presets::thread_overrides(&session.options),
-                cwd: Some(location.checked_cwd()?.to_owned()),
+                cwd: Some(location.cwd.clone()),
+                runtime_workspace_roots: Some(location.available_roots.clone()),
                 // Resume for live state only; thread/read below is the authoritative history.
                 exclude_turns: Some(true),
             };
-            transport.resume_thread(params, OPEN_TIMEOUT).await
+            transport
+                .resume_thread(params, OPEN_TIMEOUT)
+                .await
+                .map(|resume| (resume, location))
         };
 
-        let resume = match resume_thread().await {
+        let (resume, location) = match resume_thread().await {
             Ok(response) => response,
             Err(error) if is_archived_error(&error) && !session.is_archived() => {
                 // Relay is authoritative for archive state. A stale Codex archive flag is
@@ -423,6 +443,12 @@ impl RuntimeService {
             transport.close().await;
             return Ok(None);
         };
+        if let Err(error) =
+            ensure_response_roots(&location.available_roots, &resume.runtime_workspace_roots)
+        {
+            let _ = transport.close().await;
+            return Err(error);
+        }
 
         let mut thread = match transport
             .request::<ThreadReadResponse>(
@@ -470,6 +496,18 @@ impl RuntimeService {
             .unwrap_or(false);
 
         let goal = fetch_goal(&transport, thread_id).await;
+        // Revision 1 has never changed primary. Later revisions don't record
+        // which primary was used by the last turn, so resolve inheritance again.
+        let resumed_defaults = if location.folder_revision.is_some_and(|rev| rev > 1) {
+            // History remains readable if config/read fails. Retry before
+            // delivery so a transient failure can't select the old model.
+            match ProcessCodexEngine::read_defaults_from(&transport, &location.cwd).await {
+                Ok(defaults) => ResumeDefaults::Pending(defaults),
+                Err(_) => ResumeDefaults::Retry,
+            }
+        } else {
+            ResumeDefaults::Unchanged
+        };
         let _publication = open.gate.publication.lock().await;
         let latest = self.inner.store.visible_session(thread_id)?;
         let queue = self.inner.store.list_queue(thread_id)?;
@@ -483,10 +521,14 @@ impl RuntimeService {
             plan_mode_active,
         );
         runtime_state.codex_approval_preset = mapping::thread_approval_hint(&resume.permissions);
+        runtime_state.runtime_roots_acknowledged = !resume.runtime_workspace_roots.is_empty();
+        runtime_state.resumed_defaults = resumed_defaults;
 
         runtime_state.permissions_overridden =
             session.options.approval_preset != ApprovalPreset::CodexDefault;
-        open.register(transport, runtime_state).await.map(Some)
+        open.register(transport, runtime_state, &location)
+            .await
+            .map(Some)
     }
 
     pub async fn start_thread(
@@ -541,6 +583,7 @@ impl RuntimeService {
         };
         let lifetime = self.target_lifetime(target)?;
         let location = &lifetime.location;
+        validate_location(location)?;
         let submitted_draft = self.inner.store.get_draft(target)?.filter(|draft| {
             draft.input.text.trim() == text
                 && draft.input.attachments == attachments
@@ -578,12 +621,14 @@ impl RuntimeService {
             let _ = transport.close().await;
             return Err(shutting_down_error());
         }
-        let response = match lifetime
+        let (response, opened_location) = match lifetime
             .run(async {
-                let params = thread_start_params(location, &options)?;
+                let fresh = location::opening_location(&self.inner.store, target, location)?;
+                let params = thread_start_params(&fresh, &options)?;
                 transport
                     .request::<ThreadStartResponse>("thread/start", params, Some(OPEN_TIMEOUT))
                     .await
+                    .map(|response| (response, fresh))
             })
             .await
         {
@@ -593,6 +638,16 @@ impl RuntimeService {
                 return Err(error);
             }
         };
+        let location = &opened_location;
+        if let Err(error) =
+            ensure_response_roots(&location.available_roots, &response.runtime_workspace_roots)
+        {
+            let _ = transport.close().await;
+            if !response.thread.id.trim().is_empty() {
+                let _ = self.inner.engine.delete_thread(&response.thread.id).await;
+            }
+            return Err(error);
+        }
         let (session, mut runtime_state) = new_session_state(response, location, options);
         let thread_id = session.thread_id.clone();
         if self.shutdown_started(shutdown_epoch) {
@@ -769,9 +824,7 @@ impl RuntimeService {
         if let Some(runtime) = self.registered_runtime(thread_id).await {
             let update = runtime.set_options(options, None).await?;
             if runtime.transport.is_closed() {
-                self.inner
-                    .event_sink
-                    .sessions_changed(runtime.location.scope);
+                self.inner.event_sink.sessions_changed(runtime.scope());
             }
             // Delivery takes the lock of this edit, so it can only follow later.
             if !runtime.state.lock().await.held_images.is_empty() {
@@ -850,16 +903,26 @@ impl RuntimeService {
         let lifetime = self.target_lifetime(&ConversationTarget::session(thread_id))?;
         let session = self.inner.store.visible_session(thread_id)?;
         let location = &lifetime.location;
+        validate_location(location)?;
         let sandbox = presets::thread_overrides(&session.options)
             .approval
             .map(|approval| approval.sandbox);
         let response = lifetime
-            .run(
-                self.inner
-                    .engine
-                    .fork_thread(thread_id, location.checked_cwd()?, sandbox),
-            )
+            .run(self.inner.engine.fork_thread(
+                thread_id,
+                location.checked_cwd()?,
+                &location.available_roots,
+                sandbox,
+            ))
             .await?;
+        if let Err(error) =
+            ensure_response_roots(&location.available_roots, &response.runtime_workspace_roots)
+        {
+            if !response.thread.id.trim().is_empty() && response.thread.id != thread_id {
+                let _ = self.inner.engine.delete_thread(&response.thread.id).await;
+            }
+            return Err(error);
+        }
         let new_thread_id = response.thread.id.clone();
         if new_thread_id.trim().is_empty() || new_thread_id == thread_id {
             return Err(CoreError::new(
@@ -990,12 +1053,13 @@ impl RuntimeService {
     ) -> CoreResult<ThreadSnapshot> {
         let child_thread_id = open.thread_id;
         let location = &open.lifetime.location;
+        validate_location(location)?;
         let transport = self
             .inner
             .engine
             .spawn_initialized(Some(PathBuf::from(location.checked_cwd()?)))
             .await?;
-        let thread = match load_readonly_thread(&transport, child_thread_id, location).await {
+        let (thread, location) = match load_readonly_thread(&transport, open).await {
             Ok(thread) => thread,
             Err(error) => {
                 let _ = transport.close().await;
@@ -1026,7 +1090,7 @@ impl RuntimeService {
             Vec::new(),
             false,
         );
-        open.register(transport, runtime_state).await
+        open.register(transport, runtime_state, &location).await
     }
 
     pub async fn close_thread(&self, thread_id: &str) -> CoreResult<()> {
@@ -1126,7 +1190,7 @@ impl RuntimeService {
             .values()
             .filter(|rt| {
                 !rt.read_only
-                    && rt.location.scope == scope
+                    && rt.scope() == scope
                     && !rt.transport.is_closed()
                     && !rt.closing.load(Ordering::SeqCst)
             })
@@ -1278,7 +1342,7 @@ impl ThreadRuntime {
         state.seq = gate.seq.fetch_add(1, Ordering::SeqCst) + 1;
         Self {
             thread_id,
-            location: location.clone(),
+            location: SyncRwLock::new(location.clone()),
             read_only: !ancestors.is_empty(),
             ancestors,
             store: Arc::clone(&inner.store),
@@ -1295,26 +1359,32 @@ impl ThreadRuntime {
         }
     }
 
+    fn location_snapshot(&self) -> SessionLocation {
+        self.location.read().clone()
+    }
+
+    fn scope(&self) -> SessionScope {
+        self.location.read().scope
+    }
+
+    fn directory_id(&self) -> Option<i64> {
+        self.location.read().directory_id()
+    }
+
     async fn snapshot(&self) -> ThreadSnapshot {
         let state = self.state.lock().await;
         self.build_snapshot(&state)
     }
 
     fn build_snapshot(&self, state: &RuntimeState) -> ThreadSnapshot {
-        let effective_model = state
-            .options
-            .model
-            .clone()
-            .or_else(|| state.thread_model.clone());
-        let effective_reasoning_effort = state
-            .options
-            .thinking
-            .clone()
-            .or_else(|| state.thread_reasoning_effort.clone());
+        let location = self.location_snapshot();
+        let (effective_model, effective_reasoning_effort) = state.effective_model_settings();
         ThreadSnapshot {
             thread_id: self.thread_id.clone(),
-            project_id: self.location.scope.project_id(),
-            directory_id: self.location.directory_id(),
+            project_id: location.scope.project_id(),
+            directory_id: location.directory_id(),
+            folder_revision: location.folder_revision,
+            project_cwd: location.scope.project_id().map(|_| location.cwd),
             parent_thread_id: self.ancestors.last().cloned(),
             read_only: self.read_only,
             title: state.title.clone(),
@@ -1852,7 +1922,7 @@ impl ThreadRuntime {
             self.drain_queue_locked().await;
         }
         if !self.read_only && !self.closing.load(Ordering::SeqCst) {
-            self.event_sink.sessions_changed(self.location.scope);
+            self.event_sink.sessions_changed(self.scope());
         }
     }
 
@@ -2090,29 +2160,24 @@ impl ThreadRuntime {
             .store
             .apply_session_options(&self.thread_id, &options, draft)?;
         state.options = options;
-        let effective_model = state
-            .options
-            .model
-            .clone()
-            .or_else(|| state.thread_model.clone());
-        let effective_reasoning_effort = state
-            .options
-            .thinking
-            .clone()
-            .or_else(|| state.thread_reasoning_effort.clone());
+        let seq = self.emit_options_changed(&mut state);
+        Ok(ThreadOptionsUpdate {
+            options: session.options,
+            seq,
+        })
+    }
+
+    fn emit_options_changed(&self, state: &mut RuntimeState) -> u64 {
+        let (effective_model, effective_reasoning_effort) = state.effective_model_settings();
         let options_for_event = state.options.clone();
-        let seq = self.emit_state_event(
-            &mut state,
+        self.emit_state_event(
+            state,
             ThreadEvent::OptionsChanged {
                 options: options_for_event,
                 effective_model,
                 effective_reasoning_effort,
             },
-        );
-        Ok(ThreadOptionsUpdate {
-            options: session.options,
-            seq,
-        })
+        )
     }
 
     async fn rename(&self, name: &str) -> CoreResult<()> {
@@ -2443,9 +2508,11 @@ fn live_lifecycle(
 }
 
 fn thread_start_params(location: &SessionLocation, options: &ThreadOptions) -> CoreResult<Value> {
+    validate_location(location)?;
     Ok(serde_json::to_value(ThreadStartParams {
         overrides: presets::thread_overrides(options),
         cwd: Some(location.checked_cwd()?.to_owned()),
+        runtime_workspace_roots: Some(location.available_roots.clone()),
         ephemeral: None,
     })?)
 }
@@ -2474,6 +2541,7 @@ fn new_session_state(
         false,
     );
     state.codex_approval_preset = mapping::thread_approval_hint(&response.permissions);
+    state.runtime_roots_acknowledged = !response.runtime_workspace_roots.is_empty();
     (session, state)
 }
 
@@ -2490,6 +2558,8 @@ fn state_from_thread(
     let lifecycle = terminal_lifecycle(thread.turns.last());
     RuntimeState {
         options,
+        runtime_roots_acknowledged: false,
+        resumed_defaults: ResumeDefaults::Unchanged,
         thread_model,
         thread_reasoning_effort,
         codex_approval_preset: None,
@@ -2525,9 +2595,9 @@ async fn fetch_goal(transport: &Transport, thread_id: &str) -> Option<ThreadGoal
 
 async fn load_readonly_thread(
     transport: &Transport,
-    thread_id: &str,
-    location: &SessionLocation,
-) -> CoreResult<protocol::Thread> {
+    open: &OpenOperation<'_>,
+) -> CoreResult<(protocol::Thread, SessionLocation)> {
+    let thread_id = open.thread_id;
     let read_result = transport
         .request::<ThreadReadResponse>(
             "thread/read",
@@ -2535,35 +2605,44 @@ async fn load_readonly_thread(
             Some(HISTORY_TIMEOUT),
         )
         .await;
+    let location = open.current_location()?;
     if let Ok(response) = &read_result
         && !response.thread.turns.is_empty()
     {
-        return Ok(response.thread.clone());
+        return Ok((response.thread.clone(), location));
     }
 
     let resume_result = transport
         .request::<ThreadResumeResponse>(
             "thread/resume",
-            json!({
-                "threadId": thread_id,
-                "cwd": location.checked_cwd()?,
-                "excludeTurns": false
-            }),
+            serde_json::to_value(ThreadResumeParams {
+                thread_id: thread_id.to_string(),
+                overrides: Default::default(),
+                cwd: Some(location.checked_cwd()?.to_owned()),
+                runtime_workspace_roots: Some(location.available_roots.clone()),
+                exclude_turns: Some(false),
+            })?,
             Some(OPEN_TIMEOUT),
         )
         .await;
+    if let Ok(response) = &resume_result
+        && let Err(error) =
+            ensure_response_roots(&location.available_roots, &response.runtime_workspace_roots)
+    {
+        return Err(error);
+    }
     if let Ok(response) = resume_result {
         if !response.thread.turns.is_empty() {
-            return Ok(response.thread);
+            return Ok((response.thread, location));
         }
         if let Ok(read) = read_result {
-            return Ok(read.thread);
+            return Ok((read.thread, location));
         }
-        return Ok(response.thread);
+        return Ok((response.thread, location));
     }
 
     match read_result {
-        Ok(read) => Ok(read.thread),
+        Ok(read) => Ok((read.thread, location)),
         Err(error) => Err(error),
     }
 }
@@ -2582,14 +2661,7 @@ async fn ensure_plan_mode_available(engine: &ProcessCodexEngine) -> CoreResult<P
     }
 }
 
-async fn resolve_collaboration_model(
-    engine: &ProcessCodexEngine,
-    preferred: Option<String>,
-) -> CoreResult<String> {
-    if let Some(model) = preferred.filter(|model| !model.trim().is_empty()) {
-        return Ok(model);
-    }
-    let models = engine.list_models().await?;
+fn default_model_name(models: &[ModelInfo]) -> CoreResult<String> {
     models
         .iter()
         .find(|model| model.is_default)
@@ -2604,7 +2676,7 @@ async fn resolve_collaboration_model(
         .ok_or_else(|| {
             CoreError::new(
                 codes::CODEX_UNAVAILABLE,
-                "Codex did not advertise a model for collaboration mode",
+                "Codex did not advertise a default model",
             )
         })
 }

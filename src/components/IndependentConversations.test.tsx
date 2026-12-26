@@ -104,6 +104,7 @@ it("keeps the shared-folder reminder next to the open action on a reopened fork"
     threadOpen: async () => makeSnapshot(solo),
     resolveTarget: async () => ({
       cwd: "/tmp/notes", scope: { kind: "independent" }, roots: ["/tmp/notes"],
+      availableRoots: ["/tmp/notes"], unavailableRoots: [],
       directory: { id: 3, path: "/tmp/notes", source: "relay" }, folderRevision: null,
     }),
   });
@@ -124,6 +125,7 @@ it.each([false, true])("places independent sessions after projects and asks sepa
     threadDelete: vi.fn(async () => checked ? "/tmp/.relay-test/work" : null),
     resolveTarget: async () => ({
       cwd: "/tmp/notes", scope: { kind: "independent" }, roots: ["/tmp/notes"],
+      availableRoots: ["/tmp/notes"], unavailableRoots: [],
       directory: { id: 3, path: "/tmp/notes", source: "relay" }, folderRevision: null,
     }),
     threadOpen: vi.fn(async () => makeSnapshot(solo)),

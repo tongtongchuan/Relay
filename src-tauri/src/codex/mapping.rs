@@ -186,11 +186,17 @@ pub fn map_collaboration_mode(mask: protocol::CollaborationModeMask) -> Collabor
     }
 }
 
-pub fn map_file_search_result(result: protocol::FuzzyFileSearchResult) -> FileSearchResult {
+pub fn map_file_search_result(
+    result: protocol::FuzzyFileSearchResult,
+    root: String,
+    path: String,
+    absolute_path: String,
+) -> FileSearchResult {
     FileSearchResult {
-        path: result.path,
+        path,
+        absolute_path,
         file_name: result.file_name,
-        root: result.root,
+        root,
         match_type: result.match_type,
         score: i64::from(result.score),
         indices: result.indices,

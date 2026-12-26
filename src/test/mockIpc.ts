@@ -133,6 +133,8 @@ export function makeSnapshot(overrides: Partial<ThreadSnapshot> = {}): ThreadSna
     },
     effectiveModel: "gpt-5.2",
     effectiveReasoningEffort: "medium",
+    folderRevision: null,
+    projectCwd: null,
     codexApprovalPreset: null,
     goal: null,
     items: [],
@@ -156,12 +158,27 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
     codexDefaults: vi.fn(async () => ({ model: null, thinking: null, approvalPreset: null })),
     projectsList: vi.fn(async () => [sampleProject]),
     projectsAdd: vi.fn<RelayIpc["projectsAdd"]>(async () => ({ kind: "added", project: sampleProject })),
+    projectsUpdateSettings: vi.fn<RelayIpc["projectsUpdateSettings"]>(async (update) => {
+      const folders = update.folders.map((folder, index) => ({
+        id: folder.id ?? `folder-${update.projectId}-new-${index}`,
+        projectId: update.projectId,
+        path: folder.path,
+      }));
+      const primary = update.folders.findIndex((folder) => folder.primary);
+      return {
+        ...makeProject(update.projectId, update.displayName, folders[Math.max(0, primary)]?.path),
+        primaryFolderId: folders[Math.max(0, primary)]?.id ?? `folder-${update.projectId}`,
+        folderRevision: update.expectedFolderRevision + 1,
+        folders,
+      };
+    }),
     projectsRename: vi.fn(async () => sampleProject),
     projectsRemove: vi.fn(async () => undefined),
     sessionsGet: vi.fn(async (threadId: string) => makeSession({ threadId })),
     resolveTarget: vi.fn<RelayIpc["resolveTarget"]>(async (target) => target.kind === "newIndependent" ? null : ({
       scope: { kind: "project", projectId: target.kind === "newProject" ? target.projectId : 1 },
-      cwd: "/home/dev/demo", roots: ["/home/dev/demo"], directory: null, folderRevision: 1,
+      cwd: "/home/dev/demo", roots: ["/home/dev/demo"],
+      availableRoots: ["/home/dev/demo"], unavailableRoots: [], directory: null, folderRevision: 1,
     })),
     sessionsList: vi.fn<RelayIpc["sessionsList"]>(async (scope) => scope.kind === "independent" ? [] : [
       makeSessionSummary({ session: makeSession({ projectId: scope.projectId }) }),

@@ -83,9 +83,12 @@ export interface ComposerProps {
   collaborationModes?: CollaborationModeInfo[];
   defaultApprovalPreset?: ApprovalPreset;
   archived?: boolean;
+  multiRoot?: boolean;
+  folderRevision?: number;
 }
 
 const noModels: ModelInfo[] = [];
+const noMentionResults: FileSearchResult[] = [];
 
 function detectMention(value: string, caret: number): MentionState | null {
   const before = value.slice(0, caret);
@@ -113,6 +116,8 @@ export function Composer({
   collaborationModes,
   defaultApprovalPreset = "codexDefault",
   archived = false,
+  multiRoot = false,
+  folderRevision,
 }: ComposerProps) {
   const { t } = useI18n();
   const modifier = isMacPlatform() ? "⌘" : "Ctrl";
@@ -132,8 +137,11 @@ export function Composer({
   const [goalDraft, setGoalDraft] = useState(snapshot?.goal?.objective ?? "");
 
   const [mention, setMention] = useState<MentionState | null>(null);
-  const [mentionResults, setMentionResults] = useState<FileSearchResult[]>([]);
-  const [mentionLoading, setMentionLoading] = useState(false);
+  const [mentionData, setMentionData] = useState<{ key: string; results: FileSearchResult[] }>({
+    key: "",
+    results: [],
+  });
+  const [mentionLoadingKey, setMentionLoadingKey] = useState<string | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -170,33 +178,36 @@ export function Composer({
     node.style.height = `${Math.max(46, Math.min(node.scrollHeight || 46, 224))}px`;
   }, [text]);
 
-  useEffect(() => {
-    selectedMentionRef.current?.scrollIntoView?.({ block: "nearest" });
-  }, [mentionIndex, mentionResults]);
-
   const recovery = target.kind === "newIndependent" && input.value.submissionId
     && draft?.input.submissionId === input.value.submissionId ? draft.recovery : undefined;
   const canSearch = target.kind !== "newIndependent" || (!!recovery && recovery.phase !== "reserved");
   const retryBlocked = recovery?.canRetry === false;
-  const mentionKey = mention ? `${mention.start}:${mention.end}:${mention.query}` : "";
+  const mentionKey = mention && canSearch
+    ? `${mention.start}:${mention.end}:${mention.query}:${folderRevision ?? ""}`
+    : "";
+  const mentionResults = mentionData.key === mentionKey ? mentionData.results : noMentionResults;
+  const mentionLoading = mentionLoadingKey === mentionKey;
+  useEffect(() => {
+    selectedMentionRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [mentionIndex, mentionResults]);
   useEffect(() => {
     if (!mention || !canSearch) return;
     const seq = ++mentionSeq.current;
     const timer = setTimeout(() => {
       if (seq !== mentionSeq.current) return;
-      setMentionLoading(true);
+      setMentionLoadingKey(mentionKey);
       void ipc.filesSearch(target, mention.query)
         .then((results) => {
           if (seq !== mentionSeq.current) return;
-          setMentionResults(results.slice(0, 12));
+          setMentionData({ key: mentionKey, results: results.slice(0, 12) });
           setMentionIndex(0);
         })
         .catch(() => {
           if (seq !== mentionSeq.current) return;
-          setMentionResults([]);
+          setMentionData({ key: mentionKey, results: [] });
         })
         .finally(() => {
-          if (seq === mentionSeq.current) setMentionLoading(false);
+          if (seq === mentionSeq.current) setMentionLoadingKey(null);
         });
     }, 160);
     return () => { clearTimeout(timer); mentionSeq.current++; };
@@ -245,7 +256,7 @@ export function Composer({
   const canRestore = !controlsDisabled && draft !== undefined && !fetchingDraft &&
     !hasContent && !input.value.references?.length;
   // Codex would drop images for a text-only model without a word.
-  const modelPending = !knownModels || (isDraft && !options?.model && defaultsPending);
+  const modelPending = !knownModels || (!options?.model && defaultsPending);
   const textOnly = !modelPending && supportsImages === false;
   const holdsImages = attachments.length > 0 && (modelPending || textOnly);
   // A turn at work keeps its model. Only the backend knows whether that one reads images.
@@ -268,8 +279,8 @@ export function Composer({
     setMention(next);
     if (!next) {
       mentionSeq.current += 1;
-      setMentionResults([]);
-      setMentionLoading(false);
+      setMentionData({ key: "", results: [] });
+      setMentionLoadingKey(null);
       setMentionIndex(0);
     }
   };
@@ -296,20 +307,25 @@ export function Composer({
     pasteImages(files);
   };
 
+  const showMentionRoots = multiRoot || new Set(mentionResults.map((result) => result.root)).size > 1;
+
   const selectMention = (result: FileSearchResult) => {
     if (!mention) return;
     const before = text.slice(0, mention.start);
     const after = text.slice(mention.end);
-    const quotedPath = /[\s"]/u.test(result.path)
-      ? `"${result.path.replaceAll('"', '\\"')}"`
-      : result.path;
+    // A project can change its primary while the text is in a draft or queue.
+    const projectMention = target.kind === "newProject" || snapshot?.projectId != null;
+    const referencePath = projectMention ? result.absolutePath : result.path;
+    const quotedPath = /[\s"]/u.test(referencePath)
+      ? `"${referencePath.replaceAll('"', '\\"')}"`
+      : referencePath;
     const insertion = `@${quotedPath}${after.startsWith(" ") ? "" : " "}`;
     const next = before + insertion + after;
     const caret = before.length + insertion.length;
     input.edit({ text: next, selection: caret === next.length ? undefined : { anchor: caret, focus: caret } });
     setMention(null);
-    setMentionResults([]);
-    setMentionLoading(false);
+    setMentionData({ key: "", results: [] });
+    setMentionLoadingKey(null);
     queueMicrotask(() => {
       textareaRef.current?.focus();
       textareaRef.current?.setSelectionRange(caret, caret);
@@ -324,8 +340,8 @@ export function Composer({
       event.preventDefault();
       mentionSeq.current += 1;
       setMention(null);
-      setMentionResults([]);
-      setMentionLoading(false);
+      setMentionData({ key: "", results: [] });
+      setMentionLoadingKey(null);
       return;
     }
     if (mention && mentionResults.length > 0) {
@@ -577,9 +593,10 @@ export function Composer({
               ) : (
                 mentionResults.map((result, index) => (
                   <button
-                    key={`${result.root}:${result.path}`}
+                    key={result.absolutePath || `${result.root}:${result.path}`}
                     ref={index === mentionIndex ? selectedMentionRef : null}
                     type="button"
+                    title={result.absolutePath || `${result.root}/${result.path}`}
                     onMouseDown={(event) => event.preventDefault()}
                     onClick={() => selectMention(result)}
                     onMouseMove={() => setMentionIndex(index)}
@@ -595,7 +612,14 @@ export function Composer({
                     ) : (
                       <FileText className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                     )}
-                    <span className="min-w-0 flex-1 truncate font-mono">{result.path}</span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate font-mono">{result.path}</span>
+                      {showMentionRoots ? (
+                        <span className="block truncate font-mono text-[10px] text-muted" title={result.root}>
+                          {result.root}
+                        </span>
+                      ) : null}
+                    </span>
                   </button>
                 ))
               )}

@@ -31,7 +31,7 @@ struct FakeCodexState {
     archive_calls: Vec<String>,
     unarchive_calls: Vec<String>,
     delete_calls: Vec<String>,
-    file_search_calls: Vec<(String, String)>,
+    file_search_calls: Vec<(String, Vec<String>, String)>,
     fail_archive: bool,
     fail_unarchive: bool,
     fail_delete: bool,
@@ -91,7 +91,8 @@ impl FakeCodex {
 
     fn seed_file(&self, name: &str) {
         self.state.lock().files = vec![FileSearchResult {
-            path: format!("/tmp/project/{name}"),
+            path: name.to_string(),
+            absolute_path: format!("/tmp/project/{name}"),
             file_name: name.to_string(),
             root: "/tmp/project".to_string(),
             match_type: "file".to_string(),
@@ -136,11 +137,17 @@ impl CodexCatalog for FakeCodex {
         Ok(self.state.lock().modes.clone())
     }
 
-    async fn fuzzy_file_search(&self, cwd: &str, query: &str) -> CoreResult<Vec<FileSearchResult>> {
-        self.state
-            .lock()
-            .file_search_calls
-            .push((cwd.to_string(), query.to_string()));
+    async fn fuzzy_file_search(
+        &self,
+        cwd: &str,
+        roots: &[String],
+        query: &str,
+    ) -> CoreResult<Vec<FileSearchResult>> {
+        self.state.lock().file_search_calls.push((
+            cwd.to_string(),
+            roots.to_vec(),
+            query.to_string(),
+        ));
         Ok(self.state.lock().files.clone())
     }
 
@@ -663,12 +670,10 @@ async fn project_validation_rename_models_and_search_work() {
         .await
         .unwrap();
     assert_eq!(files[0].file_name, "main.rs");
+    let primary = project.primary_folder().unwrap().path.clone();
     assert_eq!(
         codex.state.lock().file_search_calls,
-        vec![(
-            project.primary_folder().unwrap().path.clone(),
-            "main".to_string()
-        )]
+        vec![(primary.clone(), vec![primary], "main".to_string())]
     );
     assert!(
         service
@@ -868,7 +873,14 @@ async fn folder_membership_revision_and_visibility_follow_the_project_not_the_pa
     );
     assert_eq!(
         codex.state.lock().file_search_calls,
-        vec![(location.cwd, "notes".into()), (dir.path, "solo".into())]
+        vec![
+            (
+                location.cwd.clone(),
+                location.available_roots.clone(),
+                "notes".into()
+            ),
+            (dir.path.clone(), vec![dir.path.clone()], "solo".into())
+        ]
     );
     assert_eq!(store.list_sessions(None, true).unwrap().len(), 2);
     service.projects_remove(a.id).unwrap();

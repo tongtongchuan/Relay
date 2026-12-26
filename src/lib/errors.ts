@@ -48,6 +48,9 @@ const CODE_TO_KEY: Record<string, string> = {
   "project.not_found": "error.projectNotFound",
   "project.path_invalid": "error.projectPathInvalid",
   "project.already_exists": "error.projectAlreadyExists",
+  "project.conflict": "error.projectConflict",
+  "project.reopen_required": "error.projectReopenRequired",
+  "project.multi_root_unsupported": "error.projectMultiRootUnsupported",
   "directory.overlap": "directory.overlap",
   "directory.invalid": "directory.invalid",
   "thread.busy": "directory.busy",
@@ -80,6 +83,12 @@ export function errorMessage(
 ): string {
   const normalized = normalizeError(error);
   const key = CODE_TO_KEY[normalized.code];
+  if (normalized.code === "project.path_invalid" && normalized.detail) {
+    return t("error.projectPathInvalidDetail", { path: normalized.detail });
+  }
+  if (normalized.code === "project.already_exists" && normalized.detail) {
+    return t("error.projectFolderDuplicate", { path: normalized.detail });
+  }
   if (normalized.code === "directory.invalid" && normalized.detail) return t(key) + " " + normalized.detail;
   if (key) return t(key);
   if (normalized.message) return normalized.message;

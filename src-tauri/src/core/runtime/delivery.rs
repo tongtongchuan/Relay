@@ -4,20 +4,21 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::independent::{FirstSubmission, unknown_turn};
+use super::location::{refresh_location, validate_location};
 use super::{
-    COMMAND_TIMEOUT, PlanSupport, RuntimeState, ThreadRuntime, ensure_plan_mode_available,
-    is_compact, resolve_collaboration_model, shutting_down_error,
+    COMMAND_TIMEOUT, PlanSupport, ResumeDefaults, RuntimeState, ThreadRuntime, default_model_name,
+    ensure_plan_mode_available, is_compact, shutting_down_error,
 };
 use crate::codex::protocol::{
     self, TurnStartParams, TurnStartResponse, TurnSteerParams, TurnSteerResponse,
 };
 use crate::codex::transport::RequestFailure;
-use crate::codex::{engine, mapping, presets};
+use crate::codex::{CodexCatalog, engine, mapping, presets};
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::ThreadEvent;
 use crate::core::model::{
-    ApprovalPreset, Attachment, ConversationTarget, DeliveryIntent, FirstDelivery, QueuedMessage,
-    SendOutcome, ThreadLifecycleStatus, validate_reference_delivery,
+    ApprovalPreset, Attachment, CodexDefaults, ConversationTarget, DeliveryIntent, FirstDelivery,
+    QueuedMessage, SendOutcome, ThreadLifecycleStatus, ThreadOptions, validate_reference_delivery,
 };
 
 pub(super) fn delivery_error(failure: RequestFailure) -> CoreError {
@@ -44,8 +45,9 @@ fn has_images(attachments: &[Attachment]) -> bool {
 }
 
 struct PreparedTurn {
-    params: TurnStartParams,
-    plan_mode: bool,
+    cwd: String,
+    options: ThreadOptions,
+    collaboration_mode: Option<protocol::CollaborationMode>,
     /// The model that Codex keeps from this turn on, if it is known.
     model: Option<String>,
     /// Every model that may get the message, see `goes_on_by_itself`.
@@ -53,6 +55,18 @@ struct PreparedTurn {
 }
 
 impl RuntimeState {
+    pub(super) fn effective_model_settings(&self) -> (Option<String>, Option<String>) {
+        let (model, thinking) = match &self.resumed_defaults {
+            ResumeDefaults::Pending(defaults) => (&defaults.model, &defaults.thinking),
+            ResumeDefaults::Unchanged => (&self.thread_model, &self.thread_reasoning_effort),
+            ResumeDefaults::Retry => (&None, &None),
+        };
+        (
+            self.options.model.clone().or_else(|| model.clone()),
+            self.options.thinking.clone().or_else(|| thinking.clone()),
+        )
+    }
+
     pub(super) fn check_permissions(&self, preset: ApprovalPreset) -> CoreResult<()> {
         // Omitting sandboxPolicy inherits an earlier override. A config/read
         // hint cannot certify that the live process reverted to its defaults.
@@ -262,7 +276,7 @@ impl ThreadRuntime {
         let models = self.state.lock().await.turn_models.clone();
         self.require_images(&models, attachments, codes::TURN_IMAGES_UNSUPPORTED)
             .await?;
-        self.location.checked_cwd()?;
+        self.location_snapshot().checked_cwd()?;
         let params = TurnSteerParams {
             thread_id: self.thread_id.clone(),
             input: presets::build_user_input(text, attachments),
@@ -358,6 +372,52 @@ impl ThreadRuntime {
         Ok(item)
     }
 
+    // Codex retains the last turn's model and effort if they are omitted.
+    // Only fill a delivery copy so the session continues to inherit future changes.
+    async fn apply_primary_defaults(
+        &self,
+        defaults: CodexDefaults,
+        options: &mut ThreadOptions,
+    ) -> CoreResult<()> {
+        let pinned_model = options.model.is_some();
+        let inherited_effort = options.thinking.is_none();
+        options.model = options.model.take().or(defaults.model);
+        options.thinking = options.thinking.take().or(defaults.thinking);
+        if options.model.is_some()
+            && options.thinking.is_some()
+            && !(pinned_model && inherited_effort)
+        {
+            return Ok(());
+        }
+        let models = self.engine.list_models().await?;
+        if options.model.is_none() {
+            options.model = Some(default_model_name(&models)?);
+        }
+        if inherited_effort
+            && let Some(model) = &options.model
+            && let Some(entry) = models
+                .iter()
+                .find(|entry| &entry.id == model || &entry.model == model)
+        {
+            let supported = &entry.supported_reasoning_efforts;
+            let supports = |effort: &str| {
+                supported
+                    .iter()
+                    .any(|level| level.reasoning_effort == effort)
+            };
+            if !options.thinking.as_deref().is_some_and(supports) {
+                options.thinking = if supports(&entry.default_reasoning_effort) {
+                    Some(entry.default_reasoning_effort.clone())
+                } else {
+                    supported
+                        .first()
+                        .map(|level| level.reasoning_effort.clone())
+                };
+            }
+        }
+        Ok(())
+    }
+
     async fn prepare_turn_locked(
         &self,
         plan_support: Option<PlanSupport>,
@@ -374,26 +434,54 @@ impl ThreadRuntime {
                 "Thread runtime is closing",
             ));
         }
-        let state_snapshot = {
-            let state = self.state.lock().await;
-            state.check_permissions(state.options.approval_preset)?;
-            (
-                state.options.clone(),
-                state.thread_model.clone(),
-                state.thread_reasoning_effort.clone(),
-                state.plan_mode_active,
-                state.goes_on_by_itself(),
-            )
-        };
-        let (options, thread_model, thread_reasoning_effort, plan_mode_active, goes_on) =
-            state_snapshot;
+        let current = self.location_snapshot();
+        let state = self.state.lock().await;
+        state.check_permissions(state.options.approval_preset)?;
+        let roots_acknowledged = state.runtime_roots_acknowledged;
+        let resumed_defaults = state.resumed_defaults.clone();
+        let mut options = state.options.clone();
+        let thread_model = state.thread_model.clone();
+        let mut thread_reasoning_effort = state.thread_reasoning_effort.clone();
+        let plan_mode_active = state.plan_mode_active;
+        let goes_on = state.goes_on_by_itself();
+        drop(state);
+        let location =
+            refresh_location(&self.store, &self.thread_id, &current, roots_acknowledged)?;
+        let cwd = location.checked_cwd()?;
+        let primary_changed = cwd != current.cwd;
+        if primary_changed && options.approval_preset == ApprovalPreset::CodexDefault {
+            // Omitting sandboxPolicy retains the previous primary's native
+            // permissions. Retire the idle process before taking a queue claim.
+            // The next open or retry must resume in the new primary.
+            let error = CoreError::new(
+                codes::PROJECT_REOPEN_REQUIRED,
+                "The primary folder changed. Retry to reopen with its Codex permissions.",
+            );
+            self.mark_error(&error).await;
+            self.closing.store(true, Ordering::SeqCst);
+            self.transport.close().await;
+            return Err(error);
+        }
+        if primary_changed || !matches!(resumed_defaults, ResumeDefaults::Unchanged) {
+            if options.model.is_none() || options.thinking.is_none() {
+                let defaults = match resumed_defaults {
+                    ResumeDefaults::Pending(defaults) if !primary_changed => defaults,
+                    _ => self.engine.read_defaults(cwd).await?,
+                };
+                self.apply_primary_defaults(defaults, &mut options).await?;
+            }
+            thread_reasoning_effort = None;
+        }
         let mut model = options.model.clone().or(thread_model.clone());
         let mut collaboration_mode = None;
         if options.plan_mode || plan_mode_active {
             if options.plan_mode && plan_support.is_none() {
                 ensure_plan_mode_available(&self.engine).await?;
             }
-            let resolved = resolve_collaboration_model(&self.engine, model).await?;
+            let resolved = match model.filter(|id| !id.trim().is_empty()) {
+                Some(id) => id,
+                None => default_model_name(&self.engine.list_models().await?)?,
+            };
             collaboration_mode = Some(presets::build_collaboration_mode(
                 options.plan_mode,
                 resolved.clone(),
@@ -402,22 +490,14 @@ impl ThreadRuntime {
             model = Some(resolved);
         }
 
-        let params = TurnStartParams {
-            thread_id: self.thread_id.clone(),
-            input: Vec::new(),
-            model: options.model.clone(),
-            effort: options.thinking.clone(),
-            approval: presets::turn_approval(options.approval_preset, &self.location.cwd),
-            collaboration_mode,
-            cwd: Some(self.location.cwd.clone()),
-        };
         let mut models = vec![model.clone()];
         if goes_on {
             models.push(thread_model);
         }
         Ok(PreparedTurn {
-            params,
-            plan_mode: options.plan_mode,
+            cwd: location.cwd,
+            options,
+            collaboration_mode,
             model,
             models,
         })
@@ -447,20 +527,53 @@ impl ThreadRuntime {
         attachments: &[Attachment],
     ) -> Result<String, RequestFailure> {
         let PreparedTurn {
-            mut params,
-            plan_mode,
+            cwd,
+            options,
+            collaboration_mode,
             model,
             models,
         } = prepared;
-        self.location
-            .checked_cwd()
+        let input = presets::build_user_input(text, attachments);
+        // Plan, model and queue checks can all yield to a settings save. Resolve
+        // both root lists together at delivery, after the last lock acquisition.
+        let (location, params) = {
+            let mut state = self.state.lock().await;
+            let location = refresh_location(
+                &self.store,
+                &self.thread_id,
+                &self.location_snapshot(),
+                state.runtime_roots_acknowledged,
+            )
             .map_err(RequestFailure::Rejected)?;
-        params.input = presets::build_user_input(text, attachments);
-        if params.approval.is_some() {
-            self.state.lock().await.permissions_overridden = true;
-        }
-        let params =
-            serde_json::to_value(params).map_err(|error| RequestFailure::Rejected(error.into()))?;
+            validate_location(&location).map_err(RequestFailure::Rejected)?;
+            if location.cwd != cwd {
+                // The model and image checks were for another primary. A
+                // definite rejection releases a claimed queue batch for retry.
+                return Err(RequestFailure::Rejected(CoreError::new(
+                    codes::THREAD_NOT_READY,
+                    "The primary folder changed while preparing the turn. Retry the message.",
+                )));
+            }
+            let params = TurnStartParams {
+                thread_id: self.thread_id.clone(),
+                input,
+                model: options.model,
+                effort: options.thinking.clone(),
+                approval: presets::turn_approval(
+                    options.approval_preset,
+                    &location.available_roots,
+                ),
+                collaboration_mode,
+                cwd: Some(cwd),
+                runtime_workspace_roots: Some(location.available_roots.clone()),
+            };
+            state.permissions_overridden |= params.approval.is_some();
+            (
+                location,
+                serde_json::to_value(params)
+                    .map_err(|error| RequestFailure::Rejected(error.into()))?,
+            )
+        };
         if self.closing.load(Ordering::SeqCst) {
             return Err(RequestFailure::Rejected(shutting_down_error()));
         }
@@ -469,11 +582,30 @@ impl ThreadRuntime {
         if !self.closing.load(Ordering::SeqCst) {
             {
                 let mut state = self.state.lock().await;
+                let mut current = self.location.write();
+                let primary_changed = current.cwd != location.cwd;
+                let update = location
+                    .folder_revision
+                    .filter(|revision| Some(*revision) != current.folder_revision)
+                    .map(|folder_revision| ThreadEvent::ProjectLocationChanged {
+                        cwd: location.cwd.clone(),
+                        folder_revision,
+                    });
+                *current = location;
+                drop(current);
+                if let Some(event) = update {
+                    self.emit_state_event(&mut state, event);
+                }
                 // Codex keeps this model until a turn names another one.
                 state.thread_model = model;
                 state.turn_models = models;
+                if primary_changed || !matches!(state.resumed_defaults, ResumeDefaults::Unchanged) {
+                    state.resumed_defaults = ResumeDefaults::Unchanged;
+                    state.thread_reasoning_effort = options.thinking;
+                    self.emit_options_changed(&mut state);
+                }
             }
-            self.record_turn_start_locked(&response.turn, Some(plan_mode))
+            self.record_turn_start_locked(&response.turn, Some(options.plan_mode))
                 .await;
         }
         Ok(response.turn.id)

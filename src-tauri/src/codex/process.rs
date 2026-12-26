@@ -15,6 +15,7 @@ pub struct CodexLaunch {
     pub cwd: Option<PathBuf>,
     pub env: Vec<(String, String)>,
     pub(crate) raw_args: Option<String>,
+    pub(crate) search_path: Option<std::ffi::OsString>,
 }
 
 impl CodexLaunch {
@@ -47,6 +48,7 @@ impl CodexLaunch {
                     cwd,
                     env: Vec::new(),
                     raw_args: Some(raw_args),
+                    search_path: None,
                 };
             }
         }
@@ -56,6 +58,7 @@ impl CodexLaunch {
             cwd,
             env: Vec::new(),
             raw_args: None,
+            search_path: None,
         }
     }
 
@@ -66,6 +69,7 @@ impl CodexLaunch {
             cwd,
             env: Vec::new(),
             raw_args: None,
+            search_path: None,
         }
     }
 
@@ -73,21 +77,34 @@ impl CodexLaunch {
         self.env.push((key.into(), value.into()));
         self
     }
-}
 
-/// Applies launch arguments without round-tripping through CRT quoting when a
-/// Windows batch shim needs `cmd.exe` parsing semantics.
-pub(crate) fn apply_launch_args(command: &mut Command, launch: &CodexLaunch) {
-    if let Some(raw_args) = &launch.raw_args {
-        #[cfg(target_os = "windows")]
-        {
+    pub(crate) fn command(&self, stdin: Stdio) -> Command {
+        let mut command = Command::new(&self.program);
+        #[cfg(windows)]
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+
+        #[cfg(windows)]
+        if let Some(raw_args) = &self.raw_args {
+            // Batch shims need cmd.exe parsing without another round of CRT quoting.
             command.raw_arg(raw_args);
-            return;
         }
-        #[cfg(not(target_os = "windows"))]
-        let _ = raw_args;
+        command
+            .args(&self.args)
+            .stdin(stdin)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(cwd) = &self.cwd {
+            command.current_dir(cwd);
+        }
+        if let Some(path) = &self.search_path {
+            command.env("PATH", path);
+        }
+        for (key, value) in &self.env {
+            command.env(key, value);
+        }
+        command
     }
-    command.args(&launch.args);
 }
 
 /// Formats the complete argument list passed to `cmd.exe` via `raw_arg`.
@@ -139,20 +156,7 @@ impl CommandOutput {
 }
 
 pub async fn run_capture(launch: &CodexLaunch, timeout: Duration) -> CoreResult<CommandOutput> {
-    let mut command = Command::new(&launch.program);
-    apply_launch_args(&mut command, launch);
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    if let Some(cwd) = &launch.cwd {
-        command.current_dir(cwd);
-    }
-    for (key, value) in &launch.env {
-        command.env(key, value);
-    }
-
+    let mut command = launch.command(Stdio::null());
     let mut child = command.spawn().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             CoreError::new(

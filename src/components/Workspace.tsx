@@ -26,6 +26,7 @@ import { ThreadPane } from "./ThreadPane";
 import { Button } from "./ui/Button";
 import { Modal } from "./ui/Modal";
 import { ConfirmModal, TextPromptModal } from "./ui/Dialogs";
+import { ProjectSettingsModal } from "./ProjectSettingsModal";
 
 type PromptState =
   | { kind: "project"; project: Project }
@@ -78,6 +79,7 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
   const [prompt, setPrompt] = useState<PromptState>(null);
   const [confirm, setConfirm] = useState<ConfirmState>(null);
   const [openingNotification, setOpeningNotification] = useState(false);
+  const [settingsProjectId, setSettingsProjectId] = useState<number | null>(null);
   const navigationRevision = useAppStore((state) => state.navigationRevision);
   const restoredRef = useRef(false);
   const [trashPath, setTrashPath] = useState<string>();
@@ -113,6 +115,9 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
   }, [projects, sessionQueries]);
 
   const activeProject = projects.find((project) => project.id === activeProjectId) ?? null;
+  const settingsProject = settingsProjectId == null
+    ? null
+    : projects.find((project) => project.id === settingsProjectId) ?? null;
   const activeProjectIndex = projects.findIndex((project) => project.id === activeProjectId);
   const independent = useSessionsQuery(sessionScope(null));
   const restoringIndependent = navigationRevision === 0 && activeProjectId == null && settings?.lastProjectId == null && !!settings?.lastThreadId;
@@ -239,6 +244,7 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
       ...removedSessions.map(({ session }) => flushTarget(ipc, sessionTarget(session.threadId))),
     ]);
     await ipc.projectsRemove(project.id);
+    if (settingsProjectId === project.id) setSettingsProjectId(null);
     for (const summary of removedSessions) {
       useThreadStore.getState().removeThread(summary.session.threadId);
     }
@@ -288,6 +294,7 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
           onSelectThread={actions.selectThread}
           onNewThread={actions.newThread}
           onRenameProject={(project) => setPrompt({ kind: "project", project })}
+          onOpenProjectSettings={(project) => setSettingsProjectId(project.id)}
           onRemoveProject={(project) => setConfirm({ kind: "removeProject", project })}
           onOpenProjectFolder={(project) => void ipc.shellOpenPath(projectTarget(project.id)).catch(handleError)}
           onRenameThread={(_, session) =>
@@ -353,9 +360,18 @@ export function Workspace({ dark = false }: { dark?: boolean }) {
             onRequestCleanupThread={(threadId, title) =>
               setConfirm({ kind: "cleanupThread", threadId, title })
             }
+            onOpenProjectSettings={activeProject ? () => setSettingsProjectId(activeProject.id) : undefined}
           />
         )}
       </main>
+
+      {settingsProject ? (
+        <ProjectSettingsModal
+          key={settingsProject.id}
+          project={settingsProject}
+          onClose={() => setSettingsProjectId(null)}
+        />
+      ) : null}
 
       {restoreChoice ? (
         <Modal

@@ -9,14 +9,14 @@ use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStdin, Command};
+use tokio::process::ChildStdin;
 use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot, watch};
 
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::logging::RollingFileLog;
 
 use super::acknowledgement::valid_start_result;
-use super::process::{CodexLaunch, StderrBuffer, apply_launch_args};
+use super::process::{CodexLaunch, StderrBuffer};
 use super::protocol::{self, RpcError, RpcId};
 
 pub const EVENT_CHANNEL_CAPACITY: usize = 4096;
@@ -164,20 +164,7 @@ struct TransportInner {
 
 impl Transport {
     pub async fn spawn(config: TransportConfig) -> CoreResult<Self> {
-        let mut command = Command::new(&config.launch.program);
-        apply_launch_args(&mut command, &config.launch);
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        if let Some(cwd) = &config.launch.cwd {
-            command.current_dir(cwd);
-        }
-        for (key, value) in &config.launch.env {
-            command.env(key, value);
-        }
-
+        let mut command = config.launch.command(Stdio::piped());
         let mut child = command.spawn().map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 CoreError::new(

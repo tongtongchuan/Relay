@@ -13,9 +13,10 @@ use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{
     AppInfo, AppSettings, Attachment, CodexDefaults, CodexProbe, CollaborationModeInfo,
     ConversationTarget, DeliveryIntent, Draft, DraftInput, FileSearchResult, ModelInfo,
-    PendingResponse, Project, ProjectAddResult, ReadingState, SendOutcome, Session,
-    SessionLocation, SessionScope, SessionSummary, SettingsUpdate, SubmissionId, ThreadGoal,
-    ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem, UpdateCheckResult,
+    PendingResponse, Project, ProjectAddResult, ProjectSettingsUpdate, ReadingState, SendOutcome,
+    Session, SessionLocation, SessionScope, SessionSummary, SettingsUpdate, SubmissionId,
+    ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem,
+    UpdateCheckResult,
 };
 
 use super::{
@@ -64,6 +65,14 @@ pub async fn projects_rename(
 #[tauri::command]
 pub async fn projects_remove(state: State<'_, AppState>, project_id: i64) -> CoreResult<()> {
     state.core.remove_project(project_id).await
+}
+
+#[tauri::command]
+pub async fn projects_update_settings(
+    state: State<'_, AppState>,
+    update: ProjectSettingsUpdate,
+) -> CoreResult<Project> {
+    state.core.update_project_settings(update).await
 }
 
 #[tauri::command]

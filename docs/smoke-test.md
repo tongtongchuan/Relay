@@ -8,6 +8,8 @@ Run this checklist on macOS, Windows, and Linux before promoting a release.
 - Launch Relay with `codex` missing and with version 0.178.x. Each state shows the blocking onboarding page and a working redetect action.
 - With `codex login status` reporting `Not logged in` (for example when using an API key), confirm Relay still completes the app-server handshake and enters the workspace.
 - Set a custom Codex path in onboarding/settings and confirm detection succeeds with either CLI sign-in or API key/custom-provider configuration.
+- On macOS or Linux, install Codex through npm with Node on the login shell's PATH only. Open Relay from Finder or the desktop menu and check detection and a new conversation. Repeat with a custom path to a shim next to Node.
+- On Windows, open the release build from Explorer. Check detection, redetection and opening a conversation with both `codex.exe` and the npm `codex.cmd` shim. No console window should flash or remain open.
 - Confirm only one Relay instance can run; launching again focuses the existing window.
 
 ## Local database initialization
@@ -63,6 +65,17 @@ P04 uses the existing Codex app-server calls. The local 0.179.0 schemas require 
 - Send the first message and confirm the Codex thread appears immediately in the sidebar. Type a new draft before the reply arrives and check that it survives when you return to New thread.
 - Open a slow thread and select New thread before it loads. Restart Relay and confirm it restores the draft.
 - Fork a thread and reopen it before the Codex index updates. Confirm that readable history stays available.
+
+## A03 Multi-folder projects
+
+Use three disposable sibling folders A, B and C and a scripted app-server that logs requests. Put different text in `same.md` in A and B. Choose Workspace write.
+
+- Start with A alone. Insert `@same.md` from search, then add B and C in Project Settings. Confirm the draft still points to A's absolute path. Search again, select B's result and check that the outgoing text identifies both files correctly.
+- Hold a turn with A primary and queue a follow-up. Make B primary before releasing the turn. Confirm the running turn keeps its original scope. On the queued `turn/start`, check that `cwd` is B and both `runtimeWorkspaceRoots` and `sandboxPolicy.writableRoots` contain exactly A, B and C.
+- Keep Relay visible beside a file manager. Move C offline. Refocus Relay and confirm it marks C unavailable and offers Locate in Project Settings. Search should omit C. Send again and verify B remains the working directory and both root lists contain only A and B. Restore C and confirm the next turn includes it again.
+- Remove A from Project Settings. Verify A and its original `same.md` are intact on disk. Check that the next turn uses B and lists only B and C in both root lists. No turn should grant access to their shared parent.
+- Start another project with A and B under Codex Default. Configure A for workspace write and B for read only. Switch from A to B and send. Confirm Relay keeps the draft and requests a retry. Check that retry resumes in B under read only before sending. Repeat with a queued message and confirm it waits for a new runtime without being marked as uncertain.
+- Give A a text-only model and B an image-capable model. Switch an idle Plan thread from A to B. Confirm Add image works before sending. Restart Relay and verify the next turn uses B’s model and thinking level. Repeat with an explicit model and confirm it keeps a supported thinking level.
 
 ## Timeline and controls
 

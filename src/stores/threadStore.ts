@@ -98,6 +98,8 @@ function applyToSnapshot(snapshot: ThreadSnapshot, event: ThreadEvent, seq: numb
       return { ...snapshot, goal: event.goal, seq };
     case "queueChanged":
       return { ...snapshot, queue: event.items, seq };
+    case "projectLocationChanged":
+      return { ...snapshot, projectCwd: event.cwd, folderRevision: event.folderRevision, seq };
     case "optionsChanged":
       return {
         ...snapshot,

@@ -23,6 +23,7 @@ import type {
   ProjectAddResult,
   DeliveryIntent,
   ReadingState,
+  ProjectSettingsUpdate,
   SendOutcome,
   SessionSummary,
   SettingsUpdate,
@@ -41,6 +42,7 @@ export interface RelayIpc {
 
   projectsList(): Promise<Project[]>;
   projectsAdd(path: string, restoreProjectId: number | null): Promise<ProjectAddResult>;
+  projectsUpdateSettings(update: ProjectSettingsUpdate): Promise<Project>;
   projectsRename(projectId: number, displayName: string): Promise<Project>;
   projectsRemove(projectId: number): Promise<void>;
 
@@ -112,6 +114,7 @@ export const tauriIpc: RelayIpc = {
 
   projectsList: () => commands.projectsList(),
   projectsAdd: (path, restoreProjectId) => commands.projectsAdd(path, restoreProjectId),
+  projectsUpdateSettings: (update) => commands.projectsUpdateSettings(update),
   projectsRename: (projectId, displayName) =>
     commands.projectsRename(projectId, displayName),
   projectsRemove: (projectId) => voidCommand(commands.projectsRemove(projectId)),

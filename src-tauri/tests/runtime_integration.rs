@@ -2151,21 +2151,29 @@ async fn catalog_adapter_uses_short_lived_codex_processes() {
             .any(|mode| mode.mode.as_deref() == Some("plan"))
     );
 
+    let primary = harness
+        .store
+        .get_project(harness.project_id)
+        .unwrap()
+        .primary_folder()
+        .unwrap()
+        .path
+        .clone();
+    std::fs::write(std::path::Path::new(&primary).join("README.md"), "notes").unwrap();
     let files = engine
-        .fuzzy_file_search(
-            harness
-                .store
-                .get_project(harness.project_id)
-                .unwrap()
-                .primary_folder()
-                .unwrap()
-                .path
-                .as_str(),
-            "read",
-        )
+        .fuzzy_file_search(&primary, std::slice::from_ref(&primary), "read")
         .await
         .unwrap();
-    assert!(files.iter().any(|file| file.file_name == "README.md"));
+    assert!(files.iter().any(|file| {
+        file.file_name == "README.md"
+            && file.path == "README.md"
+            && file.root == primary
+            && file.absolute_path
+                == std::path::Path::new(&primary)
+                    .join("README.md")
+                    .to_str()
+                    .unwrap()
+    }));
 
     engine.rename_thread(&thread_id, "Renamed").await.unwrap();
     let metadata = engine

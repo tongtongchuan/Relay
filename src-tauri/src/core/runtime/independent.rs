@@ -242,7 +242,7 @@ impl RuntimeService {
             open.run(async |_| {
                 let _publication = open.gate.publication.lock().await;
                 state.options = store.visible_session(thread_id)?.options;
-                open.register(transport, state).await
+                open.register(transport, state, &location).await
             })
             .await?;
             self.live_runtime(thread_id)
@@ -325,7 +325,7 @@ impl RuntimeService {
             .lock()
             .await
             .values()
-            .filter(|rt| rt.location.directory_id() == Some(id))
+            .filter(|rt| rt.directory_id() == Some(id))
             .cloned()
             .collect::<Vec<_>>();
         let mut operations = Vec::new();

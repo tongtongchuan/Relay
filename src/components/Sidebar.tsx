@@ -17,6 +17,7 @@ import {
   Plus,
   Search,
   Settings,
+  SlidersHorizontal,
   Square,
   SquarePen,
   Sun,
@@ -62,6 +63,7 @@ export interface SidebarProps {
   onSelectThread: (projectId: number | null, threadId: string) => void;
   onNewThread: (projectId: number | null) => void;
   onRenameProject: (project: Project) => void;
+  onOpenProjectSettings: (project: Project) => void;
   onRemoveProject: (project: Project) => void;
   onOpenProjectFolder: (project: Project) => void;
   onRenameThread: ThreadAction;
@@ -108,6 +110,7 @@ export function Sidebar({
   onSelectThread,
   onNewThread,
   onRenameProject,
+  onOpenProjectSettings,
   onRemoveProject,
   onOpenProjectFolder,
   onRenameThread,
@@ -534,6 +537,12 @@ export function Sidebar({
                   label: t("sidebar.menu.rename"),
                   icon: Pencil,
                   onSelect: () => onRenameProject(project),
+                },
+                {
+                  id: "settings",
+                  label: t("sidebar.menu.projectSettings"),
+                  icon: SlidersHorizontal,
+                  onSelect: () => onOpenProjectSettings(project),
                 },
                 {
                   id: "open-folder",
