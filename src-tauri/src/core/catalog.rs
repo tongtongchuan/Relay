@@ -8,7 +8,7 @@ use crate::core::events::{CatalogKind, CoreEvent, CoreEventSink};
 use crate::core::model::{
     CollaborationModeInfo, ConversationTarget, Draft, DraftInput, FileSearchResult, ModelInfo,
     Project, ProjectAddResult, ProjectSettingsUpdate, Session, SessionScope, SessionSummary,
-    SettingsUpdate, ThreadMetadata,
+    SettingsUpdate, SidebarChange, ThreadMetadata,
 };
 use crate::store::Store;
 
@@ -154,6 +154,17 @@ impl CatalogService {
         Ok(project)
     }
 
+    pub fn change_sidebar(&self, change: &SidebarChange) -> CoreResult<()> {
+        let scopes = self.store.change_sidebar(change)?;
+        if matches!(change, SidebarChange::MoveProject { .. }) {
+            self.emit_catalog(CatalogKind::Projects);
+        }
+        for scope in scopes {
+            self.events.sessions_changed(scope);
+        }
+        Ok(())
+    }
+
     pub fn projects_remove(&self, project_id: i64) -> CoreResult<()> {
         self.store.get_project(project_id)?;
         self.store.remove_project(project_id)?;
@@ -229,23 +240,6 @@ impl CatalogService {
             summaries.push(summary);
         }
 
-        summaries.sort_by(|left, right| {
-            let left_activity = left.updated_at.unwrap_or_else(|| {
-                left.session
-                    .last_opened_at
-                    .unwrap_or(left.session.created_at)
-            });
-            let right_activity = right.updated_at.unwrap_or_else(|| {
-                right
-                    .session
-                    .last_opened_at
-                    .unwrap_or(right.session.created_at)
-            });
-            right_activity
-                .cmp(&left_activity)
-                .then_with(|| left.session.thread_id.cmp(&right.session.thread_id))
-        });
-
         if changed_missing {
             self.events.sessions_changed(scope);
         }
@@ -272,7 +266,12 @@ impl CatalogService {
 
     pub async fn thread_unarchive(&self, thread_id: &str) -> CoreResult<Session> {
         let session = self.store.visible_session(thread_id)?;
-        self.store.set_session_archived(thread_id, None)?;
+        if !session.is_archived() && !session.codex_archive_pending {
+            return Ok(session);
+        }
+        if session.is_archived() {
+            self.store.set_session_archived(thread_id, None)?;
+        }
 
         let pending = match self.codex.unarchive_thread(thread_id).await {
             Ok(()) => false,
@@ -354,6 +353,14 @@ impl CatalogService {
         let Some(metadata) = metadata else {
             return Ok(());
         };
+        // A startup lookup may have begun before a local change or a live
+        // archive notification. Never act on its obsolete target.
+        let current = self.store.visible_session(id)?;
+        if current.archived_at != session.archived_at
+            || current.codex_archive_pending != session.codex_archive_pending
+        {
+            return Ok(());
+        }
         let archived = session.is_archived();
         let needs_write = metadata
             .archived

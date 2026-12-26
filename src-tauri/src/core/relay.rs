@@ -11,8 +11,8 @@ use crate::core::model::{
     AppSettings, Attachment, CodexDefaults, CodexProbe, CollaborationModeInfo, ConversationTarget,
     DeliveryIntent, Draft, DraftInput, FileSearchResult, ModelInfo, PendingResponse, Project,
     ProjectAddResult, ProjectSettingsUpdate, QueuedMessage, ReadingState, SendOutcome, Session,
-    SessionLocation, SessionScope, SessionSummary, SettingsUpdate, SubmissionId, ThreadGoal,
-    ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem,
+    SessionLocation, SessionScope, SessionSummary, SettingsUpdate, SidebarChange, SubmissionId,
+    ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem,
 };
 use crate::core::runtime::RuntimeService;
 use crate::store::Store;
@@ -159,6 +159,10 @@ impl RelayCore {
         self.runtime.remove_project(project_id).await
     }
 
+    pub fn change_sidebar(&self, change: &SidebarChange) -> CoreResult<()> {
+        self.catalog.change_sidebar(change)
+    }
+
     pub fn visible_session(&self, thread_id: &str) -> CoreResult<Session> {
         self.store.visible_session(thread_id)
     }
@@ -281,16 +285,12 @@ impl RelayCore {
             .await
     }
 
-    pub async fn archive_thread(&self, thread_id: &str) -> CoreResult<()> {
-        self.runtime
-            .with_closed_thread(thread_id, self.catalog.thread_archive(thread_id))
-            .await?;
-        Ok(())
+    pub async fn archive_thread(&self, thread_id: &str) -> CoreResult<Session> {
+        self.runtime.archive_thread(thread_id).await
     }
 
-    pub async fn unarchive_thread(&self, thread_id: &str) -> CoreResult<()> {
-        self.catalog.thread_unarchive(thread_id).await?;
-        Ok(())
+    pub async fn unarchive_thread(&self, thread_id: &str) -> CoreResult<Session> {
+        self.runtime.unarchive_thread(thread_id).await
     }
 
     pub async fn cleanup_missing_thread(&self, thread_id: &str) -> CoreResult<()> {

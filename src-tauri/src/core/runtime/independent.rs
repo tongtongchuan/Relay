@@ -172,6 +172,15 @@ impl RuntimeService {
             };
         }
 
+        // Cover preflight on retry and the publication-to-delivery interval on
+        // a fresh start, even if the runtime has not been registered yet.
+        let retry_gate = start
+            .as_ref()
+            .and_then(|s| s.thread_id.as_deref())
+            .map(|thread_id| self.open_gate_for(thread_id));
+        let _retry = retry_gate.as_ref().map(|gate| gate.first_delivery.begin());
+        let fresh_gate;
+        let _fresh;
         let mut draft = store
             .get_draft(&ConversationTarget::NewIndependent)?
             .filter(|d| d.input == input && revision.is_none_or(|rev| rev == d.revision))
@@ -230,6 +239,8 @@ impl RuntimeService {
                 Err(RequestFailure::Uncertain(_)) => return Err(unknown_start()),
             };
             let (session, mut state) = new_session_state(response, &location, options);
+            fresh_gate = self.open_gate_for(&session.thread_id);
+            _fresh = fresh_gate.first_delivery.begin();
             store.register_first_thread(&session, &draft)?;
             // Registration has applied the selection. From here, honor any
             // session edits that complete before the first turn acquires its lock.
@@ -273,6 +284,7 @@ impl RuntimeService {
         epoch: u64,
     ) -> CoreResult<ThreadSnapshot> {
         let _op = runtime.op.lock().await;
+        runtime.check_active()?;
         if self.shutdown_started(epoch) {
             return Err(shutting_down_error());
         }
@@ -282,7 +294,6 @@ impl RuntimeService {
                 return Err(unknown_turn());
             }
         }
-        let _pending = runtime.first_delivery.begin();
         match runtime.start_first_turn(submission).await {
             Ok(()) => Ok(runtime.snapshot().await),
             Err(error) => {

@@ -163,6 +163,7 @@ impl Store {
             params![thread_id, text, json, now, next_order, serde_json::to_string(references)?],
         )?;
         let id = tx.last_insert_rowid();
+        Self::record_send(&tx, thread_id, now)?;
         if let Some(revision) = revision {
             // The queue entry and consumption of this specific draft are indivisible.
             // A later edit is a separate revision and must survive.
@@ -241,6 +242,7 @@ mod tests {
         drop(store);
         let store = Store::open(&path).unwrap();
         assert!(store.list_queue("one").unwrap().is_empty());
+        assert_eq!(store.visible_session("one").unwrap().last_sent_at, None);
         assert_eq!(store.get_draft(&target).unwrap().as_ref(), Some(&draft));
         assert_eq!(store.held_drafts(&target).unwrap(), vec![draft.clone()]);
         let item = store

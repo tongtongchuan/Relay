@@ -795,6 +795,10 @@ def handle_request(request_id, method, params):
         if thread is None:
             respond_error(request_id, -32004, "thread not found")
             return
+        if SCENARIO == "archive_events":
+            thread["archived"] = params.get("name") == "archive"
+            method = "thread/archived" if thread["archived"] else "thread/unarchived"
+            notify(method, {"threadId": thread["id"]})
         thread["name"] = params.get("name")
         save_thread(thread)
         respond(request_id, {})

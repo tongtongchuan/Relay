@@ -107,7 +107,7 @@ export function useSessionsQuery(scope: SessionScope, enabled = true) {
 
 // Seed routing before navigation can mount ThreadAutoOpen. Keep loaded metadata,
 // but replace a list request that may have captured an older archive state.
-export function cacheNotificationSession(client: QueryClient, session: Session) {
+export function cacheSession(client: QueryClient, session: Session) {
   const queryKey = queryKeys.sessions(sessionScope(session.projectId));
   const state = client.getQueryState<SessionSummary[]>(queryKey);
   const summaries = state?.data ?? [];
