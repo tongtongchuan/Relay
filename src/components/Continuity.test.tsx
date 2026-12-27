@@ -460,21 +460,30 @@ it("does not acknowledge or automatically retry an uncertain delivery on navigat
   expect(app.ipc.draftsClear).not.toHaveBeenCalled();
 });
 
-async function loseIndependentReply(retryRead?: ReturnType<typeof gate>, image?: string) {
-  useAppStore.getState().setSettings(sampleSettings);
+async function startWithLostReply({
+  pendingReply, firstRead, retryRead, image, settings = sampleSettings,
+}: {
+  pendingReply?: ReturnType<typeof gate>;
+  firstRead?: ReturnType<typeof gate>;
+  retryRead?: ReturnType<typeof gate>;
+  image?: string;
+  settings?: typeof sampleSettings;
+}) {
+  useAppStore.getState().setSettings(settings);
   const accepted = new Set<string>();
-  let failedRead = false;
+  const receiptReads = vi.fn();
+  const receiptResults = vi.fn();
   let saved: Draft | null = null;
   let revision = 0;
   const app = setup({
     projectsList: async () => [],
     draftsGet: async () => {
-      if (retryRead && accepted.size === 1) {
-        if (!failedRead) {
-          failedRead = true;
-          throw new Error("Receipt unavailable");
-        }
-        await retryRead.wait;
+      if (accepted.size === 1) {
+        receiptReads(saved);
+        if (firstRead && receiptReads.mock.calls.length === 1) await firstRead.wait;
+        if (retryRead && receiptReads.mock.calls.length === 1) throw new Error("Receipt unavailable");
+        if (retryRead) await retryRead.wait;
+        receiptResults(saved);
       }
       return saved;
     },
@@ -493,7 +502,10 @@ async function loseIndependentReply(retryRead?: ReturnType<typeof gate>, image?:
       if (saved?.revision !== submitted || saved.input.submissionId !== id) throw new Error("Stale draft");
       accepted.add(id);
       saved = null;
-      if (accepted.size === 1) throw new Error("Reply lost");
+      if (accepted.size === 1) {
+        if (pendingReply) await pendingReply.wait;
+        throw new Error("Reply lost");
+      }
       return makeSnapshot({ threadId: "second", projectId: null });
     }),
   });
@@ -506,9 +518,101 @@ async function loseIndependentReply(retryRead?: ReturnType<typeof gate>, image?:
     await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeEnabled());
   }
   fireEvent.keyDown(editor, { key: "Enter" });
-  await screen.findByText("Reply lost");
-  return { editor, app, accepted };
+  return { editor, app, accepted, receiptReads, receiptResults };
 }
+
+async function loseIndependentReply(retryRead?: ReturnType<typeof gate>, image?: string) {
+  const result = await startWithLostReply({ retryRead, image });
+  await screen.findByText("Reply lost");
+  return result;
+}
+
+it("keeps explicit Read only when editing during the retry of a failed receipt read", async () => {
+  const retryRead = gate();
+  const { editor, app, accepted, receiptReads } = await startWithLostReply({
+    retryRead, settings: { ...sampleSettings, defaultApprovalPreset: "fullAccess" },
+  });
+  await screen.findByText("Reply lost");
+  await waitFor(() => expect(receiptReads).toHaveBeenCalledTimes(2));
+  fireEvent.click(screen.getByRole("button", { name: "Approval, Full access" }));
+  fireEvent.click(await screen.findByRole("menuitemradio", { name: "Read only" }));
+  expect(screen.getByRole("button", { name: "Approval, Read only" })).toBeVisible();
+  fireEvent.change(editor, { target: { value: "Revised notes" } });
+  await act(async () => retryRead.release());
+  await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeEnabled());
+  const displayed = screen.getByRole("button", { name: /^Approval, / }).getAttribute("aria-label");
+  expect(useAppStore.getState().settings?.defaultApprovalPreset).toBe("fullAccess");
+  expect(app.ipc.threadStart).toHaveBeenCalledOnce();
+  fireEvent.keyDown(editor, { key: "Enter" });
+  await waitFor(() => expect(app.ipc.threadStart).toHaveBeenCalledTimes(2));
+  const [first, edited] = vi.mocked(app.ipc.threadStart).mock.calls;
+  expect(edited[1].options?.approvalPreset).toBe("readOnly");
+  expect(displayed).toBe("Approval, Read only");
+  expect(edited[1].text).toBe("Revised notes");
+  expect(edited[1].submissionId).toBeTruthy();
+  expect(edited[1].submissionId).not.toBe(first[1].submissionId);
+  expect(edited[2]).not.toBe(first[2]);
+  expect(accepted).toEqual(new Set([first[1].submissionId, edited[1].submissionId]));
+});
+
+it.each([
+  { title: "reuses a lost reply when editing and undoing during the first receipt read", duringRead: true },
+  { title: "reuses the receipt when undoing an edit before the first threadStart rejects", duringRead: false },
+])("$title", async ({ duringRead }) => {
+  const pause = gate();
+  const { editor, app, accepted, receiptReads } = await startWithLostReply(
+    duringRead ? { firstRead: pause } : { pendingReply: pause },
+  );
+  await waitFor(() => expect(accepted.size).toBe(1));
+  if (duringRead) await waitFor(() => expect(receiptReads).toHaveBeenCalledOnce());
+  else expect(receiptReads).not.toHaveBeenCalled();
+  expect(accepted.size).toBe(1);
+  expect(screen.queryByText("Reply lost")).toBeNull();
+  fireEvent.change(editor, { target: { value: "notes!" } });
+  expect(editor).toHaveValue("notes!");
+  fireEvent.change(editor, { target: { value: "notes" } });
+  await act(async () => pause.release());
+  expect(await screen.findByText("Reply lost")).toBeVisible();
+  expect(editor).toHaveValue("notes");
+  expect(app.ipc.threadStart).toHaveBeenCalledOnce();
+  fireEvent.keyDown(editor, { key: "Enter" });
+  await waitFor(() => expect(app.ipc.threadStart).toHaveBeenCalledTimes(2));
+  const [first, retry] = vi.mocked(app.ipc.threadStart).mock.calls;
+  expect(accepted.size).toBe(1);
+  expect(retry[1].text).toBe(first[1].text);
+  expect(retry[1].submissionId).toBe(first[1].submissionId);
+  expect(retry[2]).toBe(first[2]);
+});
+
+it("reuses an undone first message after a delayed receipt read fails and a refresh finds no draft", async () => {
+  const firstRead = gate();
+  const retryRead = gate();
+  const { editor, app, accepted, receiptReads, receiptResults } =
+    await startWithLostReply({ firstRead, retryRead });
+  await waitFor(() => expect(receiptReads).toHaveBeenCalledExactlyOnceWith(null));
+  const visit = useAppStore.getState().destination;
+  expect(accepted.size).toBe(1);
+  expect(screen.queryByText("Reply lost")).toBeNull();
+  fireEvent.change(editor, { target: { value: "notes!" } });
+  expect(editor).toHaveValue("notes!");
+  fireEvent.change(editor, { target: { value: "notes" } });
+  await act(async () => firstRead.release());
+  expect(await screen.findByText("Reply lost")).toBeVisible();
+  await waitFor(() => expect(receiptReads).toHaveBeenNthCalledWith(2, null));
+  expect(receiptResults).not.toHaveBeenCalled();
+  await act(async () => retryRead.release());
+  expect(receiptResults).toHaveBeenCalledExactlyOnceWith(null);
+  expect(useAppStore.getState().destination).toBe(visit);
+  expect(editor).toHaveValue("notes");
+  expect(app.ipc.threadStart).toHaveBeenCalledOnce();
+  fireEvent.keyDown(editor, { key: "Enter" });
+  await waitFor(() => expect(app.ipc.threadStart).toHaveBeenCalledTimes(2));
+  const [first, retry] = vi.mocked(app.ipc.threadStart).mock.calls;
+  expect(accepted.size).toBe(1);
+  expect(retry[1].text).toBe(first[1].text);
+  expect(retry[1].submissionId).toBe(first[1].submissionId);
+  expect(retry[2]).toBe(first[2]);
+});
 
 it.each(["immediately", "after flushing"])("submits edited text once %s after a lost reply", async (timing) => {
   const { editor, app, accepted } = await loseIndependentReply();
@@ -607,11 +711,7 @@ it("keeps a removed attachment out of the retry after a failed receipt read", as
   expect(edited[2]).not.toBe(first[2]);
 });
 
-async function submitSameTextInNewThread(app: ReturnType<typeof setup>, accepted: Set<string>) {
-  // Keep the same IPC and workspace. A fresh IPC would also discard the editor cache.
-  const calls = vi.mocked(app.ipc.threadStart).mock.calls;
-  const before = calls.length;
-  expect(accepted.size).toBe(1);
+function clickNewIndependentThread() {
   const sidebar = within(screen.getByRole("complementary"));
   // The inline Draft badge can be adjacent to the button text in the accessible name.
   const newThread = sidebar.getByRole("button", { name: /^New thread(?: ?Draft)?$/ });
@@ -619,6 +719,34 @@ async function submitSameTextInNewThread(app: ReturnType<typeof setup>, accepted
   expect(newThread).toBeEnabled();
   expect(sidebar.getByText("New thread", { selector: "button" })).toBe(newThread);
   fireEvent.click(newThread);
+}
+
+it("starts a fresh same-text submission when New thread is clicked without leaving", async () => {
+  const { editor, app, accepted } = await loseIndependentReply();
+  const visit = useAppStore.getState().navigationRevision;
+  clickNewIndependentThread();
+  expect(useAppStore.getState().navigationRevision).toBeGreaterThan(visit);
+  expect(useAppStore.getState().destination).toEqual({ kind: "newIndependent" });
+  expect(await findEditor()).toBe(editor);
+  expect(editor).toHaveValue("notes");
+  expect(app.ipc.threadStart).toHaveBeenCalledOnce();
+  fireEvent.keyDown(editor, { key: "Enter" });
+  await waitFor(() => expect(app.ipc.threadStart).toHaveBeenCalledTimes(2));
+  const [first, next] = vi.mocked(app.ipc.threadStart).mock.calls;
+  expect(accepted.size).toBe(2);
+  expect(next[0]).toEqual({ kind: "newIndependent" });
+  expect(next[1].text).toBe(first[1].text);
+  expect(next[1].submissionId).toBeTruthy();
+  expect(next[1].submissionId).not.toBe(first[1].submissionId);
+  expect(next[2]).not.toBe(first[2]);
+});
+
+async function submitSameTextInNewThread(app: ReturnType<typeof setup>, accepted: Set<string>) {
+  // Keep the same IPC and workspace. A fresh IPC would also discard the editor cache.
+  const calls = vi.mocked(app.ipc.threadStart).mock.calls;
+  const before = calls.length;
+  expect(accepted.size).toBe(1);
+  clickNewIndependentThread();
   await waitFor(() => expect(useAppStore.getState().activeThreadId).toBeNull());
   expect(useAppStore.getState().destination).toEqual({ kind: "newIndependent" });
   const fresh = await findEditor();
@@ -665,39 +793,25 @@ it("starts a fresh same-text message via New thread after leaving a lost reply",
   await submitSameTextInNewThread(app, accepted);
 });
 
-it("reuses a lost reply via Back to the original visit", async () => {
-  const { app, accepted } = await loseIndependentReply();
+it.each([
+  { title: "reuses a lost reply via Back to the original visit", failedRead: false },
+  { title: "recovers the original receipt via Back after the first receipt read fails", failedRead: true },
+])("$title", async ({ failedRead }) => {
+  const retryRead = failedRead ? gate() : undefined;
+  const { app, accepted } = await loseIndependentReply(retryRead);
+  if (retryRead) await act(async () => retryRead.release());
   fireEvent.click(await screen.findByText("Travel"));
   await waitFor(() => expect(useAppStore.getState().activeThreadId).toBe("solo"));
   fireEvent.click(screen.getByRole("button", { name: "Back" }));
   await waitFor(() => expect(useAppStore.getState().activeThreadId).toBeNull());
   const returned = await findEditor();
   fireEvent.change(returned, { target: { value: "notes" } });
+  if (retryRead) await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeEnabled());
   expect(app.ipc.threadStart).toHaveBeenCalledOnce();
   fireEvent.keyDown(returned, { key: "Enter" });
   await waitFor(() => expect(app.ipc.threadStart).toHaveBeenCalledTimes(2));
   const [first, retry] = vi.mocked(app.ipc.threadStart).mock.calls;
   expect(retry[1].text).toBe(first[1].text);
-  expect(retry[1].submissionId).toBe(first[1].submissionId);
-  expect(retry[2]).toBe(first[2]);
-  expect(accepted.size).toBe(1);
-});
-
-it("recovers the original receipt via Back after the first receipt read fails", async () => {
-  const retryRead = gate();
-  const { app, accepted } = await loseIndependentReply(retryRead);
-  await act(async () => retryRead.release());
-  fireEvent.click(await screen.findByText("Travel"));
-  await waitFor(() => expect(useAppStore.getState().activeThreadId).toBe("solo"));
-  fireEvent.click(screen.getByRole("button", { name: "Back" }));
-  await waitFor(() => expect(useAppStore.getState().activeThreadId).toBeNull());
-  const returned = await findEditor();
-  fireEvent.change(returned, { target: { value: "notes" } });
-  await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeEnabled());
-  expect(app.ipc.threadStart).toHaveBeenCalledOnce();
-  fireEvent.keyDown(returned, { key: "Enter" });
-  await waitFor(() => expect(app.ipc.threadStart).toHaveBeenCalledTimes(2));
-  const [first, retry] = vi.mocked(app.ipc.threadStart).mock.calls;
   expect(retry[1].submissionId).toBe(first[1].submissionId);
   expect(retry[2]).toBe(first[2]);
   expect(accepted.size).toBe(1);

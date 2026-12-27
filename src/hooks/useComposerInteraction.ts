@@ -12,13 +12,6 @@ import { useOptionsPending, useThreadActions } from "./useThreadActions";
 type Delivery = "send" | "queue" | "steer";
 type Action = Delivery | "compact" | "stop" | "goal" | "options" | "restore";
 
-const draftDefaults: DraftOptions = {
-  model: null,
-  thinking: null,
-  approvalPreset: null,
-  planMode: false,
-};
-
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
   const chunk = 0x8000;
@@ -185,13 +178,7 @@ export function useComposerInteraction(
       }
       if (archived || busyAction) return;
       dismissError();
-      input.edit(({ options, submissionId }) => {
-        const next: DraftOptions = { ...draftDefaults, ...options, ...patch };
-        if (target.kind === "newIndependent" && submissionId && patch.approvalPreset === null) {
-          next.approvalPreset = "appDefault";
-        }
-        return { options: next };
-      });
+      input.edit({ options: patch });
     },
     changeGoal: (objective: string) => snapshot && run("goal", () => objective
       ? actions.setGoal(snapshot.threadId, objective)

@@ -3,7 +3,7 @@ import { type QueryClient, useQuery, useQueryClient } from "@tanstack/react-quer
 
 import { useI18n } from "../i18n";
 import { errorMessage, normalizeError } from "../lib/errors";
-import type { Attachment, ConversationTarget, Draft, DraftInput as Input, RelayIpc } from "../lib/ipc";
+import type { Attachment, ConversationTarget, Draft, DraftInput as Input, DraftOptions, RelayIpc } from "../lib/ipc";
 import { targetKey } from "../lib/conversations";
 import { queryKeys, waitForSettings } from "../lib/queries";
 import { flushReadings } from "../stores/reading";
@@ -11,6 +11,15 @@ import { useAppStore } from "../stores/appStore";
 import type { Destination } from "../stores/navigation";
 
 type Write = (input: Input, displaced: Input[]) => Promise<boolean>;
+type Edit = Partial<Omit<Input, "options">> & { options?: Partial<DraftOptions> };
+type Attempt = {
+  input: Input;
+  visit: Destination | null;
+  receipt: "none" | "checking" | "consumed";
+  savedReplacement: boolean;
+};
+type Recovery = { kind: "restored"; input: Input } | { kind: "empty" | "stale" | "unreadable" };
+const draftDefaults: DraftOptions = { model: null, thinking: null, approvalPreset: null, planMode: false };
 const empty: Input = { text: "", attachments: [] };
 
 function hasContent(input: Input) {
@@ -20,6 +29,14 @@ function hasContent(input: Input) {
 function sameMessage(a: Input, b: Input) {
   return a.text === b.text && JSON.stringify(a.attachments) === JSON.stringify(b.attachments)
     && JSON.stringify(a.references ?? []) === JSON.stringify(b.references ?? []);
+}
+
+// Back restores the original visit. New thread creates a different one,
+// even when the editor stays mounted with the same text and ID.
+function matchesAttempt(attempt: Attempt, input: Input) {
+  return attempt.visit === useAppStore.getState().destination
+    && (!input.submissionId || input.submissionId === attempt.input.submissionId)
+    && sameMessage(attempt.input, input);
 }
 
 function draftTransition(
@@ -54,11 +71,9 @@ class ComposerInput {
   private failedWrite?: () => Promise<boolean>;
   private submitting: Input | null = null;
   private displaced = new Set<Input>();
-  private receipt: "none" | "checking" | "consumed" = "none";
-  private receiptVisit: Destination | null = null;
-  private savedReplacement = false;
+  private attempt: Attempt | null = null;
+  private pendingOptions?: Partial<DraftOptions>;
   private hasHeld = false;
-  private lastAttempt: Input | null = null;
   private revisions = new WeakMap<Input, number>();
   private listeners = new Set<() => void>();
   private writes = Promise.resolve();
@@ -108,13 +123,14 @@ class ComposerInput {
   // permissions without changing the editor revision. Never overwrite an edit.
   reconcile(draft: Draft | null, refreshed = false) {
     const { value, busy } = this.state;
-    if (busy || this.dirty || this.receipt === "consumed") return;
+    const attempt = this.attempt;
+    if (busy || this.dirty || attempt?.receipt === "consumed") return;
     // The cache can still contain the pre-send save, with exactly the same
     // revision and submission ID. Only a successful read can settle a receipt.
-    if (this.receipt === "checking") {
+    if (attempt?.receipt === "checking") {
       if (!refreshed) return;
       if (!draft) {
-        this.receipt = "consumed";
+        attempt.receipt = "consumed";
         this.readFailed = false;
         return;
       }
@@ -123,9 +139,9 @@ class ComposerInput {
       || draft.input.submissionId !== value.submissionId) return;
     this.readFailed = false;
     this.saved(draft.input, draft.revision);
-    if (value === this.lastAttempt) {
-      this.lastAttempt = draft.input;
-      this.receipt = "none";
+    if (attempt && value === attempt.input) {
+      attempt.input = draft.input;
+      attempt.receipt = "none";
     }
     if (value !== draft.input) this.publish(draft.input, false);
   }
@@ -146,11 +162,17 @@ class ComposerInput {
       this.readFailed = false;
       this.loading = null;
       if (draft) this.saved(draft.input, draft.revision);
-      const retry = this.lastAttempt?.submissionId && this.lastAttempt.submissionId === this.state.value?.submissionId;
-      const stored = draft?.input ?? (retry ? this.lastAttempt : null) ?? empty;
+      const attempt = this.attempt;
+      const retry = attempt?.input.submissionId && attempt.input.submissionId === this.state.value?.submissionId
+        ? attempt : null;
+      const stored = draft?.input ?? retry?.input ?? empty;
       // Back can remount an empty editor while the receipt is still pending.
       // reuseReceipt checks the original visit before reusing an ID.
-      if (this.receipt === "checking" || (retry && draft)) this.receipt = draft ? "none" : "consumed";
+      if (attempt && (attempt.receipt === "checking" || (retry && draft))) {
+        attempt.receipt = draft ? "none" : "consumed";
+      }
+      const overrides = this.pendingOptions;
+      this.pendingOptions = undefined;
       if (this.dirty || this.pendingImages.length) {
         const pending = this.state.value;
         const pasted = this.pendingImages;
@@ -167,11 +189,12 @@ class ComposerInput {
         // and options when typing accompanies a paste or retries a failed read.
         const append = draft?.target.kind === "newProject" && (pasteFirst || retryingRead);
         const base = replaced && !append && edit ? edit : stored;
-        // During a receipt retry the user already saw the files and can remove
-        // them. Preserve the latest stored options when reloading that message.
+        // Keep explicit edits, including removals. Copying the whole options
+        // object could replay an approval already consumed by the backend.
         const files = retry && edit ? edit.attachments : base.attachments;
         this.editDraft(stored, {
           ...base,
+          ...(overrides && { options: { ...draftDefaults, ...base.options, ...overrides } }),
           text: edit?.text ?? stored.text,
           selection: edit ? edit.selection : stored.selection,
           attachments: [...files, ...pasted],
@@ -179,7 +202,7 @@ class ComposerInput {
         }, write);
         if (!this.listeners.size) this.flush();
       } else {
-        if (retry) this.lastAttempt = stored;
+        if (retry) retry.input = stored;
         this.publish(stored, false);
       }
     }, (error) => {
@@ -223,36 +246,42 @@ class ComposerInput {
 
   // Reusing a receipt depends on the message, not the caret or an intervening autosave.
   private reuseReceipt(input: Input, write: Write) {
-    const receipt = this.lastAttempt;
-    if (!receipt || this.receipt !== "consumed" || this.submitting || !sameMessage(receipt, input)) return false;
-    if (input.submissionId && input.submissionId !== receipt.submissionId) return false;
-    // History keeps the same independent visit across remounts. A new visit
-    // can intentionally send the same words without retrying the old request.
-    if (!input.submissionId && this.receiptVisit !== useAppStore.getState().destination) return false;
-    const revision = this.revisions.get(receipt);
+    const attempt = this.attempt;
+    if (!attempt || attempt.receipt !== "consumed" || this.submitting || !matchesAttempt(attempt, input)) return false;
+    const revision = this.revisions.get(attempt.input);
     if (revision == null) return false;
     clearTimeout(this.timer);
     this.pending = undefined;
     // Undo can race the write for the replaced text. Clear only that local
     // replacement, in write order, so it cannot reappear after a restart.
     this.writes = this.writes.then(async () => {
-      if (this.savedReplacement || this.failedWrite) await this.persist(empty, write);
+      if (attempt.savedReplacement || this.failedWrite) await this.persist(empty, write);
     });
-    const next = { ...input, submissionId: receipt.submissionId };
+    const next = { ...input, submissionId: attempt.input.submissionId };
     this.saved(next, revision);
-    this.lastAttempt = next;
+    attempt.input = next;
     this.publish(next, false);
     return true;
   }
 
   changedMessage(input: Input) {
-    const sent = this.lastAttempt;
+    const sent = this.attempt?.input;
     return sent != null && sent.submissionId === input.submissionId && !sameMessage(sent, input);
   }
 
-  patch(previous: Input, change: Partial<Input>, write: Write) {
+  patch(previous: Input, change: Edit, write: Write) {
     if (previous === this.submitting && !("text" in change || "attachments" in change || "references" in change)) return;
-    this.edit({ ...previous, ...change }, write);
+    const { options, ...fields } = change;
+    const next = { ...previous, ...fields };
+    if (options) {
+      // Only independent submissions have an ID. A reset there is a
+      // one-time instruction, distinct from inheriting the session preset.
+      const selected = previous.submissionId && options.approvalPreset === null
+        ? { ...options, approvalPreset: "appDefault" as const } : options;
+      if (this.loading) this.pendingOptions = { ...this.pendingOptions, ...selected };
+      next.options = { ...draftDefaults, ...previous.options, ...selected };
+    }
+    this.edit(next, write);
   }
 
   edit(input: Input, write: Write) {
@@ -265,7 +294,7 @@ class ComposerInput {
 
   private editDraft(previous: Input | null, input: Input, write: Write) {
     if (this.reuseReceipt(input, write)) return;
-    if (this.receipt === "consumed" && this.changedMessage(input)) {
+    if (this.attempt?.receipt === "consumed" && this.attempt.input.submissionId === input.submissionId) {
       input = { ...input, submissionId: undefined };
     }
     switch (draftTransition(previous, input, this.submitting, !!this.attaching)) {
@@ -315,8 +344,8 @@ class ComposerInput {
     // A failed backup must block that edit from replacing the only copy.
     const displaced = [...this.displaced];
     const saved = await write(input, displaced);
-    if (saved && this.receipt === "consumed" && !input.submissionId) {
-      this.savedReplacement = hasContent(input);
+    if (saved && this.attempt && !input.submissionId) {
+      this.attempt.savedReplacement = hasContent(input);
     }
     if (saved) displaced.forEach((prior) => this.displaced.delete(prior));
     this.failedWrite = saved ? undefined : () => this.persist(input, write);
@@ -354,18 +383,23 @@ class ComposerInput {
     start: (value: Input, revision: number) => Promise<unknown>,
     write: Write,
     independent?: Input,
-    recover?: (value: Input) => Promise<Input | null | undefined>,
+    recover?: (value: Input) => Promise<Recovery>,
   ) {
     if (this.state.busy || (this.state.value && input !== this.state.value)) return false;
     const visit = useAppStore.getState().destination;
     clearTimeout(this.timer);
     this.pending = undefined;
-    if (independent && input !== this.lastAttempt) {
-      input = { ...independent, submissionId: input.submissionId ?? crypto.randomUUID() };
+    // New thread can change the visit without unmounting this editor or
+    // editing the message. Never send an accepted ID from a previous visit.
+    const prior = this.attempt;
+    const newVisit = prior?.receipt === "consumed" && prior.visit !== visit
+      && prior.input.submissionId === input.submissionId;
+    if (independent && (input !== prior?.input || newVisit)) {
+      input = { ...independent, submissionId: newVisit ? crypto.randomUUID() : input.submissionId ?? crypto.randomUUID() };
     }
     // Persist the exact revision before delivery. Later edits wait for the
     // save, never for Codex. A lost independent receipt must not be rewritten.
-    if (input !== this.lastAttempt) {
+    if (input !== prior?.input) {
       const submitted = input;
       this.writes = this.writes.then(async () => {
         // Blur on the Send button may already have queued this exact save.
@@ -385,35 +419,56 @@ class ComposerInput {
       // The backend may already have accepted and cleared this exact draft
       // when a reply is lost. Query its receipt without rewriting the draft.
       if (independent) {
-        this.lastAttempt = input;
-        this.receiptVisit = visit;
-        this.savedReplacement = false;
-        this.receipt = "none";
+        this.attempt = { input, visit, savedReplacement: false, receipt: "none" };
       }
       await start(input, revision);
-      this.lastAttempt = null;
+      this.attempt = null;
       this.displaced.delete(input);
       return this.clearIfCurrent(input);
     } catch (error) {
-      if (independent && this.state.value === input) {
+      const attempt = this.attempt;
+      if (independent && recover && attempt?.input === input) {
         // A rejected turn can still commit a one-time permission edit. Reuse
         // the exact stored input without replaying that edit on the next send.
-        const restored = await recover?.(input).catch(() => {
-          // Hold subsequent writes until the query refresh or a fresh read
-          // tells us whether the backend consumed the submitted selection.
-          if (this.state.value === input) this.readFailed = true;
-          return undefined;
-        });
-        if (this.state.value === input) {
-          // Only an empty read distinguishes a consumed draft from an unreadable
-          // one. An uncertain delivery still belongs to its original submission.
-          const code = normalizeError(error).code;
-          if (code !== "thread.delivery_uncertain" && code !== "thread.start_uncertain") {
-            if (this.readFailed) this.receipt = "checking";
-            else if (restored === null) this.receipt = "consumed";
+        const result = await recover(input).catch(() => ({ kind: "unreadable" as const }));
+        const code = normalizeError(error).code;
+        const uncertain = code === "thread.delivery_uncertain" || code === "thread.start_uncertain";
+        const current = this.state.value;
+        // The read describes the submitted message even if the user edited
+        // and undid a change before the error or during the read.
+        if (result.kind === "empty" && !uncertain) {
+          attempt.receipt = "consumed";
+          this.displaced.delete(input);
+          if (current && current !== input) {
+            this.submitting = null;
+            this.reuseReceipt(current, write);
           }
-          this.lastAttempt = restored ?? input;
-          this.publish(this.lastAttempt, false, error);
+        }
+        // A failed read cannot confirm delivery. If the user already undid
+        // the edit, keep the original ID pending a fresh read instead of
+        // saving the same message as a replacement. Respect intervening writes.
+        const writes = this.writes;
+        const pendingEdit = this.pending;
+        const revision = this.revisions.get(input);
+        const undo = result.kind === "unreadable" && !uncertain && current && current !== input
+          && pendingEdit && matchesAttempt(attempt, current);
+        if (undo) await writes;
+        let resume = current === input;
+        if (undo && current && current === this.state.value && this.pending === pendingEdit && this.writes === writes
+          && !this.failedWrite && !attempt.savedReplacement && revision != null && matchesAttempt(attempt, current)) {
+          clearTimeout(this.timer);
+          this.pending = undefined;
+          this.displaced.delete(input);
+          attempt.input = { ...input, selection: current.selection };
+          this.saved(attempt.input, revision);
+          resume = true;
+        }
+        if (resume) {
+          if (result.kind === "unreadable") {
+            this.readFailed = true;
+            if (!uncertain) attempt.receipt = "checking";
+          } else if (result.kind === "restored") attempt.input = result.input;
+          this.publish(attempt.input, false, error);
           return false;
         }
       } else if (this.state.value === input) {
@@ -565,7 +620,7 @@ export function useComposerInput(
     }), write, pasteFirst);
   }
 
-  function edit(change: Partial<Input> | ((input: Input) => Partial<Input>)) {
+  function edit(change: Edit | ((input: Input) => Edit)) {
     loadInitialDraft();
     const previous = editor.snapshot().value ?? value;
     const patch = typeof change === "function" ? change(previous) : change;
@@ -582,15 +637,15 @@ export function useComposerInput(
     const independent = target.kind === "newIndependent";
     const cleared = await editor.submit(
       value, (input, revision) => start(independent ? input : payload, revision), write, independent ? payload : undefined,
-      async (submitted) => {
+      async (submitted): Promise<Recovery> => {
         const revision = queryClient.getQueryData<Draft>(queryKeys.draft(target))?.revision;
         const saved = await ipc.draftsGet(target);
-        if (!saved) return null;
+        if (!saved) return { kind: "empty" };
         if (saved.revision !== revision || saved.input.submissionId !== submitted.submissionId
-          || editor.snapshot().value !== submitted) return;
+          || editor.snapshot().value !== submitted) return { kind: "stale" };
         editor.saved(saved.input, saved.revision);
         cache(saved);
-        return saved.input;
+        return { kind: "restored", input: saved.input };
       },
     );
     if (independent) {
