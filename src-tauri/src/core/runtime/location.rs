@@ -1,4 +1,4 @@
-use super::super::directories::{directory_available, is_same_path};
+use super::super::directories::{directory_available, is_same_path, normalize_directory};
 use super::super::errors::{CoreError, CoreResult, codes};
 use super::super::model::{ConversationTarget, SessionLocation};
 use crate::store::Store;
@@ -78,6 +78,33 @@ pub(super) fn refresh_location(
     Ok(fresh)
 }
 
+/// The top-level cwd describes this process. The nested thread may still
+/// describe its original location, and the roots have no primary ordering.
+pub(super) fn ensure_response_cwd(
+    requested: &SessionLocation,
+    reported: Option<&str>,
+) -> CoreResult<()> {
+    match reported {
+        // A legacy single-root reply can omit the effective cwd.
+        None if requested.available_roots.len() == 1 => return Ok(()),
+        Some(path) if is_same_path(&requested.cwd, path) => return Ok(()),
+        Some(path) if std::path::Path::new(path).is_absolute() => {
+            // Account for equivalent system spellings such as Windows verbatim
+            // paths. Never substitute a response path into the selected roots.
+            if let Ok(normalized) = normalize_directory(path)
+                && is_same_path(&requested.cwd, &normalized)
+            {
+                return Ok(());
+            }
+        }
+        _ => {}
+    }
+    Err(CoreError::new(
+        codes::CODEX_PROTOCOL_ERROR,
+        "Codex did not apply the requested primary folder",
+    ))
+}
+
 /// Codex 0.179.0 echoes the applied runtime workspace roots. A newer or older
 /// server that ignores the experimental field must not continue with a
 /// partially authorized project.
@@ -116,6 +143,47 @@ fn multi_root_error(requested: &[String], response: &[String]) -> CoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn require_an_unambiguous_primary_even_if_the_server_reorders_roots() {
+        use crate::core::model::SessionScope;
+
+        let temp = tempfile::tempdir().unwrap();
+        let folder = |name: &str| {
+            let path = temp.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            normalize_directory(path.to_str().unwrap()).unwrap()
+        };
+        let previous = folder("previous");
+        let selected = folder("selected");
+        let roots = vec![previous.clone(), selected.clone()];
+        let mut request = SessionLocation {
+            scope: SessionScope::Project { project_id: 2 },
+            cwd: selected.clone(),
+            roots: roots.clone(),
+            available_roots: roots,
+            unavailable_roots: vec![],
+            folder_revision: Some(3),
+            directory: None,
+        };
+        let echo = [selected.clone(), previous.clone()];
+        assert!(ensure_response_roots(&request.available_roots, &echo).is_ok());
+        assert!(ensure_response_cwd(&request, Some(&selected)).is_ok());
+        for wrong in [Some(previous.as_str()), Some("selected"), Some(""), None] {
+            let error = ensure_response_cwd(&request, wrong).unwrap_err();
+            assert_eq!(error.code, codes::CODEX_PROTOCOL_ERROR);
+        }
+
+        let native = temp.path().join("selected").canonicalize().unwrap();
+        assert!(ensure_response_cwd(&request, native.to_str()).is_ok());
+        #[cfg(windows)]
+        assert!(ensure_response_cwd(&request, Some(&selected.to_uppercase())).is_ok());
+
+        request.available_roots = vec![selected];
+        request.unavailable_roots.push(previous.clone());
+        assert!(ensure_response_cwd(&request, None).is_ok());
+        assert!(ensure_response_cwd(&request, Some(&previous)).is_err());
+    }
 
     #[test]
     fn response_roots_must_match_the_requested_scope() {

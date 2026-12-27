@@ -4261,6 +4261,188 @@ async fn project_resume_rechecks_roots_after_initialization_and_unarchive() {
 }
 
 #[tokio::test]
+async fn project_directory_fork_drops_a_folder_removed_during_initialization() {
+    fork_while_editing_folders(false).await;
+}
+
+#[tokio::test]
+async fn project_directory_fork_stops_before_dispatch_if_the_primary_changes() {
+    fork_while_editing_folders(true).await;
+}
+
+async fn directory_source(scenario: &str, multi: bool) -> (Harness, Project, String) {
+    let (mut h, path) = harness("complete").await;
+    let mut project = add_project(&h.core, &path).await;
+    if multi {
+        project = add_extra_folder(&h, &project, false).await;
+    }
+    let target = ConversationTarget::project(project.id);
+    let first = h
+        .core
+        .start_thread(&target, message("first"))
+        .await
+        .unwrap();
+    wait_for_idle_and_empty_queue(&h.core, &first.thread_id).await;
+    h.restart(scenario).await;
+    (h, project, first.thread_id)
+}
+
+async fn switch_primary(h: &Harness, project: &Project) -> Project {
+    h.core
+        .update_project_settings(edit_folders(project, 1))
+        .await
+        .unwrap()
+}
+
+fn assert_requested_folders(h: &Harness, method: &str, project: &Project) {
+    let requests = h.request_messages(method);
+    assert_eq!(requests.len(), 1, "{method}");
+    let params = &requests[0]["params"];
+    let roots: Vec<_> = project.folders.iter().map(|f| &f.path).collect();
+    assert_eq!(params["cwd"], project.primary_folder().unwrap().path);
+    assert_eq!(params["runtimeWorkspaceRoots"], serde_json::json!(roots));
+}
+
+async fn fork_while_editing_folders(switch_primary: bool) {
+    let (h, project, id) = directory_source("paused_cwd", true).await;
+    let state = h._dir.path().join("state");
+    std::fs::write(state.join("pause"), "initialize").unwrap();
+    let change = async {
+        wait_for_pause(&state).await;
+        let mut edit = edit_folders(&project, usize::from(switch_primary));
+        if !switch_primary {
+            edit.folders.pop();
+        }
+        let saved = h.core.update_project_settings(edit).await.unwrap();
+        std::fs::write(state.join("release"), "").unwrap();
+        saved
+    };
+    let (result, saved) = tokio::join!(h.core.fork_thread(&id), change);
+    let child = if switch_primary {
+        assert!(h.request_messages("thread/fork").is_empty());
+        assert_eq!(result.unwrap_err().code, codes::THREAD_NOT_READY);
+        h.core.fork_thread(&id).await.unwrap()
+    } else {
+        result.unwrap()
+    };
+    // A subsequent resume can use the new roots even if the fork did not.
+    assert_requested_folders(&h, "thread/fork", &saved);
+    assert_eq!(child.folder_revision, Some(saved.folder_revision));
+    assert_eq!(
+        child.project_cwd.unwrap(),
+        saved.primary_folder().unwrap().path
+    );
+    assert_eq!(h.count_rpc("turn/start"), 1);
+    assert_eq!(h.count_rpc("thread/delete"), 0);
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_directory_start_rejects_another_primary_in_the_same_roots() {
+    let (h, path) = harness("wrong_effective_cwd").await;
+    let project = add_project(&h.core, &path).await;
+    let project = add_extra_folder(&h, &project, false).await;
+    let target = ConversationTarget::project(project.id);
+    let draft = h.core.save_draft(&target, message("keep")).await.unwrap();
+    let result = h
+        .core
+        .start_draft(&target, draft.input.clone(), draft.revision)
+        .await;
+    assert_requested_folders(&h, "thread/start", &project);
+    assert_eq!(result.unwrap_err().code, codes::CODEX_PROTOCOL_ERROR);
+    assert_eq!(h.core.get_draft(&target).await.unwrap(), Some(draft));
+    assert_eq!(h.count_rpc("turn/start"), 0);
+    assert_eq!(h.count_rpc("thread/delete"), 0);
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_directory_resume_rejects_an_unconfirmed_primary_switch() {
+    for scenario in ["wrong_effective_cwd", "missing_effective_cwd"] {
+        let (h, project, id) = directory_source(scenario, true).await;
+        let changed = switch_primary(&h, &project).await;
+        let target = ConversationTarget::session(&id);
+        let draft = h.core.save_draft(&target, message("keep")).await.unwrap();
+        let result = h.core.open_thread(&id).await;
+        assert_requested_folders(&h, "thread/resume", &changed);
+        assert_eq!(result.unwrap_err().code, codes::CODEX_PROTOCOL_ERROR);
+        assert_eq!(h.core.get_draft(&target).await.unwrap(), Some(draft));
+        assert!(h.core.visible_session(&id).is_ok());
+        assert_eq!(h.count_rpc("turn/start"), 1);
+        assert_eq!(h.count_rpc("thread/delete"), 0);
+        h.core.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn project_directory_fork_does_not_register_or_delete_an_unverified_child() {
+    for scenario in ["wrong_effective_cwd", "missing_effective_cwd"] {
+        let (h, project, id) = directory_source(scenario, true).await;
+        let changed = switch_primary(&h, &project).await;
+        let error = h.core.fork_thread(&id).await.unwrap_err();
+        assert_requested_folders(&h, "thread/fork", &changed);
+        assert_eq!(error.code, codes::FORK_UNVERIFIED);
+        let child = error.detail.unwrap();
+        assert_ne!(child, id);
+        assert!(h.core.visible_session(&child).is_err());
+        assert!(h.core.visible_session(&id).is_ok());
+        assert_eq!(h.count_rpc("thread/resume"), 0);
+        assert_eq!(h.count_rpc("thread/delete"), 0);
+        h.core.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn project_directory_accepts_historical_cwd_and_legacy_single_root_replies() {
+    for (scenario, multi) in [
+        ("historical_thread_cwd", true),
+        ("missing_effective_cwd", false),
+    ] {
+        let (h, mut project, id) = directory_source(scenario, multi).await;
+        if multi {
+            project = switch_primary(&h, &project).await;
+        }
+        let expected = &project.primary_folder().unwrap().path;
+        let reopened = h.core.open_thread(&id).await.unwrap();
+        assert_requested_folders(&h, "thread/resume", &project);
+        assert_eq!(reopened.project_cwd.as_ref(), Some(expected));
+        let child = h.core.fork_thread(&id).await.unwrap();
+        assert_requested_folders(&h, "thread/fork", &project);
+        assert_eq!(child.project_cwd.as_ref(), Some(expected));
+        assert_eq!(h.count_rpc("turn/start"), 1);
+        h.core.send_message(&id, "continue", &[]).await.unwrap();
+        let turns = h.requests_for_thread("turn/start", &id);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[1]["params"]["cwd"], *expected);
+        h.core.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn project_directory_independent_start_with_wrong_cwd_cannot_be_replayed() {
+    let (mut h, root) = harness("wrong_effective_cwd").await;
+    h.set_root(&root).await;
+    let target = ConversationTarget::NewIndependent;
+    let input = independent_input();
+    h.core.save_draft(&target, input.clone()).await.unwrap();
+    for restarted in [false, true] {
+        if restarted {
+            h.restart("complete").await;
+        }
+        let error = h
+            .core
+            .start_thread(&target, input.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, codes::START_UNCERTAIN);
+        assert_eq!(h.count_rpc("thread/start"), 1);
+        assert_eq!(h.count_rpc("turn/start"), 0);
+        assert_eq!(h.count_rpc("thread/delete"), 0);
+    }
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn project_start_omits_extra_that_goes_offline_during_initialization() {
     let (h, path) = harness("paused_cwd").await;
     let project = add_project(&h.core, &path).await;
