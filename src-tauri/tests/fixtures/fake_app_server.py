@@ -756,6 +756,14 @@ def handle_request(request_id, method, params):
             "approvalsReviewer": params.get("approvalsReviewer", "user"),
             "sandbox": {"type": sandbox},
         }
+        # Only change the start reply's root list. The effective cwd and
+        # persisted thread still describe the requested working directory.
+        if SCENARIO == "start_extra_root":
+            result["runtimeWorkspaceRoots"] = [*roots, str(STATE_DIR)]
+        elif SCENARIO == "start_replaced_root":
+            result["runtimeWorkspaceRoots"] = [str(STATE_DIR)]
+        elif SCENARIO == "start_omitted_roots":
+            del result["runtimeWorkspaceRoots"]
         if SCENARIO == "thread_no_model_success":
             del result["model"]
         if SCENARIO == "thread_no_turns_success":

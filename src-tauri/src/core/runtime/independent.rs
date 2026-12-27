@@ -240,7 +240,10 @@ impl RuntimeService {
             };
             // A mismatched success may already have created a thread. Keep the
             // starting receipt so another attempt cannot create a duplicate.
-            if location::ensure_response_cwd(&location, response.cwd.as_deref()).is_err() {
+            let reported_roots = &response.runtime_workspace_roots;
+            if location::ensure_response_cwd(&location, response.cwd.as_deref()).is_err()
+                || ensure_response_roots(&location.available_roots, reported_roots).is_err()
+            {
                 transport.close().await;
                 return Err(unknown_start());
             }

@@ -4443,6 +4443,94 @@ async fn project_directory_independent_start_with_wrong_cwd_cannot_be_replayed()
 }
 
 #[tokio::test]
+async fn independent_start_roots_reject_an_extra_folder() {
+    check_unconfirmed_roots("start_extra_root").await;
+}
+
+#[tokio::test]
+async fn independent_start_roots_reject_a_replacement_folder() {
+    check_unconfirmed_roots("start_replaced_root").await;
+}
+
+async fn check_unconfirmed_roots(scenario: &str) {
+    use relay_lib::core::model::FirstDelivery;
+
+    let (mut h, root) = harness(scenario).await;
+    h.set_root(&root).await;
+    let target = ConversationTarget::NewIndependent;
+    let input = independent_input();
+    let saved = h.core.save_draft(&target, input.clone()).await.unwrap();
+    for restarted in [false, true] {
+        if restarted {
+            // A fresh process with a correct server must not replay this start.
+            h.restart("complete").await;
+        }
+        let result = h
+            .core
+            .start_draft(&target, input.clone(), saved.revision)
+            .await;
+        assert_eq!(h.count_rpc("turn/start"), 0);
+        assert_eq!(result.unwrap_err().code, codes::START_UNCERTAIN);
+        let draft = h.core.get_draft(&target).await.unwrap().unwrap();
+        assert_eq!(draft.input, input);
+        assert_eq!(draft.revision, saved.revision);
+        let recovery = draft.recovery.unwrap();
+        assert_eq!(recovery.phase, FirstDelivery::Starting);
+        assert!(!recovery.can_retry);
+        assert!(recovery.thread_id.is_none());
+        let sessions = h
+            .core
+            .list_sessions(SessionScope::Independent, true)
+            .await
+            .unwrap();
+        assert!(sessions.is_empty());
+        let requests = h.request_messages("thread/start");
+        assert_eq!(requests.len(), 1);
+        let params = &requests[0]["params"];
+        let location = h.core.resolve_target(&target).unwrap().unwrap();
+        assert_eq!(params["cwd"], location.cwd);
+        assert_eq!(
+            params["runtimeWorkspaceRoots"],
+            serde_json::json!([location.cwd])
+        );
+        assert_eq!(h.count_rpc("thread/delete"), 0);
+    }
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn independent_start_roots_accept_legacy_single_root_replies() {
+    for scenario in ["start_omitted_roots", "drop_runtime_roots"] {
+        let (h, root) = harness(scenario).await;
+        h.set_root(&root).await;
+        let target = ConversationTarget::NewIndependent;
+        let draft = h
+            .core
+            .save_draft(&target, independent_input())
+            .await
+            .unwrap();
+        let first = h
+            .core
+            .start_draft(&target, draft.input, draft.revision)
+            .await
+            .unwrap();
+        wait_for_idle_and_empty_queue(&h.core, &first.thread_id).await;
+        let session = ConversationTarget::session(&first.thread_id);
+        let location = h.core.resolve_target(&session).unwrap().unwrap();
+        assert!(h.core.get_draft(&target).await.unwrap().is_none());
+        assert_eq!(h.count_rpc("thread/start"), 1);
+        assert_eq!(h.count_rpc("turn/start"), 1);
+        let turn = &h.last_turn_start()["message"]["params"];
+        assert_eq!(turn["cwd"], location.cwd);
+        assert_eq!(
+            turn["runtimeWorkspaceRoots"],
+            serde_json::json!([location.cwd])
+        );
+        h.core.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn project_start_omits_extra_that_goes_offline_during_initialization() {
     let (h, path) = harness("paused_cwd").await;
     let project = add_project(&h.core, &path).await;
