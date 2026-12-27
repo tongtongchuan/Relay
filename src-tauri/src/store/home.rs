@@ -201,13 +201,13 @@ impl Store {
 }
 
 fn create_private_dir(path: &Path) -> CoreResult<()> {
-    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        std::fs::DirBuilder::new().mode(0o700).create(path)?;
     }
-    builder.create(path)?;
+    #[cfg(not(unix))]
+    std::fs::create_dir(path)?;
     Ok(())
 }
 
