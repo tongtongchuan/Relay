@@ -442,7 +442,7 @@ export const zh: Record<TranslationKey, string> = {
   "composer.goalClear": "清除目标",
   "composer.goalSave": "保存目标",
   "composer.goalTokens": "已使用 {used} tokens",
-  "composer.heldHint": "消息未确认送达，重新发送前请先检查会话记录。",
+  "composer.heldHint": "已保留之前的草稿。部分消息可能已经送达，重新发送前请先核对会话记录。",
   "composer.restoreEmpty": "请先清空输入框，再恢复草稿。",
   "composer.restoreHeld": "恢复草稿",
   "composer.discardHeld": "丢弃",

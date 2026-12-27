@@ -1,4 +1,4 @@
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useCoreEvents } from "../hooks/useCoreEvents";
 import { useShortcuts } from "../hooks/useShortcuts";
@@ -143,6 +143,154 @@ it("keeps the edited range when an older session read supplies its attachments",
   expect(editor.selectionEnd).toBe(5);
   act(app.quit);
   await waitFor(() => expect(app.drafts.get(targetKey(project))?.input.selection).toEqual({ anchor: 2, focus: 5 }));
+});
+
+async function openWithLateSessionDraft(withImage = false) {
+  const app = setup();
+  const stored = await app.ipc.draftsSave(project, {
+    text: "Unseen report", selection: { anchor: 6, focus: 1 },
+    attachments: withImage ? [{ id: "old", name: "old.png", path: "old.png", mimeType: "image/png" }] : [],
+  });
+  const reading = gate();
+  const get = vi.fn<RelayIpc["draftsGet"]>(async (target) => {
+    const row = await app.ipc.draftsGet(target);
+    if (targetKey(target) === targetKey(project)) await reading.wait;
+    return row;
+  });
+  // vi.fn(existingMock) returns the same mock. Keep failure injection separate from storage.
+  const hold = vi.fn<RelayIpc["draftsHold"]>((target, revision) => app.ipc.draftsHold(target, revision));
+  const view = renderWithProviders(<App />, { ipc: { ...app.ipc, draftsGet: get, draftsHold: hold } });
+  await screen.findByText("Message 1", {}, { timeout: 4000 });
+  const editor = await findEditor() as HTMLTextAreaElement;
+  expect(get).toHaveBeenCalledWith(project);
+  expect(editor).toHaveValue("");
+  return { app, stored, reading, hold, view, editor };
+}
+
+it("restores a late session draft when the user erases only their temporary text", async () => {
+  const { app, stored, reading, view, editor } = await openWithLateSessionDraft();
+  fireEvent.change(editor, { target: { value: "temporary" } });
+  fireEvent.change(editor, { target: { value: "" } });
+  await act(async () => reading.release());
+  await waitFor(() => expect(editor).toHaveValue(stored.input.text));
+  expect(editor.selectionStart).toBe(1);
+  expect(editor.selectionEnd).toBe(6);
+  expect(editor.selectionDirection).toBe("backward");
+  fireEvent.click(screen.getByText("Travel"));
+  await waitFor(() => expect(useAppStore.getState().activeThreadId).toBe("solo"));
+  act(app.quit);
+  await waitFor(() => expect(app.ipc.appConfirmQuit).toHaveBeenCalledOnce());
+  expect(app.ipc.draftsClear).not.toHaveBeenCalled();
+  expect(app.drafts.get(targetKey(project))).toEqual(stored);
+  expect(await app.ipc.draftsHeld(project)).toEqual([]);
+  view.unmount();
+  restart();
+  renderWithProviders(<App />, { ipc: { ...app.ipc } });
+  expect(await screen.findByDisplayValue(stored.input.text)).toBeVisible();
+});
+
+it.each([false, true])("keeps a late session draft recoverable apart from a new edit (images: %s)", async (images) => {
+  const { app, stored, reading, view, editor } = await openWithLateSessionDraft(images);
+  fireEvent.change(editor, { target: { value: "New request" } });
+  editor.focus();
+  editor.setSelectionRange(2, 5);
+  fireEvent.select(editor);
+  if (images) {
+    pasteImages(editor, "new.png");
+    await waitFor(() => expect(app.ipc.attachmentSave).toHaveBeenCalledOnce());
+  }
+  expect(app.drafts.get(targetKey(project))).toEqual(stored);
+  await act(async () => reading.release());
+  act(app.quit);
+  await waitFor(() => expect(app.ipc.appConfirmQuit).toHaveBeenCalledOnce());
+  expect(app.drafts.get(targetKey(project))?.input).toMatchObject({
+    text: "New request", selection: { anchor: 2, focus: 5 },
+    attachments: images ? [{ name: "new.png" }] : [],
+  });
+  expect(await app.ipc.draftsHeld(project)).toEqual([stored]);
+  view.unmount();
+  restart();
+  renderWithProviders(<App />, { ipc: { ...app.ipc } });
+  const current = await screen.findByDisplayValue("New request") as HTMLTextAreaElement;
+  const restore = await screen.findByRole("button", { name: "Restore draft" });
+  expect(restore).toBeDisabled();
+  expect(screen.getByText(stored.input.text)).toBeVisible();
+  expect(current.selectionStart).toBe(2);
+  expect(current.selectionEnd).toBe(5);
+  if (images) {
+    expect(screen.getByText("old.png")).toBeVisible();
+    expect(screen.getByText("new.png")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Remove attachment" }));
+    expect(screen.queryByText("new.png")).toBeNull();
+  }
+  fireEvent.change(current, { target: { value: "" } });
+  await waitFor(() => expect(restore).toBeEnabled());
+  fireEvent.click(restore);
+  await waitFor(() => expect(current).toHaveValue(stored.input.text));
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Restore draft" })).toBeNull());
+  expect(app.drafts.get(targetKey(project))?.input).toEqual(stored.input);
+  expect(current.selectionDirection).toBe("backward");
+  expect(app.ipc.threadSubmitDraft).not.toHaveBeenCalled();
+});
+
+it("appends a pending paste to a late session draft after an erased edit during read recovery", async () => {
+  const first = gate();
+  const retry = gate();
+  const app = setup();
+  const old = { id: "old", name: "old.png", path: "old.png", mimeType: "image/png" };
+  const stored = await app.ipc.draftsSave(project, {
+    text: "Unseen report", attachments: [old], selection: { anchor: 6, focus: 1 },
+  });
+  const get = vi.fn<RelayIpc["draftsGet"]>()
+    .mockImplementationOnce(async () => { await first.wait; throw new Error("Read failed"); })
+    .mockImplementation(async (target) => { await retry.wait; return app.ipc.draftsGet(target); });
+  // Startup also reads the new-project draft before opening this saved session.
+  const draftsGet: RelayIpc["draftsGet"] = (target) =>
+    targetKey(target) === targetKey(project) ? get(target) : app.ipc.draftsGet(target);
+  renderWithProviders(<App />, { ipc: { ...app.ipc, draftsGet } });
+  await screen.findByText("Message 1", {}, { timeout: 4000 });
+  const editor = await findEditor() as HTMLTextAreaElement;
+  expect(get).toHaveBeenNthCalledWith(1, project);
+  pasteImages(editor, "new.png");
+  await waitFor(() => expect(app.ipc.attachmentSave).toHaveBeenCalledOnce());
+  await act(async () => first.release());
+  expect(await screen.findByRole("alert")).toHaveTextContent("Read failed");
+  fireEvent.change(editor, { target: { value: "temporary" } });
+  await waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+  expect(get).toHaveBeenNthCalledWith(2, project);
+  fireEvent.change(editor, { target: { value: "" } });
+  await act(async () => retry.release());
+  act(app.quit);
+  await waitFor(() => expect(app.ipc.appConfirmQuit).toHaveBeenCalledOnce());
+  expect(app.drafts.get(targetKey(project))?.input).toMatchObject({
+    ...stored.input, attachments: [old, { name: "new.png" }],
+  });
+  expect(editor).toHaveValue(stored.input.text);
+  expect(editor.selectionDirection).toBe("backward");
+  expect(app.ipc.draftsClear).not.toHaveBeenCalled();
+  expect(app.ipc.threadSubmitDraft).not.toHaveBeenCalled();
+});
+
+it("blocks overwrite, delivery and quit until the late session draft is safely held", async () => {
+  const { app, stored, reading, hold, editor } = await openWithLateSessionDraft();
+  hold.mockRejectedValue(new Error("Storage unavailable"));
+  fireEvent.change(editor, { target: { value: "New request" } });
+  await act(async () => reading.release());
+  fireEvent.keyDown(editor, { key: "Enter" });
+  await waitFor(() => expect(hold).toHaveBeenCalledWith(project, stored.revision));
+  await act(async () => app.quit());
+  expect(app.ipc.appConfirmQuit).not.toHaveBeenCalled();
+  expect(app.drafts.get(targetKey(project))).toEqual(stored);
+  expect(app.ipc.threadSubmitDraft).not.toHaveBeenCalled();
+  expect(editor).toHaveValue("New request");
+  expect(app.ipc.draftsHold).not.toHaveBeenCalled();
+  hold.mockImplementation(app.ipc.draftsHold);
+  act(app.quit);
+  await waitFor(() => expect(app.ipc.appConfirmQuit).toHaveBeenCalledOnce());
+  expect(app.ipc.draftsHold).toHaveBeenCalledExactlyOnceWith(project, stored.revision);
+  expect(await app.ipc.draftsHeld(project)).toEqual([stored]);
+  expect(app.drafts.get(targetKey(project))?.input.text).toBe("New request");
+  expect(app.ipc.threadSubmitDraft).not.toHaveBeenCalled();
 });
 
 it("serializes delivery across remounts and preserves the next edit after a late acceptance", async () => {
@@ -312,14 +460,25 @@ it("does not acknowledge or automatically retry an uncertain delivery on navigat
   expect(app.ipc.draftsClear).not.toHaveBeenCalled();
 });
 
-async function loseIndependentReply() {
+async function loseIndependentReply(retryRead?: ReturnType<typeof gate>, image?: string) {
   useAppStore.getState().setSettings(sampleSettings);
   const accepted = new Set<string>();
+  let failedRead = false;
   let saved: Draft | null = null;
   let revision = 0;
   const app = setup({
     projectsList: async () => [],
-    draftsGet: async () => saved,
+    draftsGet: async () => {
+      if (retryRead && accepted.size === 1) {
+        if (!failedRead) {
+          failedRead = true;
+          throw new Error("Receipt unavailable");
+        }
+        await retryRead.wait;
+      }
+      return saved;
+    },
+    draftsClear: vi.fn(async () => { saved = null; }),
     draftsSave: async (target, input) => {
       // Match Store::save_draft for an already accepted independent submission.
       if (input.submissionId && accepted.has(input.submissionId)) {
@@ -341,10 +500,208 @@ async function loseIndependentReply() {
   renderWithProviders(<App />, { ipc: app.ipc });
   const editor = await findEditor() as HTMLTextAreaElement;
   fireEvent.change(editor, { target: { value: "notes" } });
+  if (image) {
+    pasteImages(editor, image);
+    expect(await screen.findByText(image)).toBeVisible();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeEnabled());
+  }
   fireEvent.keyDown(editor, { key: "Enter" });
   await screen.findByText("Reply lost");
   return { editor, app, accepted };
 }
+
+it.each(["immediately", "after flushing"])("submits edited text once %s after a lost reply", async (timing) => {
+  const { editor, app, accepted } = await loseIndependentReply();
+  fireEvent.change(editor, { target: { value: "Revised notes" } });
+  if (timing === "after flushing") await act(async () => app.hide());
+  expect(app.ipc.threadStart).toHaveBeenCalledOnce();
+  fireEvent.keyDown(editor, { key: "Enter" });
+  await waitFor(() => expect(accepted.size).toBe(2));
+  expect(app.ipc.threadStart).toHaveBeenCalledTimes(2);
+  const [first, edited] = vi.mocked(app.ipc.threadStart).mock.calls;
+  expect(first[1].text).toBe("notes");
+  expect(edited[1].text).toBe("Revised notes");
+  expect(first[1].submissionId).toBeTruthy();
+  expect(edited[1].submissionId).toBeTruthy();
+  expect(edited[1].submissionId).not.toBe(first[1].submissionId);
+  expect(edited[2]).not.toBe(first[2]);
+  expect(accepted).toEqual(new Set([first[1].submissionId, edited[1].submissionId]));
+});
+
+it("reuses the receipt when an edit is undone before Enter after a lost reply", async () => {
+  const { editor, app, accepted } = await loseIndependentReply();
+  fireEvent.change(editor, { target: { value: "notes!" } });
+  fireEvent.change(editor, { target: { value: "notes" } });
+  fireEvent.keyDown(editor, { key: "Enter" });
+  await waitFor(() => expect(app.ipc.threadStart).toHaveBeenCalledTimes(2));
+  const [first, retry] = vi.mocked(app.ipc.threadStart).mock.calls;
+  expect(retry[1].text).toBe(first[1].text);
+  expect(retry[1].submissionId).toBe(first[1].submissionId);
+  expect(retry[2]).toBe(first[2]);
+  expect(accepted.size).toBe(1);
+});
+
+it.each(["", "notes!"])("reuses the receipt after flushing %j and undoing it after a lost reply", async (edit) => {
+  const { editor, app, accepted } = await loseIndependentReply();
+  const target = { kind: "newIndependent" } as const;
+  fireEvent.change(editor, { target: { value: edit } });
+  await act(async () => app.hide());
+  const pending = await app.ipc.draftsGet(target);
+  if (edit) expect(pending?.input.text).toBe(edit);
+  else expect(pending).toBeNull();
+  fireEvent.change(editor, { target: { value: "notes" } });
+  fireEvent.keyDown(editor, { key: "Enter" });
+  await waitFor(() => expect(app.ipc.threadStart).toHaveBeenCalledTimes(2));
+  const [first, retry] = vi.mocked(app.ipc.threadStart).mock.calls;
+  expect(retry[1].submissionId).toBe(first[1].submissionId);
+  expect(retry[2]).toBe(first[2]);
+  expect(accepted.size).toBe(1);
+  await act(async () => app.quit());
+  expect(app.ipc.appConfirmQuit).toHaveBeenCalledOnce();
+  expect(await app.ipc.draftsGet(target)).toBeNull();
+});
+
+it.each([false, true])("recovers a failed receipt read after a lost reply (edited: %s)", async (edited) => {
+  const retryRead = gate();
+  const { editor, app, accepted } = await loseIndependentReply(retryRead);
+  editor.focus();
+  editor.setSelectionRange(1, 1);
+  fireEvent.select(editor);
+  if (edited) fireEvent.change(editor, { target: { value: "Changed during recovery" } });
+  await act(async () => retryRead.release());
+  expect(app.ipc.threadStart).toHaveBeenCalledOnce();
+  if (!edited) await act(async () => app.hide());
+  fireEvent.keyDown(editor, { key: "Enter" });
+  await waitFor(() => expect(app.ipc.threadStart).toHaveBeenCalledTimes(2));
+  const [first, retry] = vi.mocked(app.ipc.threadStart).mock.calls;
+  expect(accepted.size).toBe(edited ? 2 : 1);
+  expect(retry[1].text).toBe(edited ? "Changed during recovery" : "notes");
+  if (edited) {
+    expect(retry[1].submissionId).toBeTruthy();
+    expect(retry[1].submissionId).not.toBe(first[1].submissionId);
+    expect(retry[2]).not.toBe(first[2]);
+  } else {
+    expect(retry[1].submissionId).toBe(first[1].submissionId);
+    expect(retry[2]).toBe(first[2]);
+  }
+});
+
+it("keeps a removed attachment out of the retry after a failed receipt read", async () => {
+  const retryRead = gate();
+  const { editor, app, accepted } = await loseIndependentReply(retryRead, "chart.png");
+  fireEvent.click(screen.getByRole("button", { name: "Remove attachment" }));
+  expect(screen.queryByText("chart.png")).toBeNull();
+  await act(async () => retryRead.release());
+  await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeEnabled());
+  expect(screen.queryByText("chart.png")).toBeNull();
+  expect(app.ipc.threadStart).toHaveBeenCalledOnce();
+  fireEvent.keyDown(editor, { key: "Enter" });
+  await waitFor(() => expect(accepted.size).toBe(2));
+  expect(app.ipc.threadStart).toHaveBeenCalledTimes(2);
+  const [first, edited] = vi.mocked(app.ipc.threadStart).mock.calls;
+  expect(first[1].attachments).toMatchObject([{ name: "chart.png" }]);
+  expect(edited[1].text).toBe(first[1].text);
+  expect(edited[1].attachments).toEqual([]);
+  expect(edited[1].submissionId).toBeTruthy();
+  expect(edited[1].submissionId).not.toBe(first[1].submissionId);
+  expect(edited[2]).not.toBe(first[2]);
+});
+
+async function submitSameTextInNewThread(app: ReturnType<typeof setup>, accepted: Set<string>) {
+  // Keep the same IPC and workspace. A fresh IPC would also discard the editor cache.
+  const calls = vi.mocked(app.ipc.threadStart).mock.calls;
+  const before = calls.length;
+  expect(accepted.size).toBe(1);
+  const sidebar = within(screen.getByRole("complementary"));
+  // The inline Draft badge can be adjacent to the button text in the accessible name.
+  const newThread = sidebar.getByRole("button", { name: /^New thread(?: ?Draft)?$/ });
+  expect(newThread).toBeVisible();
+  expect(newThread).toBeEnabled();
+  expect(sidebar.getByText("New thread", { selector: "button" })).toBe(newThread);
+  fireEvent.click(newThread);
+  await waitFor(() => expect(useAppStore.getState().activeThreadId).toBeNull());
+  expect(useAppStore.getState().destination).toEqual({ kind: "newIndependent" });
+  const fresh = await findEditor();
+  expect(fresh).toHaveValue("");
+  fireEvent.change(fresh, { target: { value: "notes" } });
+  fireEvent.keyDown(fresh, { key: "Enter" });
+  await waitFor(() => expect(accepted.size).toBe(2));
+  expect(calls).toHaveLength(before + 1);
+  const [target, message, revision] = calls[before];
+  expect(target).toEqual({ kind: "newIndependent" });
+  expect(message.text).toBe(calls[0][1].text);
+  expect(message.submissionId).toBeTruthy();
+  expect(message.submissionId).not.toBe(calls[0][1].submissionId);
+  expect(revision).not.toBe(calls[0][2]);
+}
+
+it("treats identical text as a new submission after reopening the accepted conversation", async () => {
+  const { editor, app, accepted } = await loseIndependentReply();
+  fireEvent.keyDown(editor, { key: "Enter" });
+  await waitFor(() => expect(useAppStore.getState().activeThreadId).toBe("solo"));
+  expect(app.ipc.threadStart).toHaveBeenCalledTimes(2);
+  const [first, retry] = vi.mocked(app.ipc.threadStart).mock.calls;
+  expect(retry[1].submissionId).toBe(first[1].submissionId);
+  expect(retry[2]).toBe(first[2]);
+  await submitSameTextInNewThread(app, accepted);
+});
+
+it("treats identical text as a new submission after clearing the editor and leaving", async () => {
+  const { editor, app, accepted } = await loseIndependentReply();
+  fireEvent.change(editor, { target: { value: "" } });
+  await act(async () => app.hide());
+  expect(await app.ipc.draftsGet({ kind: "newIndependent" })).toBeNull();
+  fireEvent.click(await screen.findByText("Travel"));
+  await waitFor(() => expect(useAppStore.getState().activeThreadId).toBe("solo"));
+  expect(app.ipc.threadStart).toHaveBeenCalledOnce();
+  await submitSameTextInNewThread(app, accepted);
+});
+
+it("starts a fresh same-text message via New thread after leaving a lost reply", async () => {
+  const { app, accepted } = await loseIndependentReply();
+  fireEvent.click(await screen.findByText("Travel"));
+  await waitFor(() => expect(useAppStore.getState().activeThreadId).toBe("solo"));
+  expect(app.ipc.threadStart).toHaveBeenCalledOnce();
+  await submitSameTextInNewThread(app, accepted);
+});
+
+it("reuses a lost reply via Back to the original visit", async () => {
+  const { app, accepted } = await loseIndependentReply();
+  fireEvent.click(await screen.findByText("Travel"));
+  await waitFor(() => expect(useAppStore.getState().activeThreadId).toBe("solo"));
+  fireEvent.click(screen.getByRole("button", { name: "Back" }));
+  await waitFor(() => expect(useAppStore.getState().activeThreadId).toBeNull());
+  const returned = await findEditor();
+  fireEvent.change(returned, { target: { value: "notes" } });
+  expect(app.ipc.threadStart).toHaveBeenCalledOnce();
+  fireEvent.keyDown(returned, { key: "Enter" });
+  await waitFor(() => expect(app.ipc.threadStart).toHaveBeenCalledTimes(2));
+  const [first, retry] = vi.mocked(app.ipc.threadStart).mock.calls;
+  expect(retry[1].text).toBe(first[1].text);
+  expect(retry[1].submissionId).toBe(first[1].submissionId);
+  expect(retry[2]).toBe(first[2]);
+  expect(accepted.size).toBe(1);
+});
+
+it("recovers the original receipt via Back after the first receipt read fails", async () => {
+  const retryRead = gate();
+  const { app, accepted } = await loseIndependentReply(retryRead);
+  await act(async () => retryRead.release());
+  fireEvent.click(await screen.findByText("Travel"));
+  await waitFor(() => expect(useAppStore.getState().activeThreadId).toBe("solo"));
+  fireEvent.click(screen.getByRole("button", { name: "Back" }));
+  await waitFor(() => expect(useAppStore.getState().activeThreadId).toBeNull());
+  const returned = await findEditor();
+  fireEvent.change(returned, { target: { value: "notes" } });
+  await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeEnabled());
+  expect(app.ipc.threadStart).toHaveBeenCalledOnce();
+  fireEvent.keyDown(returned, { key: "Enter" });
+  await waitFor(() => expect(app.ipc.threadStart).toHaveBeenCalledTimes(2));
+  const [first, retry] = vi.mocked(app.ipc.threadStart).mock.calls;
+  expect(retry[1].submissionId).toBe(first[1].submissionId);
+  expect(retry[2]).toBe(first[2]);
+  expect(accepted.size).toBe(1);
+});
 
 it("reuses the independent receipt if only the caret moved after a lost reply", async () => {
   const { editor, app, accepted } = await loseIndependentReply();

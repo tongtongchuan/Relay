@@ -454,7 +454,7 @@ export const en = {
   "composer.goalClear": "Clear goal",
   "composer.goalSave": "Save goal",
   "composer.goalTokens": "{used} tokens used",
-  "composer.heldHint": "Delivery was not confirmed. Check the conversation before resending.",
+  "composer.heldHint": "Earlier drafts are saved here. Some may already have been sent. Check the conversation before sending again.",
   "composer.restoreEmpty": "Clear the editor before restoring a message.",
   "composer.restoreHeld": "Restore draft",
   "composer.discardHeld": "Discard",
