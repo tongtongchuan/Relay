@@ -18,9 +18,9 @@ use super::mapping;
 use super::process::CodexLaunch;
 use super::protocol::{
     CollaborationModeListResponse, FuzzyFileSearchParams, FuzzyFileSearchResponse, ModelListParams,
-    ModelListResponse, SandboxMode, ThreadForkBoundary, ThreadForkParams, ThreadForkResponse,
-    ThreadGoalSetParams, ThreadIdParams, ThreadListParams, ThreadListResponse, ThreadNameSetParams,
-    ThreadReadParams, ThreadReadResponse,
+    ModelListResponse, ThreadForkParams, ThreadForkResponse, ThreadGoalSetParams, ThreadIdParams,
+    ThreadListParams, ThreadListResponse, ThreadNameSetParams, ThreadReadParams,
+    ThreadReadResponse,
 };
 use super::resolver;
 use super::transport::{RequestFailure, Transport, TransportConfig};
@@ -33,14 +33,14 @@ const THREAD_LIST_CHUNK: usize = 100;
 /// child. Once send starts, cancellation can lose a successful response.
 pub(crate) struct PreparedFork {
     transport: Transport,
-    params: Value,
 }
 
 impl PreparedFork {
-    pub(crate) async fn send(self) -> CoreResult<ThreadForkResponse> {
+    pub(crate) async fn send(self, params: ThreadForkParams) -> CoreResult<ThreadForkResponse> {
+        let params = serde_json::to_value(params)?;
         let result = self
             .transport
-            .request_with_outcome("thread/fork", self.params, Some(CATALOG_TIMEOUT))
+            .request_with_outcome("thread/fork", params, Some(CATALOG_TIMEOUT))
             .await;
         self.transport.close().await;
         match result {
@@ -174,14 +174,7 @@ impl ProcessCodexEngine {
         Ok(mapping::map_defaults(&response["config"]))
     }
 
-    pub(crate) async fn prepare_fork(
-        &self,
-        thread_id: &str,
-        cwd: &str,
-        roots: &[String],
-        sandbox: Option<SandboxMode>,
-        boundary: Option<ThreadForkBoundary>,
-    ) -> CoreResult<PreparedFork> {
+    pub(crate) async fn prepare_fork(&self, cwd: &str) -> CoreResult<PreparedFork> {
         let transport = self.spawn_app_server(Some(PathBuf::from(cwd))).await?;
         // Older servers can silently ignore unknown fields. Check the actual
         // fork process before relying on its Goal deferral or turn boundaries.
@@ -200,18 +193,7 @@ impl ProcessCodexEngine {
                 "This Codex version cannot guarantee an idle fork at the requested boundary",
             ));
         }
-        Ok(PreparedFork {
-            transport,
-            params: serde_json::to_value(ThreadForkParams {
-                thread_id: thread_id.to_string(),
-                boundary,
-                defer_goal_continuation: true,
-                cwd: Some(cwd.to_string()),
-                runtime_workspace_roots: Some(roots.to_vec()),
-                sandbox,
-                exclude_turns: Some(true),
-            })?,
-        })
+        Ok(PreparedFork { transport })
     }
 
     async fn request_one_shot(

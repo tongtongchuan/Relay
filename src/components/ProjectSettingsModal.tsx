@@ -3,7 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { FolderOpen, FolderPlus, Trash2 } from "lucide-react";
 
 import { useI18n } from "../i18n";
-import { errorMessage } from "../lib/errors";
+import { errorMessage, normalizeError } from "../lib/errors";
 import { useIpc } from "../lib/ipc/context";
 import type { Project, ProjectSettingsUpdate } from "../lib/ipc";
 import { invalidateProjects, queryKeys, useProjectLocationQuery } from "../lib/queries";
@@ -31,7 +31,14 @@ export function ProjectSettingsModal({ project, onClose }: ProjectSettingsModalP
   const queryClient = useQueryClient();
   const nextKey = useRef(0);
   const [expectedFolderRevision] = useState(project.folderRevision);
-  const conflict = project.folderRevision !== expectedFolderRevision;
+  // Reopening after a failed refresh can still supply the rejected revision.
+  // Keep the marker local to this project and never adopt a new revision in place.
+  const rejectedKey = [...queryKeys.projects, project.id, "rejectedRevision"] as const;
+  const [rejected, setRejected] = useState(() =>
+    queryClient.getQueryData<number>(rejectedKey) === expectedFolderRevision,
+  );
+  const refreshed = project.folderRevision !== expectedFolderRevision;
+  const conflict = rejected || refreshed;
   const [displayName, setDisplayName] = useState(project.displayName);
   const [folders, setFolders] = useState<FolderDraft[]>(() =>
     project.folders.map((folder) => ({
@@ -42,18 +49,39 @@ export function ProjectSettingsModal({ project, onClose }: ProjectSettingsModalP
     })),
   );
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState<"save" | "pick" | null>(null);
+  const [invalid, setInvalid] = useState<{ path: string; checkedAt: number } | null>(null);
+  const [busy, setBusy] = useState<"save" | "pick" | "refresh" | null>(null);
 
-  const location = useProjectLocationQuery(project).data;
-  const saveError = conflict && busy !== "save" ? t("error.projectConflict") : error;
+  const { data: location, dataUpdatedAt } = useProjectLocationQuery(project);
+  const savedPaths = new Map(project.folders.map((folder) => [folder.id, folder.path]));
+  const available = new Set(location?.availableRoots ?? []);
   const unavailable = new Set(location?.unavailableRoots ?? []);
-  const primaryUnavailable = location ? unavailable.has(location.cwd) : false;
-  const extraUnavailable = (location?.unavailableRoots ?? []).filter(
-    (path) => path !== location?.cwd,
-  );
+  // A save can catch a missing path before the next focus check. Unsaved paths
+  // will never appear in the stored project's location until a save succeeds.
+  const invalidPath = invalid && folders.some((folder) => folder.path === invalid.path)
+    && (dataUpdatedAt <= invalid.checkedAt || !available.has(invalid.path)) ? invalid.path : null;
+  if (invalidPath) unavailable.add(invalidPath);
+  const saveError = conflict && busy !== "save"
+    ? t("error.projectConflict")
+    : error ?? (invalidPath ? t("error.projectPathInvalidDetail", { path: invalidPath }) : null);
+  const missing = folders.filter((folder) => unavailable.has(folder.path));
+  const missingPrimary = missing.find((folder) => folder.primary);
+  const availablePaths = folders
+    .filter((folder) => available.has(folder.path) && !unavailable.has(folder.path))
+    .map((folder) => folder.path);
 
   const close = () => {
     if (busy === null) onClose();
+  };
+
+  const retryRefresh = async () => {
+    if (busy !== null) return;
+    setBusy("refresh");
+    try {
+      await invalidateProjects(queryClient);
+    } finally {
+      setBusy(null);
+    }
   };
 
   const setPrimary = (key: string) => {
@@ -73,10 +101,11 @@ export function ProjectSettingsModal({ project, onClose }: ProjectSettingsModalP
   const pickFolder = async (key?: string) => {
     if (busy !== null) return;
     setBusy("pick");
-    setError(null);
     try {
       const path = await ipc.dialogPickDirectory();
       if (!path) return;
+      setError(null);
+      setInvalid((current) => current?.path === path ? null : current);
       if (key === undefined) {
         const folder = { key: `new-${++nextKey.current}`, id: null, path, primary: false };
         setFolders((current) => [...current, folder]);
@@ -118,7 +147,16 @@ export function ProjectSettingsModal({ project, onClose }: ProjectSettingsModalP
       useAppStore.getState().showToast(t("projectSettings.saved"), "success");
       onClose();
     } catch (cause) {
-      setError(errorMessage(cause, t));
+      const { code, detail } = normalizeError(cause);
+      if (code === "project.path_invalid" && detail && folders.some((folder) => folder.path === detail)) {
+        setInvalid({ path: detail, checkedAt: Date.now() });
+      } else if (code === "project.conflict") {
+        setRejected(true);
+        queryClient.setQueryData(rejectedKey, expectedFolderRevision);
+        await invalidateProjects(queryClient);
+      } else {
+        setError(errorMessage(cause, t));
+      }
     } finally {
       setBusy(null);
     }
@@ -164,17 +202,29 @@ export function ProjectSettingsModal({ project, onClose }: ProjectSettingsModalP
             {saveError}
           </div>
         ) : null}
-        {location && primaryUnavailable ? (
+        {rejected && !refreshed && busy !== "save" ? (
+          <Banner
+            tone="warning"
+            action={
+              <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => void retryRefresh()}>
+                {t("common.retry")}
+              </Button>
+            }
+          >
+            {t("projectSettings.refreshFailed")}
+          </Banner>
+        ) : null}
+        {missingPrimary ? (
           <Banner tone="warning">
             {t("projectSettings.primaryUnavailable", {
-              path: location.cwd,
-              available: location.availableRoots.join(", ") || "—",
+              path: missingPrimary.path,
+              available: availablePaths.join(", ") || "—",
             })}
           </Banner>
-        ) : location && extraUnavailable.length > 0 ? (
+        ) : missing.length > 0 ? (
           <Banner tone="warning">
             {t("projectSettings.extraUnavailable", {
-              paths: extraUnavailable.join(", "),
+              paths: missing.map((folder) => folder.path).join(", "),
             })}
           </Banner>
         ) : null}
@@ -209,6 +259,7 @@ export function ProjectSettingsModal({ project, onClose }: ProjectSettingsModalP
           <ul aria-label={t("projectSettings.folders")} className="mt-3 space-y-2">
             {folders.map((folder) => {
               const isUnavailable = unavailable.has(folder.path);
+              const canLocate = isUnavailable || folder.id === null || savedPaths.get(folder.id) !== folder.path;
               const removeBlocked = folders.length <= 1 || folder.primary;
               const removeHint =
                 folders.length <= 1
@@ -242,7 +293,7 @@ export function ProjectSettingsModal({ project, onClose }: ProjectSettingsModalP
                         <Badge tone="warning">{t("projectSettings.unavailable")}</Badge>
                       ) : null}
                     </div>
-                    {isUnavailable ? (
+                    {canLocate ? (
                       <div className="mt-2">
                         <Button
                           variant="secondary"

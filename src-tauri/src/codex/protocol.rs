@@ -749,6 +749,7 @@ pub struct ThreadPermissions {
 #[serde(rename_all = "camelCase")]
 pub struct ThreadStartResponse {
     pub thread: Thread,
+    pub cwd: Option<String>,
     #[serde(flatten)]
     pub permissions: ThreadPermissions,
     #[serde(default)]
@@ -763,6 +764,7 @@ pub struct ThreadStartResponse {
 #[serde(rename_all = "camelCase")]
 pub struct ThreadResumeResponse {
     pub thread: Thread,
+    pub cwd: Option<String>,
     #[serde(flatten)]
     pub permissions: ThreadPermissions,
     #[serde(default)]
@@ -785,6 +787,7 @@ pub struct ThreadReadResponse {
 #[serde(rename_all = "camelCase")]
 pub struct ThreadForkResponse {
     pub thread: Thread,
+    pub cwd: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]

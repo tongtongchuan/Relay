@@ -60,6 +60,21 @@ def respond(request_id, result=None):
     send({"jsonrpc": "2.0", "id": request_id, "result": {} if result is None else result})
 
 
+def respond_location(request_id, method, result):
+    # Vary only this reply. Keep the root echo and persisted thread/read intact.
+    if SCENARIO == "missing_effective_cwd":
+        del result["cwd"]
+    elif SCENARIO in ("wrong_effective_cwd", "historical_thread_cwd"):
+        other = next((p for p in result["runtimeWorkspaceRoots"] if p != result["cwd"]), str(STATE_DIR))
+        if SCENARIO == "historical_thread_cwd":
+            result["thread"]["cwd"] = other
+        else:
+            result["cwd"] = other
+            if method == "thread/resume":
+                result["sandbox"] = "workspace-write"
+    respond(request_id, result)
+
+
 def respond_error(request_id, code, message):
     send({"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}})
 
@@ -747,7 +762,7 @@ def handle_request(request_id, method, params):
             del result["thread"]["turns"]
         if SCENARIO == "thread_bad_status_success":
             result["thread"]["status"] = {"type": "bogus"}
-        respond(request_id, result)
+        respond_location(request_id, method, result)
         return
 
     if method == "thread/resume":
@@ -766,8 +781,9 @@ def handle_request(request_id, method, params):
             thread["runtimeWorkspaceRoots"] = list(params["runtimeWorkspaceRoots"])
         save_thread(thread)
         roots = list(thread.get("runtimeWorkspaceRoots") or [thread["cwd"]])
-        respond(
+        respond_location(
             request_id,
+            method,
             {
                 "thread": public_thread(thread, include_turns=True),
                 "model": thread.get("model") or "gpt-5",
@@ -1012,8 +1028,9 @@ def handle_request(request_id, method, params):
             time.sleep(1)
         if SCENARIO == "fork_lost_reply":
             sys.exit(7)
-        respond(
+        respond_location(
             request_id,
+            method,
             {
                 "thread": public_thread(forked, include_turns=True),
                 "model": forked["model"],
