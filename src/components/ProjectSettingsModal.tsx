@@ -6,7 +6,13 @@ import { useI18n } from "../i18n";
 import { errorMessage, normalizeError } from "../lib/errors";
 import { useIpc } from "../lib/ipc/context";
 import type { Project, ProjectSettingsUpdate } from "../lib/ipc";
-import { invalidateProjects, queryKeys, useProjectLocationQuery } from "../lib/queries";
+import {
+  invalidateProjects,
+  isProjectRevisionRejected,
+  queryKeys,
+  rejectProjectRevision,
+  useProjectLocationQuery,
+} from "../lib/queries";
 import { useAppStore } from "../stores/appStore";
 import { Banner } from "./ui/Banner";
 import { Button } from "./ui/Button";
@@ -31,12 +37,8 @@ export function ProjectSettingsModal({ project, onClose }: ProjectSettingsModalP
   const queryClient = useQueryClient();
   const nextKey = useRef(0);
   const [expectedFolderRevision] = useState(project.folderRevision);
-  // Reopening after a failed refresh can still supply the rejected revision.
-  // Keep the marker local to this project and never adopt a new revision in place.
-  const rejectedKey = [...queryKeys.projects, project.id, "rejectedRevision"] as const;
-  const [rejected, setRejected] = useState(() =>
-    queryClient.getQueryData<number>(rejectedKey) === expectedFolderRevision,
-  );
+  // This draft remains blocked even after the list has learned a newer revision.
+  const [rejected, setRejected] = useState(() => isProjectRevisionRejected(queryClient, project));
   const refreshed = project.folderRevision !== expectedFolderRevision;
   const conflict = rejected || refreshed;
   const [displayName, setDisplayName] = useState(project.displayName);
@@ -152,7 +154,7 @@ export function ProjectSettingsModal({ project, onClose }: ProjectSettingsModalP
         setInvalid({ path: detail, checkedAt: Date.now() });
       } else if (code === "project.conflict") {
         setRejected(true);
-        queryClient.setQueryData(rejectedKey, expectedFolderRevision);
+        rejectProjectRevision(queryClient, project.id, expectedFolderRevision);
         await invalidateProjects(queryClient);
       } else {
         setError(errorMessage(cause, t));

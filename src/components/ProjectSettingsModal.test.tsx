@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,7 +10,7 @@ import type {
   RelayIpc,
   SessionLocation,
 } from "../lib/ipc";
-import { queryKeys } from "../lib/queries";
+import { queryKeys, useProjectsQuery } from "../lib/queries";
 import { useAppStore } from "../stores/appStore";
 import { createMockIpc, makeProject, sampleSettings } from "../test/mockIpc";
 import { renderWithProviders } from "../test/render";
@@ -54,6 +55,21 @@ function savedProject(update: ProjectSettingsUpdate): Project {
     primaryFolderId: folders[primaryIndex]?.id ?? "f-main",
     folders,
   };
+}
+
+// Keep the real list query mounted while the user closes and reopens the editor.
+function ProjectSwitcher() {
+  const { data: projects = [] } = useProjectsQuery();
+  const [editing, setEditing] = useState<number | null>(null);
+  const current = projects.find((project) => project.id === editing);
+  return (
+    <>
+      {projects.map((project) => (
+        <button key={project.id} onClick={() => setEditing(project.id)}>{project.displayName}</button>
+      ))}
+      {current && <ProjectSettingsModal key={current.id} project={current} onClose={() => setEditing(null)} />}
+    </>
+  );
 }
 
 describe("ProjectSettingsModal", () => {
@@ -423,6 +439,69 @@ describe("ProjectSettingsModal", () => {
     expect(update).toHaveBeenCalledOnce();
     expect(ipc.dialogPickDirectory).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("keeps a rejected revision blocked after inactive queries are collected", async () => {
+    const first = twoFolderProject();
+    const other = { ...makeProject(2, "Other", "/repo/other"), folderRevision: first.folderRevision };
+    const latest = { ...first, displayName: "Newer", folderRevision: first.folderRevision + 1 };
+    const list = vi.fn<RelayIpc["projectsList"]>()
+      .mockResolvedValueOnce([first, other])
+      .mockRejectedValueOnce(new Error("Refresh failed"))
+      .mockResolvedValue([latest, other]);
+    const save = vi.fn<RelayIpc["projectsUpdateSettings"]>()
+      .mockRejectedValueOnce({ code: "project.conflict", message: "Stale revision" })
+      .mockResolvedValueOnce(latest);
+    const ipc = createMockIpc({ projectsList: list, projectsUpdateSettings: save });
+    const client = new QueryClient({ defaultOptions: { queries: { gcTime: 5, retry: false } } });
+    render(
+      <IpcProvider value={ipc}>
+        <QueryClientProvider client={client}>
+          <ProjectSwitcher />
+        </QueryClientProvider>
+      </IpcProvider>,
+    );
+    const button = (name: string) => screen.getByRole("button", { name });
+    fireEvent.click(await screen.findByRole("button", { name: "Demo" }));
+    fireEvent.change(screen.getByLabelText("Project name"), { target: { value: "Local edit" } });
+    fireEvent.click(button("Save"));
+    expect(await screen.findByRole("button", { name: "Retry" })).toBeEnabled();
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(screen.getByLabelText("Project name")).toHaveValue("Local edit");
+    fireEvent.click(button("Cancel"));
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // An unobserved entry created after the failed refresh must actually expire.
+    const probe = ["inactive-probe"];
+    client.setQueryData(probe, true);
+    await waitFor(() => expect(client.getQueryState(probe)).toBeUndefined());
+    expect(client.getQueryData(queryKeys.projects)).toEqual([first, other]);
+    fireEvent.click(button("Other"));
+    expect(button("Save")).toBeEnabled();
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.click(button("Cancel"));
+
+    fireEvent.click(button("Demo"));
+    expect(button("Save")).toBeDisabled();
+    fireEvent.submit(screen.getByLabelText("Project name").closest("form")!);
+    expect(save).toHaveBeenCalledOnce();
+    fireEvent.click(button("Retry"));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Retry" })).toBeNull());
+    await waitFor(() => expect(button("Cancel")).toBeEnabled());
+    expect(list).toHaveBeenCalledTimes(3);
+    expect(screen.getByLabelText("Project name")).toHaveValue("Demo");
+    expect(button("Save")).toBeDisabled();
+    expect(save).toHaveBeenCalledOnce();
+    fireEvent.click(button("Cancel"));
+
+    fireEvent.click(button("Newer"));
+    expect(button("Save")).toBeEnabled();
+    fireEvent.click(button("Save"));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(save).toHaveBeenLastCalledWith(expect.objectContaining({
+      projectId: first.id, expectedFolderRevision: latest.folderRevision, displayName: "Newer",
+    }));
   });
 
   it("invalidates location, project list and Codex defaults after saving", async () => {
