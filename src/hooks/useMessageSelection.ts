@@ -1,13 +1,26 @@
 import { useEffect, useState, type RefObject } from "react";
 import type { ReferenceSnapshot } from "../lib/ipc";
 
-type Excerpt = Pick<ReferenceSnapshot, "text" | "selection" | "compactStart">;
+type Excerpt = Pick<ReferenceSnapshot, "text" | "selection" | "compactStart" | "includeReferenceBlocks">;
 const omitted = "[data-quote-ignore], [data-footnote-backref], .footnotes h2, button";
 
 function visible(range: Range, omitReferences: boolean) {
   const fragment = range.cloneContents();
   fragment.querySelectorAll(omitted).forEach((node) => node.remove());
-  if (omitReferences) fragment.querySelectorAll("[data-reference-block]").forEach((node) => node.remove());
+  if (omitReferences) {
+    for (const block of fragment.querySelectorAll("[data-reference-block]")) {
+      // Markdown emits a separate newline node between adjacent blocks.
+      if (block.previousSibling?.nodeValue === "\n") block.previousSibling.remove();
+      else if (block.nextSibling?.nodeValue === "\n") block.nextSibling.remove();
+      block.remove();
+    }
+  }
+  // Remove only Markdown's wrapper newlines. Whitespace inside code,
+  // including indentation and empty lines, is part of the quotation.
+  for (const list of fragment.querySelectorAll("ul, ol, li, blockquote")) {
+    if (list.firstChild?.nodeValue === "\n") list.firstChild.remove();
+    if (list.lastChild?.nodeValue === "\n") list.lastChild.remove();
+  }
   // GFM tables and task state otherwise disappear in textContent. Range
   // cloning keeps partially selected cells, even without their parent row.
   for (const input of fragment.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')) {
@@ -17,9 +30,13 @@ function visible(range: Range, omitReferences: boolean) {
     if (cell.previousElementSibling) cell.prepend("\t");
   }
   for (const block of fragment.querySelectorAll("tr, li, p, tbody")) {
-    if (block.previousElementSibling) block.prepend("\n");
+    if (block.previousElementSibling && !block.previousSibling?.nodeValue?.endsWith("\n")) block.prepend("\n");
   }
-  for (const br of fragment.querySelectorAll("br")) br.replaceWith("\n");
+  // remark-breaks normally emits both <br> and a literal newline. A
+  // partial range may include only the <br>.
+  for (const br of fragment.querySelectorAll("br")) {
+    if (!br.nextSibling?.nodeValue?.startsWith("\n")) br.replaceWith("\n");
+  }
   return fragment.textContent ?? "";
 }
 
@@ -29,7 +46,7 @@ export function messageText(row: Element) {
   if (!body) return "";
   const range = document.createRange();
   range.selectNodeContents(body);
-  return visible(range, true).trim();
+  return visible(range, true);
 }
 
 function readSelection(container: HTMLElement) {
@@ -47,8 +64,11 @@ function readSelection(container: HTMLElement) {
   const prefix = document.createRange();
   prefix.selectNodeContents(body);
   prefix.setEnd(range.startContainer, range.startOffset);
-  const before = visible(prefix, true);
+  // Explicit timeline selections use the full rendered prefix. The
+  // picker presents a different view with earlier reference blocks omitted.
+  const before = visible(prefix, false);
   const excerpt: Excerpt = {
+    ...(body.querySelector("[data-reference-block]") && { includeReferenceBlocks: true }),
     text, selection: { anchor: before.length, focus: before.length + text.length },
     compactStart: before.replace(/\p{White_Space}/gu, "").length,
   };

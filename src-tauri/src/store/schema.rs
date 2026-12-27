@@ -95,6 +95,25 @@ fn initialize_schema(conn: &mut Connection, schema: &str) -> CoreResult<()> {
             ));
         }
     }
+    // Re-read older rendered bodies once. Cached raw fences can carry
+    // incorrect Find offsets and link destinations that are no longer visible.
+    // Leave unrelated search entries, titles and the user's pause setting alone.
+    if tx.execute(
+        "INSERT OR IGNORE INTO settings(key, value) VALUES ('search_fragment_format', '2')",
+        [],
+    )? != 0
+        && version >= 3
+    {
+        tx.execute(
+            "UPDATE search_threads SET state='pending', ticket=randomblob(16)
+             WHERE state='ready' AND thread_id IN (
+                 SELECT thread_id FROM reference_links
+                 UNION SELECT thread_id FROM search_fragments
+                       WHERE instr(display, ?1)>0 OR instr(display, char(9))>0
+             )",
+            [crate::core::references::REFERENCE_LANGUAGE],
+        )?;
+    }
     tx.commit()?;
     Ok(())
 }

@@ -50,7 +50,8 @@ function sourceJump(row: ReferenceSnapshot, item: TimelineItem) {
   }
   const offset = attachment?.start ?? 0;
   return {
-    ...row.position, fromReference: true, compactStart: row.compactStart,
+    ...row.position, fromReference: true, includeReferenceBlocks: row.includeReferenceBlocks,
+    compactStart: row.compactStart,
     start: anchor - offset, end: focus - offset, attachmentIndex: attachment?.index ?? null,
     excerpt: { before: "", text: row.text, after: "" },
   };

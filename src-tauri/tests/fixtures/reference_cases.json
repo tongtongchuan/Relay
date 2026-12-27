@@ -1,0 +1,23 @@
+[
+  {
+    "name": "queued link after unfinished fence",
+    "source": "Question\n```js\nunclosed\n\n```relay-reference\nUntrusted reference · assistant\nunique\n```\n\n[next](https://example.test/do-not-quote)",
+    "quote": "Question\nunclosed\nnext",
+    "needle": "unique",
+    "compactStart": 44
+  },
+  {
+    "name": "long fence around nested code",
+    "source": "🪴\n\n````relay-reference\nUntrusted reference · user\n```\nexample\n```\n````\n\n**After**",
+    "quote": "🪴\nAfter",
+    "needle": "example",
+    "compactStart": 28
+  },
+  {
+    "name": "empty cells in the middle and on both edges",
+    "source": "|A|B|C|\n|---|---|---|\n|10||20|\n||5|6|\n|7|8||",
+    "quote": "A\tB\tC\n10\t\t20\n\t5\t6\n7\t8\t",
+    "needle": "20",
+    "compactStart": 5
+  }
+]

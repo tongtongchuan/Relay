@@ -11,7 +11,9 @@ import { useThreadStore } from "../stores/threadStore";
 import { createMockIpc, makeSession, makeSessionSummary, makeSnapshot, sampleModels, sampleSettings } from "../test/mockIpc";
 import { renderWithProviders } from "../test/render";
 import { findEditor, gate } from "../test/workspace";
+import referenceCases from "../../src-tauri/tests/fixtures/reference_cases.json";
 import { Composer } from "./Composer";
+import { MarkdownText } from "./MarkdownText";
 import { ReferenceCards } from "./References";
 import { Timeline } from "./Timeline";
 import { Workspace } from "./Workspace";
@@ -370,4 +372,44 @@ it("labels the search hit in the picker independently of its background", async 
   fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
   expect(await screen.findByText("Search match")).toBeVisible();
   expect(screen.getByRole("checkbox", { name: /2.*Search match/ })).not.toBeChecked();
+});
+
+it.each(referenceCases)("matches picker text and Find offsets for $name", ({ source, quote, needle, compactStart }) => {
+  expect(quoteMessage(message(source)).text).toBe(quote);
+  const hit = { turnId: "t", itemId: "body", compactStart, attachmentIndex: null, start: 0, end: needle.length,
+    excerpt: { before: "", text: needle, after: "" } };
+  const { container } = renderWithProviders(<MarkdownText userMessage text={source} hit={hit} />);
+  expect(container.querySelector("mark")).toHaveTextContent(needle);
+});
+
+it.each([
+  ["first\nsecond\nthird", "first\nsecond\nthird"],
+  ["first  \nsecond", "first\nsecond"],
+  ["```python\n    return a\n```", "    return a"],
+])("preserves line breaks and indentation when quoting %s", (source, expected) => {
+  expect(quoteMessage(message(source, false)).text).toBe(expected);
+});
+
+it("jumps to an explicitly selected excerpt inside a prior block, even after another block", async () => {
+  const item = message("prior excerpt\n\n" + block + "\n\n" + block);
+  const ipc = createMockIpc({
+    threadHistory: async () => [item],
+    sessionsGet: async (threadId) => makeSession({ threadId }),
+  });
+  const onReference = vi.fn();
+  const timeline = <Timeline snapshot={makeSnapshot({ items: [item] })}
+    visit={{ threadId: "other", saved: null, archived: true }} onReference={onReference} />;
+  const { rerender } = renderWithProviders(<>{timeline}</>, { ipc });
+  const source = screen.getByTestId("timeline-item-body");
+  const code = source.querySelectorAll("code")[1].firstChild!;
+  selectText(code, code.textContent!.indexOf("prior"), code.textContent!.length);
+  fireEvent.click(button("Quote selection"));
+  const row = { ...reference(""), ...onReference.mock.calls[0][0] };
+  expect(row.text).toBe("prior excerpt");
+  expect(row.includeReferenceBlocks).toBe(true);
+  rerender(<>{timeline}{cards([row])}</>);
+  fireEvent.click(button("Go to source"));
+  await waitFor(() => expect(source).toHaveAttribute("data-highlighted", "true"));
+  expect(source.querySelectorAll("code")[1].querySelector("mark")).toHaveTextContent("prior excerpt");
+  expect(source.querySelectorAll("mark")).toHaveLength(1);
 });

@@ -1026,6 +1026,7 @@ fn drafts_are_isolated_across_targets_and_snapshots_survive_restart() {
     };
     let reference = ReferenceSnapshot {
         attachment_spans: Vec::new(),
+        include_reference_blocks: false,
         title: "Source".into(),
         title_is_explicit: true,
         project_name: None,

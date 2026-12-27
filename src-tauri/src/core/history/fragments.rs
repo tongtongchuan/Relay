@@ -5,6 +5,7 @@ use std::ops::Range;
 use super::HistorySnapshot;
 use crate::codex::mapping::display_name;
 use crate::core::model::{Attachment, TimelineItemKind};
+use crate::core::references::reference_blocks;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FragmentKind {
@@ -89,7 +90,7 @@ impl HistorySnapshot {
 
     // Keep search offsets compatible with the existing index. Quoting
     // also needs a textual representation of visible checkbox state.
-    pub(crate) fn display_fragments(&self, include_tasks: bool) -> Vec<Fragment<'_>> {
+    pub(crate) fn display_fragments(&self, quoting: bool) -> Vec<Fragment<'_>> {
         let mut fragments = Vec::new();
         for (item_index, item) in self.items.iter().enumerate() {
             let Some(turn_id) = item.turn_id.as_deref() else {
@@ -110,7 +111,11 @@ impl HistorySnapshot {
                 TimelineItemKind::Plan { text } => (FragmentKind::Plan, Role::Codex, text, &[][..]),
                 _ => continue,
             };
-            let (display, spans) = visible_text(text, include_tasks);
+            let (display, spans) = if kind == FragmentKind::UserMessage {
+                visible_user_text(text, quoting)
+            } else {
+                visible_text(text, quoting)
+            };
             if !display.trim().is_empty() {
                 fragments.push(Fragment {
                     thread_id: &self.thread_id,
@@ -194,6 +199,51 @@ fn reading_order(source: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>)
     })
 }
 
+fn visible_user_text(source: &str, quoting: bool) -> (String, Vec<TextSpan>) {
+    let blocks = reference_blocks(source);
+    if blocks.is_empty() {
+        return visible_text(source, quoting);
+    }
+    let mut display = String::new();
+    let mut spans = Vec::new();
+    let mut append_part = |range: Range<usize>| {
+        let (part, offsets) = visible_text(&source[range.clone()], quoting);
+        if part.is_empty() {
+            return;
+        }
+        if !display.is_empty() && !display.ends_with('\n') {
+            display.push('\n');
+        }
+        let base = display.len();
+        display.push_str(&part);
+        // Keep the original Markdown as the source for every search hit.
+        spans.extend(offsets.into_iter().map(|span| TextSpan {
+            display: base + span.display.start..base + span.display.end,
+            source: range.start + span.source.start..range.start + span.source.end,
+        }));
+    };
+    let mut cursor = 0;
+    for block in blocks {
+        if cursor < block.start {
+            // Like the renderer, exclude the newline before the opener.
+            let part = &source[cursor..block.start];
+            let part = part
+                .strip_suffix("\r\n")
+                .or_else(|| part.strip_suffix('\n'))
+                .unwrap_or(part);
+            append_part(cursor..cursor + part.len());
+        }
+        cursor = block.end;
+        if !quoting {
+            append_part(block);
+        }
+    }
+    if cursor < source.len() {
+        append_part(cursor..source.len());
+    }
+    (display, spans)
+}
+
 fn visible_text(source: &str, include_tasks: bool) -> (String, Vec<TextSpan>) {
     let mut display = String::new();
     let mut spans = Vec::new();
@@ -224,6 +274,9 @@ fn visible_text(source: &str, include_tasks: bool) -> (String, Vec<TextSpan>) {
             Event::Code(value) => value,
             Event::Text(value) | Event::Html(value) | Event::InlineHtml(value) => value,
             Event::SoftBreak | Event::HardBreak => "\n".into(),
+            // Flush the preceding cell or row separator even if this cell
+            // contains no text. A leading empty cell still occupies a column.
+            Event::Start(Tag::TableCell) => "".into(),
             Event::End(TagEnd::TableCell) => {
                 separator = Some('\t');
                 continue;
@@ -243,8 +296,7 @@ fn visible_text(source: &str, include_tasks: bool) -> (String, Vec<TextSpan>) {
             _ => continue,
         };
         if let Some(sep) = separator.take()
-            && !display.is_empty()
-            && !display.ends_with('\n')
+            && (sep == '\t' || (!display.is_empty() && !display.ends_with('\n')))
         {
             display.push(sep);
         }

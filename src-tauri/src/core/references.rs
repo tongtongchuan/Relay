@@ -1,13 +1,13 @@
 //! References travel as visible user text. Source coordinates stay in Relay.
 //! History, Find, indexing and export consequently see the same immutable cut.
 use std::borrow::Cow;
+use std::ops::Range;
 
 use super::RelayCore;
 use super::errors::{CoreError, CoreResult, codes};
 use super::history::{FragmentKind, HistorySnapshot};
 use super::model::{
     Attachment, ItemPosition, ReferenceAttachment, ReferenceAuthor, ReferenceSnapshot,
-    TimelineItemKind,
 };
 use crate::codex::{presets, protocol::UserInput};
 
@@ -92,48 +92,44 @@ pub(crate) fn check_length(text: &str, attachments: &[Attachment]) -> CoreResult
     Ok(())
 }
 
-// Remove only complete, labelled Relay blocks when re-quoting a user
-// message. A merged queue can have ordinary text between several blocks.
-fn without_references(text: &str) -> Cow<'_, str> {
+// Byte ranges include the fences but exclude the following line break.
+// Keep these boundaries identical for search, quotation and attribution.
+// Markdown on either side is independent, even with an unfinished fence.
+pub(crate) fn reference_blocks(text: &str) -> Vec<Range<usize>> {
+    let mut blocks = Vec::new();
     if !text.contains(REFERENCE_LANGUAGE) {
-        return text.into();
+        return blocks;
     }
     let headers = reference_headers();
-    let mut result = String::new();
-    let mut lines = text.split_inclusive('\n').peekable();
-    while let Some(line) = lines.next() {
-        if let Some(fence) = line.trim_end().strip_suffix(REFERENCE_LANGUAGE)
-            && fence.len() >= 3
-            && fence.bytes().all(|c| c == b'`')
-            && lines
+    let mut lines = text
+        .split_inclusive('\n')
+        .scan(0, |offset, line| {
+            let start = *offset;
+            *offset += line.len();
+            Some((start, line.trim_end_matches(['\r', '\n'])))
+        })
+        .peekable();
+    while let Some((start, line)) = lines.next() {
+        let Some(fence) = line.trim_end().strip_suffix(REFERENCE_LANGUAGE) else {
+            continue;
+        };
+        if fence.len() < 3
+            || !fence.bytes().all(|c| c == b'`')
+            || !lines
                 .peek()
-                .is_some_and(|line| headers.iter().any(|h| h == line.trim_end()))
+                .is_some_and(|(_, line)| headers.iter().any(|h| h == line.trim_end()))
         {
-            let before = result.len();
-            result.push_str(line);
-            for body in lines.by_ref() {
-                if body.trim_end() == fence {
-                    result.truncate(before);
-                    break;
-                }
-                result.push_str(body);
-            }
-        } else {
-            result.push_str(line);
+            continue;
+        }
+        if let Some((end, closing)) = lines.by_ref().find(|(_, line)| line.trim_end() == fence) {
+            blocks.push(start..end + closing.len());
         }
     }
-    result.into()
+    blocks
 }
 
 impl HistorySnapshot {
-    pub fn reference_messages(mut self, project_name: Option<String>) -> Vec<ReferenceSnapshot> {
-        for item in &mut self.items {
-            if let TimelineItemKind::UserMessage { text, .. } = &mut item.kind
-                && let Cow::Owned(body) = without_references(text)
-            {
-                *text = body;
-            }
-        }
+    pub fn reference_messages(&self, project_name: Option<String>) -> Vec<ReferenceSnapshot> {
         let mut messages: Vec<ReferenceSnapshot> = Vec::new();
         let mut previous = None;
         let mut offset = 0;
@@ -159,6 +155,7 @@ impl HistorySnapshot {
                     compact_start: None,
                     text: String::new(),
                     attachment_spans: Vec::new(),
+                    include_reference_blocks: false,
                 });
             }
             let row = messages.last_mut().unwrap();
@@ -204,13 +201,14 @@ impl RelayCore {
     ) -> CoreResult<Vec<ReferenceSnapshot>> {
         self.visible_session(thread_id)?;
         let links = self.store.reference_links(thread_id, client_id)?;
-        // Never attach a stale source to a shortened or changed user item.
-        let mut rest = text;
-        for link in &links {
-            let Some((_, suffix)) = rest.split_once(&block(link)) else {
-                return Ok(Vec::new());
-            };
-            rest = suffix;
+        // A pasted Markdown message may already contain references. A
+        // subsequence match would attach the new sources to the wrong blocks.
+        if reference_blocks(text)
+            .into_iter()
+            .map(|range| &text[range])
+            .ne(links.iter().map(block))
+        {
+            return Ok(Vec::new());
         }
         Ok(links)
     }

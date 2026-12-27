@@ -373,3 +373,63 @@ fn titles_precede_body_hits_and_paging_counts_each_visible_thread_once() {
             .is_empty()
     );
 }
+
+#[test]
+fn old_reference_offsets_are_rebuilt_once_even_when_search_was_paused() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("relay.db");
+    let store = Store::open(&path).unwrap();
+    setup(&store, root.path().to_str().unwrap(), "a");
+    let mut history = sample("a", "old");
+    history.items.truncate(1);
+    let cases: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/reference_cases.json")).unwrap();
+    let source = cases[0]["source"].as_str().unwrap();
+    history.items[0].kind = TimelineItemKind::UserMessage {
+        client_id: None,
+        text: source.into(),
+        attachments: vec![],
+    };
+    store
+        .index_history(&store.next_search_job().unwrap().unwrap(), &history)
+        .unwrap();
+    store.change_index(SearchAction::Pause).unwrap();
+    {
+        let conn = store.conn.lock();
+        conn.execute(
+            "DELETE FROM settings WHERE key='search_fragment_format'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE search_fragments SET display=?1,folded=?2",
+            params![source, fold(source)],
+        )
+        .unwrap();
+    }
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert!(store.next_search_job().unwrap().is_none());
+    assert!(
+        store
+            .indexed_hits("a", "do-not-quote", 0)
+            .unwrap()
+            .is_none()
+    );
+    store.change_index(SearchAction::Resume).unwrap();
+    store
+        .index_history(&store.next_search_job().unwrap().unwrap(), &history)
+        .unwrap();
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert!(store.next_search_job().unwrap().is_none());
+    assert!(
+        store
+            .search(&request("do-not-quote"))
+            .unwrap()
+            .groups
+            .is_empty()
+    );
+    let page = store.indexed_hits("a", "unique", 0).unwrap().unwrap();
+    assert_eq!(page.hits[0].compact_start, 44);
+}

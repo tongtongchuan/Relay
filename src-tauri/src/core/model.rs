@@ -437,6 +437,9 @@ pub struct ReferenceAttachment {
 pub struct ReferenceSnapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachment_spans: Vec<ReferenceAttachment>,
+    /// Timeline selections can include earlier blocks omitted by the picker.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_reference_blocks: bool,
     #[serde(default)]
     pub title: String,
     /// Only explicit names are safe to include in a destination export.

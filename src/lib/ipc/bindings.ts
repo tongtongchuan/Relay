@@ -689,6 +689,8 @@ export type ReferenceSnapshot = ReferenceSnapshot_Serialize | ReferenceSnapshot_
 
 export type ReferenceSnapshot_Deserialize = {
 	attachmentSpans?: ReferenceAttachment[],
+	/**  Timeline selections can include earlier blocks omitted by the picker. */
+	includeReferenceBlocks?: boolean,
 	title?: string,
 	/**
 	 *  Only explicit names are safe to include in a destination export.
@@ -707,6 +709,8 @@ export type ReferenceSnapshot_Deserialize = {
 
 export type ReferenceSnapshot_Serialize = {
 	attachmentSpans?: ReferenceAttachment[],
+	/**  Timeline selections can include earlier blocks omitted by the picker. */
+	includeReferenceBlocks?: boolean,
 	title: string,
 	/**
 	 *  Only explicit names are safe to include in a destination export.

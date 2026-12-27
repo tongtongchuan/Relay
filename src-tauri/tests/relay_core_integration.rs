@@ -6286,6 +6286,7 @@ fn with_reference(question: &str, excerpt: &str) -> DraftInput {
     DraftInput {
         references: vec![ReferenceSnapshot {
             attachment_spans: Vec::new(),
+            include_reference_blocks: false,
             thread_id: "private-source".into(),
             position: ItemPosition {
                 turn_id: "source-turn".into(),
@@ -6576,4 +6577,82 @@ async fn references_are_held_on_unknown_delivery_and_overflow_preserves_the_draf
         input.references
     );
     h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn queued_references_isolate_unfinished_markdown_from_the_next_question() {
+    use relay_lib::core::model::{DeliveryIntent, ReferenceAuthor};
+    let (h, path) = harness("hold_first").await;
+    let core = &h.core;
+    let project = ConversationTarget::project(add_project(core, &path).await.id);
+    let id = &core
+        .start_thread(&project, message("start"))
+        .await
+        .unwrap()
+        .thread_id;
+    let target = ConversationTarget::session(id);
+    for input in [
+        with_reference("Question\n```js\nunclosed", "unique"),
+        message("[next](https://example.test/do-not-quote)"),
+    ] {
+        let draft = core.save_draft(&target, input).await.unwrap();
+        core.submit_draft(id, draft.revision, DeliveryIntent::Send)
+            .await
+            .unwrap();
+    }
+    core.interrupt_thread(id).await.unwrap();
+    wait_for_turn_requests(&h, id, 2).await;
+    wait_for_idle_and_empty_queue(core, id).await;
+    let row = core
+        .reference_messages(id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.author == ReferenceAuthor::User && r.text.contains("Question"))
+        .unwrap();
+    assert_eq!(row.text, "Question\nunclosed\nnext");
+    let hits = core.find_in_thread(id, "unique", 0).await.unwrap();
+    let hit = hits
+        .hits
+        .iter()
+        .find(|h| h.item_id == row.position.item_id)
+        .unwrap();
+    assert_eq!(hit.compact_start, 44);
+    let mut dest = message("reply");
+    dest.references.push(row);
+    let outgoing = preview(&dest);
+    assert!(outgoing.contains("next"));
+    assert!(!outgoing.contains("do-not-quote"));
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn copied_blocks_do_not_shift_new_source_attribution() {
+    let (h, path) = harness("complete").await;
+    let core = &h.core;
+    let project = ConversationTarget::project(add_project(core, &path).await.id);
+    let copied = preview(&with_reference("question", "from A"));
+    let mut input = with_reference(&copied, "from B");
+    input.references[0].title = "B".into();
+    input.references[0].thread_id = "other".into();
+    let saved = core.save_draft(&project, input.clone()).await.unwrap();
+    let mut events = core.subscribe_events();
+    let id = &core
+        .start_draft(&project, input, saved.revision)
+        .await
+        .unwrap()
+        .thread_id;
+    wait_for_status(&mut events, id, ThreadLifecycleStatus::Idle).await;
+    let history = core.read_history(id).await.unwrap();
+    let TimelineItemKind::UserMessage {
+        client_id: Some(key),
+        text,
+        ..
+    } = &history.items[0].kind
+    else {
+        panic!()
+    };
+    assert!(text.contains("from A") && text.contains("from B"));
+    assert!(core.reference_links(id, key, text).unwrap().is_empty());
+    core.shutdown().await.unwrap();
 }

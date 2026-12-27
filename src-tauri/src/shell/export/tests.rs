@@ -871,3 +871,53 @@ fn picker_only_removes_complete_labelled_blocks_from_user_messages() {
         );
     }
 }
+
+#[test]
+fn search_and_picker_match_the_timeline_and_retain_original_source_offsets() {
+    use crate::core::model::TimelineItemKind;
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Case {
+        name: String,
+        source: String,
+        quote: String,
+        needle: String,
+        compact_start: usize,
+    }
+    let cases: Vec<Case> =
+        serde_json::from_str(include_str!("../../../tests/fixtures/reference_cases.json")).unwrap();
+    for case in cases {
+        let mut history = sample();
+        history.items[0].kind = TimelineItemKind::UserMessage {
+            text: case.source,
+            attachments: vec![],
+            client_id: None,
+        };
+        let fragment = &history.fragments()[0];
+        assert!(!fragment.display.contains("do-not-quote"));
+        let start = fragment.display.find(&case.needle).unwrap();
+        let compact_start = fragment.display[..start]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .map(char::len_utf16)
+            .sum::<usize>();
+        assert_eq!(compact_start, case.compact_start, "{}", case.name);
+        let ranges = fragment
+            .source_ranges(start..start + case.needle.len())
+            .unwrap();
+        assert_eq!(
+            ranges
+                .iter()
+                .map(|r| &fragment.source[r.clone()])
+                .collect::<String>(),
+            case.needle
+        );
+        if let Some(after) = fragment.display.find("next") {
+            let spans = fragment.source_ranges(after..after + 4).unwrap();
+            assert_eq!(&fragment.source[spans[0].clone()], "next");
+        }
+        let rows = history.reference_messages(None);
+        assert_eq!(rows[0].text, case.quote, "{}", case.name);
+    }
+}

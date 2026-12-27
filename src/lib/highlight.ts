@@ -17,7 +17,7 @@ export const trimSearch = (text: string) => text.replace(/^\p{White_Space}+|\p{W
 const compact = (text: string) => text.replace(/\p{White_Space}/gu, "");
 const textNode = (value: string): Node => ({ type: "text", value });
 
-export function highlightMatch(hit: SearchHit & { fromReference?: boolean }) {
+export function highlightMatch(hit: SearchHit & { fromReference?: boolean; includeReferenceBlocks?: boolean }) {
   return () => (tree: unknown) => {
     const runs: { node: Node; start: number; value: string }[] = [];
     let visible = "";
@@ -26,7 +26,7 @@ export function highlightMatch(hit: SearchHit & { fromReference?: boolean }) {
       // Picker offsets count visible prose and task state, excluding older
       // reference blocks. Find offsets still include their searchable text.
       if (hit.fromReference) {
-        if (node.properties?.["data-reference-block"]) return;
+        if (!hit.includeReferenceBlocks && node.properties?.["data-reference-block"]) return;
         if (node.tagName === "input" && node.properties?.type === "checkbox") {
           visible += node.properties.checked ? "[x]" : "[]";
           return;
