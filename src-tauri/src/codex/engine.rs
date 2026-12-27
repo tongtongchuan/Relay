@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use parking_lot::RwLock;
 use serde_json::{Value, json};
 
-use crate::core::directories::{is_same_path, path_key};
+use crate::core::directories::{ActiveHome, is_same_path, path_key};
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{
     CodexDefaults, CodexProbe, CodexProbeStatus, CollaborationModeInfo, FileSearchResult,
@@ -63,7 +63,7 @@ impl PreparedFork {
 #[derive(Default)]
 pub struct ProcessCodexEngine {
     custom_path: RwLock<Option<String>>,
-    codex_home: Option<String>,
+    codex_home: Option<ActiveHome>,
     launch_override: Option<CodexLaunch>,
     probe_override: Option<CodexProbe>,
     stderr_log: Option<PathBuf>,
@@ -100,20 +100,12 @@ impl ProcessCodexEngine {
 
     /// Pin every child to the home that owns the open catalog, including
     /// probes and short-lived queries whose working directory can vary.
-    pub(crate) fn with_codex_home(mut self, home: String) -> Self {
+    pub(crate) fn with_codex_home(mut self, home: ActiveHome) -> Self {
         self.codex_home = Some(home);
         self
     }
 
     async fn resolve(&self) -> CoreResult<resolver::ResolvedExecutable> {
-        if let Some(path) = &self.codex_home
-            && !crate::core::directories::directory_available(path)
-        {
-            return Err(
-                CoreError::new(codes::CODEX_HOME_INVALID, "CODEX_HOME is unavailable")
-                    .with_detail(path),
-            );
-        }
         let mut executable = resolver::resolve_for_launch(self.custom_path().as_deref()).await?;
         executable.codex_home = self.codex_home.clone();
         Ok(executable)
@@ -146,9 +138,7 @@ impl ProcessCodexEngine {
     pub async fn spawn_app_server(&self, cwd: Option<PathBuf>) -> CoreResult<Transport> {
         if let Some(override_launch) = &self.launch_override {
             let mut launch = override_launch.clone();
-            if let Some(home) = &self.codex_home {
-                launch = launch.with_env("CODEX_HOME", home);
-            }
+            launch.codex_home = self.codex_home.clone();
             if cwd.is_some() {
                 launch.cwd = cwd;
             }

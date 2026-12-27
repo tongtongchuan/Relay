@@ -32,7 +32,7 @@ pub const DATABASE_FILENAME: &str = "relay-independent.sqlite3";
 /// operations; Relay's runtime and facade only use this interface.
 pub struct Store {
     conn: Mutex<Connection>,
-    active_home: Option<crate::core::model::CodexHome>,
+    active_home: Option<crate::core::directories::ActiveHome>,
 }
 
 const SESSION_COLUMNS: &str = "s.thread_id, s.project_id, s.forked_from, s.created_at, \
@@ -235,7 +235,10 @@ impl Store {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let mut conn = Connection::open(path)?;
+        Self::from_connection(Connection::open(path)?)
+    }
+
+    fn from_connection(mut conn: Connection) -> CoreResult<Self> {
         schema::initialize(&mut conn, false)?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -564,9 +567,9 @@ impl Store {
             next_codex_home: self
                 .active_home
                 .as_ref()
-                .map(|active| home::next_home(active, codex_home.as_deref())),
+                .map(|active| home::next_home(&active.info, codex_home.as_deref())),
             codex_home,
-            active_codex_home: self.active_home.clone(),
+            active_codex_home: self.active_home.as_ref().map(|active| active.info.clone()),
             independent_root: values.remove("independent_root"),
             last_independent_draft: values.contains_key("last_independent_draft"),
             ..Default::default()

@@ -19,7 +19,8 @@ export function CodexHomeSettings({ settings }: { settings: AppSettings }) {
   const current = settings.activeCodexHome;
   const next = settings.nextCodexHome;
   const pending = next && (current?.path !== next.path || current.source !== next.source);
-  const dirty = input.trim() !== (settings.codexHome ?? "");
+  const path = input.trim() ? input : "";
+  const dirty = path !== (settings.codexHome ?? "");
 
   const choose = async () => {
     setChoosing(true);
@@ -57,19 +58,19 @@ export function CodexHomeSettings({ settings }: { settings: AppSettings }) {
         {current && (
           <>
             <dt className="text-muted">{t("settings.home.current")} · {t(`settings.home.${current.source}`)}</dt>
-            <dd className="break-all font-mono">{current.path}</dd>
+            <dd className="break-all whitespace-pre-wrap font-mono">{current.path}</dd>
           </>
         )}
         {pending && (
           <>
             <dt className="text-accent">{t("settings.home.next")} · {t(`settings.home.${next.source}`)}</dt>
-            <dd className="break-all font-mono text-accent">{next.path}</dd>
+            <dd className="break-all whitespace-pre-wrap font-mono text-accent">{next.path}</dd>
           </>
         )}
       </dl>
       <form className="flex items-center gap-2" onSubmit={(event) => {
         event.preventDefault();
-        if (dirty) void save(input.trim());
+        if (dirty) void save(path);
       }}>
         <input
           id="settings-codex-home"

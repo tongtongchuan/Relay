@@ -4,23 +4,30 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use super::{DATABASE_FILENAME, Store};
-use crate::core::directories::normalize_directory;
+use crate::core::directories::{
+    ActiveHome, directory_available, is_same_path, normalize_directory,
+};
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{CodexHome, CodexHomeSource};
 
 const PREFERENCES: &str = "relay-preferences.sqlite3";
 const GLOBAL_KEYS: [&str; 4] = ["codex_home", "codex_path", "theme", "language"];
 
+fn catalog_path(home: &Path) -> PathBuf {
+    home.join("relay").join(DATABASE_FILENAME)
+}
+
 fn invalid(path: &str) -> CoreError {
     CoreError::new(codes::CODEX_HOME_INVALID, "Invalid CODEX_HOME directory").with_detail(path)
 }
 
 pub(super) fn validate_override(input: &str) -> CoreResult<Option<String>> {
-    let input = input.trim();
-    if input.is_empty() {
+    // Whitespace alone clears the preference. Spaces in a name, including
+    // the last component, can distinguish two different directories.
+    if input.trim().is_empty() {
         return Ok(None);
     }
     let path = crate::codex::resolver::expand_tilde(input);
@@ -115,7 +122,7 @@ pub(crate) enum Selection {
 }
 
 impl Store {
-    pub(crate) fn active_home(&self) -> Option<&CodexHome> {
+    pub(crate) fn active_home(&self) -> Option<&ActiveHome> {
         self.active_home.as_ref()
     }
 
@@ -145,10 +152,9 @@ impl Store {
             ),
             Selection::Reset => None,
         };
-        drop(global);
         let home = configured_home(custom.as_deref())?;
-        let database = Path::new(&home.path).join("relay").join(DATABASE_FILENAME);
-        Self::open_home(prefs, home, selection).map_err(|mut error| {
+        let database = catalog_path(Path::new(&home.path));
+        Self::open_home(&global, home, selection).map_err(|mut error| {
             if error.code == codes::CODEX_HOME_INVALID {
                 return error;
             }
@@ -157,26 +163,60 @@ impl Store {
         })
     }
 
-    fn open_home(prefs: &str, mut home: CodexHome, selection: Selection) -> CoreResult<Self> {
+    fn open_home(
+        global: &Connection,
+        mut home: CodexHome,
+        selection: Selection,
+    ) -> CoreResult<Self> {
+        let prefs = global
+            .path()
+            .ok_or_else(|| CoreError::internal("Missing preferences path"))?;
+        let known_home = |name: &str| {
+            global
+                .prepare("SELECT 1 FROM homes WHERE path=?1")?
+                .exists([name])
+        };
         let path = Path::new(&home.path);
         if !path.is_absolute() {
             return Err(invalid(&home.path));
         }
-        if home.source == CodexHomeSource::Default && !path.try_exists()? {
+        let registered = known_home(&home.path)?;
+        if !registered && home.source == CodexHomeSource::Default && !path.try_exists()? {
             create_private_dir(path)?;
         }
-        home.path = normalize_directory(&home.path).map_err(|_| invalid(&home.path))?;
-        let directory = Path::new(&home.path).join("relay");
-        if !directory.try_exists()? {
-            create_private_dir(&directory)?;
+        let canonical = normalize_directory(&home.path).map_err(|_| invalid(&home.path))?;
+        if registered && !is_same_path(&home.path, &canonical) {
+            return Err(invalid(&home.path));
         }
-        let database = directory.join(DATABASE_FILENAME);
+        home.path = canonical;
+        let active = ActiveHome::pin(home.clone())?;
+        let known = registered || known_home(&home.path)?;
+        let database = catalog_path(Path::new(&home.path));
+        let directory = database.parent().expect("catalog has a relay directory");
+        if !known && !directory.try_exists()? {
+            create_private_dir(directory)?;
+        }
         // A redirected catalog could reconcile another home's sessions.
         if !directory.symlink_metadata()?.is_dir() || database.is_symlink() {
             return Err(invalid(&home.path));
         }
-        let mut store = Self::open(&database)?;
-        store.active_home = Some(home.clone());
+        // Never recreate a known catalog, even if the file disappears between
+        // checking the parent folder and opening SQLite.
+        let connection = if known {
+            let connection =
+                Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            if connection.pragma_query_one::<i64>(None, "user_version")? == 0 {
+                return Err(CoreError::internal(
+                    "The registered Relay database is empty or invalid",
+                ));
+            }
+            connection
+        } else {
+            Connection::open(&database)?
+        };
+        let mut store = Self::from_connection(connection)?;
+        active.check()?;
+        store.active_home = Some(active);
         store
             .conn
             .get_mut()
@@ -237,25 +277,81 @@ pub(super) fn protected_paths(conn: &Connection) -> CoreResult<Vec<PathBuf>> {
     Ok(paths)
 }
 
-pub(super) fn check_other_catalogs(conn: &Connection, target: &Path) -> CoreResult<()> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CatalogCheck {
+    Workspace,
+    Trash,
+}
+
+/// A home selected for the next launch may already contain a catalog from
+/// another installation. Inspect it read-only without creating a fresh one.
+/// An unavailable past home must not prevent manual workspace recovery, but
+/// recycling files requires checking every previously opened catalog.
+pub(super) fn visit_other_catalogs(
+    conn: &Connection,
+    check: CatalogCheck,
+    mut visit: impl FnMut(&Connection) -> CoreResult<()>,
+) -> CoreResult<()> {
     if !conn
         .prepare("SELECT 1 FROM pragma_database_list WHERE name='global'")?
         .exists([])?
     {
         return Ok(());
     }
-    let mut homes = conn.prepare("SELECT path FROM global.homes")?;
-    for row in homes.query_map([], |r| r.get::<_, String>(0))? {
-        let db = Path::new(&row?).join("relay").join(DATABASE_FILENAME);
+    let custom: Option<String> = conn
+        .query_row(
+            "SELECT value FROM global.preferences WHERE key='codex_home'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    // An inherited home may be an alias of the active catalog. Compare its
+    // canonical path so we never check that catalog against itself.
+    let pending = configured_home(custom.as_deref())?;
+    let pending = Path::new(&pending.path)
+        .is_absolute()
+        .then(|| normalize_directory(&pending.path).unwrap_or(pending.path));
+    let mut homes = conn.prepare(
+        "SELECT path, 1 FROM global.homes
+         UNION ALL SELECT ?1, 0 WHERE ?1 IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM global.homes WHERE path=?1)",
+    )?;
+    let rows = homes.query_map([pending], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+    })?;
+    for row in rows {
+        let (home, known) = row?;
+        let db = catalog_path(Path::new(&home));
         if conn.path().is_some_and(|current| Path::new(current) == db) {
             continue;
         }
-        // Never create a catalog or alter a different home's schema. If it
-        // can't be checked, deletion of the session may still keep the files.
-        let other = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        super::trash::check_overlaps(&other, target, None)?;
+        // A never-opened home with no catalog has no workspace claims.
+        // For trash, propagate access errors rather than assuming absence.
+        if check == CatalogCheck::Workspace && !db.is_file() {
+            continue;
+        }
+        if known && !directory_available(&home) {
+            if check == CatalogCheck::Workspace {
+                continue;
+            }
+            return Err(invalid(&home));
+        }
+        if db.is_symlink() || db.parent().is_some_and(Path::is_symlink) {
+            return Err(CoreError::internal("Redirected Relay database"));
+        }
+        if !known && !db.try_exists()? {
+            continue;
+        }
+        let other = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        visit(&other)?;
     }
     Ok(())
+}
+
+pub(super) fn check_other_catalogs(conn: &Connection, target: &Path) -> CoreResult<()> {
+    visit_other_catalogs(conn, CatalogCheck::Trash, |other| {
+        super::trash::check_overlaps(other, target, None)
+    })
 }
 
 #[cfg(test)]
@@ -417,7 +513,8 @@ mod tests {
         assert_eq!(cleared.active_codex_home.unwrap().path, path(&custom));
         drop(store);
         let prefs = data.path().join(PREFERENCES);
-        let open = |home| Store::open_home(prefs.to_str().unwrap(), home, Selection::Reset);
+        let global = Connection::open(prefs).unwrap();
+        let open = |home| Store::open_home(&global, home, Selection::Reset);
         let inherited = pick(None, Some(env.clone()));
         assert_eq!(inherited.source, CodexHomeSource::Environment);
         assert!(open(inherited.clone()).is_err());
@@ -439,5 +536,54 @@ mod tests {
                 normalize_directory(user_home.to_str().unwrap()).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn pr35_recover_missing_known_catalog() {
+        let data = tempfile::tempdir().unwrap();
+        let a = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let store = Store::open_desktop(data.path(), Selection::Choose(a.path().into())).unwrap();
+        store.add_project(&path(&project), None, None, 1).unwrap();
+        assert_eq!(store.list_projects().unwrap().len(), 1);
+        drop(store);
+
+        let db = catalog_path(a.path());
+        let backup = db.with_extension("bak");
+        fs::rename(&db, &backup).unwrap();
+        let reopen = || Store::open_desktop(data.path(), Selection::Saved);
+        assert!(reopen().is_err());
+        assert!(!db.exists());
+        fs::write(&db, "").unwrap();
+        assert!(reopen().is_err());
+        assert_eq!(db.metadata().unwrap().len(), 0);
+        fs::remove_file(&db).unwrap();
+        fs::rename(&backup, &db).unwrap();
+        assert_eq!(reopen().unwrap().list_projects().unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pr35_keep_space_in_picked_path() {
+        let a = tempfile::tempdir().unwrap();
+        let dir = a.path().join("dev ");
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(a.path().join("dev")).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let store =
+            Store::open_desktop(data.path(), Selection::Choose(a.path().join("dev"))).unwrap();
+        store
+            .update_settings(&SettingsUpdate {
+                codex_home: Some(dir.to_str().unwrap().into()),
+                ..Default::default()
+            })
+            .unwrap();
+        drop(store);
+        let reopened = Store::open_desktop(data.path(), Selection::Saved).unwrap();
+        assert_eq!(
+            reopened.active_home().unwrap().info.path,
+            normalize_directory(dir.to_str().unwrap()).unwrap()
+        );
+        assert!(catalog_path(&dir).is_file());
     }
 }

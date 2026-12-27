@@ -85,6 +85,16 @@ describe("SettingsModal", () => {
     expect(ipc.codexProbe).not.toHaveBeenCalled();
   });
 
+  it("saves a picked home whose name differs only by a trailing space", async () => {
+    const ipc = createMockIpc({ dialogPickDirectory: vi.fn(async () => "/work/dev ") });
+    useAppStore.getState().setSettings({ ...sampleSettings, codexHome: "/work/dev" });
+    renderWithProviders(<SettingsModal initialTab="codex" />, { ipc });
+    fireEvent.click(screen.getByRole("button", { name: "Choose folder" }));
+    await waitFor(() => expect(screen.getByLabelText("CODEX_HOME")).toHaveValue("/work/dev "));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(ipc.settingsUpdate).toHaveBeenCalledWith({ codexHome: "/work/dev " }));
+  });
+
   it("keeps invalid input editable and shows the inherited home after restoring the default", async () => {
     const current = { path: "/custom", source: "custom" as const };
     useAppStore.getState().setSettings({
@@ -104,7 +114,7 @@ describe("SettingsModal", () => {
     fireEvent.change(input, { target: { value: " relative " } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("absolute path");
-    expect(ipc.settingsUpdate).toHaveBeenCalledWith({ codexHome: "relative" });
+    expect(ipc.settingsUpdate).toHaveBeenCalledWith({ codexHome: " relative " });
     expect(input).toHaveValue(" relative ");
     expect(useAppStore.getState().settings?.codexHome).toBe("/custom");
     fireEvent.click(screen.getByRole("button", { name: "Restore default" }));

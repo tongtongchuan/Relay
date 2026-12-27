@@ -536,6 +536,7 @@ export const zh: Record<TranslationKey, string> = {
   "settings.home.placeholder": "留空则使用环境变量或 ~/.codex",
   "settings.home.restart": "请从托盘退出 Relay 后重新打开。仅关闭窗口会让 Relay 继续在后台运行。",
   "settings.home.choose": "选择文件夹",
+  "error.codexHomeChanged": "无法确认 Codex 与 Relay 使用同一目录。请检查 CODEX_HOME 和 CLI 路径，然后重启 Relay。",
   "error.codexHome": "请选择已有文件夹，或输入绝对路径。也可以用 ~/ 开头。",
   "settings.codex.detecting": "检测中…",
   "settings.approvals.description": "选择之后新建会话的默认审批预设。",

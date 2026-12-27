@@ -12,6 +12,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::ChildStdin;
 use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot, watch};
 
+use crate::core::directories::ActiveHome;
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::logging::RollingFileLog;
 
@@ -136,6 +137,7 @@ impl From<RequestFailure> for CoreError {
 }
 
 pub struct Transport {
+    codex_home: Option<ActiveHome>,
     inner: Arc<TransportInner>,
 }
 
@@ -164,7 +166,7 @@ struct TransportInner {
 
 impl Transport {
     pub async fn spawn(config: TransportConfig) -> CoreResult<Self> {
-        let mut command = config.launch.command(Stdio::piped());
+        let mut command = config.launch.command(Stdio::piped())?;
         let mut child = command.spawn().map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 CoreError::new(
@@ -264,7 +266,10 @@ impl Transport {
             inner_exit.mark_closed(exit_code, success);
         });
 
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            codex_home: config.launch.codex_home,
+        })
     }
 
     pub(crate) fn events(&self) -> Arc<TransportEvents> {
@@ -284,6 +289,9 @@ impl Transport {
         let result = self
             .request_value("initialize", params, Some(INITIALIZE_TIMEOUT))
             .await?;
+        if let Some(home) = &self.codex_home {
+            home.check_server(result["codexHome"].as_str())?;
+        }
         self.notify("initialized", json!({})).await?;
         Ok(result)
     }

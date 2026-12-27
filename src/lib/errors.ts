@@ -39,6 +39,7 @@ export function normalizeError(error: unknown): NormalizedError {
 }
 
 const CODE_TO_KEY: Record<string, string> = {
+  "codex.home_changed": "error.codexHomeChanged",
   "codex.home_invalid": "error.codexHome",
   "codex.missing": "error.codexMissing",
   "codex.version_too_old": "error.codexVersionTooOld",

@@ -68,7 +68,7 @@ impl RelayCore {
             .active_home()
             .ok_or_else(|| CoreError::internal("Missing active CODEX_HOME"))?;
         let engine = ProcessCodexEngine::new()
-            .with_codex_home(home.path.clone())
+            .with_codex_home(home.clone())
             .with_stderr_log(data.join("logs/codex-app-server.log"));
         Self::from_store(store, Arc::new(engine), None)
     }

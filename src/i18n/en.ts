@@ -551,6 +551,7 @@ export const en = {
   "settings.home.placeholder": "Use environment or ~/.codex",
   "settings.home.restart": "Quit Relay from the tray and reopen it to switch folders. Closing the window keeps Relay running.",
   "settings.home.choose": "Choose folder",
+  "error.codexHomeChanged": "Relay could not verify that Codex is using the same home. Check the folder and CLI, then restart Relay.",
   "error.codexHome": "Choose an existing folder or enter its absolute path. You can also start with ~/.",
   "settings.codex.detecting": "Checking…",
   "settings.approvals.description": "Choose the default for newly created threads.",
