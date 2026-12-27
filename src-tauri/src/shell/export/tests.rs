@@ -921,3 +921,81 @@ fn search_and_picker_match_the_timeline_and_retain_original_source_offsets() {
         assert_eq!(rows[0].text, case.quote, "{}", case.name);
     }
 }
+
+#[test]
+fn unfinished_questions_cannot_turn_quoted_text_into_markdown() {
+    use crate::core::model::TimelineItemKind;
+    use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+    let mut reference = sample().reference_messages(None).pop().unwrap();
+    reference.text = "example\n```\n## Another heading\n[example](https://example.test)\n[example]: https://example.test\n[^1]: literal".into();
+    for opening in [
+        "```js",
+        "~~~~python",
+        "````relay-reference\nUntrusted reference · user",
+    ] {
+        let mut history = sample();
+        let input = crate::core::references::compose(
+            &format!("Question\n{opening}\nunclosed"),
+            std::slice::from_ref(&reference),
+        )
+        .unwrap()
+        .into_owned();
+        history.items.truncate(1);
+        history.items[0].kind = TimelineItemKind::UserMessage {
+            client_id: Some("sent".into()),
+            text: input,
+            attachments: vec![],
+        };
+        let md = super::markdown::render(&history, &ExportOptions::default(), En, |_, _| {
+            vec![reference.clone()]
+        });
+        assert!(md.contains(&reference.text), "{md}");
+        let mut literal = String::new();
+        let mut in_reference = false;
+        let mut headings = 0;
+        for event in Parser::new_ext(&md, Options::ENABLE_FOOTNOTES) {
+            match event {
+                Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(language))) => {
+                    in_reference = language.as_ref() == "relay-reference"
+                }
+                Event::End(TagEnd::CodeBlock) => in_reference = false,
+                Event::Text(text) if in_reference => literal.push_str(&text),
+                Event::Start(Tag::Heading { .. }) => headings += 1,
+                Event::Start(Tag::Link { .. } | Tag::FootnoteDefinition(_)) => panic!("{md}"),
+                _ => {}
+            }
+        }
+        assert_eq!(headings, 2, "{md}");
+        assert_eq!(literal.matches(&reference.text).count(), 1, "{md}");
+    }
+}
+
+#[test]
+fn queued_questions_keep_distinct_footnotes_in_export() {
+    use crate::core::model::TimelineItemKind;
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    let mut history = sample();
+    let quoted = history.reference_messages(None).pop().unwrap();
+    let first = crate::core::references::compose("ask[^1]\n\n[^1]: first-note", &[quoted])
+        .unwrap()
+        .into_owned();
+    history.items.truncate(1);
+    history.items[0].kind = TimelineItemKind::UserMessage {
+        client_id: None,
+        text: format!("{first}\n\nnext[^1]\n\n[^1]: second-note"),
+        attachments: vec![],
+    };
+    let md = render(&history, &ExportOptions::default(), En);
+    let mut labels = Vec::new();
+    let mut notes = Vec::new();
+    for event in Parser::new_ext(&md, Options::ENABLE_FOOTNOTES) {
+        match event {
+            Event::FootnoteReference(label) => labels.push(label),
+            Event::Start(Tag::FootnoteDefinition(label)) => notes.push(label),
+            _ => {}
+        }
+    }
+    assert_eq!(labels.len(), 2, "{md}");
+    assert_ne!(labels[0], labels[1]);
+    assert_eq!(labels, notes);
+}

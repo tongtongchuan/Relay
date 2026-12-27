@@ -397,7 +397,7 @@ fn old_reference_offsets_are_rebuilt_once_even_when_search_was_paused() {
     {
         let conn = store.conn.lock();
         conn.execute(
-            "DELETE FROM settings WHERE key='search_fragment_format'",
+            "UPDATE settings SET value='2' WHERE key='search_fragment_format'",
             [],
         )
         .unwrap();

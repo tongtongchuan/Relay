@@ -6,6 +6,12 @@ const omitted = "[data-quote-ignore], [data-footnote-backref], .footnotes h2, bu
 
 function visible(range: Range, omitReferences: boolean) {
   const fragment = range.cloneContents();
+  // GFM adds a separating space for each footnote backlink. It is UI,
+  // just like the arrow that follows it.
+  for (const link of fragment.querySelectorAll("[data-footnote-backref]")) {
+    const previous = link.previousSibling;
+    if (previous?.nodeValue?.endsWith(" ")) previous.nodeValue = previous.nodeValue.slice(0, -1);
+  }
   fragment.querySelectorAll(omitted).forEach((node) => node.remove());
   if (omitReferences) {
     for (const block of fragment.querySelectorAll("[data-reference-block]")) {
@@ -17,7 +23,7 @@ function visible(range: Range, omitReferences: boolean) {
   }
   // Remove only Markdown's wrapper newlines. Whitespace inside code,
   // including indentation and empty lines, is part of the quotation.
-  for (const list of fragment.querySelectorAll("ul, ol, li, blockquote")) {
+  for (const list of fragment.querySelectorAll("ul, ol, li, blockquote, .footnotes")) {
     if (list.firstChild?.nodeValue === "\n") list.firstChild.remove();
     if (list.lastChild?.nodeValue === "\n") list.lastChild.remove();
   }

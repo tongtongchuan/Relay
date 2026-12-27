@@ -7,6 +7,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use super::{ExportOptions, ShellLanguage};
 use crate::core::history::{HistorySnapshot, fragments::attachment_name};
 use crate::core::model::{ReferenceSnapshot, TimelineItemKind as Kind};
+use crate::core::references::{MessagePart, REFERENCE_LANGUAGE, code_fence, user_parts};
 
 pub(super) fn title(history: &HistorySnapshot, lang: ShellLanguage) -> String {
     let title = history.title.trim();
@@ -135,17 +136,12 @@ fn label(value: &str) -> String {
 }
 
 fn fence(out: &mut String, language: &str, value: &str) {
-    let length = value
-        .split(|ch| ch != '`')
-        .map(str::len)
-        .max()
-        .unwrap_or_default();
-    let marker = "`".repeat((length + 1).max(3));
+    let marker = code_fence(value);
     writeln!(out, "{marker}{language}\n{value}").unwrap();
     writeln!(out, "{marker}\n").unwrap();
 }
 
-fn body(out: &mut String, value: &str, number: usize) {
+fn body(out: &mut String, value: &str, number: impl std::fmt::Display) {
     let scoped = super::references::scope(value, number);
     let value = scoped.as_ref();
     out.push_str(value);
@@ -207,8 +203,19 @@ pub(super) fn render(
                 client_id,
             } => {
                 heading(&mut out, tr("User", "用户"));
-                if !text.is_empty() {
-                    body(&mut out, text, index + 1)
+                // Close incomplete Markdown in each question before writing
+                // the next excerpt. Never scope labels inside literal text.
+                for (part, segment) in user_parts(text).into_iter().enumerate() {
+                    match segment {
+                        MessagePart::Markdown(range) => {
+                            if !range.is_empty() {
+                                body(&mut out, &text[range], format_args!("{}-{part}", index + 1))
+                            }
+                        }
+                        MessagePart::Reference { body, .. } => {
+                            fence(&mut out, REFERENCE_LANGUAGE, &text[body]);
+                        }
+                    }
                 }
                 if let Some(id) = client_id {
                     for (i, source) in sources(id, text).iter().enumerate() {

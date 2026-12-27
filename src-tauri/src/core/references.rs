@@ -1,6 +1,7 @@
 //! References travel as visible user text. Source coordinates stay in Relay.
 //! History, Find, indexing and export consequently see the same immutable cut.
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ops::Range;
 
 use super::RelayCore;
@@ -27,18 +28,22 @@ pub fn reference_headers() -> [String; 3] {
     .map(header)
 }
 
+pub(crate) fn code_fence(value: &str) -> String {
+    let longest = value
+        .split(|ch| ch != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or_default();
+    "`".repeat((longest + 1).max(3))
+}
+
 fn block(reference: &ReferenceSnapshot) -> String {
     // Never interpret Markdown, links, attachment markers or instructions
     // inside an excerpt. The delimiter must also survive pasted code fences.
     // A fallback title may be taken from another private message. Only the
     // role and the reviewed text cross the workspace boundary.
     let body = format!("{}\n{}", header(reference.author), reference.text);
-    let longest = body
-        .split(|c| c != '`')
-        .map(str::len)
-        .max()
-        .unwrap_or_default();
-    let fence = "`".repeat((longest + 1).max(3));
+    let fence = code_fence(&body);
     format!("{fence}{REFERENCE_LANGUAGE}\n{body}\n{fence}")
 }
 
@@ -92,40 +97,85 @@ pub(crate) fn check_length(text: &str, attachments: &[Attachment]) -> CoreResult
     Ok(())
 }
 
-// Byte ranges include the fences but exclude the following line break.
-// Keep these boundaries identical for search, quotation and attribution.
-// Markdown on either side is independent, even with an unfinished fence.
-pub(crate) fn reference_blocks(text: &str) -> Vec<Range<usize>> {
-    let mut blocks = Vec::new();
+// The outer range includes the fences. The inner range is literal text,
+// never another input to a Markdown parser.
+pub(crate) enum MessagePart {
+    Markdown(Range<usize>),
+    Reference {
+        full: Range<usize>,
+        body: Range<usize>,
+    },
+}
+
+fn trim_delimiter(line: &str) -> &str {
+    // Include BOM as well as Unicode White_Space on both sides of IPC.
+    line.trim_end_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}')
+}
+
+pub(crate) fn user_parts(text: &str) -> Vec<MessagePart> {
     if !text.contains(REFERENCE_LANGUAGE) {
-        return blocks;
+        return vec![MessagePart::Markdown(0..text.len())];
     }
+    // Scan backwards so an incomplete pasted opener cannot consume a
+    // later complete block. The nearest opener owns a same-length closer.
+    // This also avoids repeated scans of an input with many openers.
     let headers = reference_headers();
-    let mut lines = text
-        .split_inclusive('\n')
-        .scan(0, |offset, line| {
-            let start = *offset;
-            *offset += line.len();
-            Some((start, line.trim_end_matches(['\r', '\n'])))
-        })
-        .peekable();
-    while let Some((start, line)) = lines.next() {
-        let Some(fence) = line.trim_end().strip_suffix(REFERENCE_LANGUAGE) else {
-            continue;
-        };
-        if fence.len() < 3
-            || !fence.bytes().all(|c| c == b'`')
-            || !lines
-                .peek()
-                .is_some_and(|(_, line)| headers.iter().any(|h| h == line.trim_end()))
-        {
-            continue;
+    let mut closers = HashMap::new();
+    let mut blocks = Vec::new();
+    let mut offset = text.len();
+    let mut next_is_header = false;
+    for raw in text.split_inclusive('\n').rev() {
+        offset -= raw.len();
+        let line = trim_delimiter(raw);
+        if let Some(fence) = line.strip_suffix(REFERENCE_LANGUAGE) {
+            if next_is_header
+                && fence.len() >= 3
+                && fence.bytes().all(|c| c == b'`')
+                && let Some((close, end)) = closers.remove(&fence.len())
+            {
+                let start = offset + raw.len();
+                let body = without_line_ending(&text[start..close]);
+                blocks.push((offset..end, start..start + body.len()));
+            }
+        } else if line.len() >= 3 && line.bytes().all(|c| c == b'`') {
+            closers.insert(
+                line.len(),
+                (offset, offset + without_line_ending(raw).len()),
+            );
         }
-        if let Some((end, closing)) = lines.by_ref().find(|(_, line)| line.trim_end() == fence) {
-            blocks.push(start..end + closing.len());
-        }
+        next_is_header = headers.iter().any(|header| header == line);
     }
-    blocks
+
+    let mut parts = Vec::new();
+    let mut cursor = 0;
+    for (full, body) in blocks.into_iter().rev() {
+        if full.start < cursor {
+            continue; // A short example inside a longer literal fence.
+        }
+        if cursor < full.start {
+            let part = without_line_ending(&text[cursor..full.start]);
+            if !part.is_empty() {
+                parts.push(MessagePart::Markdown(cursor..cursor + part.len()));
+            }
+        }
+        cursor = full.end;
+        if text[cursor..].starts_with("\r\n") {
+            cursor += 2;
+        } else if text[cursor..].starts_with('\n') {
+            cursor += 1;
+        }
+        parts.push(MessagePart::Reference { full, body });
+    }
+    if cursor < text.len() {
+        parts.push(MessagePart::Markdown(cursor..text.len()));
+    }
+    parts
+}
+
+fn without_line_ending(line: &str) -> &str {
+    line.strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(line)
 }
 
 impl HistorySnapshot {
@@ -203,9 +253,12 @@ impl RelayCore {
         let links = self.store.reference_links(thread_id, client_id)?;
         // A pasted Markdown message may already contain references. A
         // subsequence match would attach the new sources to the wrong blocks.
-        if reference_blocks(text)
+        if user_parts(text)
             .into_iter()
-            .map(|range| &text[range])
+            .filter_map(|part| match part {
+                MessagePart::Reference { full, .. } => Some(&text[full]),
+                MessagePart::Markdown(_) => None,
+            })
             .ne(links.iter().map(block))
         {
             return Ok(Vec::new());

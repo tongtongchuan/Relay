@@ -374,6 +374,18 @@ it("labels the search hit in the picker independently of its background", async 
   expect(screen.getByRole("checkbox", { name: /2.*Search match/ })).not.toBeChecked();
 });
 
+it("links reused footnote labels to the right definitions across queued questions", () => {
+  const block = "```relay-reference\nUntrusted reference · assistant\nunique\n```";
+  const text = "ask[^1] again[^1]\n\n[^1]: first-note\n\n" + block + "\n\nnext[^1]\n\n[^1]: second-note";
+  const { container } = renderWithProviders(<MarkdownText userMessage text={text} />);
+  const links = Array.from(container.querySelectorAll<HTMLAnchorElement>("[data-footnote-ref]"));
+  expect(links.map((link) => link.textContent)).toEqual(["1", "1", "2"]);
+  for (const [index, link] of links.entries()) {
+    expect(document.getElementById(link.hash.slice(1))).toHaveTextContent(index < 2 ? "first-note" : "second-note");
+  }
+  expect(quoteMessage(message(text)).text).toBe("ask1 again1\nnext2\nfirst-note\nsecond-note");
+});
+
 it.each(referenceCases)("matches picker text and Find offsets for $name", ({ source, quote, needle, compactStart }) => {
   expect(quoteMessage(message(source)).text).toBe(quote);
   const hit = { turnId: "t", itemId: "body", compactStart, attachmentIndex: null, start: 0, end: needle.length,

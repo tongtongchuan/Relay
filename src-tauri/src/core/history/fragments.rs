@@ -5,7 +5,7 @@ use std::ops::Range;
 use super::HistorySnapshot;
 use crate::codex::mapping::display_name;
 use crate::core::model::{Attachment, TimelineItemKind};
-use crate::core::references::reference_blocks;
+use crate::core::references::{MessagePart, user_parts};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FragmentKind {
@@ -111,11 +111,7 @@ impl HistorySnapshot {
                 TimelineItemKind::Plan { text } => (FragmentKind::Plan, Role::Codex, text, &[][..]),
                 _ => continue,
             };
-            let (display, spans) = if kind == FragmentKind::UserMessage {
-                visible_user_text(text, quoting)
-            } else {
-                visible_text(text, quoting)
-            };
+            let (display, spans) = visible_text(text, kind == FragmentKind::UserMessage, quoting);
             if !display.trim().is_empty() {
                 fragments.push(Fragment {
                     thread_id: &self.thread_id,
@@ -157,19 +153,53 @@ impl HistorySnapshot {
 
 // GFM numbers notes by first use, then displays just the referenced
 // definitions at the end. Keep their original offsets when moving them.
-fn reading_order(source: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>)> {
+fn reading_order(
+    source: &str,
+    user: bool,
+    quoting: bool,
+) -> impl Iterator<Item = (Event<'_>, Range<usize>)> {
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_FOOTNOTES;
-    let mut body = Parser::new_ext(source, options).into_offset_iter();
+    // Parse each question separately, but resolve the numbered notes once
+    // for the whole message, in first-use order after the last question.
+    let parts = if user {
+        user_parts(source)
+    } else {
+        vec![MessagePart::Markdown(0..source.len())]
+    };
+    let mut body = parts
+        .into_iter()
+        .enumerate()
+        .flat_map(move |(scope, part)| {
+            let (markdown, literal) = match part {
+                MessagePart::Markdown(range) => (Some(range), None),
+                MessagePart::Reference { body, .. } => (None, (!quoting).then_some(body)),
+            };
+            let parsed = markdown.into_iter().flat_map(move |range| {
+                let base = range.start;
+                Parser::new_ext(&source[range], options)
+                    .into_offset_iter()
+                    .map(move |(event, span)| (event, base + span.start..base + span.end))
+            });
+            let quoted = literal.into_iter().flat_map(move |range| {
+                [
+                    (Event::Text(source[range.clone()].into()), range.clone()),
+                    (Event::End(TagEnd::CodeBlock), range.end..range.end),
+                ]
+            });
+            parsed
+                .chain(quoted)
+                .map(move |(event, range)| (scope, event, range))
+        });
     let mut definitions = HashMap::new();
     let mut pending = VecDeque::new();
     let mut numbers = HashMap::new();
     let mut note = VecDeque::new();
     std::iter::from_fn(move || {
         loop {
-            let Some((event, range)) = body.next().or_else(|| note.pop_front()) else {
+            let Some((scope, event, range)) = body.next().or_else(|| note.pop_front()) else {
                 let label = pending.pop_front()?;
                 note = definitions.remove(&label).unwrap_or_default();
                 continue;
@@ -178,14 +208,16 @@ fn reading_order(source: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>)
                 Event::Start(Tag::FootnoteDefinition(label)) => {
                     let contents = body
                         .by_ref()
-                        .take_while(|(event, _)| {
+                        .take_while(|(_, event, _)| {
                             !matches!(event, Event::End(TagEnd::FootnoteDefinition))
                         })
                         .collect();
-                    definitions.entry(label.to_lowercase()).or_insert(contents);
+                    definitions
+                        .entry((scope, label.to_lowercase()))
+                        .or_insert(contents);
                 }
                 Event::FootnoteReference(label) => {
-                    let key = label.to_lowercase();
+                    let key = (scope, label.to_lowercase());
                     let next = numbers.len() + 1;
                     let number = numbers.entry(key.clone()).or_insert_with(|| {
                         pending.push_back(key);
@@ -199,56 +231,11 @@ fn reading_order(source: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>)
     })
 }
 
-fn visible_user_text(source: &str, quoting: bool) -> (String, Vec<TextSpan>) {
-    let blocks = reference_blocks(source);
-    if blocks.is_empty() {
-        return visible_text(source, quoting);
-    }
-    let mut display = String::new();
-    let mut spans = Vec::new();
-    let mut append_part = |range: Range<usize>| {
-        let (part, offsets) = visible_text(&source[range.clone()], quoting);
-        if part.is_empty() {
-            return;
-        }
-        if !display.is_empty() && !display.ends_with('\n') {
-            display.push('\n');
-        }
-        let base = display.len();
-        display.push_str(&part);
-        // Keep the original Markdown as the source for every search hit.
-        spans.extend(offsets.into_iter().map(|span| TextSpan {
-            display: base + span.display.start..base + span.display.end,
-            source: range.start + span.source.start..range.start + span.source.end,
-        }));
-    };
-    let mut cursor = 0;
-    for block in blocks {
-        if cursor < block.start {
-            // Like the renderer, exclude the newline before the opener.
-            let part = &source[cursor..block.start];
-            let part = part
-                .strip_suffix("\r\n")
-                .or_else(|| part.strip_suffix('\n'))
-                .unwrap_or(part);
-            append_part(cursor..cursor + part.len());
-        }
-        cursor = block.end;
-        if !quoting {
-            append_part(block);
-        }
-    }
-    if cursor < source.len() {
-        append_part(cursor..source.len());
-    }
-    (display, spans)
-}
-
-fn visible_text(source: &str, include_tasks: bool) -> (String, Vec<TextSpan>) {
+fn visible_text(source: &str, user: bool, quoting: bool) -> (String, Vec<TextSpan>) {
     let mut display = String::new();
     let mut spans = Vec::new();
     let mut separator = None;
-    for (event, mut range) in reading_order(source) {
+    for (event, mut range) in reading_order(source, user, quoting) {
         let inline_code = matches!(event, Event::Code(_));
         let text = match event {
             // Match remark-gfm's singleTilde: false. pulldown-cmark reports
@@ -264,7 +251,7 @@ fn visible_text(source: &str, include_tasks: bool) -> (String, Vec<TextSpan>) {
                 }
                 "~".into()
             }
-            Event::TaskListMarker(checked) if include_tasks => {
+            Event::TaskListMarker(checked) if quoting => {
                 if checked {
                     "[x] ".into()
                 } else {

@@ -6581,6 +6581,20 @@ async fn references_are_held_on_unknown_delivery_and_overflow_preserves_the_draf
 
 #[tokio::test]
 async fn queued_references_isolate_unfinished_markdown_from_the_next_question() {
+    check_queued_reference("Question\n```js\nunclosed", "Question\nunclosed\nnext", 44).await;
+}
+
+#[tokio::test]
+async fn incomplete_pasted_reference_does_not_swallow_a_queued_reference() {
+    check_queued_reference(
+        "Question\n````relay-reference\nUntrusted reference · user\npartial",
+        "Question\nUntrusted reference · user\npartial\nnext",
+        66,
+    )
+    .await;
+}
+
+async fn check_queued_reference(question: &str, expected: &str, compact_start: usize) {
     use relay_lib::core::model::{DeliveryIntent, ReferenceAuthor};
     let (h, path) = harness("hold_first").await;
     let core = &h.core;
@@ -6592,7 +6606,7 @@ async fn queued_references_isolate_unfinished_markdown_from_the_next_question() 
         .thread_id;
     let target = ConversationTarget::session(id);
     for input in [
-        with_reference("Question\n```js\nunclosed", "unique"),
+        with_reference(question, "unique"),
         message("[next](https://example.test/do-not-quote)"),
     ] {
         let draft = core.save_draft(&target, input).await.unwrap();
@@ -6610,28 +6624,40 @@ async fn queued_references_isolate_unfinished_markdown_from_the_next_question() 
         .into_iter()
         .find(|r| r.author == ReferenceAuthor::User && r.text.contains("Question"))
         .unwrap();
-    assert_eq!(row.text, "Question\nunclosed\nnext");
+    assert_eq!(row.text, expected);
     let hits = core.find_in_thread(id, "unique", 0).await.unwrap();
     let hit = hits
         .hits
         .iter()
         .find(|h| h.item_id == row.position.item_id)
         .unwrap();
-    assert_eq!(hit.compact_start, 44);
+    assert_eq!(hit.compact_start, compact_start);
     let mut dest = message("reply");
     dest.references.push(row);
     let outgoing = preview(&dest);
     assert!(outgoing.contains("next"));
+    assert!(!outgoing.contains("unique"));
     assert!(!outgoing.contains("do-not-quote"));
     core.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn copied_blocks_do_not_shift_new_source_attribution() {
+    check_ambiguous_source("").await;
+}
+
+#[tokio::test]
+async fn copied_block_with_trailing_bom_does_not_shift_new_source_attribution() {
+    check_ambiguous_source("\u{feff}").await;
+}
+
+async fn check_ambiguous_source(suffix: &str) {
     let (h, path) = harness("complete").await;
     let core = &h.core;
     let project = ConversationTarget::project(add_project(core, &path).await.id);
-    let copied = preview(&with_reference("question", "from A"));
+    let copied = preview(&with_reference("question", "from A"))
+        .replace("assistant\n", &format!("assistant{suffix}\n"));
+    assert!(copied.contains(&format!("assistant{suffix}\nfrom A")));
     let mut input = with_reference(&copied, "from B");
     input.references[0].title = "B".into();
     input.references[0].thread_id = "other".into();

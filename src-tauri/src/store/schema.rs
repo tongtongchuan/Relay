@@ -99,7 +99,8 @@ fn initialize_schema(conn: &mut Connection, schema: &str) -> CoreResult<()> {
     // incorrect Find offsets and link destinations that are no longer visible.
     // Leave unrelated search entries, titles and the user's pause setting alone.
     if tx.execute(
-        "INSERT OR IGNORE INTO settings(key, value) VALUES ('search_fragment_format', '2')",
+        "INSERT INTO settings(key, value) VALUES ('search_fragment_format', '3')
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value",
         [],
     )? != 0
         && version >= 3
@@ -109,7 +110,8 @@ fn initialize_schema(conn: &mut Connection, schema: &str) -> CoreResult<()> {
              WHERE state='ready' AND thread_id IN (
                  SELECT thread_id FROM reference_links
                  UNION SELECT thread_id FROM search_fragments
-                       WHERE instr(display, ?1)>0 OR instr(display, char(9))>0
+                       WHERE instr(display, ?1)>0 OR instr(display, 'Untrusted reference · ')>0
+                          OR instr(display, char(9))>0
              )",
             [crate::core::references::REFERENCE_LANGUAGE],
         )?;

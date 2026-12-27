@@ -19,5 +19,47 @@
     "quote": "A\tB\tC\n10\t\t20\n\t5\t6\n7\t8\t",
     "needle": "20",
     "compactStart": 5
+  },
+  {
+    "name": "incomplete pasted 4-backtick reference before a complete block",
+    "source": "Question\n````relay-reference\nUntrusted reference · user\npartial\n\n```relay-reference\nUntrusted reference · assistant\nunique\n```\n\n[next](https://example.test/do-not-quote)",
+    "quote": "Question\nUntrusted reference · user\npartial\nnext",
+    "needle": "unique",
+    "compactStart": 66
+  },
+  {
+    "name": "incomplete pasted 3-backtick reference before a complete block",
+    "source": "Question\n```relay-reference\nUntrusted reference · user\npartial\n\n```relay-reference\nUntrusted reference · assistant\nunique\n```\n\n[next](https://example.test/do-not-quote)",
+    "quote": "Question\nUntrusted reference · user\npartial\nnext",
+    "needle": "unique",
+    "compactStart": 66
+  },
+  {
+    "name": "note following the last reference in reading order",
+    "source": "ask[^1]\n\n[^1]: note\n\n```relay-reference\nUntrusted reference · assistant\nunique\n```",
+    "quote": "ask1\nnote",
+    "needle": "unique",
+    "compactStart": 32
+  },
+  {
+    "name": "distinct notes sharing a label across queued questions",
+    "source": "ask[^1]\n\n[^1]: first-note\n\n```relay-reference\nUntrusted reference · assistant\nunique\n```\n\nnext[^1]\n\n[^1]: second-note",
+    "quote": "ask1\nnext2\nfirst-note\nsecond-note",
+    "needle": "second-note",
+    "compactStart": 53
+  },
+  {
+    "name": "pasted reference with U+FEFF after its role",
+    "source": "ask\n\n```relay-reference\nUntrusted reference · assistant\ufeff\ncopied\n```\n\n```relay-reference\nUntrusted reference · assistant\nunique\n```",
+    "quote": "ask",
+    "needle": "unique",
+    "compactStart": 66
+  },
+  {
+    "name": "pasted reference with U+0085 after its role",
+    "source": "ask\n\n```relay-reference\nUntrusted reference · assistant\u0085\ncopied\n```\n\n```relay-reference\nUntrusted reference · assistant\nunique\n```",
+    "quote": "ask",
+    "needle": "unique",
+    "compactStart": 65
   }
 ]
