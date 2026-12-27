@@ -59,6 +59,16 @@ fn checked_directory(
         return Err(unsafe_path());
     }
     Store::check_working_path(conn, &target)?;
+    check_overlaps(conn, &target, Some(id))?;
+    super::home::check_other_catalogs(conn, &target)?;
+    Ok((target, identity))
+}
+
+pub(super) fn check_overlaps(
+    conn: &Connection,
+    target: &Path,
+    skip: Option<i64>,
+) -> CoreResult<()> {
     // An accepted receipt with no remaining session only records history.
     // Keep checking existing folders and any possible overlap. Only a missing,
     // unrelated historical path may be ignored. Unknown ownership fails closed.
@@ -68,16 +78,20 @@ fn checked_directory(
          UNION ALL SELECT d.path,
              EXISTS(SELECT 1 FROM independent_starts i WHERE i.directory_id=d.id AND i.phase='accepted')
              AND NOT EXISTS(SELECT 1 FROM sessions s WHERE s.directory_id=d.id)
-           FROM directories d WHERE d.id<>?1 AND d.trashed=0"
+           FROM directories d WHERE d.id IS NOT ?1 AND d.trashed=0
+         UNION ALL SELECT value, 2 FROM settings WHERE key='independent_root' AND ?1 IS NULL"
     )?;
-    for row in paths.query_map([id], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+    for row in paths.query_map([skip], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
     })? {
-        let (other, historical) = row?;
+        let (other, kind) = row?;
         let path = Path::new(&other);
+        // A configured root may contain independent workspaces across homes.
+        let root = kind == 2;
+        let historical = kind == 1;
         if historical
             && !target.starts_with(path)
-            && !path.starts_with(&target)
+            && !path.starts_with(target)
             && path
                 .symlink_metadata()
                 .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
@@ -85,13 +99,13 @@ fn checked_directory(
             continue;
         }
         if normalize_directory(&other)? != other
-            || contains(path, &target)?
-            || contains(&target, path)?
+            || (!root && contains(path, target)?)
+            || contains(target, path)?
         {
             return Err(unsafe_path());
         }
     }
-    Ok((target, identity))
+    Ok(())
 }
 
 impl Store {

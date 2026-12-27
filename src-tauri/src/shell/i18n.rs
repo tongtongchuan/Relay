@@ -73,15 +73,22 @@ pub fn catalog_open_error(
     error: &crate::core::errors::CoreError,
 ) -> String {
     let message = match language {
-        ShellLanguage::ZhCn => "Relay 无法打开本地对话数据库。请检查以下文件和访问权限，然后重试。",
+        ShellLanguage::ZhCn => {
+            "Relay 无法打开 CODEX_HOME 或本地对话数据库。请选择其他目录或恢复默认设置。"
+        }
         ShellLanguage::En => {
-            "Relay could not open the local conversation database. Check the file and its permissions, then try again."
+            "Relay could not open CODEX_HOME or the local conversation database. Choose another folder or restore the default."
         }
     };
-    let mut diagnostic = format!("{message}\n\n{}\n\n{error}", path.display());
+    if error.code == crate::core::errors::codes::CODEX_HOME_INVALID
+        && let Some(home) = &error.detail
+    {
+        return format!("{message}\n\n{home}");
+    }
+    let mut diagnostic = format!("{message}\n\n{}\n\n{}", path.display(), error.message);
     if let Some(detail) = &error.detail {
         diagnostic.push('\n');
-        diagnostic.push_str(detail);
+        diagnostic.push_str(detail.trim());
     }
     diagnostic
 }

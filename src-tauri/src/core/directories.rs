@@ -239,6 +239,7 @@ pub(crate) fn check_working_path(
     candidate: &Path,
     configured_root: Option<PathBuf>,
     database_dir: Option<PathBuf>,
+    extra: Vec<PathBuf>,
 ) -> CoreResult<()> {
     let protected = [
         dirs::home_dir(),
@@ -255,14 +256,13 @@ pub(crate) fn check_working_path(
         documents_dir().map(|docs| docs.join("Relay")),
         configured_root,
         database_dir,
-        std::env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
-            .or_else(|| dirs::home_dir().map(|p| p.join(".codex"))),
+        dirs::home_dir().map(|p| p.join(".codex")),
+        std::env::var_os("CODEX_HOME").map(PathBuf::from),
     ];
     if candidate.parent().is_none() {
         return Err(directory_error(candidate));
     }
-    for dir in protected.into_iter().flatten() {
+    for dir in protected.into_iter().flatten().chain(extra) {
         if dir.starts_with(candidate)
             || (dir.try_exists()? && contains(candidate, &dir.canonicalize()?)?)
         {

@@ -59,6 +59,20 @@ impl RelayCore {
         Self::open_with_engine(config, Arc::new(engine))
     }
 
+    pub(crate) fn open_desktop(
+        data: &std::path::Path,
+        selection: crate::store::home::Selection,
+    ) -> CoreResult<Self> {
+        let store = Store::open_desktop(data, selection)?;
+        let home = store
+            .active_home()
+            .ok_or_else(|| CoreError::internal("Missing active CODEX_HOME"))?;
+        let engine = ProcessCodexEngine::new()
+            .with_codex_home(home.path.clone())
+            .with_stderr_log(data.join("logs/codex-app-server.log"));
+        Self::from_store(store, Arc::new(engine), None)
+    }
+
     /// Test seam allowing the same RelayCore interface to run against a scripted
     /// app-server process while still using the production Store, CatalogService, and
     /// RuntimeService.
@@ -66,12 +80,20 @@ impl RelayCore {
         config: RelayCoreConfig,
         engine: Arc<ProcessCodexEngine>,
     ) -> CoreResult<Self> {
-        let store = Arc::new(Store::open(&config.database_path)?);
-        let persisted_settings = store.get_settings().unwrap_or_default();
-        let custom_path = persisted_settings
-            .codex_path
-            .clone()
-            .or(config.codex_custom_path.clone());
+        Self::from_store(
+            Store::open(&config.database_path)?,
+            engine,
+            config.codex_custom_path,
+        )
+    }
+
+    fn from_store(
+        store: Store,
+        engine: Arc<ProcessCodexEngine>,
+        fallback_path: Option<String>,
+    ) -> CoreResult<Self> {
+        let store = Arc::new(store);
+        let custom_path = store.get_settings()?.codex_path.or(fallback_path);
         if custom_path.is_some() {
             engine.set_custom_path(custom_path);
         }

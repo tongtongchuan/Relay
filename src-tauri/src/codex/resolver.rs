@@ -79,6 +79,7 @@ pub async fn resolve_executable(custom_path: Option<&str>) -> CoreResult<PathBuf
 pub(crate) struct ResolvedExecutable {
     path: PathBuf,
     search_path: Option<OsString>,
+    pub(super) codex_home: Option<String>,
 }
 
 impl ResolvedExecutable {
@@ -91,6 +92,7 @@ impl ResolvedExecutable {
                 return Self {
                     path,
                     search_path: None,
+                    codex_home: None,
                 };
             }
             let inherited = std::env::var_os("PATH");
@@ -100,6 +102,7 @@ impl ResolvedExecutable {
         Self {
             path,
             search_path: None,
+            codex_home: None,
         }
     }
 
@@ -135,11 +138,18 @@ impl ResolvedExecutable {
                 search_path = std::env::join_paths(dirs).ok();
             }
         }
-        Self { path, search_path }
+        Self {
+            path,
+            search_path,
+            codex_home: None,
+        }
     }
 
     fn prepare(&self, mut launch: CodexLaunch) -> CodexLaunch {
         launch.search_path = self.search_path.clone();
+        if let Some(home) = &self.codex_home {
+            launch = launch.with_env("CODEX_HOME", home);
+        }
         launch
     }
 
@@ -212,7 +222,7 @@ pub(crate) async fn resolve_for_launch(
     Ok(ResolvedExecutable::direct(path).await)
 }
 
-fn expand_tilde(path: &str) -> PathBuf {
+pub(crate) fn expand_tilde(path: &str) -> PathBuf {
     if path == "~" {
         return home_dir().unwrap_or_else(|| PathBuf::from(path));
     }
@@ -469,6 +479,8 @@ mod tests {
     use super::*;
 
     const FAKE_CODEX_SCRIPT: &str = r#"import json
+import os
+import pathlib
 import sys
 
 if sys.platform == "win32":
@@ -482,6 +494,10 @@ if sys.platform == "win32":
         sys.exit("Codex has a visible console")
 
 arg = sys.argv[1] if len(sys.argv) > 1 else ""
+trace = pathlib.Path(__file__).with_name("launches")
+if trace.exists():
+    with trace.open("a", encoding="utf-8", newline="") as log:
+        print(arg, os.getenv("CODEX_HOME"), file=log)
 if arg == "--version":
     print("codex-cli 0.179.0")
     sys.exit(0)
@@ -500,12 +516,15 @@ if arg == "app-server":
                 "id": message["id"],
                 "result": {
                     "userAgent": "relay-fake/0.179.0",
-                    "codexHome": ".",
+                    "codexHome": os.getenv("CODEX_HOME", "."),
                     "platformFamily": "unix",
                     "platformOs": "linux",
                 },
             }
             print(json.dumps(response), flush=True)
+        elif "id" in message:
+            result = {"data": [], "nextCursor": None, "config": {}}
+            print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
     sys.exit(0)
 sys.exit(2)
 "#;
@@ -576,6 +595,73 @@ sys.exit(2)
         assert_eq!(probe.status, CodexProbeStatus::Ready, "{probe:?}");
         assert!(probe.app_server_ready);
         assert_eq!(probe.login_status.as_deref(), Some("Not logged in"));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn desktop_probes_and_project_processes_stay_on_the_open_home_until_restart() {
+        use crate::core::RelayCore;
+        use crate::core::model::SettingsUpdate;
+        use crate::store::home::Selection;
+
+        let data = tempfile::tempdir().unwrap();
+        let cli = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::Builder::new()
+            .prefix("another home ")
+            .tempdir()
+            .unwrap();
+        let inherited = std::env::var_os("CODEX_HOME");
+        let executable = fake_codex_executable(cli.path());
+        let trace = cli.path().join("launches");
+        std::fs::write(&trace, "").unwrap();
+        let launches = |dir: &Path| {
+            let path =
+                crate::core::directories::normalize_directory(dir.to_str().unwrap()).unwrap();
+            format!("--version {path}\nlogin {path}\napp-server {path}\n")
+        };
+        let core =
+            RelayCore::open_desktop(data.path(), Selection::Choose(a.path().into())).unwrap();
+        core.update_settings(SettingsUpdate {
+            codex_path: Some(executable.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        core.update_settings(SettingsUpdate {
+            codex_home: Some(b.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(core.probe().await.unwrap().status, CodexProbeStatus::Ready);
+        core.list_models().await.unwrap();
+        let probe = launches(a.path());
+        let a_path =
+            crate::core::directories::normalize_directory(a.path().to_str().unwrap()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&trace).unwrap(),
+            format!("{probe}{probe}app-server {a_path}\n")
+        );
+        std::fs::write(&trace, "").unwrap();
+        drop(core);
+
+        let core = RelayCore::open_desktop(data.path(), Selection::Saved).unwrap();
+        assert_eq!(core.probe().await.unwrap().status, CodexProbeStatus::Ready);
+        core.add_project(project.path().to_str().unwrap(), None)
+            .await
+            .unwrap();
+        core.codex_defaults(&crate::core::model::ConversationTarget::project(1))
+            .await
+            .unwrap();
+        let b_path =
+            crate::core::directories::normalize_directory(b.path().to_str().unwrap()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&trace).unwrap(),
+            format!("{}app-server {b_path}\n", launches(b.path()))
+        );
+        assert_eq!(std::env::var_os("CODEX_HOME"), inherited);
     }
 
     #[cfg(unix)]

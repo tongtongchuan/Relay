@@ -1,6 +1,7 @@
 mod directories;
 mod drafts;
 mod forks;
+pub(crate) mod home;
 mod independent;
 mod queue;
 mod schema;
@@ -31,6 +32,7 @@ pub const DATABASE_FILENAME: &str = "relay-independent.sqlite3";
 /// operations; Relay's runtime and facade only use this interface.
 pub struct Store {
     conn: Mutex<Connection>,
+    active_home: Option<crate::core::model::CodexHome>,
 }
 
 const SESSION_COLUMNS: &str = "s.thread_id, s.project_id, s.forked_from, s.created_at, \
@@ -237,6 +239,7 @@ impl Store {
         schema::initialize(&mut conn, false)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            active_home: None,
         })
     }
 
@@ -245,6 +248,7 @@ impl Store {
         schema::initialize(&mut conn, true)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            active_home: None,
         })
     }
 
@@ -552,7 +556,17 @@ impl Store {
             values.insert(key, value);
         }
 
+        if self.active_home.is_some() {
+            home::load_preferences(&conn, &mut values)?;
+        }
+        let codex_home = values.remove("codex_home");
         let mut settings = AppSettings {
+            next_codex_home: self
+                .active_home
+                .as_ref()
+                .map(|active| home::next_home(active, codex_home.as_deref())),
+            codex_home,
+            active_codex_home: self.active_home.clone(),
             independent_root: values.remove("independent_root"),
             last_independent_draft: values.contains_key("last_independent_draft"),
             ..Default::default()
@@ -588,11 +602,26 @@ impl Store {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
 
+        let preference = |key: &str, value: Option<&str>| {
+            if self.active_home.is_some() {
+                home::write_preference(&tx, key, value)
+            } else if let Some(value) = value {
+                set_setting(&tx, key, value)
+            } else {
+                delete_setting(&tx, key)
+            }
+        };
         if let Some(theme) = update.theme {
-            set_setting(&tx, "theme", theme_to_str(theme))?;
+            preference("theme", Some(theme_to_str(theme)))?;
         }
         if let Some(language) = update.language {
-            set_setting(&tx, "language", language_to_str(language))?;
+            preference("language", Some(language_to_str(language)))?;
+        }
+        if update.clear_codex_home {
+            preference("codex_home", None)?;
+        } else if let Some(path) = &update.codex_home {
+            let home = home::validate_override(path)?;
+            preference("codex_home", home.as_deref())?;
         }
         if let Some(preset) = update.default_approval_preset {
             set_setting(
@@ -603,13 +632,13 @@ impl Store {
         }
 
         if update.clear_codex_path {
-            delete_setting(&tx, "codex_path")?;
+            preference("codex_path", None)?;
         } else if let Some(path) = &update.codex_path {
             let trimmed = path.trim();
             if trimmed.is_empty() {
-                delete_setting(&tx, "codex_path")?;
+                preference("codex_path", None)?;
             } else {
-                set_setting(&tx, "codex_path", trimmed)?;
+                preference("codex_path", Some(trimmed))?;
             }
         }
 

@@ -347,7 +347,12 @@ impl Store {
         let database_dir = conn
             .path()
             .and_then(|p| std::path::Path::new(p).parent().map(ToOwned::to_owned));
-        crate::core::directories::check_working_path(path, root, database_dir)
+        crate::core::directories::check_working_path(
+            path,
+            root,
+            database_dir,
+            super::home::protected_paths(conn)?,
+        )
     }
 
     pub fn register_directory(&self, path: &str, source: DirectorySource) -> CoreResult<Directory> {

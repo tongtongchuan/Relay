@@ -3,7 +3,6 @@ use std::sync::{Arc, atomic::Ordering};
 #[cfg(debug_assertions)]
 use specta_typescript::Typescript;
 use tauri::Manager;
-use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tauri_specta::{Builder, collect_commands, collect_events};
 
 pub mod codex;
@@ -13,7 +12,7 @@ pub mod shell;
 pub mod store;
 
 use crate::core::events::CoreEvent;
-use crate::core::relay::{RelayCore, RelayCoreConfig};
+use crate::core::relay::RelayCore;
 use crate::shell::state::AppState;
 
 pub fn specta_builder() -> Builder<tauri::Wry> {
@@ -122,48 +121,10 @@ pub fn run() {
             let log_dir = app_data_dir.join("logs");
             logging::init(log_dir.join("relay.log"));
 
-            let database_path = app_data_dir.join(store::DATABASE_FILENAME);
-            let config = RelayCoreConfig {
-                database_path: database_path.clone(),
-                codex_custom_path: None,
-                stderr_log_path: Some(log_dir.join("codex-app-server.log")),
-            };
-            let core = match RelayCore::open(config) {
-                Ok(core) => Arc::new(core),
-                Err(error) => {
-                    let diagnostic = shell::i18n::catalog_open_error(
-                        shell::i18n::system_language(),
-                        &database_path,
-                        &error,
-                    );
-                    log::error!("{diagnostic}");
-                    if let Some(window) = app.get_webview_window(shell::lifecycle::MAIN_WINDOW) {
-                        let _ = window.hide();
-                    }
-                    // Setup runs on the event loop. Leave it running until the
-                    // native dialog closes, without installing any core services.
-                    let handle = app.handle().clone();
-                    app.dialog()
-                        .message(diagnostic)
-                        .title("Relay")
-                        .kind(MessageDialogKind::Error)
-                        .show(move |_| handle.exit(1));
-                    return Ok(());
-                }
-            };
-            let state = AppState::new(core.clone(), app_data_dir);
-            app.manage(state);
-
-            shell::tray::setup_tray(app)?;
-            shell::lifecycle::install_close_handler(app.handle());
-            shell::events::register_notification_actions(app.handle());
-            shell::events::spawn_event_bridge(app.handle().clone());
-
-            let bootstrap_core = core.clone();
-            tauri::async_runtime::spawn(async move {
-                bootstrap_core.bootstrap().await;
-                bootstrap_core.run_search_index().await;
-            });
+            match RelayCore::open_desktop(&app_data_dir, store::home::Selection::Saved) {
+                Ok(core) => start_services(app.handle(), core, app_data_dir)?,
+                Err(error) => shell::startup::recover(app.handle().clone(), app_data_dir, error),
+            }
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -185,4 +146,22 @@ pub fn run() {
             }
         }
     });
+}
+
+fn start_services(
+    app: &tauri::AppHandle,
+    core: RelayCore,
+    data: std::path::PathBuf,
+) -> tauri::Result<()> {
+    let core = Arc::new(core);
+    app.manage(AppState::new(core.clone(), data));
+    shell::tray::setup_tray(app)?;
+    shell::lifecycle::install_close_handler(app);
+    shell::events::register_notification_actions(app);
+    shell::events::spawn_event_bridge(app.clone());
+    tauri::async_runtime::spawn(async move {
+        core.bootstrap().await;
+        core.run_search_index().await;
+    });
+    Ok(())
 }

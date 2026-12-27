@@ -154,7 +154,7 @@ export default function App() {
             }
           }
         />
-        {settingsOpen ? <SettingsModal /> : null}
+        {settingsOpen ? <SettingsModal initialTab="codex" /> : null}
         {quitPromptOpen ? <QuitConfirmModal /> : null}
         <ToastViewport />
       </>

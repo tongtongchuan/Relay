@@ -12,11 +12,13 @@ Run this checklist on macOS, Windows, and Linux before promoting a release.
 - On Windows, open the release build from Explorer. Check detection, redetection and opening a conversation with both `codex.exe` and the npm `codex.cmd` shim. No console window should flash or remain open.
 - Confirm only one Relay instance can run; launching again focuses the existing window.
 
-## Local database initialization
+## Codex home and local database initialization
 
-- Use a disposable app data directory and a test Codex profile. Place sample development databases `relay.db` and `relay-conversations.sqlite3` in that directory and record their checksums. Confirm the first launch creates `relay-independent.sqlite3` without importing the sample projects or settings.
-- Create a project, send a message, and save a new draft with an attachment. Restart twice. Check that the same conversation and draft remain, both old checksums are unchanged, and unrelated work files are intact.
-- In a separate disposable profile, put a database with an unknown schema at the new filename. Confirm the native error dialog and log include the database path and reason. Dismiss the dialog and check that Relay exits with the database intact. The automated schema tests also inject a failure inside the creation transaction and retry on the same file.
+- Use a disposable app data directory and two test Codex homes A and B. Put development databases `relay.db`, `relay-conversations.sqlite3` and `relay-independent.sqlite3` in the app data directory and record their checksums. Start with `CODEX_HOME` set to A. Check the source in **Settings → Codex** and the new database in `A/relay/`.
+- In A, add a project, start a conversation and save a draft with an attachment. Choose B and cancel once. Try a relative path, a missing folder and a file. Check that none change the saved selection. Enter a valid path with spaces or a `~/` prefix and save it. Check both paths. Closing the window and reopening it from the tray should still use A.
+- Quit and restart with the same environment. Confirm B has its own empty sidebar, search, draft and default permissions. Language, theme and executable path should match A. Add the same project in B. Check that B cannot recycle a folder in use by A.
+- Restore the default and fully restart. Check that A’s project, conversation, draft and attachment return, all old checksums are unchanged and unrelated work files are intact. Repeat without an environment variable to check the implicit default.
+- Remove a chosen test directory before startup. Also try a separate disposable home with an unknown database schema. Verify the native error dialog identifies the failing path, no Codex process starts, and the folder is not recreated or the database replaced. Test choosing a valid folder, restoring the default and quitting. From a failed CLI probe, **Settings** should open the Codex tab directly.
 
 ## Independent conversations
 
