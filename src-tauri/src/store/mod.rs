@@ -19,8 +19,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{
-    AppSettings, ApprovalPreset, Attachment, Draft, Language, ReadingState, Session, SessionScope,
-    SettingsUpdate, Theme, ThreadOptions,
+    AppSettings, ApprovalPreset, Attachment, Draft, Language, ReadingState, ReferenceSnapshot,
+    Session, SessionScope, SettingsUpdate, Theme, ThreadOptions,
 };
 
 pub const DATABASE_FILENAME: &str = "relay-independent.sqlite3";
@@ -307,6 +307,44 @@ impl Store {
         Ok(conn
             .query_row(&sql, params![thread_id], session_from_row)
             .optional()?)
+    }
+
+    pub(crate) fn record_references(
+        &self,
+        thread_id: &str,
+        client_id: &str,
+        references: &[ReferenceSnapshot],
+    ) -> CoreResult<()> {
+        self.conn.lock().execute(
+            "INSERT INTO reference_links(thread_id,client_id,snapshots) VALUES (?1,?2,?3)",
+            params![thread_id, client_id, serde_json::to_string(references)?],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn remove_references(&self, thread_id: &str, client_id: &str) -> CoreResult<()> {
+        self.conn.lock().execute(
+            "DELETE FROM reference_links WHERE thread_id=?1 AND client_id=?2",
+            params![thread_id, client_id],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn reference_links(
+        &self,
+        thread_id: &str,
+        client_id: &str,
+    ) -> CoreResult<Vec<ReferenceSnapshot>> {
+        Ok(self
+            .conn
+            .lock()
+            .query_row(
+                "SELECT snapshots FROM reference_links WHERE thread_id=?1 AND client_id=?2",
+                params![thread_id, client_id],
+                |row| json_column(row, 0),
+            )
+            .optional()?
+            .unwrap_or_default())
     }
 
     /// Relay-managed roots, including archives, without a disk or Codex lookup.

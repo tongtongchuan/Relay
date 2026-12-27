@@ -351,6 +351,8 @@ pub struct FuzzyFileSearchParams {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnStartParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_user_message_id: Option<uuid::Uuid>,
     pub thread_id: String,
     pub input: Vec<UserInput>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -370,6 +372,8 @@ pub struct TurnStartParams {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnSteerParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_user_message_id: Option<uuid::Uuid>,
     pub thread_id: String,
     pub input: Vec<UserInput>,
     pub expected_turn_id: String,

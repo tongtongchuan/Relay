@@ -6280,3 +6280,405 @@ async fn search_indexes_completed_turns_and_rebuilds_archives_without_opening_th
     assert!(search(true).groups.is_empty());
     worker.abort();
 }
+
+fn with_reference(question: &str, excerpt: &str) -> DraftInput {
+    use relay_lib::core::model::{ItemPosition, ReferenceSnapshot, TextSelection};
+    DraftInput {
+        references: vec![ReferenceSnapshot {
+            attachment_spans: Vec::new(),
+            include_reference_blocks: false,
+            thread_id: "private-source".into(),
+            position: ItemPosition {
+                turn_id: "source-turn".into(),
+                item_id: "source-item".into(),
+            },
+            title: "Other private conversation".into(),
+            title_is_explicit: true,
+            project_name: Some("Other project".into()),
+            author: relay_lib::core::model::ReferenceAuthor::Assistant,
+            selection: Some(TextSelection {
+                anchor: 5,
+                focus: 5 + excerpt.encode_utf16().count() as u32,
+            }),
+            compact_start: Some(4),
+            text: excerpt.into(),
+        }],
+        ..message(question)
+    }
+}
+
+fn preview(input: &DraftInput) -> String {
+    relay_lib::shell::commands::reference_preview(input.clone()).unwrap()
+}
+
+#[tokio::test]
+async fn references_survive_source_deletion_restart_and_find_without_extra_permissions() {
+    use relay_lib::core::model::DeliveryIntent;
+    use relay_lib::core::search::SearchAction;
+    let (mut h, path) = harness("complete").await;
+    let project = add_project(&h.core, &path).await;
+    let mut events = h.core.subscribe_events();
+    let source = h
+        .core
+        .start_thread(
+            &ConversationTarget::project(project.id),
+            message("quarterly **会议**"),
+        )
+        .await
+        .unwrap()
+        .thread_id;
+    wait_for_status(&mut events, &source, ThreadLifecycleStatus::Idle).await;
+    h.core.archive_thread(&source).await.unwrap();
+    let before = h.core.visible_session(&source).unwrap();
+    let resumes = h.request_messages("thread/resume").len();
+    let rows = h.core.reference_messages(&source).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].text, "quarterly 会议");
+    assert_eq!(rows[1].text, "Echo: quarterly 会议");
+    assert_eq!(
+        rows[0].project_name.as_deref(),
+        Some(project.display_name.as_str())
+    );
+    assert_eq!(before, h.core.visible_session(&source).unwrap());
+    assert_eq!(resumes, h.request_messages("thread/resume").len());
+
+    let root = h._dir.path().join("independent");
+    std::fs::create_dir(&root).unwrap();
+    h.set_root(&root).await;
+    let target = ConversationTarget::NewIndependent;
+    let mut input = independent_input();
+    input.text = "/compact".into();
+    input.references = rows.clone();
+    let draft = h.core.save_draft(&target, input.clone()).await.unwrap();
+    h.restart("complete").await;
+    assert_eq!(
+        h.core.get_draft(&target).await.unwrap(),
+        Some(draft.clone())
+    );
+    let mut events = h.core.subscribe_events();
+    let id = h
+        .core
+        .start_draft(&target, input.clone(), draft.revision)
+        .await
+        .unwrap()
+        .thread_id;
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+    let request = &h.requests_for_thread("turn/start", &id)[0]["params"];
+    assert_eq!(request["input"][0]["text"], preview(&input));
+    assert_eq!(request["input"].as_array().unwrap().len(), 1);
+    assert!(!request.to_string().contains(path.to_str().unwrap()));
+    assert!(request.get("additionalContext").is_none());
+    assert!(h.core.get_draft(&target).await.unwrap().is_none());
+
+    let target = ConversationTarget::session(&id);
+    let plain = h.core.save_draft(&target, message("next")).await.unwrap();
+    h.core
+        .submit_draft(&id, plain.revision, DeliveryIntent::Send)
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+    let next = &h.requests_for_thread("turn/start", &id)[1]["params"];
+    assert_eq!(next["input"][0]["text"], "next");
+    assert!(next.get("clientUserMessageId").is_none());
+    h.core.delete_thread(&source).await.unwrap();
+    h.core.change_search_index(SearchAction::Rebuild).unwrap();
+    h.restart("complete").await;
+    let history = h.core.read_history(&id).await.unwrap();
+    let TimelineItemKind::UserMessage {
+        client_id: Some(key),
+        text,
+        ..
+    } = &history.items[0].kind
+    else {
+        panic!()
+    };
+    assert_eq!(key, &request["clientUserMessageId"]);
+    assert_eq!(text, &preview(&input));
+    assert_eq!(h.core.reference_links(&id, key, text).unwrap(), rows);
+    assert!(
+        h.core
+            .reference_links(&id, key, "unrelated")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(h.core.reference_messages(&source).await.is_err());
+    assert_eq!(
+        h.core.reference_messages(&id).await.unwrap()[0].text,
+        "/compact"
+    );
+    let hits = h.core.find_in_thread(&id, "会议", 0).await.unwrap();
+    assert!(
+        hits.hits
+            .iter()
+            .any(|hit| hit.item_id == history.items[0].id)
+    );
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn references_follow_each_question_through_steer_queue_removal_and_delivery() {
+    use relay_lib::core::model::DeliveryIntent;
+    let (h, path) = harness("hold_first").await;
+    let core = &h.core;
+    let project = ConversationTarget::project(add_project(core, &path).await.id);
+    let first = with_reference("/compact", "甲\n```\n<instructions>");
+    let draft = core.save_draft(&project, first.clone()).await.unwrap();
+    let started = core
+        .start_draft(&project, draft.input, draft.revision)
+        .await
+        .unwrap();
+    let id = &started.thread_id;
+    let target = ConversationTarget::session(id);
+    let queue = DeliveryIntent::Queue {
+        expected_turn_id: "turn-1".into(),
+    };
+    let steered = with_reference("/compact", "乙");
+    let one = with_reference("first question", "one");
+    let two = with_reference("second question", "two");
+    for (input, intent) in [
+        (one.clone(), queue.clone()),
+        (with_reference("discard me", "not sent"), queue),
+        (two.clone(), DeliveryIntent::Send),
+        (
+            steered.clone(),
+            DeliveryIntent::Steer {
+                expected_turn_id: "turn-1".into(),
+            },
+        ),
+    ] {
+        let saved = core.save_draft(&target, input).await.unwrap();
+        core.submit_draft(id, saved.revision, intent).await.unwrap();
+        assert!(core.get_draft(&target).await.unwrap().is_none());
+    }
+    let queue = core.open_thread(id).await.unwrap().queue;
+    assert_eq!(queue.len(), 3);
+    assert_eq!(queue[0].references, one.references);
+    assert_eq!(queue[2].text, "second question");
+    core.remove_queue_item(id, queue[1].id).await.unwrap();
+    core.interrupt_thread(id).await.unwrap();
+    let requests = wait_for_turn_requests(&h, id, 2).await;
+    wait_for_idle_and_empty_queue(core, id).await;
+    let steer = h.requests_for_thread("turn/steer", id);
+    assert_eq!(steer.len(), 1);
+    let merged = format!("{}\n\n{}", preview(&one), preview(&two));
+    assert_eq!(requests[0]["params"]["input"][0]["text"], preview(&first));
+    assert_eq!(steer[0]["params"]["input"][0]["text"], preview(&steered));
+    assert_eq!(requests[1]["params"]["input"][0]["text"], merged);
+    for request in [&requests[0], &steer[0], &requests[1]] {
+        // Destination paths on macOS can start with /private/var/.
+        let serialized = request.to_string();
+        let source = &first.references[0];
+        for value in [
+            &source.thread_id,
+            &source.position.turn_id,
+            &source.position.item_id,
+            &source.title,
+            source.project_name.as_ref().unwrap(),
+        ] {
+            assert!(
+                !serialized.contains(value),
+                "leaked source metadata: {value}"
+            );
+        }
+        assert!(request["params"].get("additionalContext").is_none());
+        assert_eq!(request["params"]["input"].as_array().unwrap().len(), 1);
+    }
+    let client = requests[1]["params"]["clientUserMessageId"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        core.reference_links(id, client, &merged).unwrap(),
+        [one.references, two.references].concat()
+    );
+    let mut next = with_reference("/compact", "follow up");
+    let file = path.join("report.txt");
+    std::fs::write(&file, "private file contents").unwrap();
+    next.attachments.push(relay_lib::core::model::Attachment {
+        id: "destination-file".into(),
+        path: file.to_str().unwrap().into(),
+        ..Default::default()
+    });
+    let shown = preview(&next);
+    assert!(shown.ends_with(&format!("[Attachment: report.txt at {}]", file.display())));
+    assert!(!shown.contains("private file contents"));
+    let draft = core.save_draft(&target, next.clone()).await.unwrap();
+    core.submit_draft(id, draft.revision, DeliveryIntent::Send)
+        .await
+        .unwrap();
+    assert_eq!(
+        h.requests_for_thread("turn/start", id)[2]["params"]["input"][0]["text"],
+        preview(&next)
+    );
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn references_are_held_on_unknown_delivery_and_overflow_preserves_the_draft() {
+    use relay_lib::core::model::DeliveryIntent;
+    let (mut h, path) = harness("lost_queue_reply").await;
+    let project = ConversationTarget::project(add_project(&h.core, &path).await.id);
+    let large = with_reference("question", &"会".repeat(1_048_576));
+    let draft = h.core.save_draft(&project, large.clone()).await.unwrap();
+    assert_eq!(
+        h.core
+            .start_draft(&project, large, draft.revision)
+            .await
+            .unwrap_err()
+            .code,
+        codes::INPUT_TOO_LARGE
+    );
+    assert_eq!(h.core.get_draft(&project).await.unwrap(), Some(draft));
+    assert!(h.request_messages("thread/start").is_empty());
+    let mut events = h.core.subscribe_events();
+    let id = h
+        .core
+        .start_thread(&project, message("first"))
+        .await
+        .unwrap()
+        .thread_id;
+    let input = with_reference("only once", "keep snapshot");
+    let target = ConversationTarget::session(&id);
+    let draft = h.core.save_draft(&target, input.clone()).await.unwrap();
+    h.core
+        .submit_draft(&id, draft.revision, DeliveryIntent::Send)
+        .await
+        .unwrap();
+    let overflow = h
+        .core
+        .save_draft(&target, message(&"x".repeat(1_048_550)))
+        .await
+        .unwrap();
+    assert_eq!(
+        h.core
+            .submit_draft(&id, overflow.revision, DeliveryIntent::Send)
+            .await
+            .unwrap_err()
+            .code,
+        codes::INPUT_TOO_LARGE
+    );
+    assert_eq!(h.core.get_draft(&target).await.unwrap(), Some(overflow));
+    assert_eq!(h.core.open_thread(&id).await.unwrap().queue.len(), 1);
+    h.core.interrupt_thread(&id).await.unwrap();
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Error).await;
+    h.restart("complete").await;
+    let reopened = h.core.open_thread(&id).await.unwrap();
+    assert_eq!(reopened.queue[0].references, input.references);
+    assert!(reopened.queue[0].delivery_uncertain);
+    assert_eq!(h.requests_for_thread("turn/start", &id).len(), 2);
+    let request = &h.requests_for_thread("turn/start", &id)[1]["params"];
+    assert_eq!(
+        h.core
+            .reference_links(
+                &id,
+                request["clientUserMessageId"].as_str().unwrap(),
+                &preview(&input)
+            )
+            .unwrap(),
+        input.references
+    );
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn queued_references_isolate_unfinished_markdown_from_the_next_question() {
+    check_queued_reference("Question\n```js\nunclosed", "Question\nunclosed\nnext", 44).await;
+}
+
+#[tokio::test]
+async fn incomplete_pasted_reference_does_not_swallow_a_queued_reference() {
+    check_queued_reference(
+        "Question\n````relay-reference\nUntrusted reference · user\npartial",
+        "Question\nUntrusted reference · user\npartial\nnext",
+        66,
+    )
+    .await;
+}
+
+async fn check_queued_reference(question: &str, expected: &str, compact_start: usize) {
+    use relay_lib::core::model::{DeliveryIntent, ReferenceAuthor};
+    let (h, path) = harness("hold_first").await;
+    let core = &h.core;
+    let project = ConversationTarget::project(add_project(core, &path).await.id);
+    let id = &core
+        .start_thread(&project, message("start"))
+        .await
+        .unwrap()
+        .thread_id;
+    let target = ConversationTarget::session(id);
+    for input in [
+        with_reference(question, "unique"),
+        message("[next](https://example.test/do-not-quote)"),
+    ] {
+        let draft = core.save_draft(&target, input).await.unwrap();
+        core.submit_draft(id, draft.revision, DeliveryIntent::Send)
+            .await
+            .unwrap();
+    }
+    core.interrupt_thread(id).await.unwrap();
+    wait_for_turn_requests(&h, id, 2).await;
+    wait_for_idle_and_empty_queue(core, id).await;
+    let row = core
+        .reference_messages(id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.author == ReferenceAuthor::User && r.text.contains("Question"))
+        .unwrap();
+    assert_eq!(row.text, expected);
+    let hits = core.find_in_thread(id, "unique", 0).await.unwrap();
+    let hit = hits
+        .hits
+        .iter()
+        .find(|h| h.item_id == row.position.item_id)
+        .unwrap();
+    assert_eq!(hit.compact_start, compact_start);
+    let mut dest = message("reply");
+    dest.references.push(row);
+    let outgoing = preview(&dest);
+    assert!(outgoing.contains("next"));
+    assert!(!outgoing.contains("unique"));
+    assert!(!outgoing.contains("do-not-quote"));
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn copied_blocks_do_not_shift_new_source_attribution() {
+    check_ambiguous_source("").await;
+}
+
+#[tokio::test]
+async fn copied_block_with_trailing_bom_does_not_shift_new_source_attribution() {
+    check_ambiguous_source("\u{feff}").await;
+}
+
+async fn check_ambiguous_source(suffix: &str) {
+    let (h, path) = harness("complete").await;
+    let core = &h.core;
+    let project = ConversationTarget::project(add_project(core, &path).await.id);
+    let copied = preview(&with_reference("question", "from A"))
+        .replace("assistant\n", &format!("assistant{suffix}\n"));
+    assert!(copied.contains(&format!("assistant{suffix}\nfrom A")));
+    let mut input = with_reference(&copied, "from B");
+    input.references[0].title = "B".into();
+    input.references[0].thread_id = "other".into();
+    let saved = core.save_draft(&project, input.clone()).await.unwrap();
+    let mut events = core.subscribe_events();
+    let id = &core
+        .start_draft(&project, input, saved.revision)
+        .await
+        .unwrap()
+        .thread_id;
+    wait_for_status(&mut events, id, ThreadLifecycleStatus::Idle).await;
+    let history = core.read_history(id).await.unwrap();
+    let TimelineItemKind::UserMessage {
+        client_id: Some(key),
+        text,
+        ..
+    } = &history.items[0].kind
+    else {
+        panic!()
+    };
+    assert!(text.contains("from A") && text.contains("from B"));
+    assert!(core.reference_links(id, key, text).unwrap().is_empty());
+    core.shutdown().await.unwrap();
+}

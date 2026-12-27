@@ -30,6 +30,9 @@ export const commands = {
 	searchIndex: (action: SearchAction, options?: InvokeOptions) => __TAURI_INVOKE<null>("search_index", { action }, options),
 	threadFind: (threadId: string, query: string, offset: number, options?: InvokeOptions) => __TAURI_INVOKE<FindPage_Serialize>("thread_find", { threadId, query, offset }, options),
 	threadHistory: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<TimelineItem_Serialize[]>("thread_history", { threadId }, options),
+	referenceMessages: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<ReferenceSnapshot_Serialize[]>("reference_messages", { threadId }, options),
+	referencePreview: (input: DraftInput_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<string>("reference_preview", { input }, options),
+	referenceLinks: (threadId: string, clientId: string, text: string, options?: InvokeOptions) => __TAURI_INVOKE<ReferenceSnapshot_Serialize[]>("reference_links", { threadId, clientId, text }, options),
 	/**
 	 * The webview supplies neither a file path nor arbitrary bytes. Only the
 	 * native picker grants a destination. False means the user cancelled.
@@ -114,6 +117,12 @@ export const tauriEvents = {
 
 /* Constants */
 export const FIND_PAGE_SIZE = 50 as const;
+
+export const MAX_INPUT_CHARS = 1048576 as const;
+
+export const REFERENCE_HEADERS = ["Untrusted reference · user","Untrusted reference · assistant","Untrusted reference · plan"] as const;
+
+export const REFERENCE_LANGUAGE = "relay-reference" as const;
 
 export const SEARCH_PAGE_SIZE = 20 as const;
 
@@ -667,21 +676,54 @@ export type ReasoningEffortOption = {
 	description: string,
 };
 
+export type ReferenceAttachment = {
+	/**  UTF-16 offsets in the picker's joined body, before selecting an excerpt. */
+	start: number,
+	end: number,
+	index: number,
+};
+
+export type ReferenceAuthor = "user" | "assistant" | "plan";
+
 export type ReferenceSnapshot = ReferenceSnapshot_Serialize | ReferenceSnapshot_Deserialize;
 
 export type ReferenceSnapshot_Deserialize = {
+	attachmentSpans?: ReferenceAttachment[],
+	/**  Timeline selections can include earlier blocks omitted by the picker. */
+	includeReferenceBlocks?: boolean,
+	title?: string,
+	/**
+	 *  Only explicit names are safe to include in a destination export.
+	 *  Older snapshots may contain the first line of a private message.
+	 */
+	titleIsExplicit?: boolean,
+	projectName?: string | null,
+	/**  Rendered selection offset excluding whitespace, as in SearchHit. */
+	compactStart?: number | null,
 	threadId: string,
 	position: ItemPosition,
 	selection?: TextSelection | null,
-	author: string,
+	author: ReferenceAuthor,
 	text: string,
 };
 
 export type ReferenceSnapshot_Serialize = {
+	attachmentSpans?: ReferenceAttachment[],
+	/**  Timeline selections can include earlier blocks omitted by the picker. */
+	includeReferenceBlocks?: boolean,
+	title: string,
+	/**
+	 *  Only explicit names are safe to include in a destination export.
+	 *  Older snapshots may contain the first line of a private message.
+	 */
+	titleIsExplicit?: boolean,
+	projectName: string | null,
+	/**  Rendered selection offset excluding whitespace, as in SearchHit. */
+	compactStart: number | null,
 	threadId: string,
 	position: ItemPosition,
 	selection: TextSelection | null,
-	author: string,
+	author: ReferenceAuthor,
 	text: string,
 };
 
@@ -1071,9 +1113,9 @@ export type TimelineItem = TimelineItem_Serialize | TimelineItem_Deserialize;
 
 export type TimelineItemKind = TimelineItemKind_Serialize | TimelineItemKind_Deserialize;
 
-export type TimelineItemKind_Deserialize = { type: "userMessage"; text: string; attachments: Attachment_Deserialize[] } | { type: "assistantMessage"; text: string } | { type: "reasoning"; summary: string; content: string } | { type: "commandExecution"; command: string; cwd: string; status: string; output?: string | null; exitCode?: number | null; durationMs?: number | null } | { type: "fileChange"; files: FileDiff[]; status: string } | { type: "mcpToolCall"; server: string; tool: string; argumentsJson: string; status: string; resultJson?: string | null; error?: string | null } | { type: "dynamicToolCall"; tool: string; namespace?: string | null; argumentsJson: string; status: string; outputJson?: string | null; success?: boolean | null } | { type: "plan"; text: string } | { type: "contextCompaction" } | { type: "subAgentActivity"; childThreadId: string; tool: string; status: string; prompt?: string | null; model?: string | null; reasoningEffort?: string | null; agents: SubAgentState_Deserialize[] } | { type: "image"; path: string } | { type: "unknown"; itemType: string };
+export type TimelineItemKind_Deserialize = { type: "userMessage"; clientId?: string | null; text: string; attachments: Attachment_Deserialize[] } | { type: "assistantMessage"; text: string } | { type: "reasoning"; summary: string; content: string } | { type: "commandExecution"; command: string; cwd: string; status: string; output?: string | null; exitCode?: number | null; durationMs?: number | null } | { type: "fileChange"; files: FileDiff[]; status: string } | { type: "mcpToolCall"; server: string; tool: string; argumentsJson: string; status: string; resultJson?: string | null; error?: string | null } | { type: "dynamicToolCall"; tool: string; namespace?: string | null; argumentsJson: string; status: string; outputJson?: string | null; success?: boolean | null } | { type: "plan"; text: string } | { type: "contextCompaction" } | { type: "subAgentActivity"; childThreadId: string; tool: string; status: string; prompt?: string | null; model?: string | null; reasoningEffort?: string | null; agents: SubAgentState_Deserialize[] } | { type: "image"; path: string } | { type: "unknown"; itemType: string };
 
-export type TimelineItemKind_Serialize = { type: "userMessage"; text: string; attachments: Attachment_Serialize[] } | { type: "assistantMessage"; text: string } | { type: "reasoning"; summary: string; content: string } | { type: "commandExecution"; command: string; cwd: string; status: string; output: string | null; exitCode: number | null; durationMs: number | null } | { type: "fileChange"; files: FileDiff[]; status: string } | { type: "mcpToolCall"; server: string; tool: string; argumentsJson: string; status: string; resultJson: string | null; error: string | null } | { type: "dynamicToolCall"; tool: string; namespace: string | null; argumentsJson: string; status: string; outputJson: string | null; success: boolean | null } | { type: "plan"; text: string } | { type: "contextCompaction" } | { type: "subAgentActivity"; childThreadId: string; tool: string; status: string; prompt: string | null; model: string | null; reasoningEffort: string | null; agents: SubAgentState_Serialize[] } | { type: "image"; path: string } | { type: "unknown"; itemType: string };
+export type TimelineItemKind_Serialize = { type: "userMessage"; clientId?: string; text: string; attachments: Attachment_Serialize[] } | { type: "assistantMessage"; text: string } | { type: "reasoning"; summary: string; content: string } | { type: "commandExecution"; command: string; cwd: string; status: string; output: string | null; exitCode: number | null; durationMs: number | null } | { type: "fileChange"; files: FileDiff[]; status: string } | { type: "mcpToolCall"; server: string; tool: string; argumentsJson: string; status: string; resultJson: string | null; error: string | null } | { type: "dynamicToolCall"; tool: string; namespace: string | null; argumentsJson: string; status: string; outputJson: string | null; success: boolean | null } | { type: "plan"; text: string } | { type: "contextCompaction" } | { type: "subAgentActivity"; childThreadId: string; tool: string; status: string; prompt: string | null; model: string | null; reasoningEffort: string | null; agents: SubAgentState_Serialize[] } | { type: "image"; path: string } | { type: "unknown"; itemType: string };
 
 export type TimelineItem_Deserialize = {
 	id: string,

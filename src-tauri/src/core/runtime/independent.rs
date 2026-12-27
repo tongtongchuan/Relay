@@ -50,19 +50,8 @@ pub(super) fn unknown_turn() -> CoreError {
 }
 
 pub(super) fn validate_input(input: &DraftInput) -> CoreResult<()> {
-    // Codex counts Unicode characters, including file references appended
-    // to the outgoing text. Local images are separate input items.
-    const MAX_CHARS: usize = 1_048_576;
-    for item in presets::build_user_input(input.text.trim(), &input.attachments) {
-        if let protocol::UserInput::Text { text, .. } = item
-            && text.chars().nth(MAX_CHARS).is_some()
-        {
-            return Err(CoreError::new(
-                codes::INPUT_TOO_LARGE,
-                "Message exceeds the Codex input limit",
-            ));
-        }
-    }
+    let text = references::compose(input.text.trim(), &input.references)?;
+    references::check_length(&text, &input.attachments)?;
     for file in &input.attachments {
         let path = std::path::Path::new(&file.path);
         if !path.is_absolute() || !path.is_file() || file.id.trim().is_empty() {

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useImperativeHandle, type Ref, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { useIsFetching, useQueryClient } from "@tanstack/react-query";
 import {
   ChevronDown,
@@ -12,6 +12,7 @@ import {
   ChartNoAxesColumnIncreasing,
   ListChecks,
   Paperclip,
+  Quote,
   ShieldCheck,
   Square,
   Target,
@@ -31,14 +32,17 @@ import type {
   CollaborationModeInfo,
   ConversationTarget,
   Draft,
+  DraftInput,
   FileSearchResult,
   ModelInfo,
   QueuedMessage,
+  ReferenceSnapshot,
   TextSelection,
   ThreadSnapshot,
 } from "../lib/ipc";
 import { useIpc } from "../lib/ipc/context";
 import { queryKeys } from "../lib/queries";
+import { ReferenceCards, ReferencePicker, ReferencePreview } from "./References";
 import { Button } from "./ui/Button";
 import { DropdownMenu, type MenuAction } from "./ui/Menu";
 import { Spinner } from "./ui/Status";
@@ -73,7 +77,13 @@ function EffortIcon({ level, count }: { level: number; count: number }) {
   );
 }
 
+export interface ComposerHandle {
+  addReference: (row: ReferenceSnapshot) => void;
+}
+
 export interface ComposerProps {
+  ref?: Ref<ComposerHandle>;
+  projectName?: string;
   target: ConversationTarget;
   snapshot: ThreadSnapshot | null;
   draft?: Draft | null;
@@ -107,6 +117,8 @@ function selectionOf(node: HTMLTextAreaElement): TextSelection | undefined {
 }
 
 export function Composer({
+  ref,
+  projectName,
   target,
   snapshot,
   draft,
@@ -249,12 +261,28 @@ export function Composer({
   };
   const planMode = options?.planMode ?? false;
   const planBlocked = isDraft && planMode && !planAvailable;
-  const hasContent = text.trim().length > 0 || attachments.length > 0;
+  const references = input.value.references ?? [];
+  const hasContent = text.trim().length > 0 || attachments.length > 0 || !!references.length;
   const controlsDisabled = draftLoading || archived || busyAction !== null;
   // An existing thread can render its queue before its own draft arrives.
   const fetchingDraft = useIsFetching({ queryKey: queryKeys.draft(target) });
   const canRestore = !controlsDisabled && draft !== undefined && !fetchingDraft &&
-    !hasContent && !input.value.references?.length;
+    !hasContent;
+  const [picker, setPicker] = useState(false);
+  const [preview, setPreview] = useState<DraftInput>();
+  const destination = [projectName ?? t("sidebar.independent"), snapshot?.title || t("thread.untitled")].join(" · ");
+  const referenceDisabled = controlsDisabled || draft === undefined;
+  function addReferences(rows: ReferenceSnapshot[]) {
+    if (referenceDisabled) {
+      input.showError(t("reference.wait"));
+      return;
+    }
+    input.dismissError();
+    input.edit((value) => ({ references: [...(value.references ?? []), ...rows] }));
+    setPicker(false);
+    textareaRef.current?.focus({ preventScroll: true });
+  }
+  useImperativeHandle(ref, () => ({ addReference: (row) => addReferences([row]) }));
   // Codex would drop images for a text-only model without a word.
   const modelPending = !knownModels || (!options?.model && defaultsPending);
   const textOnly = !modelPending && supportsImages === false;
@@ -412,6 +440,8 @@ export function Composer({
 
   return (
     <div className="thread-column shrink-0 space-y-2 pt-2 pb-6">
+      {picker && <ReferencePicker target={destination} onClose={() => setPicker(false)} onAdd={addReferences} />}
+      {preview && <ReferencePreview input={preview} onClose={() => setPreview(undefined)} />}
       {showGoalBar ? (
         <div className="flex items-center gap-2 py-2 text-xs">
           <Target className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />
@@ -507,6 +537,10 @@ export function Composer({
             <div key={row.revision} className="flex items-start gap-2 rounded-xl bg-panel-2 px-3 py-2">
               <div className="min-w-0 flex-1 whitespace-pre-wrap break-words">
                 {row.input.text}
+                {!!row.input.references?.length && <Button size="xs" variant="ghost" icon={Quote}
+                  onClick={() => setPreview(row.input)}>
+                  {t("reference.preview")} ({row.input.references.length})
+                </Button>}
                 {row.input.attachments.map((file) => <div key={file.id} className="text-muted">{file.name}</div>)}
               </div>
               <Button size="xs" variant="ghost"
@@ -557,7 +591,11 @@ export function Composer({
               {queueNote(item) ? (
                 <span className="shrink-0 text-warning">{t(queueNote(item)!)}</span>
               ) : null}
-              <span className="truncate">{truncateMiddle(item.text || t("timeline.attachment"), 64)}</span>
+              {!!item.references?.length && <button type="button" className="inline-flex items-center gap-1 text-accent-ink"
+                aria-label={t("reference.preview")} onClick={() => setPreview({ text: item.text, attachments: item.attachments, references: item.references })}>
+                <Quote className="size-3" aria-hidden />{item.references.length}
+              </button>}
+              <span className="truncate">{truncateMiddle(item.text || item.references?.[0]?.text || t("timeline.attachment"), 64)}</span>
               <button
                 type="button"
                 aria-label={t("composer.queueRemove")}
@@ -626,6 +664,13 @@ export function Composer({
             </div>
           </div>
         ) : null}
+
+        {!!references.length && <ReferenceCards references={references} target={destination} disabled={referenceDisabled}
+          onPreview={() => setPreview({ text, attachments, references })}
+          onRemove={(index) => {
+            input.dismissError();
+            input.edit({ references: references.filter((_, i) => index !== i) });
+          }} />}
 
         {attachments.length > 0 ? (
           <div className="flex max-h-16 flex-wrap gap-1.5 overflow-y-auto pt-2.5">
@@ -705,6 +750,10 @@ export function Composer({
               onClick={() => void pickImage()}
             >
               <Paperclip className="size-[17px]" aria-hidden="true" />
+            </Button>
+            <Button size="icon" variant="ghost" title={t("reference.pick")} aria-label={t("reference.pick")}
+              disabled={referenceDisabled} onClick={() => setPicker(true)}>
+              <Quote className="size-4" aria-hidden />
             </Button>
             <button
               type="button"

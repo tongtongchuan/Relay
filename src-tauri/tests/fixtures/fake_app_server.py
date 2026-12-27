@@ -147,12 +147,12 @@ def first_user_text(turn):
     return ""
 
 
-def make_user_item(turn_id, input_items):
+def make_user_item(turn_id, params):
     return {
         "type": "userMessage",
         "id": f"user-{turn_id}",
-        "content": input_items,
-        "clientId": None,
+        "content": params.get("input", []),
+        "clientId": params.get("clientUserMessageId"),
     }
 
 
@@ -274,7 +274,7 @@ def handle_turn_start(request_id, params):
         "clientTurnId": None,
         "rootTurnId": None,
         "status": "inProgress",
-        "items": [make_user_item(turn_id, params.get("input", []))],
+        "items": [make_user_item(turn_id, params)],
         "error": None,
         "startedAt": now_s(),
         "completedAt": None,
@@ -562,7 +562,7 @@ def handle_turn_steer(request_id, params):
         return
     thread = load_thread(current["threadId"])
     turn = next(t for t in thread["turns"] if t["id"] == current["turnId"])
-    user_item = make_user_item(f"{turn['id']}-steer-{len(turn['items'])}", params.get("input", []))
+    user_item = make_user_item(f"{turn['id']}-steer-{len(turn['items'])}", params)
     turn["items"].append(user_item)
     save_thread(thread)
     respond(request_id, {"turnId": current["turnId"]})

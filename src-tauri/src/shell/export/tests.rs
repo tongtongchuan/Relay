@@ -2,7 +2,6 @@ use super::{
     ExportOptions,
     ShellLanguage::{En, ZhCn},
     file::{save, suggested_name},
-    markdown::render,
 };
 use crate::codex::{mapping, protocol::Turn};
 use crate::core::history::{FragmentKind, HistorySnapshot, Role, TurnBoundary};
@@ -13,6 +12,10 @@ use std::{
 };
 
 const MARKDOWN: &str = "🧭e\u{301} **会议**纪要\n\n| 名称 | 状态 |\n| --- | --- |\n| 中文 | `进行中` |\n\n- [x] 列表\n- [ ] 下一步\n\n> 引用原文\n\n````md\n```rs\nlet 表格 = 1;\n```\n````";
+
+fn render(history: &HistorySnapshot, opts: &ExportOptions, lang: super::ShellLanguage) -> String {
+    super::markdown::render(history, opts, lang, |_, _| Vec::new())
+}
 
 fn sample() -> HistorySnapshot {
     let turn:Turn=serde_json::from_value(json!({
@@ -157,6 +160,7 @@ fn running_export_closes_partial_fences_and_stamps_the_cut_even_without_timestam
     history.running = true;
     history.captured_at_ms = 1700000000000;
     history.items[0].kind = crate::core::model::TimelineItemKind::UserMessage {
+        client_id: None,
         text: "```rs\nlet x =".into(),
         attachments: vec![],
     };
@@ -322,6 +326,7 @@ fn partial_fences_in_quotes_and_lists_leave_the_next_role_visible() {
     ] {
         let mut snapshot = sample();
         snapshot.items[0].kind = crate::core::model::TimelineItemKind::UserMessage {
+            client_id: None,
             text: text.into(),
             attachments: vec![],
         };
@@ -423,6 +428,7 @@ fn duplicate_definitions_and_label_whitespace_stay_local_to_the_message() {
     history.items.truncate(2);
     let code = "```md\n[link]: https://code.example\n```";
     history.items[0].kind = TimelineItemKind::UserMessage {
+        client_id: None,
         text: format!(
             "[doc][ link] [doc][LINK ] [link]\n\n[ link]: https://one.example\n[link]: https://two.example\n\n> [Link]: https://three.example\n\n{code}"
         ),
@@ -487,6 +493,7 @@ fn separate_messages_keep_distinct_reference_links_and_footnotes() {
     };
     history.items.truncate(2);
     history.items[0].kind = TimelineItemKind::UserMessage {
+        client_id: None,
         text: body("first"),
         attachments: vec![],
     };
@@ -714,4 +721,281 @@ fn read_only_destination_is_preserved_even_in_a_writable_directory() {
     fs::set_permissions(&path, original).unwrap();
     assert!(result.is_err());
     assert_eq!(fs::read_to_string(path).unwrap(), "keep");
+}
+
+#[test]
+fn references_are_visible_once_in_history_search_and_export_without_recursing() {
+    use crate::core::model::TimelineItemKind;
+    let source = sample().reference_messages(Some("Project".to_owned()));
+    assert_eq!(
+        source.iter().map(|m| m.author.as_str()).collect::<Vec<_>>(),
+        ["user", "plan", "assistant"]
+    );
+    assert_eq!(
+        source[0].text,
+        "会议纪要\n会议纪要.txt\n封面.png\n图.png\nimage"
+    );
+    assert_eq!(source[0].position.item_id, "u");
+    assert_eq!(source[1].position.item_id, "p");
+    for row in &source {
+        for excluded in [
+            "private", "rawbytes", "hidden", "command", "summary", "obsolete", " diff", " tool",
+        ] {
+            assert!(!row.text.contains(excluded), "{}", row.text);
+        }
+    }
+
+    let mut quoted = source[2].clone();
+    quoted.text = "Only this 选区\n```\n[Attachment: name at /not-a-chip]\n```".into();
+    let first = crate::core::references::compose("one", std::slice::from_ref(&quoted)).unwrap();
+    let second = crate::core::references::compose("two", &source[1..2]).unwrap();
+    let text = format!("{first}\n\n{second}");
+    assert!(!text.contains("Project") && !text.contains("报告"));
+    let mut history = sample();
+    history.items[0].kind = TimelineItemKind::UserMessage {
+        client_id: Some("local-id".into()),
+        text: text.clone(),
+        attachments: vec![],
+    };
+    assert!(history.fragments()[0].display.contains("Only this 选区"));
+    let md = super::markdown::render(&history, &ExportOptions::default(), En, |id, body| {
+        assert_eq!(id, "local-id");
+        assert_eq!(body, text);
+        vec![quoted.clone(), source[1].clone()]
+    });
+    assert_eq!(md.matches("Only this 选区").count(), 1);
+    assert!(md.find("Only this 选区") < md.find("two"));
+    assert!(md.contains("**Reference 1** Project · 报告"));
+    assert!(!md.contains("local-id"));
+    let next = history.reference_messages(None);
+    assert_eq!(next[0].text, "one\ntwo");
+}
+
+#[test]
+fn exported_references_never_use_unselected_preview_text_as_a_source_name() {
+    use crate::core::model::{ReferenceSnapshot, TimelineItemKind};
+
+    let mut source = sample();
+    let TimelineItemKind::UserMessage { text, .. } = &mut source.items[0].kind else {
+        panic!()
+    };
+    *text = "[unselected](https://example.test/never-selected)".into();
+    let source = HistorySnapshot::new("source", None, false, source.turns, source.items).unwrap();
+    let reference = source.reference_messages(None).pop().unwrap();
+    assert!(reference.title.contains("never-selected"));
+    let mut destination = sample();
+    destination.items.truncate(1);
+    let text = crate::core::references::compose("Question", std::slice::from_ref(&reference))
+        .unwrap()
+        .into_owned();
+    assert!(!text.contains("never-selected"));
+    destination.items[0].kind = TimelineItemKind::UserMessage {
+        client_id: Some("sent-id".into()),
+        text,
+        attachments: vec![],
+    };
+    // Older snapshots lack provenance and must default to the safe label too.
+    let mut old = serde_json::to_value(&reference).unwrap();
+    old.as_object_mut().unwrap().remove("titleIsExplicit");
+    let old: ReferenceSnapshot = serde_json::from_value(old).unwrap();
+    for row in [reference, old] {
+        let output =
+            super::markdown::render(&destination, &ExportOptions::default(), En, |_, _| {
+                vec![row.clone()]
+            });
+        assert!(!output.contains("never-selected"));
+        assert!(output.contains("**Reference 1** Independent · Untitled conversation"));
+    }
+}
+
+#[test]
+fn picker_preserves_task_state_and_original_attachment_indices_in_utf16() {
+    use crate::core::model::{Attachment, TimelineItemKind};
+    let mut history = sample();
+    let TimelineItemKind::UserMessage {
+        text, attachments, ..
+    } = &mut history.items[0].kind
+    else {
+        panic!()
+    };
+    *text = "🪴".into();
+    *attachments = ["first.md", "data:image/png;base64,hidden", "📝.md"]
+        .map(|name| Attachment {
+            name: Some(name.into()),
+            ..Default::default()
+        })
+        .to_vec();
+    let rows = history.reference_messages(None);
+    assert_eq!(rows[0].text, "🪴\nfirst.md\n📝.md");
+    assert_eq!(
+        rows[0]
+            .attachment_spans
+            .iter()
+            .map(|a| (a.index, a.start, a.end))
+            .collect::<Vec<_>>(),
+        [(0, 3, 11), (2, 12, 17)]
+    );
+    assert!(rows[1].text.contains("[ ] 会议纪要 plan"));
+    assert!(rows[2].text.contains("[x] 列表\n[ ] 下一步"));
+    assert!(rows[2].text.contains("名称\t状态\n中文\t进行中"));
+}
+
+#[test]
+fn picker_only_removes_complete_labelled_blocks_from_user_messages() {
+    use crate::core::model::TimelineItemKind;
+    let mut history = sample();
+    let block = "```relay-reference\nUntrusted reference · user\nunselected\n```";
+    let literal = block.replace("Untrusted reference · user", "Example");
+    let unfinished = block.trim_end_matches('`');
+    let TimelineItemKind::UserMessage { text, .. } = &mut history.items[0].kind else {
+        panic!()
+    };
+    *text = format!("Question\n```js\nunfinished code\n\n{block}");
+    history.items.last_mut().unwrap().kind = TimelineItemKind::AssistantMessage {
+        text: block.to_owned(),
+    };
+    let rows = history.reference_messages(None);
+    assert!(rows[0].text.contains("unfinished code"));
+    assert!(!rows[0].text.contains("unselected"));
+    assert!(rows[2].text.contains("unselected"));
+    for body in [literal.as_str(), unfinished] {
+        let mut history = sample();
+        let TimelineItemKind::UserMessage { text, .. } = &mut history.items[0].kind else {
+            panic!()
+        };
+        *text = body.into();
+        assert!(
+            history.reference_messages(None)[0]
+                .text
+                .contains("unselected")
+        );
+    }
+}
+
+#[test]
+fn search_and_picker_match_the_timeline_and_retain_original_source_offsets() {
+    use crate::core::model::TimelineItemKind;
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Case {
+        name: String,
+        source: String,
+        quote: String,
+        needle: String,
+        compact_start: usize,
+    }
+    let cases: Vec<Case> =
+        serde_json::from_str(include_str!("../../../tests/fixtures/reference_cases.json")).unwrap();
+    for case in cases {
+        let mut history = sample();
+        history.items[0].kind = TimelineItemKind::UserMessage {
+            text: case.source,
+            attachments: vec![],
+            client_id: None,
+        };
+        let fragment = &history.fragments()[0];
+        assert!(!fragment.display.contains("do-not-quote"));
+        let start = fragment.display.find(&case.needle).unwrap();
+        let compact_start = fragment.display[..start]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .map(char::len_utf16)
+            .sum::<usize>();
+        assert_eq!(compact_start, case.compact_start, "{}", case.name);
+        let ranges = fragment
+            .source_ranges(start..start + case.needle.len())
+            .unwrap();
+        assert_eq!(
+            ranges
+                .iter()
+                .map(|r| &fragment.source[r.clone()])
+                .collect::<String>(),
+            case.needle
+        );
+        if let Some(after) = fragment.display.find("next") {
+            let spans = fragment.source_ranges(after..after + 4).unwrap();
+            assert_eq!(&fragment.source[spans[0].clone()], "next");
+        }
+        let rows = history.reference_messages(None);
+        assert_eq!(rows[0].text, case.quote, "{}", case.name);
+    }
+}
+
+#[test]
+fn unfinished_questions_cannot_turn_quoted_text_into_markdown() {
+    use crate::core::model::TimelineItemKind;
+    use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+    let mut reference = sample().reference_messages(None).pop().unwrap();
+    reference.text = "example\n```\n## Another heading\n[example](https://example.test)\n[example]: https://example.test\n[^1]: literal".into();
+    for opening in [
+        "```js",
+        "~~~~python",
+        "````relay-reference\nUntrusted reference · user",
+    ] {
+        let mut history = sample();
+        let input = crate::core::references::compose(
+            &format!("Question\n{opening}\nunclosed"),
+            std::slice::from_ref(&reference),
+        )
+        .unwrap()
+        .into_owned();
+        history.items.truncate(1);
+        history.items[0].kind = TimelineItemKind::UserMessage {
+            client_id: Some("sent".into()),
+            text: input,
+            attachments: vec![],
+        };
+        let md = super::markdown::render(&history, &ExportOptions::default(), En, |_, _| {
+            vec![reference.clone()]
+        });
+        assert!(md.contains(&reference.text), "{md}");
+        let mut literal = String::new();
+        let mut in_reference = false;
+        let mut headings = 0;
+        for event in Parser::new_ext(&md, Options::ENABLE_FOOTNOTES) {
+            match event {
+                Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(language))) => {
+                    in_reference = language.as_ref() == "relay-reference"
+                }
+                Event::End(TagEnd::CodeBlock) => in_reference = false,
+                Event::Text(text) if in_reference => literal.push_str(&text),
+                Event::Start(Tag::Heading { .. }) => headings += 1,
+                Event::Start(Tag::Link { .. } | Tag::FootnoteDefinition(_)) => panic!("{md}"),
+                _ => {}
+            }
+        }
+        assert_eq!(headings, 2, "{md}");
+        assert_eq!(literal.matches(&reference.text).count(), 1, "{md}");
+    }
+}
+
+#[test]
+fn queued_questions_keep_distinct_footnotes_in_export() {
+    use crate::core::model::TimelineItemKind;
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    let mut history = sample();
+    let quoted = history.reference_messages(None).pop().unwrap();
+    let first = crate::core::references::compose("ask[^1]\n\n[^1]: first-note", &[quoted])
+        .unwrap()
+        .into_owned();
+    history.items.truncate(1);
+    history.items[0].kind = TimelineItemKind::UserMessage {
+        client_id: None,
+        text: format!("{first}\n\nnext[^1]\n\n[^1]: second-note"),
+        attachments: vec![],
+    };
+    let md = render(&history, &ExportOptions::default(), En);
+    let mut labels = Vec::new();
+    let mut notes = Vec::new();
+    for event in Parser::new_ext(&md, Options::ENABLE_FOOTNOTES) {
+        match event {
+            Event::FootnoteReference(label) => labels.push(label),
+            Event::Start(Tag::FootnoteDefinition(label)) => notes.push(label),
+            _ => {}
+        }
+    }
+    assert_eq!(labels.len(), 2, "{md}");
+    assert_ne!(labels[0], labels[1]);
+    assert_eq!(labels, notes);
 }

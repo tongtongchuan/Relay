@@ -267,7 +267,11 @@ pub fn map_item(turn_id: &str, item: &ThreadItem, created_at: i64) -> TimelineIt
 
 fn map_item_kind(item: &ThreadItem) -> TimelineItemKind {
     match item {
-        ThreadItem::UserMessage { id, content, .. } => {
+        ThreadItem::UserMessage {
+            id,
+            content,
+            client_id,
+        } => {
             let mut text_parts = Vec::new();
             let mut attachments = Vec::new();
             for (index, input) in content.iter().flatten().enumerate() {
@@ -313,6 +317,7 @@ fn map_item_kind(item: &ThreadItem) -> TimelineItemKind {
             files.reverse();
             files.append(&mut attachments);
             TimelineItemKind::UserMessage {
+                client_id: client_id.clone(),
                 text,
                 attachments: files,
             }

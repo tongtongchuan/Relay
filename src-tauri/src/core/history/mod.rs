@@ -46,6 +46,7 @@ impl From<&protocol::Turn> for TurnBoundary {
 pub struct HistorySnapshot {
     pub thread_id: String,
     pub title: String,
+    pub title_is_explicit: bool,
     pub captured_at_ms: i64,
     pub running: bool,
     // Keep even empty turns. An item's turn_id, not a timestamp, identifies its boundary.
@@ -117,7 +118,9 @@ impl HistorySnapshot {
                     .as_ref()
                     .is_some_and(|id| final_plans.contains(id) && item.id == temporary_plan_id(id))
         });
-        let title = title.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| {
+        let title = title.filter(|s| !s.trim().is_empty());
+        let title_is_explicit = title.is_some();
+        let title = title.unwrap_or_else(|| {
             ordered
                 .iter()
                 .find_map(|item| match &item.kind {
@@ -129,6 +132,7 @@ impl HistorySnapshot {
         Ok(Self {
             thread_id: thread_id.to_owned(),
             title,
+            title_is_explicit,
             captured_at_ms,
             running,
             turns,
@@ -177,6 +181,7 @@ impl HistorySnapshot {
         self.captured_at_ms = live.captured_at_ms;
         self.running = true;
         self.title = live.title;
+        self.title_is_explicit = live.title_is_explicit;
         Ok(self)
     }
 }

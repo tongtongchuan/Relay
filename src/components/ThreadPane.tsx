@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { useRef, lazy, Suspense, useCallback, useEffect, useState } from "react";
 import {
   ChevronRight,
   FileWarning,
@@ -26,7 +26,7 @@ import type {
 import { invalidateLocations, queryKeys, useArchivedHistoryQuery, useCodexDefaultsQuery, useProjectLocationQuery } from "../lib/queries";
 import { useAppStore } from "../stores/appStore";
 import { isActiveTurnStatus, useThreadStore, type ThreadReplica } from "../stores/threadStore";
-import { Composer } from "./Composer";
+import { Composer, type ComposerHandle } from "./Composer";
 import { ThreadHeader } from "./ThreadHeader";
 import type { TimelineProps } from "./Timeline";
 import { Banner } from "./ui/Banner";
@@ -117,6 +117,7 @@ export function ThreadPane({
   onOpenProjectSettings,
 }: ThreadPaneProps) {
   const { t } = useI18n();
+  const composer = useRef<ComposerHandle>(null);
   const activeThreadId = useAppStore((state) => state.activeThreadId);
   const destination = useAppStore((state) => state.destination);
   const activeSubagent = useAppStore((state) => state.activeSubagent);
@@ -335,6 +336,11 @@ export function ThreadPane({
         <Timeline
           key={snapshot.threadId}
           visit={{ threadId: snapshot.threadId, saved: session?.session.readingState ?? null }}
+          onReference={snapshot.readOnly ? undefined : (row) => composer.current?.addReference({
+            ...row, threadId: snapshot.threadId, title: snapshot.title || session?.title || "",
+            titleIsExplicit: !!snapshot.title?.trim(),
+            projectName: project?.displayName ?? null,
+          })}
           snapshot={snapshot}
           onFork={snapshot.readOnly ? undefined : (point) => actions.forkThread(snapshot.threadId, point)}
           onRefreshHistory={() => actions.resyncThread(snapshot.threadId)}
@@ -352,6 +358,8 @@ export function ThreadPane({
         {!snapshot.readOnly ? (
           <Composer
             key={`thread:${snapshot.threadId}`}
+            ref={composer}
+            projectName={project?.displayName}
             target={sessionTarget(snapshot.threadId)}
             draft={draft}
             snapshot={composerSnapshot}
@@ -418,6 +426,7 @@ export function ThreadPane({
           )}
           <Composer
             key={`draft:${project?.id ?? "independent"}`}
+            projectName={project?.displayName}
             target={target}
             snapshot={null}
             draft={draft}

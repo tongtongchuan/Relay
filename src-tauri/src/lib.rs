@@ -19,6 +19,9 @@ use crate::shell::state::AppState;
 pub fn specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new()
         .dangerously_cast_bigints_to_number()
+        .constant("MAX_INPUT_CHARS", core::references::MAX_INPUT_CHARS as u32)
+        .constant("REFERENCE_LANGUAGE", core::references::REFERENCE_LANGUAGE)
+        .constant("REFERENCE_HEADERS", core::references::reference_headers())
         .constant("SEARCH_PAGE_SIZE", core::search::SEARCH_PAGE_SIZE)
         .constant("FIND_PAGE_SIZE", core::search::FIND_PAGE_SIZE)
         .constant(
@@ -50,6 +53,9 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             shell::commands::search_index,
             shell::commands::thread_find,
             shell::commands::thread_history,
+            shell::commands::reference_messages,
+            shell::commands::reference_preview,
+            shell::commands::reference_links,
             shell::export::thread_export,
             shell::commands::thread_start,
             shell::commands::thread_resync,

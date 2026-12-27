@@ -4,7 +4,7 @@ use pulldown_cmark::{Event, LinkType, Options, Parser, Tag};
 
 /// The timeline parses each message separately. Scope the labels that the
 /// Markdown parser resolved and display raw HTML literally, as in Relay.
-pub(super) fn scope(source: &str, number: usize) -> Cow<'_, str> {
+pub(super) fn scope(source: &str, number: impl std::fmt::Display) -> Cow<'_, str> {
     if !source.contains('<') && !source.contains("]:") {
         return Cow::Borrowed(source);
     }

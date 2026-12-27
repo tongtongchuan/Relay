@@ -17,12 +17,21 @@ export const trimSearch = (text: string) => text.replace(/^\p{White_Space}+|\p{W
 const compact = (text: string) => text.replace(/\p{White_Space}/gu, "");
 const textNode = (value: string): Node => ({ type: "text", value });
 
-export function highlightMatch(hit: SearchHit) {
+export function highlightMatch(hit: SearchHit & { fromReference?: boolean; includeReferenceBlocks?: boolean }) {
   return () => (tree: unknown) => {
     const runs: { node: Node; start: number; value: string }[] = [];
     let visible = "";
     function read(node: Node) {
       if (node.properties?.dataFootnoteBackref != null || node.properties?.id === "footnote-label") return;
+      // Picker offsets count visible prose and task state, excluding older
+      // reference blocks. Find offsets still include their searchable text.
+      if (hit.fromReference) {
+        if (!hit.includeReferenceBlocks && node.properties?.["data-reference-block"]) return;
+        if (node.tagName === "input" && node.properties?.type === "checkbox") {
+          visible += node.properties.checked ? "[x]" : "[]";
+          return;
+        }
+      }
       const value = node.type === "text" || node.type === "raw" ? node.value
         : node.tagName === "img" ? String(node.properties?.alt ?? "") : undefined;
       if (value) {

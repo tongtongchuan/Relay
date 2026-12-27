@@ -43,8 +43,8 @@ use crate::core::model::{
     DraftInput, ModelInfo, PendingRequest, PendingRequestKind, PendingResponse, QueuedMessage,
     SendOutcome, Session, SessionLocation, SessionScope, ThreadGoal, ThreadLifecycleStatus,
     ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem, TimelineItemKind,
-    validate_reference_delivery,
 };
+use crate::core::references;
 use crate::store::Store;
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -559,13 +559,14 @@ impl RuntimeService {
     ) -> CoreResult<ThreadSnapshot> {
         let text = input.text.trim();
         let attachments = input.attachments.as_slice();
-        validate_message(text, attachments)?;
+        let message = references::compose(text, &input.references)?;
+        validate_message(&message, attachments)?;
         if self.inner.shutdown_in_progress.load(Ordering::SeqCst) {
             return Err(shutting_down_error());
         }
         let shutdown_epoch = self.inner.shutdown_epoch.load(Ordering::SeqCst);
         let mut shutdown_cancel = self.inner.shutdown_cancel.subscribe();
-        if is_compact(text, attachments) {
+        if is_compact(&message, attachments) {
             return Err(CoreError::invalid_request(
                 "Start the thread before running /compact",
             ));
@@ -575,7 +576,9 @@ impl RuntimeService {
                 "Cannot start an existing conversation",
             ));
         }
-        validate_reference_delivery(&input.references)?;
+        if !input.references.is_empty() {
+            references::check_length(&message, attachments)?;
+        }
         if matches!(target, ConversationTarget::NewIndependent) {
             return self
                 .start_independent(input, shutdown_epoch, revision)
@@ -701,7 +704,7 @@ impl RuntimeService {
         runtime.spawn_event_loop();
 
         match runtime
-            .start_turn_locked(text, attachments, plan_support)
+            .start_turn_locked(&message, attachments, &input.references, plan_support)
             .await
         {
             Ok(_) => {

@@ -15,6 +15,7 @@ import {
   Minimize2,
   Paperclip,
   Plug,
+  Quote,
   Terminal,
   Wrench,
 } from "lucide-react";
@@ -23,11 +24,14 @@ import { useTimelinePosition, type TimelineVisit } from "../hooks/useTimelinePos
 import { useFind } from "../hooks/useSearch";
 import { FindBar } from "./FindBar";
 import { useI18n } from "../i18n";
+import { REFERENCE_LANGUAGE } from "../lib/ipc";
+import { useAppStore } from "../stores/appStore";
 import { cn } from "../lib/cn";
 import { formatDuration, prettyJson, timestampToMs } from "../lib/format";
 import type {
   Attachment,
   ForkPoint,
+  ReferenceSnapshot,
   PendingResponse,
   SearchHit,
   ThreadSnapshot,
@@ -37,12 +41,15 @@ import { DiffStats, FileDiffView } from "./FileDiffView";
 import { ForkDialog, type ForkSelection } from "./ForkDialog";
 import { MarkdownText } from "./MarkdownText";
 import { PendingRequestCard } from "./PendingRequestCard";
-import { CopyButton } from "./ui/CopyButton";
+import { messageText, useMessageSelection } from "../hooks/useMessageSelection";
+import { SentSources } from "./References";
 import { Button } from "./ui/Button";
+import { CopyButton } from "./ui/CopyButton";
 import { Badge, type StatusTone } from "./ui/Status";
 
 export interface TimelineProps {
   visit?: TimelineVisit;
+  onReference?: (row: Omit<ReferenceSnapshot, "title" | "projectName" | "threadId">) => void;
   snapshot: Pick<ThreadSnapshot, "items" | "pendingRequests" | "activeTurnId" | "goal">;
   onFork?: (point: ForkPoint) => Promise<ThreadSnapshot>;
   onRefreshHistory?: () => Promise<ThreadSnapshot>;
@@ -82,6 +89,7 @@ function CollapsibleCard({
   meta,
   actions,
   defaultOpen = false,
+  keepMounted = false,
   reveal,
   children,
   testId,
@@ -93,6 +101,7 @@ function CollapsibleCard({
   meta?: ReactNode;
   actions?: ReactNode;
   defaultOpen?: boolean;
+  keepMounted?: boolean;
   reveal?: SearchHit;
   children: ReactNode;
   testId?: string;
@@ -128,11 +137,18 @@ function CollapsibleCard({
         </button>
         {actions ? <div className="shrink-0 pr-2">{actions}</div> : null}
       </div>
-      {open ? (
-        <div className={cn("relay-fade-in pl-[26px]", !files && "pt-1 pb-2")}>{children}</div>
+      {open || keepMounted ? (
+        <div hidden={!open} className={cn("relay-fade-in pl-[26px]", !files && "pt-1 pb-2")}>{children}</div>
       ) : null}
     </div>
   );
+}
+
+function attachmentName(attachment: Attachment) {
+  const value = attachment.name || attachment.path;
+  if (/^(data|blob):/i.test(value)) return "";
+  const path = /^https?:\/\//i.test(value) ? value.split(/[?#]/)[0] : value;
+  return path.split(/[\\/]/).pop() || "";
 }
 
 function AttachmentChips({ attachments, hit }: { attachments: Attachment[]; hit?: SearchHit }) {
@@ -140,7 +156,7 @@ function AttachmentChips({ attachments, hit }: { attachments: Attachment[]; hit?
   return (
     <div className="flex flex-wrap gap-1.5">
       {attachments.map((attachment, index) => {
-        const name = attachment.name || attachment.path.split(/[\\/]/).pop() || "";
+        const name = attachmentName(attachment);
         return (
           <span
             key={attachment.id}
@@ -174,7 +190,7 @@ function TimelineItemView({
     case "userMessage":
       return (
         <div className="ml-auto w-fit max-w-[86%] space-y-2 max-lg:max-w-[90%] rounded-2xl border border-line bg-rail/70 px-4 py-2.5 text-[15px] leading-[1.75]">
-          {kind.text && <MarkdownText hit={hit?.attachmentIndex == null ? hit : undefined} text={kind.text} onOpenUrl={onOpenUrl} />}
+          {kind.text && <MarkdownText userMessage hit={hit?.attachmentIndex == null ? hit : undefined} text={kind.text} onOpenUrl={onOpenUrl} />}
           <AttachmentChips hit={hit} attachments={kind.attachments} />
         </div>
       );
@@ -347,6 +363,7 @@ function TimelineItemView({
           icon={ListTodo}
           title={t("timeline.plan")}
           defaultOpen
+          keepMounted
           testId={`plan-${item.id}`}
         >
           <MarkdownText hit={hit?.attachmentIndex == null ? hit : undefined} text={kind.text} onOpenUrl={onOpenUrl} />
@@ -480,13 +497,14 @@ const messageTime = new Intl.DateTimeFormat(undefined, {
 });
 
 export function Timeline({
-  snapshot, visit, onOpenSubagent, onRespond, onOpenUrl, onFork, onRefreshHistory, forkBusy, sharedFolder,
+  snapshot, visit, onReference, onOpenSubagent, onRespond, onOpenUrl, onFork, onRefreshHistory, forkBusy, sharedFolder,
 }: TimelineProps) {
   const { t } = useI18n();
   const [selection, setSelection] = useState<ForkSelection | null>(null);
   const find = useFind(visit?.threadId);
   const { scrollerRef, showLatest, scrollToLatest, highlight, divider, automatic, history, hit } =
     useTimelinePosition(visit, snapshot.items, snapshot.activeTurnId, find.hit);
+  const selected = useMessageSelection(scrollerRef);
   const latest = t(automatic ? "timeline.newMessages" : "timeline.latest");
 
   const respond =
@@ -530,17 +548,36 @@ export function Timeline({
             const forkLabel = blocked ?? t(`fork.${mode}`);
             const start = !user && item.kind.type !== "contextCompaction" &&
               (!previous || previous.kind.type === "userMessage" || previous.turnId !== item.turnId);
-            const end = !next || next.kind.type === "userMessage" || next.turnId !== item.turnId;
+            const { kind } = item;
+            const quotable = kind.type === "userMessage" || kind.type === "assistantMessage" || kind.type === "plan";
+            const key = JSON.stringify([item.turnId, item.id]);
+            const excerpt = selected?.id === key ? selected.excerpt : undefined;
+            const names = kind.type === "userMessage" ? kind.attachments.map(attachmentName).filter(Boolean) : [];
+            const copy = quotable ? [kind.text, ...names].filter(Boolean).join("\n") : "";
+            const quote = onReference && item.turnId && quotable ? (row: Element) => {
+              const text = [messageText(row), ...names].filter(Boolean).join("\n");
+              if (!excerpt && !text) {
+                useAppStore.getState().showToast(t("reference.empty"), "error");
+                return;
+              }
+              onReference({
+                position: { turnId: item.turnId!, itemId: item.id },
+                author: user ? "user" : kind.type === "plan" ? "plan" : "assistant",
+                ...(excerpt ?? { text, selection: null, compactStart: null }),
+              });
+              window.getSelection()?.removeAllRanges();
+            } : undefined;
             return (
               <article
-                key={JSON.stringify([item.turnId, item.id])}
+                key={key}
+                data-quote-id={quotable ? key : undefined}
                 data-timeline-index={index}
                 data-highlighted={index === highlight || undefined}
                 data-testid={`timeline-item-${item.id}`}
                 aria-label={user ? t("timeline.userMessage") : undefined}
                 title={user && item.createdAt > 0 ? messageTime.format(timestampToMs(item.createdAt)) : undefined}
                 className={cn(
-                  "reveal-row min-w-0",
+                  "reveal-row relative min-w-0",
                   index === highlight && "rounded-lg bg-accent-soft outline-2 outline-offset-4 outline-accent",
                   (item.kind.type === "assistantMessage" || item.kind.type === "plan") && "text-[15px] leading-[1.8]",
                   previous && (user || start) && "mt-5",
@@ -567,12 +604,22 @@ export function Timeline({
                   onOpenSubagent={onOpenSubagent}
                   onOpenUrl={onOpenUrl}
                 />
-                {(end && reply) || (onFork && (user || reply)) ? (
-                  <div className={cn("row-tools mt-1 flex w-fit", user ? "ml-auto -mr-1.5" : "-ml-1.5")}>
-                    {end && item.kind.type === "assistantMessage" && (
-                      <CopyButton label={t("timeline.copy")} text={item.kind.text} />
-                    )}
-                    {onFork && (
+                {kind.type === "userMessage" && kind.clientId && kind.text.includes(REFERENCE_LANGUAGE) && visit &&
+                  <div className="flex max-h-28 flex-wrap justify-end overflow-y-auto">
+                    <SentSources threadId={visit.threadId} clientId={kind.clientId} text={kind.text} />
+                  </div>}
+                {(copy || (onFork && user)) && <div className="mt-1 h-7">
+                  <div className={cn("flex w-fit items-center gap-1",
+                    excerpt ? "rounded-lg border border-line bg-panel shadow-sm" : "row-tools",
+                    excerpt && selected?.placement ? "absolute z-10" : user ? "ml-auto" : "-ml-1.5")}
+                    style={excerpt ? selected?.placement : undefined} onMouseDown={(event) => event.preventDefault()}>
+                    {copy && <CopyButton label={t(excerpt ? "reference.copySelection" : user ? "reference.copyUser" :
+                      kind.type === "plan" ? "reference.copyPlan" : "timeline.copy")} text={excerpt?.text ?? copy} />}
+                    {quote && <Button size="xs" variant="ghost" icon={Quote}
+                      onClick={(event) => quote(event.currentTarget.closest("article")!)}>
+                      {t(excerpt ? "reference.selection" : "reference.quote")}
+                    </Button>}
+                    {!excerpt && onFork && (user || reply) && (
                       <Button
                         variant="ghost" size="icon-sm" className="text-muted"
                         title={forkLabel} aria-label={forkLabel} disabled={!!blocked}
@@ -582,7 +629,7 @@ export function Timeline({
                       </Button>
                     )}
                   </div>
-                ) : null}
+                </div>}
               </article>
             );
           })}

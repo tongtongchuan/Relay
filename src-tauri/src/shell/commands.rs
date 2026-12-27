@@ -13,10 +13,10 @@ use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{
     AppInfo, AppSettings, Attachment, CodexDefaults, CodexProbe, CollaborationModeInfo,
     ConversationTarget, DeliveryIntent, Draft, DraftInput, FileSearchResult, ForkPoint, ModelInfo,
-    PendingResponse, Project, ProjectAddResult, ProjectSettingsUpdate, ReadingState, SendOutcome,
-    Session, SessionLocation, SessionScope, SessionSummary, SettingsUpdate, SidebarChange,
-    SubmissionId, ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem,
-    UpdateCheckResult,
+    PendingResponse, Project, ProjectAddResult, ProjectSettingsUpdate, ReadingState,
+    ReferenceSnapshot, SendOutcome, Session, SessionLocation, SessionScope, SessionSummary,
+    SettingsUpdate, SidebarChange, SubmissionId, ThreadGoal, ThreadOptions, ThreadOptionsUpdate,
+    ThreadSnapshot, TimelineItem, UpdateCheckResult,
 };
 use crate::core::search::{FindPage, SearchAction, SearchPage, SearchRequest};
 
@@ -200,6 +200,33 @@ pub async fn thread_find(
     offset: u32,
 ) -> CoreResult<FindPage> {
     state.core.find_in_thread(&thread_id, &query, offset).await
+}
+
+#[tauri::command]
+pub async fn reference_messages(
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> CoreResult<Vec<ReferenceSnapshot>> {
+    state.core.reference_messages(&thread_id).await
+}
+
+#[tauri::command]
+pub fn reference_preview(input: DraftInput) -> CoreResult<String> {
+    let message = crate::core::references::compose(input.text.trim(), &input.references)?;
+    Ok(crate::core::references::outgoing_text(
+        &message,
+        &input.attachments,
+    ))
+}
+
+#[tauri::command]
+pub fn reference_links(
+    state: State<'_, AppState>,
+    thread_id: String,
+    client_id: String,
+    text: String,
+) -> CoreResult<Vec<ReferenceSnapshot>> {
+    state.core.reference_links(&thread_id, &client_id, &text)
 }
 
 #[tauri::command]

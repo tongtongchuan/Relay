@@ -79,18 +79,19 @@ impl ForkPlan {
         }
 
         let (include_turn, draft) = match (&item.kind, point.boundary) {
-            (TimelineItemKind::UserMessage { text, attachments }, ForkBoundary::BeforeInput)
-                if offset == 0 && (!text.is_empty() || !attachments.is_empty()) =>
-            {
-                (
-                    false,
-                    Some(DraftInput {
-                        text: text.clone(),
-                        attachments: attachments.clone(),
-                        ..Default::default()
-                    }),
-                )
-            }
+            (
+                TimelineItemKind::UserMessage {
+                    text, attachments, ..
+                },
+                ForkBoundary::BeforeInput,
+            ) if offset == 0 && (!text.is_empty() || !attachments.is_empty()) => (
+                false,
+                Some(DraftInput {
+                    text: text.clone(),
+                    attachments: attachments.clone(),
+                    ..Default::default()
+                }),
+            ),
             (TimelineItemKind::AssistantMessage { text }, ForkBoundary::ThroughReply)
                 if first + offset == last && !text.is_empty() =>
             {

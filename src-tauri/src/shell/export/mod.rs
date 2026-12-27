@@ -31,6 +31,7 @@ pub async fn thread_export(
 ) -> CoreResult<bool> {
     let history = state.core.read_history(&thread_id).await?;
     let language = *state.language.read();
+    let core = state.core.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let title = markdown::title(&history, language);
         let picked = app
@@ -60,7 +61,15 @@ pub async fn thread_export(
             },
             |out| {
                 use std::io::Write;
-                out.write_all(markdown::render(&history, &options, language).as_bytes())
+                out.write_all(
+                    markdown::render(&history, &options, language, |id, text| {
+                        // Source titles are local metadata. If absent, the excerpt
+                        // in the target still stands alone. Never read the source.
+                        core.reference_links(&thread_id, id, text)
+                            .unwrap_or_default()
+                    })
+                    .as_bytes(),
+                )
             },
         )?;
         Ok(saved)

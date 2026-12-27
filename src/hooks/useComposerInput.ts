@@ -230,8 +230,11 @@ class ComposerInput {
           this.writes = this.writes.then(() => { this.displaced.add(previous); });
         }
         input = {
-          text: input.text, attachments: input.attachments,
-          selection: input.selection, references: input.references,
+          text: input.text, attachments: input.attachments, selection: input.selection,
+          // An edit during delivery starts another message. Only explicit
+          // reference changes belong to that new draft.
+          references: previous === this.submitting && input.references === previous?.references
+            ? undefined : input.references,
         };
         break;
     }

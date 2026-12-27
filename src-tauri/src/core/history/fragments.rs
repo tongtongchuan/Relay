@@ -5,6 +5,7 @@ use std::ops::Range;
 use super::HistorySnapshot;
 use crate::codex::mapping::display_name;
 use crate::core::model::{Attachment, TimelineItemKind};
+use crate::core::references::{MessagePart, user_parts};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FragmentKind {
@@ -84,13 +85,21 @@ impl HistorySnapshot {
     /// Positive allowlist shared by indexing and quotation. This does not
     /// traverse links, attachments, tool payloads or referenced conversations.
     pub fn fragments(&self) -> Vec<Fragment<'_>> {
+        self.display_fragments(false)
+    }
+
+    // Keep search offsets compatible with the existing index. Quoting
+    // also needs a textual representation of visible checkbox state.
+    pub(crate) fn display_fragments(&self, quoting: bool) -> Vec<Fragment<'_>> {
         let mut fragments = Vec::new();
         for (item_index, item) in self.items.iter().enumerate() {
             let Some(turn_id) = item.turn_id.as_deref() else {
                 continue;
             };
             let (kind, role, text, attachments) = match &item.kind {
-                TimelineItemKind::UserMessage { text, attachments } => (
+                TimelineItemKind::UserMessage {
+                    text, attachments, ..
+                } => (
                     FragmentKind::UserMessage,
                     Role::User,
                     text,
@@ -102,7 +111,7 @@ impl HistorySnapshot {
                 TimelineItemKind::Plan { text } => (FragmentKind::Plan, Role::Codex, text, &[][..]),
                 _ => continue,
             };
-            let (display, spans) = visible_text(text);
+            let (display, spans) = visible_text(text, kind == FragmentKind::UserMessage, quoting);
             if !display.trim().is_empty() {
                 fragments.push(Fragment {
                     thread_id: &self.thread_id,
@@ -144,19 +153,53 @@ impl HistorySnapshot {
 
 // GFM numbers notes by first use, then displays just the referenced
 // definitions at the end. Keep their original offsets when moving them.
-fn reading_order(source: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>)> {
+fn reading_order(
+    source: &str,
+    user: bool,
+    quoting: bool,
+) -> impl Iterator<Item = (Event<'_>, Range<usize>)> {
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_FOOTNOTES;
-    let mut body = Parser::new_ext(source, options).into_offset_iter();
+    // Parse each question separately, but resolve the numbered notes once
+    // for the whole message, in first-use order after the last question.
+    let parts = if user {
+        user_parts(source)
+    } else {
+        vec![MessagePart::Markdown(0..source.len())]
+    };
+    let mut body = parts
+        .into_iter()
+        .enumerate()
+        .flat_map(move |(scope, part)| {
+            let (markdown, literal) = match part {
+                MessagePart::Markdown(range) => (Some(range), None),
+                MessagePart::Reference { body, .. } => (None, (!quoting).then_some(body)),
+            };
+            let parsed = markdown.into_iter().flat_map(move |range| {
+                let base = range.start;
+                Parser::new_ext(&source[range], options)
+                    .into_offset_iter()
+                    .map(move |(event, span)| (event, base + span.start..base + span.end))
+            });
+            let quoted = literal.into_iter().flat_map(move |range| {
+                [
+                    (Event::Text(source[range.clone()].into()), range.clone()),
+                    (Event::End(TagEnd::CodeBlock), range.end..range.end),
+                ]
+            });
+            parsed
+                .chain(quoted)
+                .map(move |(event, range)| (scope, event, range))
+        });
     let mut definitions = HashMap::new();
     let mut pending = VecDeque::new();
     let mut numbers = HashMap::new();
     let mut note = VecDeque::new();
     std::iter::from_fn(move || {
         loop {
-            let Some((event, range)) = body.next().or_else(|| note.pop_front()) else {
+            let Some((scope, event, range)) = body.next().or_else(|| note.pop_front()) else {
                 let label = pending.pop_front()?;
                 note = definitions.remove(&label).unwrap_or_default();
                 continue;
@@ -165,14 +208,16 @@ fn reading_order(source: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>)
                 Event::Start(Tag::FootnoteDefinition(label)) => {
                     let contents = body
                         .by_ref()
-                        .take_while(|(event, _)| {
+                        .take_while(|(_, event, _)| {
                             !matches!(event, Event::End(TagEnd::FootnoteDefinition))
                         })
                         .collect();
-                    definitions.entry(label.to_lowercase()).or_insert(contents);
+                    definitions
+                        .entry((scope, label.to_lowercase()))
+                        .or_insert(contents);
                 }
                 Event::FootnoteReference(label) => {
-                    let key = label.to_lowercase();
+                    let key = (scope, label.to_lowercase());
                     let next = numbers.len() + 1;
                     let number = numbers.entry(key.clone()).or_insert_with(|| {
                         pending.push_back(key);
@@ -186,11 +231,11 @@ fn reading_order(source: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>)
     })
 }
 
-fn visible_text(source: &str) -> (String, Vec<TextSpan>) {
+fn visible_text(source: &str, user: bool, quoting: bool) -> (String, Vec<TextSpan>) {
     let mut display = String::new();
     let mut spans = Vec::new();
     let mut separator = None;
-    for (event, mut range) in reading_order(source) {
+    for (event, mut range) in reading_order(source, user, quoting) {
         let inline_code = matches!(event, Event::Code(_));
         let text = match event {
             // Match remark-gfm's singleTilde: false. pulldown-cmark reports
@@ -206,9 +251,19 @@ fn visible_text(source: &str) -> (String, Vec<TextSpan>) {
                 }
                 "~".into()
             }
+            Event::TaskListMarker(checked) if quoting => {
+                if checked {
+                    "[x] ".into()
+                } else {
+                    "[ ] ".into()
+                }
+            }
             Event::Code(value) => value,
             Event::Text(value) | Event::Html(value) | Event::InlineHtml(value) => value,
             Event::SoftBreak | Event::HardBreak => "\n".into(),
+            // Flush the preceding cell or row separator even if this cell
+            // contains no text. A leading empty cell still occupies a column.
+            Event::Start(Tag::TableCell) => "".into(),
             Event::End(TagEnd::TableCell) => {
                 separator = Some('\t');
                 continue;
@@ -228,8 +283,7 @@ fn visible_text(source: &str) -> (String, Vec<TextSpan>) {
             _ => continue,
         };
         if let Some(sep) = separator.take()
-            && !display.is_empty()
-            && !display.ends_with('\n')
+            && (sep == '\t' || (!display.is_empty() && !display.ends_with('\n')))
         {
             display.push(sep);
         }

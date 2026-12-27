@@ -405,27 +405,55 @@ pub struct TextSelection {
     pub focus: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum ReferenceAuthor {
+    User,
+    Assistant,
+    Plan,
+}
+
+impl ReferenceAuthor {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::Plan => "plan",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ReferenceAttachment {
+    /// UTF-16 offsets in the picker's joined body, before selecting an excerpt.
+    pub start: u32,
+    pub end: u32,
+    pub index: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ReferenceSnapshot {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_spans: Vec<ReferenceAttachment>,
+    /// Timeline selections can include earlier blocks omitted by the picker.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_reference_blocks: bool,
+    #[serde(default)]
+    pub title: String,
+    /// Only explicit names are safe to include in a destination export.
+    /// Older snapshots may contain the first line of a private message.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub title_is_explicit: bool,
+    pub project_name: Option<String>,
+    /// Rendered selection offset excluding whitespace, as in SearchHit.
+    pub compact_start: Option<u32>,
     pub thread_id: String,
     pub position: ItemPosition,
     pub selection: Option<TextSelection>,
-    pub author: String,
+    pub author: ReferenceAuthor,
     pub text: String,
-}
-
-/// Never acknowledge a message after silently dropping a reference.
-pub(crate) fn validate_reference_delivery(
-    references: &[ReferenceSnapshot],
-) -> super::errors::CoreResult<()> {
-    if references.is_empty() {
-        Ok(())
-    } else {
-        Err(super::errors::CoreError::invalid_request(
-            "Reference delivery is not available",
-        ))
-    }
 }
 
 /// Serialized as a canonical hyphenated UUID in IPC, drafts and receipt keys.
@@ -749,6 +777,8 @@ pub struct SubAgentState {
 #[serde(rename_all_fields = "camelCase")]
 pub enum TimelineItemKind {
     UserMessage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_id: Option<String>,
         text: String,
         attachments: Vec<Attachment>,
     },

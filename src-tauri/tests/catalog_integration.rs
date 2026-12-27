@@ -247,7 +247,7 @@ async fn projects_remove_hides_sessions_and_readd_restores_them() {
     let db_path = temp.path().join("relay.sqlite");
 
     let store = Arc::new(Store::open(&db_path).unwrap());
-    assert_eq!(store.schema_version().unwrap(), 3);
+    assert_eq!(store.schema_version().unwrap(), 4);
     let codex = Arc::new(FakeCodex::default());
     let sink = Arc::new(RecordingSink::default());
     let service = new_service(store.clone(), codex.clone(), sink.clone());
@@ -327,7 +327,7 @@ async fn projects_remove_hides_sessions_and_readd_restores_them() {
     drop(store);
 
     let reopened = Store::open(&db_path).unwrap();
-    assert_eq!(reopened.schema_version().unwrap(), 3);
+    assert_eq!(reopened.schema_version().unwrap(), 4);
     assert_eq!(reopened.list_projects().unwrap().len(), 1);
     assert_eq!(reopened.list_queue("thread-1").unwrap().len(), 1);
     assert_eq!(
@@ -1025,10 +1025,16 @@ fn drafts_are_isolated_across_targets_and_snapshots_survive_restart() {
         focus: 2,
     };
     let reference = ReferenceSnapshot {
+        attachment_spans: Vec::new(),
+        include_reference_blocks: false,
+        title: "Source".into(),
+        title_is_explicit: true,
+        project_name: None,
+        compact_start: Some(1),
         thread_id: "one".into(),
         position,
         selection: Some(selection.clone()),
-        author: "user".into(),
+        author: relay_lib::core::model::ReferenceAuthor::User,
         text: "excerpt".into(),
     };
     let targets = [

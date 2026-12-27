@@ -80,7 +80,7 @@ export function useComposerInteraction(
   async function submit(intent: Delivery = "send", options?: DraftOptions) {
     const { text, attachments } = input.value;
     const trimmed = text.trim();
-    if (archived || (!trimmed && !attachments.length)) return false;
+    if (archived || (!trimmed && !attachments.length && !input.value.references?.length)) return false;
 
     const compact = trimmed === "/compact" && !attachments.length && !input.value.references?.length;
     if (compact) {
