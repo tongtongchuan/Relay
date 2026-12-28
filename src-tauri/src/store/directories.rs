@@ -336,14 +336,7 @@ impl Store {
     }
 
     pub(super) fn check_working_path(conn: &Connection, path: &std::path::Path) -> CoreResult<()> {
-        let root = conn
-            .query_row(
-                "SELECT value FROM settings WHERE key='independent_root'",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .map(Into::into);
+        let root = super::independent::configured_root(conn)?.map(Into::into);
         let database_dir = conn
             .path()
             .and_then(|p| std::path::Path::new(p).parent().map(ToOwned::to_owned));

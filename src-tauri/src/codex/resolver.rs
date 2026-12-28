@@ -527,6 +527,10 @@ if arg == "app-server":
             print(json.dumps(response), flush=True)
         elif alternate.is_dir() and message.get("method") == "initialized":
             (alternate / "initialized").touch()
+        elif message.get("method") == "turn/start":
+            pathlib.Path(__file__).with_name("received").touch()
+            result = {"turn": {"id": "fresh", "items": [], "status": "inProgress"}}
+            print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
         elif message.get("method") == "thread/read":
             error = {"code": -32004, "message": "thread not found"}
             print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "error": error}), flush=True)
@@ -869,5 +873,82 @@ sys.exit(2)
         assert_eq!(core.list_projects().await.unwrap().len(), 1);
         assert_eq!(core.probe().await.unwrap().status, CodexProbeStatus::Error);
         assert_eq!(std::fs::read_to_string(trace).unwrap(), "");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rereview_live_server_checks_its_alias_and_can_retry_after_restore() {
+        use crate::codex::{ProcessCodexEngine, transport::RequestFailure};
+        use crate::store::{Store, home::Selection};
+
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let cli = tempfile::tempdir().unwrap();
+        let wrapper = fake_codex_executable(cli.path());
+        let alias = cli.path().join("alternate-profile");
+        std::os::unix::fs::symlink(home.path(), &alias).unwrap();
+        let store =
+            Store::open_desktop(data.path(), Selection::Choose(home.path().into())).unwrap();
+        let engine =
+            ProcessCodexEngine::new().with_codex_home(store.active_home().unwrap().clone());
+        engine.set_custom_path(Some(wrapper.to_str().unwrap().into()));
+        let transport = engine.spawn_initialized(None).await.unwrap();
+
+        let send = || {
+            transport.request_with_outcome(
+                "turn/start",
+                serde_json::json!({"threadId": "first", "input": []}),
+                None,
+            )
+        };
+        std::fs::remove_file(&alias).unwrap();
+        std::fs::create_dir(&alias).unwrap();
+        assert!(
+            matches!(send().await, Err(RequestFailure::Rejected(e)) if e.code == codes::CODEX_HOME_CHANGED)
+        );
+        assert!(!cli.path().join("received").exists());
+        std::fs::remove_dir(&alias).unwrap();
+        std::os::unix::fs::symlink(home.path(), &alias).unwrap();
+        assert!(send().await.is_ok());
+        transport.close().await;
+        assert!(cli.path().join("received").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rereview_live_server_rejects_replaced_home_before_delivery() {
+        use crate::codex::engine::ProcessCodexEngine;
+        use crate::codex::transport::RequestFailure;
+        use crate::store::{Store, home::Selection};
+        let data = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let cli = tempfile::tempdir().unwrap();
+        let home = parent.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let wrapper = fake_codex_executable(cli.path());
+        let store = Store::open_desktop(data.path(), Selection::Choose(home.clone())).unwrap();
+        let engine =
+            ProcessCodexEngine::new().with_codex_home(store.active_home().unwrap().clone());
+        engine.set_custom_path(Some(wrapper.to_str().unwrap().into()));
+        let transport = engine.spawn_initialized(None).await.unwrap();
+        std::fs::rename(&home, parent.path().join("old")).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        assert_ne!(engine.probe().await.status, CodexProbeStatus::Ready);
+        let result = transport
+            .request_with_outcome(
+                "turn/start",
+                serde_json::json!({"threadId":"first","input":[{"type":"text","text":"test"}]}),
+                None,
+            )
+            .await;
+        transport.close().await;
+        assert!(
+            !cli.path().join("received").exists(),
+            "live server received turn in replacement home, acknowledged = {}",
+            result.is_ok()
+        );
+        assert!(
+            matches!(result, Err(RequestFailure::Rejected(e)) if e.code == codes::CODEX_HOME_CHANGED)
+        );
     }
 }

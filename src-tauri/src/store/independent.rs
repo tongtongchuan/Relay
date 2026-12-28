@@ -52,6 +52,30 @@ pub(super) enum Destination {
     Registration,
 }
 
+pub(super) fn configured_root(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT value FROM settings WHERE key='independent_root'",
+        [],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+fn overlap() -> CoreError {
+    CoreError::new(
+        crate::core::errors::codes::DIRECTORY_OVERLAP,
+        "Independent working folders cannot overlap",
+    )
+}
+
+fn claim_child(root: &Path, path: &Path, claimed: &mut HashSet<OsString>) {
+    if let Ok(relative) = path.strip_prefix(root)
+        && let Some(child) = relative.iter().next()
+    {
+        claimed.insert(child.to_owned());
+    }
+}
+
 /// For roots, also return child names claimed by a catalog, even when a
 /// folder has been moved or a reservation has not yet been published.
 pub(super) fn check_isolation(
@@ -72,6 +96,18 @@ pub(super) fn check_isolation(
         _ => Destination::Registration,
     };
     visit_other_catalogs(conn, CatalogCheck::Workspace, |other| {
+        // A root can contain workspaces from both homes. A workspace cannot
+        // take over the other home's root, even before its first allocation.
+        if let Some(root) = configured_root(other)? {
+            let root = Path::new(&root);
+            if matches!(destination, Destination::Root) {
+                claim_child(path, root, &mut claimed);
+            } else if root.starts_with(path)
+                || (root.is_dir() && contains(path, &root.canonicalize()?)?)
+            {
+                return Err(overlap());
+            }
+        }
         check_catalog(other, path, other_destination, &ancestors, &mut claimed)
     })?;
     Ok(claimed)
@@ -106,11 +142,8 @@ fn check_catalog(
     for row in rows {
         let (other, registered) = row?;
         let other = Path::new(&other);
-        if !working
-            && let Ok(relative) = other.strip_prefix(path)
-            && let Some(child) = relative.iter().next()
-        {
-            claimed.insert(child.to_owned());
+        if !working {
+            claim_child(path, other, claimed);
         }
         if path.starts_with(other)
             || working && other.starts_with(path)
@@ -121,10 +154,7 @@ fn check_catalog(
                     || working && contains(path, &resolved)?
             })
         {
-            return Err(CoreError::new(
-                crate::core::errors::codes::DIRECTORY_OVERLAP,
-                "Independent working folders cannot overlap",
-            ));
+            return Err(overlap());
         }
     }
     Ok(())

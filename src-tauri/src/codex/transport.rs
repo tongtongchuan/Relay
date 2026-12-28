@@ -1,8 +1,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -138,6 +138,7 @@ impl From<RequestFailure> for CoreError {
 
 pub struct Transport {
     codex_home: Option<ActiveHome>,
+    server_alias: OnceLock<String>,
     inner: Arc<TransportInner>,
 }
 
@@ -269,6 +270,7 @@ impl Transport {
         Ok(Self {
             inner,
             codex_home: config.launch.codex_home,
+            server_alias: OnceLock::new(),
         })
     }
 
@@ -290,7 +292,13 @@ impl Transport {
             .request_value("initialize", params, Some(INITIALIZE_TIMEOUT))
             .await?;
         if let Some(home) = &self.codex_home {
-            home.check_server(result["codexHome"].as_str())?;
+            let reported = result["codexHome"].as_str();
+            home.check_server(reported)?;
+            // A wrapper can supply a symlink that initially resolves to our
+            // home. Keep checking that name as well for the server's lifetime.
+            if let Some(alias) = reported.filter(|path| *path != home.info.path) {
+                let _ = self.server_alias.set(alias.to_owned());
+            }
         }
         self.notify("initialized", json!({})).await?;
         Ok(result)
@@ -302,7 +310,7 @@ impl Transport {
             "method": method,
             "params": params
         });
-        self.write_message(&message).await
+        self.write_message(&message).await.map_err(Into::into)
     }
 
     pub async fn request<T: DeserializeOwned>(
@@ -396,7 +404,7 @@ impl Transport {
         });
         if let Err(error) = self.write_message(&message).await {
             self.inner.pending.lock().remove(&id);
-            return Err(Uncertain(error));
+            return Err(error);
         }
 
         let wait = timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT);
@@ -422,7 +430,7 @@ impl Transport {
             "id": id,
             "result": result
         });
-        self.write_message(&message).await
+        self.write_message(&message).await.map_err(Into::into)
     }
 
     pub async fn respond_error(&self, id: &RpcId, code: i64, message: &str) -> CoreResult<()> {
@@ -431,7 +439,7 @@ impl Transport {
             "id": id,
             "error": { "code": code, "message": message }
         });
-        self.write_message(&message).await
+        self.write_message(&message).await.map_err(Into::into)
     }
 
     pub async fn close(&self) {
@@ -460,33 +468,39 @@ impl Transport {
         }
     }
 
-    async fn write_message(&self, message: &Value) -> CoreResult<()> {
-        let mut serialized = serde_json::to_string(message)?;
+    async fn write_message(&self, message: &Value) -> Result<(), RequestFailure> {
+        use RequestFailure::{Rejected, Uncertain};
+        let mut serialized = serde_json::to_string(message).map_err(|e| Rejected(e.into()))?;
         serialized.push('\n');
         let mut guard = self.inner.stdin.lock().await;
         let Some(stdin) = guard.as_mut() else {
-            return Err(CoreError::new(
+            return Err(Rejected(CoreError::new(
                 codes::CODEX_PROCESS_EXITED,
                 "Codex app-server stdin is closed",
-            ));
+            )));
+        };
+        // Check after waiting for other writers, while we can still guarantee
+        // that none of this message has been delivered.
+        if let Some(home) = &self.codex_home {
+            match self.server_alias.get() {
+                Some(alias) => home.check_server(Some(alias)),
+                None => home.check(),
+            }
+            .map_err(Rejected)?;
+        }
+        let io_failure = |message: &str, error: std::io::Error| {
+            Uncertain(
+                CoreError::new(codes::CODEX_PROCESS_EXITED, message).with_detail(error.to_string()),
+            )
         };
         stdin
             .write_all(serialized.as_bytes())
             .await
-            .map_err(|error| {
-                CoreError::new(
-                    codes::CODEX_PROCESS_EXITED,
-                    "Could not write to Codex app-server",
-                )
-                .with_detail(error.to_string())
-            })?;
-        stdin.flush().await.map_err(|error| {
-            CoreError::new(
-                codes::CODEX_PROCESS_EXITED,
-                "Could not flush Codex app-server input",
-            )
-            .with_detail(error.to_string())
-        })
+            .map_err(|e| io_failure("Could not write to Codex app-server", e))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|e| io_failure("Could not flush Codex app-server input", e))
     }
 }
 

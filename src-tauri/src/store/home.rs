@@ -1,14 +1,14 @@
 //! The desktop launcher needs its preferences before it can open a catalog.
 //! Attach those preferences to the selected catalog so a settings update uses
 //! one connection and a single transaction, even when it touches both scopes.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use super::{DATABASE_FILENAME, Store};
 use crate::core::directories::{
-    ActiveHome, directory_available, is_same_path, normalize_directory,
+    ActiveHome, directory_available, directory_identity, is_same_path, normalize_directory,
 };
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{CodexHome, CodexHomeSource};
@@ -171,26 +171,40 @@ impl Store {
         let prefs = global
             .path()
             .ok_or_else(|| CoreError::internal("Missing preferences path"))?;
-        let known_home = |name: &str| {
-            global
-                .prepare("SELECT 1 FROM homes WHERE path=?1")?
-                .exists([name])
-        };
+        let homes = global
+            .prepare("SELECT path FROM homes")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         let path = Path::new(&home.path);
         if !path.is_absolute() {
             return Err(invalid(&home.path));
         }
-        let registered = known_home(&home.path)?;
+        let registered = homes.contains(&home.path);
         if !registered && home.source == CodexHomeSource::Default && !path.try_exists()? {
             create_private_dir(path)?;
         }
         let canonical = normalize_directory(&home.path).map_err(|_| invalid(&home.path))?;
-        if registered && !is_same_path(&home.path, &canonical) {
+        // Saved overrides were canonicalized at selection, even when this
+        // is the first launch on that home. Never follow a later redirect.
+        let saved_custom =
+            matches!(selection, Selection::Saved) && home.source == CodexHomeSource::Custom;
+        if (registered || saved_custom)
+            && (!is_same_path(&home.path, &canonical) || path.is_symlink())
+        {
             return Err(invalid(&home.path));
         }
+        let update_spelling = saved_custom && home.path != canonical;
         home.path = canonical;
         let active = ActiveHome::pin(home.clone())?;
-        let known = registered || known_home(&home.path)?;
+        // A case-only rename can change the canonical spelling without
+        // changing the directory. Do not merge distinct case-sensitive homes.
+        let aliases: Vec<_> = homes
+            .iter()
+            .filter(|name| {
+                **name != home.path && active.matches_directory(name) && directory_available(name)
+            })
+            .collect();
+        let known = registered || homes.contains(&home.path) || !aliases.is_empty();
         let database = catalog_path(Path::new(&home.path));
         let directory = database.parent().expect("catalog has a relay directory");
         if !known && !directory.try_exists()? {
@@ -225,14 +239,19 @@ impl Store {
         // committing a recovery choice. Schema validation alone cannot do this.
         store.get_settings()?;
         let tx = store.conn.get_mut().transaction()?;
+        for alias in aliases {
+            tx.execute("DELETE FROM global.homes WHERE path=?1", [alias])?;
+        }
         tx.execute(
             "INSERT OR IGNORE INTO global.homes(path) VALUES(?1)",
             [&home.path],
         )?;
         // A failed recovery attempt must leave the previous selection intact.
         match selection {
-            Selection::Saved => {}
-            Selection::Choose(_) => write_preference(&tx, "codex_home", Some(&home.path))?,
+            Selection::Saved if !update_spelling => {}
+            Selection::Saved | Selection::Choose(_) => {
+                write_preference(&tx, "codex_home", Some(&home.path))?
+            }
             Selection::Reset => write_preference(&tx, "codex_home", None)?,
         }
         tx.commit()?;
@@ -308,9 +327,13 @@ pub(super) fn visit_other_catalogs(
     // An inherited home may be an alias of the active catalog. Compare its
     // canonical path so we never check that catalog against itself.
     let pending = configured_home(custom.as_deref())?;
-    let pending = Path::new(&pending.path)
-        .is_absolute()
-        .then(|| normalize_directory(&pending.path).unwrap_or(pending.path));
+    let pending = Path::new(&pending.path).is_absolute().then(|| {
+        if pending.source == CodexHomeSource::Custom {
+            pending.path
+        } else {
+            normalize_directory(&pending.path).unwrap_or(pending.path)
+        }
+    });
     let mut homes = conn.prepare(
         "SELECT path, 1 FROM global.homes
          UNION ALL SELECT ?1, 0 WHERE ?1 IS NOT NULL
@@ -319,6 +342,16 @@ pub(super) fn visit_other_catalogs(
     let rows = homes.query_map([pending], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
     })?;
+    // SQLite and the filesystem may report different casing for the same
+    // directory. Never reopen our own catalog to check our own reservation.
+    let mut seen = HashSet::new();
+    if let Some(current) = conn
+        .path()
+        .and_then(|p| Path::new(p).parent())
+        .and_then(Path::parent)
+    {
+        seen.insert(directory_identity(current)?.record());
+    }
     for row in rows {
         let (home, known) = row?;
         let db = catalog_path(Path::new(&home));
@@ -330,20 +363,31 @@ pub(super) fn visit_other_catalogs(
         if check == CatalogCheck::Workspace && !db.is_file() {
             continue;
         }
-        if known && !directory_available(&home) {
+        let redirected = db.is_symlink() || db.parent().is_some_and(Path::is_symlink);
+        if !known && !redirected && !db.try_exists()? {
+            continue;
+        }
+        if redirected || !directory_available(&home) {
             if check == CatalogCheck::Workspace {
                 continue;
             }
             return Err(invalid(&home));
         }
-        if db.is_symlink() || db.parent().is_some_and(Path::is_symlink) {
-            return Err(CoreError::internal("Redirected Relay database"));
-        }
-        if !known && !db.try_exists()? {
+        if !seen.insert(directory_identity(Path::new(&home))?.record()) {
             continue;
         }
-        let other = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        visit(&other)?;
+        let result = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(CoreError::from)
+            .and_then(|other| visit(&other));
+        if let Err(error) = result {
+            // Only failures reading a foreign database are recoverable. A
+            // workspace conflict in any readable catalog must still win.
+            if check == CatalogCheck::Workspace && error.code == codes::STORE_ERROR {
+                log::warn!("Skipping unreadable Relay catalog in {home}: {error}");
+                continue;
+            }
+            return Err(error);
+        }
     }
     Ok(())
 }
@@ -585,5 +629,140 @@ mod tests {
             normalize_directory(dir.to_str().unwrap()).unwrap()
         );
         assert!(catalog_path(&dir).is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rereview_first_launch_must_not_follow_redirected_saved_home() {
+        let data = tempfile::tempdir().unwrap();
+        let a = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let b = parent.path().join("selected");
+        let c = parent.path().join("unrelated");
+        fs::create_dir(&b).unwrap();
+        fs::create_dir(&c).unwrap();
+        let store = Store::open_desktop(data.path(), Selection::Choose(a.path().into())).unwrap();
+        store
+            .update_settings(&SettingsUpdate {
+                codex_home: Some(b.to_str().unwrap().into()),
+                ..Default::default()
+            })
+            .unwrap();
+        drop(store);
+        fs::rename(&b, parent.path().join("old")).unwrap();
+        std::os::unix::fs::symlink(&c, &b).unwrap();
+        let error = Store::open_desktop(data.path(), Selection::Saved)
+            .err()
+            .unwrap();
+        assert_eq!(error.code, codes::CODEX_HOME_INVALID);
+        assert!(!c.join("relay").exists());
+        // Re-selecting a symlink explicitly is allowed and saves its target.
+        let chosen = Store::open_desktop(data.path(), Selection::Choose(b)).unwrap();
+        let canonical = normalize_directory(c.to_str().unwrap()).unwrap();
+        assert_eq!(chosen.get_settings().unwrap().codex_home, Some(canonical));
+        assert!(catalog_path(&c).exists());
+    }
+
+    #[test]
+    fn rereview_recovery_unrelated_writes_in_good_home() {
+        use crate::core::model::SubmissionId;
+        let data = tempfile::tempdir().unwrap();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let store = Store::open_desktop(data.path(), Selection::Choose(b.path().into())).unwrap();
+        let root = SettingsUpdate {
+            independent_root: Some(path(&work)),
+            ..Default::default()
+        };
+        store.update_settings(&root).unwrap();
+        drop(store);
+        drop(Store::open_desktop(data.path(), Selection::Choose(a.path().into())).unwrap());
+        fs::write(catalog_path(a.path()), "").unwrap();
+        assert!(Store::open_desktop(data.path(), Selection::Saved).is_err());
+        let recovered =
+            Store::open_desktop(data.path(), Selection::Choose(b.path().into())).unwrap();
+        assert!(check_other_catalogs(&recovered.conn.lock(), work.path()).is_err());
+        recovered.update_settings(&root).unwrap();
+        let allocated = recovered
+            .allocate_directory(SubmissionId::new_v4(), "new")
+            .unwrap();
+        assert!(Path::new(&allocated.cwd).is_dir());
+        assert_eq!(fs::metadata(catalog_path(a.path())).unwrap().len(), 0);
+
+        // A broken catalog must not disable conflict checks in a healthy one.
+        drop(recovered);
+        let c = tempfile::tempdir().unwrap();
+        let third = Store::open_desktop(data.path(), Selection::Choose(c.path().into())).unwrap();
+        let overlap = third
+            .update_settings(&SettingsUpdate {
+                independent_root: Some(allocated.cwd),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(overlap.code, codes::DIRECTORY_OVERLAP);
+    }
+
+    #[test]
+    fn rereview_case_only_home_rename_does_not_recheck_own_reservation() {
+        use crate::core::model::SubmissionId;
+        let data = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let old = parent.path().join("profile");
+        let new = parent.path().join("Profile");
+        fs::create_dir(&old).unwrap();
+        let same_home = new.is_dir();
+        let store = Store::open_desktop(data.path(), Selection::Choose(old.clone())).unwrap();
+        let saved = store.get_settings().unwrap().codex_home.unwrap();
+        store
+            .update_settings(&SettingsUpdate {
+                independent_root: Some(path(&work)),
+                ..Default::default()
+            })
+            .unwrap();
+        drop(store);
+        if same_home {
+            fs::rename(&old, parent.path().join("temporary")).unwrap();
+            fs::rename(parent.path().join("temporary"), &new).unwrap();
+        } else {
+            // Case-sensitive filesystems must keep these two homes distinct.
+            fs::create_dir(&new).unwrap();
+        }
+        let store = Store::open_desktop(data.path(), Selection::Choose(new)).unwrap();
+        let count: i64 = store
+            .conn
+            .lock()
+            .query_row("SELECT count(*) FROM global.homes", [], |row| row.get(0))
+            .unwrap();
+        let settings = store.get_settings().unwrap();
+        if same_home {
+            assert_eq!(count, 1);
+            assert_eq!(settings.independent_root, Some(path(&work)));
+            // Simulate a duplicate left in the registry by an earlier launch.
+            store
+                .conn
+                .lock()
+                .execute(
+                    "INSERT OR IGNORE INTO global.homes(path) VALUES(?1)",
+                    [&saved],
+                )
+                .unwrap();
+        } else {
+            assert_eq!(count, 2);
+            assert!(settings.independent_root.is_none());
+            store
+                .update_settings(&SettingsUpdate {
+                    independent_root: Some(path(&work)),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let id = SubmissionId::new_v4();
+        store.allocate_directory(id, "new conversation").unwrap();
+        assert_eq!(
+            store.first_start(id).unwrap().unwrap().phase,
+            crate::core::model::FirstDelivery::Allocated
+        );
     }
 }

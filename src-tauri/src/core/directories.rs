@@ -177,11 +177,13 @@ impl ActiveHome {
         Ok(Self { info, identity })
     }
 
+    pub(crate) fn matches_directory(&self, path: &str) -> bool {
+        directory_identity(Path::new(path)).is_ok_and(|id| id == self.identity)
+    }
+
     pub(crate) fn check(&self) -> CoreResult<()> {
         let path = &self.info.path;
-        if !directory_available(path)
-            || !directory_identity(Path::new(path)).is_ok_and(|id| id == self.identity)
-        {
+        if !directory_available(path) || !self.matches_directory(path) {
             return Err(CoreError::new(
                 codes::CODEX_HOME_CHANGED,
                 "CODEX_HOME changed or is unavailable",
@@ -198,7 +200,7 @@ impl ActiveHome {
         if let Some(path) = reported
             && Path::new(path).is_absolute()
             && let Ok(canonical) = normalize_directory(path)
-            && directory_identity(Path::new(&canonical)).is_ok_and(|id| id == self.identity)
+            && self.matches_directory(&canonical)
         {
             return Ok(());
         }
