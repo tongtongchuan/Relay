@@ -835,9 +835,7 @@ sys.exit(2)
             engine.read_defaults(&loc.cwd).await.unwrap_err().code,
             codes::CODEX_HOME_CHANGED
         );
-        let fork = engine
-            .prepare_fork("first", &loc.cwd, &[], None, None)
-            .await;
+        let fork = engine.prepare_fork(&loc.cwd).await;
         assert_eq!(fork.err().unwrap().code, codes::CODEX_HOME_CHANGED);
         assert!(!b.join("initialized").exists());
     }

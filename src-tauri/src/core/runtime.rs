@@ -455,6 +455,10 @@ impl RuntimeService {
             transport.close().await;
             return Ok(None);
         };
+        if let Err(error) = location::ensure_response_cwd(&location, resume.cwd.as_deref()) {
+            transport.close().await;
+            return Err(error);
+        }
         if let Err(error) =
             ensure_response_roots(&location.available_roots, &resume.runtime_workspace_roots)
         {
@@ -654,6 +658,12 @@ impl RuntimeService {
             }
         };
         let location = &opened_location;
+        if let Err(error) = location::ensure_response_cwd(location, response.cwd.as_deref()) {
+            // This reply does not establish which workspace was opened.
+            // Keep the draft and leave the reported thread untouched.
+            transport.close().await;
+            return Err(error);
+        }
         if let Err(error) =
             ensure_response_roots(&location.available_roots, &response.runtime_workspace_roots)
         {
@@ -2771,13 +2781,9 @@ async fn load_readonly_thread(
             Some(OPEN_TIMEOUT),
         )
         .await;
-    if let Ok(response) = &resume_result
-        && let Err(error) =
-            ensure_response_roots(&location.available_roots, &response.runtime_workspace_roots)
-    {
-        return Err(error);
-    }
     if let Ok(response) = resume_result {
+        location::ensure_response_cwd(&location, response.cwd.as_deref())?;
+        ensure_response_roots(&location.available_roots, &response.runtime_workspace_roots)?;
         if !response.thread.turns().is_empty() {
             return Ok((response.thread, location));
         }

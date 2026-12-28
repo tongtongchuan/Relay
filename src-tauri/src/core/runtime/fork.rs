@@ -1,7 +1,7 @@
 use std::sync::atomic::Ordering;
 
 use super::{RuntimeService, ThreadRuntime, ensure_response_roots, location, validate_location};
-use crate::codex::protocol::{ThreadForkBoundary, ThreadStatus};
+use crate::codex::protocol::{ThreadForkBoundary, ThreadForkParams, ThreadStatus};
 use crate::codex::{CodexCatalog, ForkTurn, mapping, presets};
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::history::HistorySnapshot;
@@ -183,28 +183,32 @@ impl RuntimeService {
             .map_err(|_| busy())?;
         check_idle(runtime.as_deref()).await?;
         super::history::check_saved_inputs(&history, &gate.acknowledged_inputs.lock())?;
-        let mut plan = ForkPlan::resolve(history, turns, point.as_ref())?;
+        let plan = ForkPlan::resolve(history, turns, point.as_ref())?;
         let current = store.visible_session(thread_id)?;
         if current.is_archived() || current.missing || current.last_sent_at != session.last_sent_at
         {
             return Err(busy());
         }
-        let location = location::opening_location(store, &target, &lifetime.location)?;
-        let sandbox = presets::thread_overrides(&current.options)
-            .approval
-            .map(|a| a.sandbox);
-        let cwd = location.checked_cwd()?;
-        let request = lifetime
-            .run(self.inner.engine.prepare_fork(
-                thread_id,
-                cwd,
-                &location.available_roots,
-                sandbox,
-                plan.boundary.take(),
-            ))
+        let initial = location::opening_location(store, &target, &lifetime.location)?;
+        let process = lifetime
+            .run(self.inner.engine.prepare_fork(&initial.cwd))
             .await?;
+        // Initialization can outlast a settings edit. Resolve the primary and
+        // roots together before protecting or dispatching a possible child.
+        let location = location::opening_location(store, &target, &initial)?;
+        let params = ThreadForkParams {
+            thread_id: thread_id.to_owned(),
+            boundary: plan.boundary,
+            defer_goal_continuation: true,
+            cwd: Some(location.cwd.clone()),
+            runtime_workspace_roots: Some(location.available_roots.clone()),
+            sandbox: presets::thread_overrides(&current.options)
+                .approval
+                .map(|approval| approval.sandbox),
+            exclude_turns: Some(true),
+        };
         let protection = store.protect_fork(&current)?;
-        let response = match lifetime.run(request.send()).await {
+        let response = match lifetime.run(process.send(params)).await {
             Ok(response) => response,
             Err(error) if error.code == codes::PROJECT_NOT_FOUND => {
                 return Err(CoreError::fork_uncertain().with_detail(error.to_string()));
@@ -226,6 +230,7 @@ impl RuntimeService {
         };
         if id.trim().is_empty()
             || id == thread_id
+            || location::ensure_response_cwd(&location, response.cwd.as_deref()).is_err()
             || response.thread.forked_from_id.as_deref() != Some(thread_id)
             || matches!(response.thread.status, Some(ThreadStatus::Active { .. }))
             || store.get_session(&id).map_err(|_| unverified())?.is_some()

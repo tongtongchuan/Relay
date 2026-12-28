@@ -51,13 +51,38 @@ export function useSettingsQuery() {
   });
 }
 
+// A separate, unobserved query would expire while the project list can still
+// show an old revision after a failed refresh. Keep only IDs and revisions.
+const rejectedRevisions = new WeakMap<QueryClient, Map<number, number>>();
+
+export function rejectProjectRevision(client: QueryClient, id: number, revision: number) {
+  const rejected = rejectedRevisions.get(client) ?? new Map<number, number>();
+  rejected.set(id, revision);
+  rejectedRevisions.set(client, rejected);
+}
+
+export function isProjectRevisionRejected(client: QueryClient, project: Project) {
+  return rejectedRevisions.get(client)?.get(project.id) === project.folderRevision;
+}
+
 export function useProjectsQuery(enabled = true) {
   const ipc = useIpc();
-  return useQuery({
+  const client = useQueryClient();
+  const query = useQuery({
     queryKey: queryKeys.projects,
     queryFn: () => ipc.projectsList(),
     enabled,
   });
+  useEffect(() => {
+    const rejected = rejectedRevisions.get(client);
+    if (!rejected || !query.data) return;
+    for (const [id, revision] of rejected) {
+      const current = query.data.find((project) => project.id === id);
+      if (!current || current.folderRevision > revision) rejected.delete(id);
+    }
+    if (!rejected.size) rejectedRevisions.delete(client);
+  }, [client, query.data]);
+  return query;
 }
 
 export function useProjectLocationQuery(project: Project | null) {
