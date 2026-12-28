@@ -891,6 +891,13 @@ sys.exit(2)
             ProcessCodexEngine::new().with_codex_home(store.active_home().unwrap().clone());
         engine.set_custom_path(Some(wrapper.to_str().unwrap().into()));
         let transport = engine.spawn_initialized(None).await.unwrap();
+        // The initialized notification has no reply. Wait for a round trip
+        // before replacing the alias used by the server's handshake marker.
+        transport
+            .request_value("config/read", serde_json::json!({}), None)
+            .await
+            .unwrap();
+        assert!(home.path().join("initialized").is_file());
 
         let send = || {
             transport.request_with_outcome(
@@ -907,7 +914,7 @@ sys.exit(2)
         assert!(!cli.path().join("received").exists());
         std::fs::remove_dir(&alias).unwrap();
         std::os::unix::fs::symlink(home.path(), &alias).unwrap();
-        assert!(send().await.is_ok());
+        send().await.map_err(CoreError::from).unwrap();
         transport.close().await;
         assert!(cli.path().join("received").exists());
     }
