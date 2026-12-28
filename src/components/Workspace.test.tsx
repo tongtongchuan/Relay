@@ -736,6 +736,98 @@ describe("Workspace", () => {
     expect(await screen.findByRole("button", { name: "Model, Model B" })).toBeEnabled();
   });
 
+  it.each([false, true])("refreshes the project on conflict without applying the stale form to the newer revision (first refresh fails: %s)", async (refreshFails) => {
+    const first = makeProject(1, "Demo", "/repo/main");
+    const latest = { ...makeProject(1, "Updated", "/repo/current"), folderRevision: 2 };
+    const refresh = gate();
+    const list = vi.fn<RelayIpc["projectsList"]>()
+      .mockResolvedValueOnce([first])
+      .mockImplementationOnce(async () => {
+        await refresh.wait;
+        if (refreshFails) throw new Error("List unavailable");
+        return [latest];
+      })
+      .mockResolvedValue([latest]);
+    const save = vi.fn<RelayIpc["projectsUpdateSettings"]>()
+      .mockRejectedValueOnce({ code: "project.conflict", message: "Stale revision" })
+      .mockResolvedValueOnce({ ...latest, displayName: "Final", folderRevision: 3 });
+    const ipc = createMockIpc({
+      projectsList: list,
+      projectsUpdateSettings: save,
+      sessionsList: async () => [],
+      dialogPickDirectory: async () => "/repo/draft",
+    });
+    act(() => useAppStore.getState().selectProject(1));
+    renderWithProviders(<Workspace />, { ipc });
+    const openSettings = async () => {
+      fireEvent.click(await screen.findByRole("button", { name: "Project actions" }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Project settings" }));
+      return within(await screen.findByRole("dialog", { name: "Project settings" }));
+    };
+    const editor = await screen.findByRole("textbox", { name: "Message Codex…" });
+    fireEvent.change(editor, { target: { value: "Unsent message" } });
+    const form = await openSettings();
+    const name = form.getByLabelText("Project name");
+    fireEvent.change(name, { target: { value: "My edit" } });
+    fireEvent.click(form.getByRole("button", { name: "Add folder" }));
+    await form.findByText("/repo/draft");
+    fireEvent.click(form.getByRole("button", { name: "Save" }));
+    try {
+      await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+      expect(form.getByRole("button", { name: "Cancel" })).toBeDisabled();
+      fireEvent.submit(name.closest("form")!);
+      expect(save).toHaveBeenCalledExactlyOnceWith({
+        projectId: 1, displayName: "My edit", expectedFolderRevision: 1,
+        folders: [
+          { id: first.primaryFolderId, path: "/repo/main", primary: true },
+          { id: null, path: "/repo/draft", primary: false },
+        ],
+      });
+    } finally {
+      await act(async () => refresh.release());
+    }
+    if (refreshFails) {
+      expect(await form.findByText("Could not load the latest project settings. Retry or cancel without saving.")).toBeVisible();
+      expect(name).toHaveValue("My edit");
+      expect(form.getByText("/repo/draft")).toBeVisible();
+      expect(form.getByRole("button", { name: "Cancel" })).toBeEnabled();
+      expect(form.getByRole("button", { name: "Save" })).toBeDisabled();
+      fireEvent.submit(name.closest("form")!);
+      expect(save).toHaveBeenCalledTimes(1);
+      fireEvent.click(form.getByRole("button", { name: "Retry" }));
+      await waitFor(() => expect(list).toHaveBeenCalledTimes(3));
+      await waitFor(() => expect(form.queryByRole("button", { name: "Retry" })).toBeNull());
+      expect(save).toHaveBeenCalledTimes(1);
+    }
+    await waitFor(() => expect(form.getByRole("button", { name: "Cancel" })).toBeEnabled());
+    expect(form.getByRole("alert")).toHaveTextContent(
+      "Project folders changed while you were editing. Reopen project settings and try again.",
+    );
+    expect(name).toHaveValue("My edit");
+    expect(form.getByText("/repo/draft")).toBeVisible();
+    expect(form.getByText("/repo/main")).toBeVisible();
+    expect(form.getByRole("button", { name: "Save" })).toBeDisabled();
+    fireEvent.submit(name.closest("form")!);
+    expect(save).toHaveBeenCalledTimes(1);
+    fireEvent.click(form.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.getByRole("textbox", { name: "Message Codex…" })).toHaveValue("Unsent message");
+
+    const reopened = await openSettings();
+    expect(reopened.getByLabelText("Project name")).toHaveValue("Updated");
+    expect(reopened.getByText("/repo/current")).toBeVisible();
+    expect(reopened.queryByText("/repo/draft")).toBeNull();
+    fireEvent.change(reopened.getByLabelText("Project name"), { target: { value: "Final" } });
+    fireEvent.click(reopened.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(save).toHaveBeenLastCalledWith({
+      projectId: 1, displayName: "Final", expectedFolderRevision: 2,
+      folders: [{ id: latest.primaryFolderId, path: "/repo/current", primary: true }],
+    });
+    expect(ipc.threadStart).not.toHaveBeenCalled();
+  });
+
   it("shows unavailable extra and primary folder notices and opens project settings", async () => {
     const project = {
       ...makeProject(1, "Demo", "/repo/main"),
@@ -801,7 +893,7 @@ describe("Workspace", () => {
     renderWithProviders(<Workspace />, { ipc });
     expect(
       await screen.findByText(
-        "Primary folder is unavailable: /repo/main. Locate it or choose another primary folder in project settings before sending. Available folders: /repo/extra.",
+        "Primary folder is unavailable: /repo/main. In project settings, locate it or choose another primary and remove the old folder from the project. Available folders: /repo/extra.",
       ),
     ).toBeVisible();
     expect(screen.queryByText(/Some project folders are unavailable/)).toBeNull();

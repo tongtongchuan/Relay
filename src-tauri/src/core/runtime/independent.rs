@@ -227,6 +227,15 @@ impl RuntimeService {
                 }
                 Err(RequestFailure::Uncertain(_)) => return Err(unknown_start()),
             };
+            // A mismatched success may already have created a thread. Keep the
+            // starting receipt so another attempt cannot create a duplicate.
+            let reported_roots = &response.runtime_workspace_roots;
+            if location::ensure_response_cwd(&location, response.cwd.as_deref()).is_err()
+                || ensure_response_roots(&location.available_roots, reported_roots).is_err()
+            {
+                transport.close().await;
+                return Err(unknown_start());
+            }
             let (session, mut state) = new_session_state(response, &location, options);
             fresh_gate = self.open_gate_for(&session.thread_id);
             _fresh = fresh_gate.first_delivery.begin();
