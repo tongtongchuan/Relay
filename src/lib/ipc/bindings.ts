@@ -155,6 +155,10 @@ export type AppNotification_Serialize = {
 export type AppSettings = AppSettings_Serialize | AppSettings_Deserialize;
 
 export type AppSettings_Deserialize = {
+	/**  Saved override for the next launch. The current process stays pinned. */
+	codexHome?: string | null,
+	activeCodexHome?: CodexHome | null,
+	nextCodexHome?: CodexHome | null,
 	independentRoot?: string | null,
 	lastIndependentDraft: boolean,
 	theme: Theme,
@@ -168,6 +172,10 @@ export type AppSettings_Deserialize = {
 };
 
 export type AppSettings_Serialize = {
+	/**  Saved override for the next launch. The current process stays pinned. */
+	codexHome: string | null,
+	activeCodexHome: CodexHome | null,
+	nextCodexHome: CodexHome | null,
 	independentRoot: string | null,
 	lastIndependentDraft: boolean,
 	theme: Theme,
@@ -251,6 +259,13 @@ export type CodexDefaults_Serialize = {
 	thinking: string | null,
 	approvalPreset: ApprovalPreset | null,
 };
+
+export type CodexHome = {
+	path: string,
+	source: CodexHomeSource,
+};
+
+export type CodexHomeSource = "custom" | "environment" | "default";
 
 export type CodexProbe = CodexProbe_Serialize | CodexProbe_Deserialize;
 
@@ -921,6 +936,8 @@ export type Session_Serialize = {
 export type SettingsUpdate = SettingsUpdate_Serialize | SettingsUpdate_Deserialize;
 
 export type SettingsUpdate_Deserialize = {
+	codexHome?: string | null,
+	clearCodexHome?: boolean,
 	independentRoot?: string | null,
 	clearIndependentRoot?: boolean,
 	theme?: Theme | null,
@@ -937,6 +954,8 @@ export type SettingsUpdate_Deserialize = {
 };
 
 export type SettingsUpdate_Serialize = {
+	codexHome: string | null,
+	clearCodexHome: boolean,
 	independentRoot: string | null,
 	clearIndependentRoot: boolean,
 	theme: Theme | null,

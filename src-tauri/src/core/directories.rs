@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use super::errors::{CoreError, CoreResult, codes};
-use super::model::SessionLocation;
+use super::model::{CodexHome, SessionLocation};
 
 impl SessionLocation {
     /// Revalidate at the point of use. Drafts and history must remain
@@ -147,7 +147,7 @@ pub(crate) fn create_default_root() -> CoreResult<PathBuf> {
 
 /// Keep the on-disk representation and minimum evidence for recycling here.
 /// A file ID alone can be reused after a directory is replaced.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DirectoryIdentity {
     file_id: String,
     birth: u128,
@@ -160,6 +160,54 @@ impl DirectoryIdentity {
 
     pub(crate) fn verifies(&self, registered: &str) -> bool {
         self.birth != 0 && self.record() == registered
+    }
+}
+
+/// Bound to the directory that contained the catalog when it was opened.
+/// Never reconstruct this from the next-launch preference or from a later stat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActiveHome {
+    pub info: CodexHome,
+    identity: DirectoryIdentity,
+}
+
+impl ActiveHome {
+    pub(crate) fn pin(info: CodexHome) -> CoreResult<Self> {
+        let identity = directory_identity(Path::new(&info.path))?;
+        Ok(Self { info, identity })
+    }
+
+    pub(crate) fn matches_directory(&self, path: &str) -> bool {
+        directory_identity(Path::new(path)).is_ok_and(|id| id == self.identity)
+    }
+
+    pub(crate) fn check(&self) -> CoreResult<()> {
+        let path = &self.info.path;
+        if !directory_available(path) || !self.matches_directory(path) {
+            return Err(CoreError::new(
+                codes::CODEX_HOME_CHANGED,
+                "CODEX_HOME changed or is unavailable",
+            )
+            .with_detail(path));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_server(&self, reported: Option<&str>) -> CoreResult<()> {
+        self.check()?;
+        // Codex returns an absolute path, which may use a different spelling
+        // (e.g. a symlink or a Windows verbatim prefix).
+        if let Some(path) = reported
+            && Path::new(path).is_absolute()
+            && let Ok(canonical) = normalize_directory(path)
+            && self.matches_directory(&canonical)
+        {
+            return Ok(());
+        }
+        Err(CoreError::new(
+            codes::CODEX_HOME_CHANGED,
+            "Codex did not confirm the CODEX_HOME used by Relay. Check the CLI and restart Relay.",
+        ))
     }
 }
 
@@ -239,6 +287,7 @@ pub(crate) fn check_working_path(
     candidate: &Path,
     configured_root: Option<PathBuf>,
     database_dir: Option<PathBuf>,
+    extra: Vec<PathBuf>,
 ) -> CoreResult<()> {
     let protected = [
         dirs::home_dir(),
@@ -255,18 +304,25 @@ pub(crate) fn check_working_path(
         documents_dir().map(|docs| docs.join("Relay")),
         configured_root,
         database_dir,
-        std::env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
-            .or_else(|| dirs::home_dir().map(|p| p.join(".codex"))),
+        dirs::home_dir().map(|p| p.join(".codex")),
+        std::env::var_os("CODEX_HOME").map(PathBuf::from),
     ];
     if candidate.parent().is_none() {
         return Err(directory_error(candidate));
     }
-    for dir in protected.into_iter().flatten() {
-        if dir.starts_with(candidate)
-            || (dir.try_exists()? && contains(candidate, &dir.canonicalize()?)?)
-        {
+    for dir in protected.into_iter().flatten().chain(extra) {
+        if dir.starts_with(candidate) {
             return Err(directory_error(candidate));
+        }
+        if dir.try_exists()? {
+            let resolved = dir.canonicalize()?;
+            // A stale protected path may now point to an ordinary file.
+            // Keep its ancestors protected without treating it as a directory.
+            if resolved.starts_with(candidate)
+                || (resolved.is_dir() && contains(candidate, &resolved)?)
+            {
+                return Err(directory_error(candidate));
+            }
         }
     }
     Ok(())
@@ -362,6 +418,29 @@ mod tests {
             assert_ne!(normalize_directory(&location.cwd).unwrap(), location.cwd);
             assert_eq!(location.checked_cwd().unwrap(), location.cwd);
         }
+    }
+
+    #[test]
+    fn pr35_handshake_requires_an_absolute_path_to_the_pinned_folder() {
+        use crate::core::model::{CodexHome, CodexHomeSource};
+
+        let (temp, root) = temp_root();
+        let path = Path::new(&root).join("home");
+        std::fs::create_dir(&path).unwrap();
+        let active = super::ActiveHome::pin(CodexHome {
+            path: path.to_str().unwrap().to_owned(),
+            source: CodexHomeSource::Custom,
+        })
+        .unwrap();
+        for reported in [None, Some("home"), Some(&root)] {
+            assert_eq!(
+                active.check_server(reported).unwrap_err().code,
+                codes::CODEX_HOME_CHANGED
+            );
+        }
+        let alias = temp.path().join("alias");
+        link_directory(&path, &alias);
+        active.check_server(alias.to_str()).unwrap();
     }
 
     #[test]

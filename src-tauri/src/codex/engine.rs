@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use parking_lot::RwLock;
 use serde_json::{Value, json};
 
-use crate::core::directories::{is_same_path, path_key};
+use crate::core::directories::{ActiveHome, is_same_path, path_key};
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{
     CodexDefaults, CodexProbe, CodexProbeStatus, CollaborationModeInfo, FileSearchResult,
@@ -63,6 +63,7 @@ impl PreparedFork {
 #[derive(Default)]
 pub struct ProcessCodexEngine {
     custom_path: RwLock<Option<String>>,
+    codex_home: Option<ActiveHome>,
     launch_override: Option<CodexLaunch>,
     probe_override: Option<CodexProbe>,
     stderr_log: Option<PathBuf>,
@@ -82,6 +83,7 @@ impl ProcessCodexEngine {
     pub fn with_test_launch(launch: CodexLaunch, probe: Option<CodexProbe>) -> Self {
         Self {
             custom_path: RwLock::new(None),
+            codex_home: None,
             launch_override: Some(launch),
             probe_override: probe,
             stderr_log: None,
@@ -96,11 +98,24 @@ impl ProcessCodexEngine {
         self.custom_path.read().clone()
     }
 
+    /// Pin every child to the home that owns the open catalog, including
+    /// probes and short-lived queries whose working directory can vary.
+    pub(crate) fn with_codex_home(mut self, home: ActiveHome) -> Self {
+        self.codex_home = Some(home);
+        self
+    }
+
+    async fn resolve(&self) -> CoreResult<resolver::ResolvedExecutable> {
+        let mut executable = resolver::resolve_for_launch(self.custom_path().as_deref()).await?;
+        executable.codex_home = self.codex_home.clone();
+        Ok(executable)
+    }
+
     pub async fn probe(&self) -> CodexProbe {
         if let Some(probe) = &self.probe_override {
             return probe.clone();
         }
-        let executable = match resolver::resolve_for_launch(self.custom_path().as_deref()).await {
+        let executable = match self.resolve().await {
             Ok(executable) => executable,
             Err(error) => {
                 let status = if error.code == codes::CODEX_MISSING {
@@ -123,6 +138,7 @@ impl ProcessCodexEngine {
     pub async fn spawn_app_server(&self, cwd: Option<PathBuf>) -> CoreResult<Transport> {
         if let Some(override_launch) = &self.launch_override {
             let mut launch = override_launch.clone();
+            launch.codex_home = self.codex_home.clone();
             if cwd.is_some() {
                 launch.cwd = cwd;
             }
@@ -133,7 +149,7 @@ impl ProcessCodexEngine {
             .await;
         }
 
-        let executable = resolver::resolve_for_launch(self.custom_path().as_deref()).await?;
+        let executable = self.resolve().await?;
         let launch = executable.app_server(cwd);
         Transport::spawn(TransportConfig {
             launch,

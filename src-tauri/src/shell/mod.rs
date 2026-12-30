@@ -3,6 +3,7 @@ pub mod events;
 pub mod export;
 pub mod i18n;
 pub mod lifecycle;
+pub(crate) mod startup;
 pub mod state;
 pub mod tray;
 

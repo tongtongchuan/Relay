@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use tokio::process::Command;
 
+use crate::core::directories::ActiveHome;
 use crate::core::errors::{CoreError, CoreResult, codes};
 
 const STDERR_TAIL_LIMIT_BYTES: usize = 8 * 1024;
@@ -14,6 +15,7 @@ pub struct CodexLaunch {
     pub args: Vec<String>,
     pub cwd: Option<PathBuf>,
     pub env: Vec<(String, String)>,
+    pub(super) codex_home: Option<ActiveHome>,
     pub(crate) raw_args: Option<String>,
     pub(crate) search_path: Option<std::ffi::OsString>,
 }
@@ -47,6 +49,7 @@ impl CodexLaunch {
                     args: Vec::new(),
                     cwd,
                     env: Vec::new(),
+                    codex_home: None,
                     raw_args: Some(raw_args),
                     search_path: None,
                 };
@@ -57,6 +60,7 @@ impl CodexLaunch {
             args,
             cwd,
             env: Vec::new(),
+            codex_home: None,
             raw_args: None,
             search_path: None,
         }
@@ -68,6 +72,7 @@ impl CodexLaunch {
             args,
             cwd,
             env: Vec::new(),
+            codex_home: None,
             raw_args: None,
             search_path: None,
         }
@@ -78,7 +83,7 @@ impl CodexLaunch {
         self
     }
 
-    pub(crate) fn command(&self, stdin: Stdio) -> Command {
+    pub(crate) fn command(&self, stdin: Stdio) -> CoreResult<Command> {
         let mut command = Command::new(&self.program);
         #[cfg(windows)]
         command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
@@ -103,7 +108,11 @@ impl CodexLaunch {
         for (key, value) in &self.env {
             command.env(key, value);
         }
-        command
+        if let Some(home) = &self.codex_home {
+            home.check()?;
+            command.env("CODEX_HOME", &home.info.path);
+        }
+        Ok(command)
     }
 }
 
@@ -156,7 +165,7 @@ impl CommandOutput {
 }
 
 pub async fn run_capture(launch: &CodexLaunch, timeout: Duration) -> CoreResult<CommandOutput> {
-    let mut command = launch.command(Stdio::null());
+    let mut command = launch.command(Stdio::null())?;
     let mut child = command.spawn().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             CoreError::new(

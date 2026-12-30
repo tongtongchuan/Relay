@@ -1,8 +1,11 @@
+use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::Store;
+use super::home::{CatalogCheck, visit_other_catalogs};
 use crate::core::directories::{
     contains, create_default_root, directory_error, directory_identity, directory_title,
     normalize_directory,
@@ -49,10 +52,73 @@ pub(super) enum Destination {
     Registration,
 }
 
+pub(super) fn configured_root(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT value FROM settings WHERE key='independent_root'",
+        [],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+fn overlap() -> CoreError {
+    CoreError::new(
+        crate::core::errors::codes::DIRECTORY_OVERLAP,
+        "Independent working folders cannot overlap",
+    )
+}
+
+fn claim_child(root: &Path, path: &Path, claimed: &mut HashSet<OsString>) {
+    if let Ok(relative) = path.strip_prefix(root)
+        && let Some(child) = relative.iter().next()
+    {
+        claimed.insert(child.to_owned());
+    }
+}
+
+/// For roots, also return child names claimed by a catalog, even when a
+/// folder has been moved or a reservation has not yet been published.
 pub(super) fn check_isolation(
     conn: &Connection,
     path: &Path,
     destination: Destination,
+) -> CoreResult<HashSet<OsString>> {
+    // IDs and reservation exemptions only apply in the active catalog.
+    // Sibling workspaces may use the same parent, even across homes.
+    let ancestors = path
+        .ancestors()
+        .map(|parent| directory_identity(parent).map(|id| id.record()))
+        .collect::<CoreResult<HashSet<_>>>()?;
+    let mut claimed = HashSet::new();
+    check_catalog(conn, path, destination, &ancestors, &mut claimed)?;
+    let other_destination = match destination {
+        Destination::Root => Destination::Root,
+        _ => Destination::Registration,
+    };
+    visit_other_catalogs(conn, CatalogCheck::Workspace, |other| {
+        // A root can contain workspaces from both homes. A workspace cannot
+        // take over the other home's root, even before its first allocation.
+        if let Some(root) = configured_root(other)? {
+            let root = Path::new(&root);
+            if matches!(destination, Destination::Root) {
+                claim_child(path, root, &mut claimed);
+            } else if root.starts_with(path)
+                || (root.is_dir() && contains(path, &root.canonicalize()?)?)
+            {
+                return Err(overlap());
+            }
+        }
+        check_catalog(other, path, other_destination, &ancestors, &mut claimed)
+    })?;
+    Ok(claimed)
+}
+
+fn check_catalog(
+    conn: &Connection,
+    path: &Path,
+    destination: Destination,
+    ancestors: &HashSet<String>,
+    claimed: &mut HashSet<OsString>,
 ) -> CoreResult<()> {
     let own_directory = match destination {
         Destination::Existing(id) => Some(id),
@@ -65,10 +131,6 @@ pub(super) fn check_isolation(
     let working = !matches!(destination, Destination::Root);
     // Compare the registered identity too. Moving a workspace while Relay is
     // closed can put it above the new path without leaving the old path intact.
-    let ancestors = path
-        .ancestors()
-        .map(|parent| directory_identity(parent).map(|id| id.record()))
-        .collect::<CoreResult<std::collections::HashSet<_>>>()?;
     let mut stmt = conn.prepare(
         "SELECT path,identity FROM directories WHERE trashed=0 AND id IS NOT ?1
          UNION ALL SELECT candidate,NULL FROM independent_starts
@@ -80,6 +142,9 @@ pub(super) fn check_isolation(
     for row in rows {
         let (other, registered) = row?;
         let other = Path::new(&other);
+        if !working {
+            claim_child(path, other, claimed);
+        }
         if path.starts_with(other)
             || working && other.starts_with(path)
             || registered.is_some_and(|id| ancestors.contains(&id))
@@ -89,10 +154,7 @@ pub(super) fn check_isolation(
                     || working && contains(path, &resolved)?
             })
         {
-            return Err(CoreError::new(
-                crate::core::errors::codes::DIRECTORY_OVERLAP,
-                "Independent working folders cannot overlap",
-            ));
+            return Err(overlap());
         }
     }
     Ok(())
@@ -156,7 +218,7 @@ impl Store {
         if Path::new(&canonical) != root {
             return Err(directory_error(&root));
         }
-        check_isolation(&self.conn.lock(), &root, Destination::Root)?;
+        let claimed = check_isolation(&self.conn.lock(), &root, Destination::Root)?;
         let title = directory_title(text);
         for n in 1..=9999 {
             let path = if n == 1 {
@@ -168,7 +230,11 @@ impl Store {
             if cfg!(windows) && name.encode_utf16().count() >= 248 {
                 return Err(directory_error(&path));
             }
-            if path.symlink_metadata().is_ok() {
+            if path
+                .file_name()
+                .is_some_and(|child| claimed.contains(child))
+                || path.symlink_metadata().is_ok()
+            {
                 continue;
             }
             let changed = self.conn.lock().execute(
@@ -551,6 +617,34 @@ mod tests {
             "keep"
         );
         assert!(!candidate.exists());
+    }
+
+    #[test]
+    fn pr35_shared_root_does_not_reuse_a_missing_workspace_in_another_home() {
+        use crate::store::home::Selection;
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let open = |dir: &Path| {
+            let store = Store::open_desktop(data.path(), Selection::Choose(dir.into())).unwrap();
+            store
+                .update_settings(&SettingsUpdate {
+                    independent_root: Some(work.path().to_str().unwrap().into()),
+                    ..Default::default()
+                })
+                .unwrap();
+            store
+        };
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let first = open(a.path())
+            .allocate_directory(SubmissionId::new_v4(), "notes")
+            .unwrap();
+        std::fs::rename(&first.cwd, work.path().join("moved")).unwrap();
+        let second = open(b.path())
+            .allocate_directory(SubmissionId::new_v4(), "notes")
+            .unwrap();
+        assert_ne!(first.cwd, second.cwd);
+        assert!(!Path::new(&first.cwd).exists());
     }
 
     #[test]

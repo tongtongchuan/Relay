@@ -19,6 +19,7 @@ import { approvalPresets } from "../lib/composerOptions";
 import { queryKeys, useUpdateSettings } from "../lib/queries";
 import { useAppStore } from "../stores/appStore";
 import { isActiveTurnStatus, useThreadStore } from "../stores/threadStore";
+import { CodexHomeSettings } from "./CodexHomeSettings";
 import { Button } from "./ui/Button";
 import { RelayMark } from "./ui/Logo";
 import { Modal } from "./ui/Modal";
@@ -38,7 +39,7 @@ const LANGUAGE_OPTIONS: Array<{ value: Language; key: string }> = [
   { value: "en", key: "settings.language.en" },
 ];
 
-export function SettingsModal() {
+export function SettingsModal({ initialTab = "general" }: { initialTab?: SettingsTab }) {
   const { t } = useI18n();
   const ipc = useIpc();
   const queryClient = useQueryClient();
@@ -58,7 +59,7 @@ export function SettingsModal() {
       ).length,
   );
 
-  const [tab, setTab] = useState<SettingsTab>("general");
+  const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [customPath, setCustomPath] = useState(settings?.codexPath ?? "");
   const [pathBusy, setPathBusy] = useState(false);
   const [probeBusy, setProbeBusy] = useState(false);
@@ -283,26 +284,34 @@ export function SettingsModal() {
 
               <div className="py-2">
                 <div className="mb-3 flex items-center justify-between gap-3">
-                  <div className="text-xs font-semibold text-ink-soft">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-ink-soft">
                     {t("settings.codex.status")}
-                  </div>
-                  <Badge
-                    tone={
-                      codexProbe?.status === "ready"
-                        ? "success"
+                    <Badge
+                      tone={
+                        codexProbe?.status === "ready"
+                          ? "success"
+                          : codexProbe?.status === "versionTooOld"
+                            ? "warning"
+                            : "danger"
+                      }
+                    >
+                      {codexProbe?.status === "ready"
+                        ? t("app.ready")
                         : codexProbe?.status === "versionTooOld"
-                          ? "warning"
-                          : "danger"
-                    }
+                          ? t("onboarding.statusVersionTooOld")
+                          : codexProbe?.status === "missing"
+                            ? t("onboarding.statusMissing")
+                            : t("onboarding.statusError")}
+                    </Badge>
+                  </div>
+                  <Button
+                    size="sm"
+                    icon={RefreshCw}
+                    onClick={() => void detect()}
+                    disabled={probeBusy || pathBusy}
                   >
-                    {codexProbe?.status === "ready"
-                      ? t("app.ready")
-                      : codexProbe?.status === "versionTooOld"
-                        ? t("onboarding.statusVersionTooOld")
-                        : codexProbe?.status === "missing"
-                          ? t("onboarding.statusMissing")
-                          : t("onboarding.statusError")}
-                  </Badge>
+                    {probeBusy ? t("settings.codex.detecting") : t("settings.codex.redetect")}
+                  </Button>
                 </div>
                 <div className="grid gap-x-6 gap-y-2.5 text-xs sm:grid-cols-2">
                   <ValueRow label={t("settings.codex.executable")} value={codexProbe?.executablePath ?? "—"} mono />
@@ -357,14 +366,7 @@ export function SettingsModal() {
                 </div>
               </div>
 
-              <Button
-                variant="primary"
-                icon={RefreshCw}
-                onClick={() => void detect()}
-                disabled={probeBusy || pathBusy}
-              >
-                {probeBusy ? t("settings.codex.detecting") : t("settings.codex.redetect")}
-              </Button>
+              <CodexHomeSettings settings={settings} />
             </div>
           ) : null}
 

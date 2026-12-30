@@ -59,6 +59,24 @@ fn checked_directory(
         return Err(unsafe_path());
     }
     Store::check_working_path(conn, &target)?;
+    check_overlaps(conn, &target, Some(id))?;
+    super::home::check_other_catalogs(conn, &target)?;
+    Ok((target, identity))
+}
+
+pub(super) fn check_overlaps(
+    conn: &Connection,
+    target: &Path,
+    skip: Option<i64>,
+) -> CoreResult<()> {
+    // The current root was checked by Store::check_working_path. Another
+    // home's root may be shared, but must never be inside the trash target.
+    if skip.is_none()
+        && let Some(root) = super::independent::configured_root(conn)?
+        && (normalize_directory(&root)? != root || contains(target, Path::new(&root))?)
+    {
+        return Err(unsafe_path());
+    }
     // An accepted receipt with no remaining session only records history.
     // Keep checking existing folders and any possible overlap. Only a missing,
     // unrelated historical path may be ignored. Unknown ownership fails closed.
@@ -68,16 +86,16 @@ fn checked_directory(
          UNION ALL SELECT d.path,
              EXISTS(SELECT 1 FROM independent_starts i WHERE i.directory_id=d.id AND i.phase='accepted')
              AND NOT EXISTS(SELECT 1 FROM sessions s WHERE s.directory_id=d.id)
-           FROM directories d WHERE d.id<>?1 AND d.trashed=0"
+           FROM directories d WHERE d.id IS NOT ?1 AND d.trashed=0"
     )?;
-    for row in paths.query_map([id], |row| {
+    for row in paths.query_map([skip], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
     })? {
         let (other, historical) = row?;
         let path = Path::new(&other);
         if historical
             && !target.starts_with(path)
-            && !path.starts_with(&target)
+            && !path.starts_with(target)
             && path
                 .symlink_metadata()
                 .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
@@ -85,13 +103,13 @@ fn checked_directory(
             continue;
         }
         if normalize_directory(&other)? != other
-            || contains(path, &target)?
-            || contains(&target, path)?
+            || contains(path, target)?
+            || contains(target, path)?
         {
             return Err(unsafe_path());
         }
     }
-    Ok((target, identity))
+    Ok(())
 }
 
 impl Store {
@@ -723,5 +741,255 @@ mod tests {
             assert!(Path::new(path).join("important.txt").exists());
             assert!(!bin.destination.exists());
         }
+    }
+
+    #[test]
+    fn pr35_pending_existing_catalog_protects_workspace() {
+        use crate::store::home::Selection;
+        let data_a = tempfile::tempdir().unwrap();
+        let data_b = tempfile::tempdir().unwrap();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let store = Store::open_desktop(data_a.path(), Selection::Choose(a.path().into())).unwrap();
+        store
+            .update_settings(&SettingsUpdate {
+                independent_root: Some(work.path().to_str().unwrap().into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let location = accepted(&store, uuid::Uuid::nil(), "first");
+        let bin = Bin {
+            destination: work.path().join("trash"),
+            available: true,
+            fail: false,
+        };
+        let id = location.directory_id().unwrap();
+        assert!(checked_directory(&store.conn.lock(), id, "first", &bin).is_ok());
+
+        store
+            .update_settings(&SettingsUpdate {
+                codex_home: Some(b.path().to_str().unwrap().into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(checked_directory(&store.conn.lock(), id, "first", &bin).is_ok());
+        assert!(!b.path().join("relay").exists());
+
+        // A separate installation has now registered the folder as a project.
+        let other = Store::open_desktop(data_b.path(), Selection::Choose(b.path().into())).unwrap();
+        other.add_project(&location.cwd, None, None, 1).unwrap();
+        drop(other);
+        let eligible = checked_directory(&store.conn.lock(), id, "first", &bin).is_ok();
+        store.delete_session("first").unwrap();
+        let moved = store.move_to_trash(id, &location.cwd, &bin).is_ok();
+        assert!(
+            !eligible && !moved && Path::new(&location.cwd).exists(),
+            "Trash offered = {eligible}, moved to simulated trash = {moved}"
+        );
+    }
+
+    #[test]
+    fn pr35_independent_root_cannot_be_another_homes_conversation() {
+        use crate::store::home::Selection;
+        let data = tempfile::tempdir().unwrap();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        use crate::core::errors::codes;
+        use crate::core::model::ConversationTarget;
+
+        let first = Store::open_desktop(data.path(), Selection::Choose(a.path().into())).unwrap();
+        let root = |dir: &Path| SettingsUpdate {
+            independent_root: Some(dir.to_str().unwrap().into()),
+            ..Default::default()
+        };
+        first.update_settings(&root(work.path())).unwrap();
+        let location = accepted(&first, uuid::Uuid::nil(), "first");
+        drop(first);
+
+        let second = Store::open_desktop(data.path(), Selection::Choose(b.path().into())).unwrap();
+        second.update_settings(&root(work.path())).unwrap();
+        // Numeric IDs and submission IDs may coincide between catalogs.
+        let sibling = accepted(&second, uuid::Uuid::nil(), "second");
+        assert_eq!(location.directory_id(), sibling.directory_id());
+        assert_ne!(location.cwd, sibling.cwd);
+        let path = Path::new(&location.cwd);
+        let child = path.join("child");
+        fs::create_dir(&child).unwrap();
+        let relocate = |dir: &Path| {
+            second.relocate_directory(
+                &ConversationTarget::session("second"),
+                dir.to_str().unwrap(),
+                None,
+            )
+        };
+        for other in [path, &child] {
+            assert_eq!(
+                second.update_settings(&root(other)).unwrap_err().code,
+                codes::DIRECTORY_OVERLAP
+            );
+            assert_eq!(relocate(other).unwrap_err().code, codes::DIRECTORY_OVERLAP);
+        }
+        #[cfg(unix)]
+        {
+            let alias = work.path().join("alias");
+            std::os::unix::fs::symlink(&child, &alias).unwrap();
+            assert_eq!(
+                second.update_settings(&root(&alias)).unwrap_err().code,
+                codes::DIRECTORY_OVERLAP
+            );
+            assert_eq!(relocate(&alias).unwrap_err().code, codes::DIRECTORY_OVERLAP);
+        }
+        // With a different root, only the first catalog prevents claiming
+        // the old parent as the second conversation's working folder.
+        let new_root = tempfile::tempdir().unwrap();
+        second.update_settings(&root(new_root.path())).unwrap();
+        assert_eq!(
+            relocate(work.path()).unwrap_err().code,
+            codes::DIRECTORY_OVERLAP
+        );
+        let sibling = work.path().join("unrelated");
+        fs::create_dir(&sibling).unwrap();
+        relocate(&sibling).unwrap();
+    }
+
+    #[test]
+    fn pr35_old_home_replaced_with_file_should_not_block_unrelated_relocation() {
+        use crate::core::model::ConversationTarget;
+        use crate::store::home::Selection;
+        let data = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let a = parent.path().join("home");
+        fs::create_dir(&a).unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        drop(Store::open_desktop(data.path(), Selection::Choose(a.clone())).unwrap());
+        let second = Store::open_desktop(data.path(), Selection::Choose(b.path().into())).unwrap();
+        second
+            .update_settings(&SettingsUpdate {
+                independent_root: Some(work.path().to_str().unwrap().into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let location = accepted(&second, uuid::Uuid::nil(), "first");
+        drop(second);
+
+        fs::rename(&a, parent.path().join("renamed")).unwrap();
+        fs::write(&a, "file").unwrap();
+        let reopened = Store::open_desktop(data.path(), Selection::Saved).unwrap();
+        let bin = Bin {
+            destination: work.path().join("trash"),
+            available: true,
+            fail: false,
+        };
+        let id = location.directory_id().unwrap();
+        assert!(checked_directory(&reopened.conn.lock(), id, "first", &bin).is_err());
+        let moved = work.path().join("moved");
+        fs::rename(location.cwd, &moved).unwrap();
+        reopened
+            .relocate_directory(
+                &ConversationTarget::session("first"),
+                moved.to_str().unwrap(),
+                None,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn rereview_cannot_relocate_onto_another_homes_root() {
+        use crate::core::model::ConversationTarget;
+        use crate::store::home::Selection;
+        let data = tempfile::tempdir().unwrap();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let root_a = parent.path().join("root");
+        fs::create_dir(&root_a).unwrap();
+        let root_b = tempfile::tempdir().unwrap();
+        let open = |home: &Path, root: &Path| {
+            let store = Store::open_desktop(data.path(), Selection::Choose(home.into())).unwrap();
+            store
+                .update_settings(&SettingsUpdate {
+                    independent_root: Some(root.to_str().unwrap().into()),
+                    ..Default::default()
+                })
+                .unwrap();
+            store
+        };
+        drop(open(a.path(), &root_a));
+        let second = open(b.path(), root_b.path());
+        let original = accepted(&second, uuid::Uuid::nil(), "second");
+        fs::rename(&original.cwd, root_b.path().join("moved")).unwrap();
+        let relocate = |dir: &Path| {
+            second.relocate_directory(
+                &ConversationTarget::session("second"),
+                dir.to_str().unwrap(),
+                None,
+            )
+        };
+        for forbidden in [root_a.as_path(), parent.path()] {
+            assert_eq!(
+                relocate(forbidden).unwrap_err().code,
+                crate::core::errors::codes::DIRECTORY_OVERLAP
+            );
+        }
+        let child = root_a.join("moved");
+        fs::create_dir(&child).unwrap();
+        relocate(&child).unwrap();
+        drop(second);
+        let first = Store::open_desktop(data.path(), Selection::Choose(a.path().into())).unwrap();
+        let allocated = first
+            .allocate_directory(uuid::Uuid::new_v4(), "test")
+            .unwrap();
+        assert_ne!(Path::new(&allocated.cwd), child);
+    }
+
+    #[test]
+    fn rereview_bad_previous_catalog_does_not_prevent_manual_relocation() {
+        use crate::core::model::ConversationTarget;
+        use crate::store::home::Selection;
+        let data = tempfile::tempdir().unwrap();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let store = Store::open_desktop(data.path(), Selection::Choose(b.path().into())).unwrap();
+        store
+            .update_settings(&SettingsUpdate {
+                independent_root: Some(work.path().to_str().unwrap().into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let location = accepted(&store, uuid::Uuid::nil(), "second");
+        drop(store);
+        drop(Store::open_desktop(data.path(), Selection::Choose(a.path().into())).unwrap());
+        fs::write(
+            a.path().join("relay").join(crate::store::DATABASE_FILENAME),
+            "broken catalog",
+        )
+        .unwrap();
+        assert!(Store::open_desktop(data.path(), Selection::Saved).is_err());
+        let moved = work.path().join("moved");
+        fs::rename(location.cwd, &moved).unwrap();
+        let recovered =
+            Store::open_desktop(data.path(), Selection::Choose(b.path().into())).unwrap();
+        let bin = Bin {
+            destination: work.path().join("trash"),
+            available: true,
+            fail: false,
+        };
+        let independent = accepted(&recovered, uuid::Uuid::new_v4(), "third");
+        let id = independent.directory_id().unwrap();
+        assert!(checked_directory(&recovered.conn.lock(), id, "third", &bin).is_err());
+        recovered.delete_session("third").unwrap();
+        assert!(recovered.move_to_trash(id, &independent.cwd, &bin).is_err());
+        assert!(!bin.destination.exists() && Path::new(&independent.cwd).exists());
+        recovered
+            .relocate_directory(
+                &ConversationTarget::session("second"),
+                moved.to_str().unwrap(),
+                None,
+            )
+            .unwrap();
     }
 }

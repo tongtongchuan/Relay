@@ -579,7 +579,26 @@ pub enum SidebarChange {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
+pub enum CodexHomeSource {
+    Custom,
+    Environment,
+    Default,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexHome {
+    pub path: String,
+    pub source: CodexHomeSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    /// Saved override for the next launch. The current process stays pinned.
+    pub codex_home: Option<String>,
+    pub active_codex_home: Option<CodexHome>,
+    pub next_codex_home: Option<CodexHome>,
     pub independent_root: Option<String>,
     pub last_independent_draft: bool,
     pub theme: Theme,
@@ -595,6 +614,9 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            codex_home: None,
+            active_codex_home: None,
+            next_codex_home: None,
             independent_root: None,
             last_independent_draft: false,
             theme: Theme::System,
@@ -612,6 +634,8 @@ impl Default for AppSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SettingsUpdate {
+    pub codex_home: Option<String>,
+    pub clear_codex_home: bool,
     pub independent_root: Option<String>,
     pub clear_independent_root: bool,
     pub theme: Option<Theme>,

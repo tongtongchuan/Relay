@@ -1,5 +1,5 @@
 use tauri::{
-    App, AppHandle, Manager, Runtime,
+    AppHandle, Manager, Runtime,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent},
 };
@@ -23,7 +23,7 @@ struct TrayItems<R: Runtime> {
     quit: MenuItem<R>,
 }
 
-pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
+pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let state = app.state::<AppState>();
     let language = tauri::async_runtime::block_on(state.core.get_settings())
         .map(|settings| i18n::resolve(settings.language))

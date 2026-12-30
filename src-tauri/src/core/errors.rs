@@ -9,6 +9,8 @@ pub mod codes {
     pub const PERMISSIONS_RESET: &str = "thread.permissions_reset";
     pub const OPTIONS_INVALID: &str = "thread.options_invalid";
     pub const START_UNCERTAIN: &str = "thread.start_uncertain";
+    pub const CODEX_HOME_CHANGED: &str = "codex.home_changed";
+    pub const CODEX_HOME_INVALID: &str = "codex.home_invalid";
     pub const CODEX_MISSING: &str = "codex.missing";
     pub const CODEX_VERSION_TOO_OLD: &str = "codex.version_too_old";
     pub const CODEX_NOT_LOGGED_IN: &str = "codex.not_logged_in";

@@ -6,6 +6,16 @@ Relay does not require `codex login`. Existing Codex authentication through CLI 
 
 The product and architecture specification is maintained alongside this repository as a separate `DESIGN.md` document and is intentionally not tracked here.
 
+## Choosing a Codex home
+
+Open **Settings → Codex**. Under **CODEX_HOME**, choose an existing folder or enter an absolute path (including `~/…`), then select **Save**. Quit Relay from the tray and reopen it. Closing the window keeps Relay running. Until you quit, even new conversations and **Detect again** use the current folder.
+
+The saved folder takes priority over the `CODEX_HOME` environment variable Relay inherits at startup. **Restore default** clears the saved choice. Without an override or environment variable, Relay uses `~/.codex`. Relay only sets the variable for its Codex child processes.
+
+Each home has its own `relay/relay-independent.sqlite3` database for projects, conversations, drafts, queued messages, search and workspace preferences. A new home starts with an empty sidebar. Switch back to see the original records. Relay leaves existing Codex files, work folders and earlier development databases in place. Theme, language and CLI path are shared. Relay keeps these preferences, the home selection, attachments and logs in its application data directory.
+
+If a selected home or database is unavailable, Relay asks you to choose another folder, restore the default or quit before it starts Codex. Only the implicit default home is created automatically. Relay also checks the home reported by Codex before syncing conversations. If a custom CLI wrapper overrides `CODEX_HOME`, configure it to use Relay’s selected folder.
+
 ## Development
 
 Prerequisites:

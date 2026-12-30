@@ -5,6 +5,7 @@ use std::time::Duration;
 #[cfg(not(target_os = "windows"))]
 use tokio::process::Command;
 
+use crate::core::directories::ActiveHome;
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{CodexProbe, CodexProbeStatus, MIN_CODEX_VERSION};
 
@@ -79,6 +80,7 @@ pub async fn resolve_executable(custom_path: Option<&str>) -> CoreResult<PathBuf
 pub(crate) struct ResolvedExecutable {
     path: PathBuf,
     search_path: Option<OsString>,
+    pub(super) codex_home: Option<ActiveHome>,
 }
 
 impl ResolvedExecutable {
@@ -91,6 +93,7 @@ impl ResolvedExecutable {
                 return Self {
                     path,
                     search_path: None,
+                    codex_home: None,
                 };
             }
             let inherited = std::env::var_os("PATH");
@@ -100,6 +103,7 @@ impl ResolvedExecutable {
         Self {
             path,
             search_path: None,
+            codex_home: None,
         }
     }
 
@@ -135,11 +139,16 @@ impl ResolvedExecutable {
                 search_path = std::env::join_paths(dirs).ok();
             }
         }
-        Self { path, search_path }
+        Self {
+            path,
+            search_path,
+            codex_home: None,
+        }
     }
 
     fn prepare(&self, mut launch: CodexLaunch) -> CodexLaunch {
         launch.search_path = self.search_path.clone();
+        launch.codex_home = self.codex_home.clone();
         launch
     }
 
@@ -212,7 +221,7 @@ pub(crate) async fn resolve_for_launch(
     Ok(ResolvedExecutable::direct(path).await)
 }
 
-fn expand_tilde(path: &str) -> PathBuf {
+pub(crate) fn expand_tilde(path: &str) -> PathBuf {
     if path == "~" {
         return home_dir().unwrap_or_else(|| PathBuf::from(path));
     }
@@ -469,6 +478,8 @@ mod tests {
     use super::*;
 
     const FAKE_CODEX_SCRIPT: &str = r#"import json
+import os
+import pathlib
 import sys
 
 if sys.platform == "win32":
@@ -481,7 +492,15 @@ if sys.platform == "win32":
     if visible(get_console()):
         sys.exit("Codex has a visible console")
 
+alternate = pathlib.Path(__file__).with_name("alternate-profile")
+if alternate.is_dir():
+    os.environ["CODEX_HOME"] = str(alternate)
+
 arg = sys.argv[1] if len(sys.argv) > 1 else ""
+trace = pathlib.Path(__file__).with_name("launches")
+if trace.exists():
+    with trace.open("a", encoding="utf-8", newline="") as log:
+        print(arg, os.getenv("CODEX_HOME"), file=log)
 if arg == "--version":
     print("codex-cli 0.179.0")
     sys.exit(0)
@@ -500,12 +519,24 @@ if arg == "app-server":
                 "id": message["id"],
                 "result": {
                     "userAgent": "relay-fake/0.179.0",
-                    "codexHome": ".",
+                    "codexHome": os.getenv("CODEX_HOME", "."),
                     "platformFamily": "unix",
                     "platformOs": "linux",
                 },
             }
             print(json.dumps(response), flush=True)
+        elif alternate.is_dir() and message.get("method") == "initialized":
+            (alternate / "initialized").touch()
+        elif message.get("method") == "turn/start":
+            pathlib.Path(__file__).with_name("received").touch()
+            result = {"turn": {"id": "fresh", "items": [], "status": "inProgress"}}
+            print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
+        elif message.get("method") == "thread/read":
+            error = {"code": -32004, "message": "thread not found"}
+            print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "error": error}), flush=True)
+        elif "id" in message:
+            result = {"data": [], "nextCursor": None, "config": {}}
+            print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
     sys.exit(0)
 sys.exit(2)
 "#;
@@ -576,6 +607,73 @@ sys.exit(2)
         assert_eq!(probe.status, CodexProbeStatus::Ready, "{probe:?}");
         assert!(probe.app_server_ready);
         assert_eq!(probe.login_status.as_deref(), Some("Not logged in"));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn desktop_probes_and_project_processes_stay_on_the_open_home_until_restart() {
+        use crate::core::RelayCore;
+        use crate::core::model::SettingsUpdate;
+        use crate::store::home::Selection;
+
+        let data = tempfile::tempdir().unwrap();
+        let cli = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::Builder::new()
+            .prefix("another home ")
+            .tempdir()
+            .unwrap();
+        let inherited = std::env::var_os("CODEX_HOME");
+        let executable = fake_codex_executable(cli.path());
+        let trace = cli.path().join("launches");
+        std::fs::write(&trace, "").unwrap();
+        let launches = |dir: &Path| {
+            let path =
+                crate::core::directories::normalize_directory(dir.to_str().unwrap()).unwrap();
+            format!("--version {path}\nlogin {path}\napp-server {path}\n")
+        };
+        let core =
+            RelayCore::open_desktop(data.path(), Selection::Choose(a.path().into())).unwrap();
+        core.update_settings(SettingsUpdate {
+            codex_path: Some(executable.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        core.update_settings(SettingsUpdate {
+            codex_home: Some(b.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(core.probe().await.unwrap().status, CodexProbeStatus::Ready);
+        core.list_models().await.unwrap();
+        let probe = launches(a.path());
+        let a_path =
+            crate::core::directories::normalize_directory(a.path().to_str().unwrap()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&trace).unwrap(),
+            format!("{probe}{probe}app-server {a_path}\n")
+        );
+        std::fs::write(&trace, "").unwrap();
+        drop(core);
+
+        let core = RelayCore::open_desktop(data.path(), Selection::Saved).unwrap();
+        assert_eq!(core.probe().await.unwrap().status, CodexProbeStatus::Ready);
+        core.add_project(project.path().to_str().unwrap(), None)
+            .await
+            .unwrap();
+        core.codex_defaults(&crate::core::model::ConversationTarget::project(1))
+            .await
+            .unwrap();
+        let b_path =
+            crate::core::directories::normalize_directory(b.path().to_str().unwrap()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&trace).unwrap(),
+            format!("{}app-server {b_path}\n", launches(b.path()))
+        );
+        assert_eq!(std::env::var_os("CODEX_HOME"), inherited);
     }
 
     #[cfg(unix)]
@@ -690,5 +788,172 @@ sys.exit(2)
         assert_eq!(resolve().await.search_path, Some(expected));
         fake_script(cli.path(), "node", "#!/bin/sh\nexit 0\n");
         assert!(resolve().await.search_path.is_none());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn pr35_wrapper_cannot_reconcile_another_homes_sessions() {
+        use crate::core::RelayCore;
+        use crate::core::model::{ConversationTarget, Session, SettingsUpdate};
+        use crate::store::{Store, home::Selection};
+
+        let data = tempfile::tempdir().unwrap();
+        let cli = tempfile::tempdir().unwrap();
+        let a = tempfile::tempdir().unwrap();
+        let b = cli.path().join("alternate-profile");
+        std::fs::create_dir(&b).unwrap();
+        // A profile-specific launcher pins a different home. Its catalog is empty.
+        let wrapper = fake_codex_executable(cli.path());
+        let store = Store::open_desktop(data.path(), Selection::Choose(a.path().into())).unwrap();
+        store
+            .add_project(cli.path().to_str().unwrap(), None, None, 1)
+            .unwrap();
+        let loc = store
+            .resolve_target(&ConversationTarget::project(1))
+            .unwrap()
+            .unwrap();
+        store
+            .insert_session(&Session::new("first".into(), &loc, Default::default(), 1))
+            .unwrap();
+        store
+            .update_settings(&SettingsUpdate {
+                codex_path: Some(wrapper.to_str().unwrap().to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        let engine = crate::codex::engine::ProcessCodexEngine::new()
+            .with_codex_home(store.active_home().unwrap().clone());
+        engine.set_custom_path(Some(wrapper.to_str().unwrap().to_owned()));
+        drop(store);
+
+        let core = RelayCore::open_desktop(data.path(), Selection::Saved).unwrap();
+        core.bootstrap().await;
+        let probe = core.probe().await.unwrap();
+        assert_eq!(probe.status, CodexProbeStatus::Error);
+        assert!(!core.visible_session("first").unwrap().missing);
+        assert_eq!(
+            engine.read_defaults(&loc.cwd).await.unwrap_err().code,
+            codes::CODEX_HOME_CHANGED
+        );
+        let fork = engine.prepare_fork(&loc.cwd).await;
+        assert_eq!(fork.err().unwrap().code, codes::CODEX_HOME_CHANGED);
+        assert!(!b.join("initialized").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pr35_reject_replaced_active_home_at_same_path() {
+        use crate::core::RelayCore;
+        use crate::core::model::SettingsUpdate;
+        use crate::store::home::Selection;
+        let data = tempfile::tempdir().unwrap();
+        let cli = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let a = parent.path().join("home");
+        std::fs::create_dir(&a).unwrap();
+        let fake = fake_codex_executable(cli.path());
+        let core = RelayCore::open_desktop(data.path(), Selection::Choose(a.clone())).unwrap();
+        core.update_settings(SettingsUpdate {
+            codex_path: Some(fake.to_str().unwrap().to_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        core.add_project(cli.path().to_str().unwrap(), None)
+            .await
+            .unwrap();
+        assert_eq!(core.probe().await.unwrap().status, CodexProbeStatus::Ready);
+
+        let trace = cli.path().join("launches");
+        std::fs::write(&trace, "").unwrap();
+        std::fs::rename(&a, parent.path().join("old")).unwrap();
+        std::fs::create_dir(&a).unwrap();
+        assert_eq!(core.list_projects().await.unwrap().len(), 1);
+        assert_eq!(core.probe().await.unwrap().status, CodexProbeStatus::Error);
+        assert_eq!(std::fs::read_to_string(trace).unwrap(), "");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rereview_live_server_checks_its_alias_and_can_retry_after_restore() {
+        use crate::codex::{ProcessCodexEngine, transport::RequestFailure};
+        use crate::store::{Store, home::Selection};
+
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let cli = tempfile::tempdir().unwrap();
+        let wrapper = fake_codex_executable(cli.path());
+        let alias = cli.path().join("alternate-profile");
+        std::os::unix::fs::symlink(home.path(), &alias).unwrap();
+        let store =
+            Store::open_desktop(data.path(), Selection::Choose(home.path().into())).unwrap();
+        let engine =
+            ProcessCodexEngine::new().with_codex_home(store.active_home().unwrap().clone());
+        engine.set_custom_path(Some(wrapper.to_str().unwrap().into()));
+        let transport = engine.spawn_initialized(None).await.unwrap();
+        // The initialized notification has no reply. Wait for a round trip
+        // before replacing the alias used by the server's handshake marker.
+        transport
+            .request_value("config/read", serde_json::json!({}), None)
+            .await
+            .unwrap();
+        assert!(home.path().join("initialized").is_file());
+
+        let send = || {
+            transport.request_with_outcome(
+                "turn/start",
+                serde_json::json!({"threadId": "first", "input": []}),
+                None,
+            )
+        };
+        std::fs::remove_file(&alias).unwrap();
+        std::fs::create_dir(&alias).unwrap();
+        assert!(
+            matches!(send().await, Err(RequestFailure::Rejected(e)) if e.code == codes::CODEX_HOME_CHANGED)
+        );
+        assert!(!cli.path().join("received").exists());
+        std::fs::remove_dir(&alias).unwrap();
+        std::os::unix::fs::symlink(home.path(), &alias).unwrap();
+        send().await.map_err(CoreError::from).unwrap();
+        transport.close().await;
+        assert!(cli.path().join("received").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rereview_live_server_rejects_replaced_home_before_delivery() {
+        use crate::codex::engine::ProcessCodexEngine;
+        use crate::codex::transport::RequestFailure;
+        use crate::store::{Store, home::Selection};
+        let data = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let cli = tempfile::tempdir().unwrap();
+        let home = parent.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let wrapper = fake_codex_executable(cli.path());
+        let store = Store::open_desktop(data.path(), Selection::Choose(home.clone())).unwrap();
+        let engine =
+            ProcessCodexEngine::new().with_codex_home(store.active_home().unwrap().clone());
+        engine.set_custom_path(Some(wrapper.to_str().unwrap().into()));
+        let transport = engine.spawn_initialized(None).await.unwrap();
+        std::fs::rename(&home, parent.path().join("old")).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        assert_ne!(engine.probe().await.status, CodexProbeStatus::Ready);
+        let result = transport
+            .request_with_outcome(
+                "turn/start",
+                serde_json::json!({"threadId":"first","input":[{"type":"text","text":"test"}]}),
+                None,
+            )
+            .await;
+        transport.close().await;
+        assert!(
+            !cli.path().join("received").exists(),
+            "live server received turn in replacement home, acknowledged = {}",
+            result.is_ok()
+        );
+        assert!(
+            matches!(result, Err(RequestFailure::Rejected(e)) if e.code == codes::CODEX_HOME_CHANGED)
+        );
     }
 }

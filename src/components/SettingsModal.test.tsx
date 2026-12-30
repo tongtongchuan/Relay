@@ -58,6 +58,74 @@ describe("SettingsModal", () => {
     expect(screen.getByText(/CLI sign-in is optional/i)).toBeInTheDocument();
   });
 
+  it("previews a picked home and saves it for restart without reprobing the current home", async () => {
+    const ipc = createMockIpc({
+      dialogPickDirectory: vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce("/work/my home"),
+      settingsUpdate: vi.fn(async () => ({
+        ...sampleSettings, codexHome: "/work/my home",
+        nextCodexHome: { path: "/work/my home", source: "custom" as const },
+      })),
+    });
+    renderWithProviders(<SettingsModal initialTab="codex" />, { ipc });
+    expect(screen.getByText("/home/dev/.codex")).toBeVisible();
+    const input = screen.getByLabelText("CODEX_HOME");
+    fireEvent.change(input, { target: { value: "~/example" } });
+    const choose = screen.getByRole("button", { name: "Choose folder" });
+    fireEvent.click(choose);
+    await waitFor(() => expect(choose).toBeEnabled());
+    expect(input).toHaveValue("~/example");
+    fireEvent.click(choose);
+    await waitFor(() => expect(input).toHaveValue("/work/my home"));
+    expect(ipc.settingsUpdate).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Quit Relay");
+    expect(ipc.settingsUpdate).toHaveBeenCalledWith({ codexHome: "/work/my home" });
+    expect(screen.getByText("/home/dev/.codex")).toBeVisible();
+    expect(screen.getByText("/work/my home")).toBeVisible();
+    expect(ipc.codexProbe).not.toHaveBeenCalled();
+  });
+
+  it("saves a picked home whose name differs only by a trailing space", async () => {
+    const ipc = createMockIpc({ dialogPickDirectory: vi.fn(async () => "/work/dev ") });
+    useAppStore.getState().setSettings({ ...sampleSettings, codexHome: "/work/dev" });
+    renderWithProviders(<SettingsModal initialTab="codex" />, { ipc });
+    fireEvent.click(screen.getByRole("button", { name: "Choose folder" }));
+    await waitFor(() => expect(screen.getByLabelText("CODEX_HOME")).toHaveValue("/work/dev "));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(ipc.settingsUpdate).toHaveBeenCalledWith({ codexHome: "/work/dev " }));
+  });
+
+  it("keeps invalid input editable and shows the inherited home after restoring the default", async () => {
+    const current = { path: "/custom", source: "custom" as const };
+    useAppStore.getState().setSettings({
+      ...sampleSettings, codexHome: current.path, activeCodexHome: current, nextCodexHome: current,
+    });
+    const ipc = createMockIpc({
+      settingsUpdate: vi.fn()
+        .mockRejectedValueOnce({ code: "codex.home_invalid", message: "Invalid" })
+        .mockResolvedValueOnce({
+          ...sampleSettings, activeCodexHome: current,
+          nextCodexHome: { path: "/inherited", source: "environment" },
+        }),
+    });
+    renderWithProviders(<SettingsModal initialTab="codex" />, { ipc });
+    const input = screen.getByLabelText("CODEX_HOME");
+    expect(input).toHaveValue("/custom");
+    fireEvent.change(input, { target: { value: " relative " } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("absolute path");
+    expect(ipc.settingsUpdate).toHaveBeenCalledWith({ codexHome: " relative " });
+    expect(input).toHaveValue(" relative ");
+    expect(useAppStore.getState().settings?.codexHome).toBe("/custom");
+    fireEvent.click(screen.getByRole("button", { name: "Restore default" }));
+    expect(await screen.findByText("/inherited")).toBeVisible();
+    expect(screen.getByText(/After restart · Environment variable/)).toBeVisible();
+    expect(screen.getByText("/custom")).toBeVisible();
+    expect(input).toHaveValue("");
+    expect(ipc.settingsUpdate).toHaveBeenLastCalledWith({ clearCodexHome: true });
+    expect(ipc.codexProbe).not.toHaveBeenCalled();
+  });
+
   it("asks for confirmation before installing an update while a thread is running", async () => {
     useAppStore.getState().setAvailableUpdate({
       configured: true,
