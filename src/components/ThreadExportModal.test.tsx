@@ -134,7 +134,7 @@ it.each([false, true])("exports only the whole thread from its header and handle
   ];
   const ipc = createMockIpc({
     sessionsList: async (scope) => scope.kind === "project" ? [summary] : [],
-    threadReadArchived: async () => items,
+    threadReadArchived: async () => ({ items, turns: [] }),
     threadOpen: vi.fn(async () => makeSnapshot({ items })),
     threadExport: vi.fn().mockRejectedValueOnce({ code: "thread.history_incomplete", message: "partial" })
       .mockRejectedValueOnce({ code: "io.error", message: "disk" }).mockResolvedValue(false),

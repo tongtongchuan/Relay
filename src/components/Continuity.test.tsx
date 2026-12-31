@@ -1,3 +1,4 @@
+import { togglePlan } from "../test/commands";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useCoreEvents } from "../hooks/useCoreEvents";
@@ -60,7 +61,7 @@ function setup(overrides: Partial<RelayIpc> = {}) {
     readingSave: vi.fn<RelayIpc["readingSave"]>(async (id, reading) => { readings.set(id, reading); }),
     ...overrides,
   });
-  return { ipc, drafts, readings, hide: () => hide(), quit: () => quit(false),
+  return { ipc, drafts, readings, publish: (event: CoreEvent) => publish(event), hide: () => hide(), quit: () => quit(false),
     complete: () => publish({ type: "notification", notification: {
       kind: "turnCompleted", threadId: "project", title: "Done", body: "Done", requestId: null,
     } }),
@@ -897,6 +898,57 @@ it("keeps an unfinished answer when the current sidebar row is selected again", 
   expect(answer).toHaveValue("Keep this response");
 });
 
+it("retains ordinary answers per thread and request, forgetting secrets, submitted and expired forms", async () => {
+  const app = setup({
+    threadOpen: async (threadId) => makeSnapshot({
+      threadId, status: "waitingInput", activeTurnId: "turn-9", projectId: threadId === "solo" ? null : 1,
+      pendingRequests: [
+        { requestId: "ask", createdAt: 11, kind: {
+          type: "userInput", itemId: "item-9", turnId: "turn-9", isBlocking: true,
+          questions: [
+            { id: "a", header: "Details", question: "Name?", options: [], isOther: true, isSecret: false },
+            { id: "b", header: "Secret", question: "Code?", options: [], isOther: true, isSecret: true },
+          ],
+        } },
+        { requestId: "form", createdAt: 12, kind: {
+          type: "mcpElicitation", mode: "form", serverName: "local", message: "Contact", url: null,
+          elicitationId: "abc", schemaJson: JSON.stringify({ type: "object", properties: {
+            nickname: { type: "string" }, key: { type: "string", writeOnly: true },
+          } }),
+        } },
+      ],
+    }),
+  });
+  renderWithProviders(<App />, { ipc: app.ipc });
+  const answer = await screen.findByLabelText("Name?", {}, { timeout: 4000 });
+  fireEvent.change(answer, { target: { value: "Alice" } });
+  fireEvent.change(screen.getByLabelText("Code?"), { target: { value: "1234" } });
+  fireEvent.change(screen.getByLabelText("nickname"), { target: { value: "Al" } });
+  fireEvent.change(screen.getByLabelText("key"), { target: { value: "priv" } });
+  fireEvent.click(screen.getByText("Travel"));
+  await waitFor(() => expect(answer).not.toBeInTheDocument());
+  expect(await screen.findByLabelText("Name?")).toHaveValue("");
+  fireEvent.click(screen.getByText("Budget"));
+  expect(await screen.findByLabelText("Name?")).toHaveValue("Alice");
+  expect(screen.getByLabelText("Code?")).toHaveValue("");
+  expect(screen.getByLabelText("nickname")).toHaveValue("Al");
+  expect(screen.getByLabelText("key")).toHaveValue("");
+  expect(app.ipc.draftsSave).not.toHaveBeenCalled();
+  fireEvent.change(screen.getByLabelText("Code?"), { target: { value: "456" } });
+  fireEvent.click(screen.getByRole("button", { name: "Send answer" }));
+  await screen.findByText("Response sent");
+  fireEvent.click(screen.getByText("Travel"));
+  const store = useThreadStore.getState();
+  const snapshot = store.threads.project.snapshot;
+  act(() => {
+    store.upsertSnapshot({ ...snapshot, seq: 2, pendingRequests: [snapshot.pendingRequests[0]] });
+    store.upsertSnapshot({ ...snapshot, seq: 3 });
+  });
+  fireEvent.click(screen.getByText("Budget"));
+  expect(await screen.findByLabelText("Name?")).toHaveValue("");
+  expect(screen.getByLabelText("nickname")).toHaveValue("");
+});
+
 it("ignores mouse Back during IME composition", async () => {
   const app = setup();
   renderWithProviders(<App />, { ipc: app.ipc });
@@ -930,10 +982,17 @@ it("places the divider at the first unread reply when two turns finish before th
   const first = [question, { ...items[0], turnId: "1", id: "a1" }];
   const both = [...first, { ...question, id: "q2", turnId: "2" }, { ...items[1], turnId: "2", id: "a2" }];
   const { upsertSnapshot } = useThreadStore.getState();
-  act(() => upsertSnapshot(makeSnapshot({ threadId: "project", seq: 2, items: first })));
-  act(app.complete);
-  act(() => upsertSnapshot(makeSnapshot({ threadId: "project", seq: 3, items: both })));
-  act(app.complete);
+  const seq = useThreadStore.getState().threads.project.snapshot.seq;
+  act(() => {
+    app.publish({ type: "thread", threadId: "project", seq: seq + 1,
+      event: { type: "timelineItemUpsert", item: first[1] } });
+    app.publish({ type: "thread", threadId: "project", seq: seq + 2,
+      event: { type: "statusChanged", status: "idle", activeTurnId: null, error: null } });
+  });
+  act(() => upsertSnapshot(makeSnapshot({ threadId: "project", seq: seq + 3, items: both })));
+  act(() => app.publish({ type: "notification", notification: {
+    kind: "queueCompleted", threadId: "project", title: "Done", body: "Done", requestId: null,
+  } }));
   fireEvent.click(screen.getByText("Budget"));
   expect(await screen.findByTestId("timeline-item-a1")).toHaveTextContent("Unread messages");
   act(app.quit);
@@ -1053,7 +1112,7 @@ it("leaves the saved draft intact when queue recovery is clicked before it loads
     threadOpen: async (threadId) => makeSnapshot({ threadId, items, queue: [{
       id: 7, threadId, text: "Queued message", createdAt: 1, orderIndex: 1,
       attachments: [{ id: "old", name: "old.png", path: "/tmp/old.png", mimeType: null }],
-      deliveryUncertain: true, heldForImages: false,
+      deliveryUncertain: true,
     }] }),
   });
   renderWithProviders(<App />, { ipc: app.ipc });
@@ -1073,10 +1132,8 @@ it("leaves the saved draft intact when queue recovery is clicked before it loads
 
 it("lets Relay quit after an option change on an already delivered first message", async () => {
   const { app, accepted } = await loseIndependentReply();
-  const plan = screen.getByRole("button", { name: "Plan mode" });
-  expect(plan).toBeEnabled();
-  fireEvent.click(plan);
-  expect(plan).toHaveAttribute("aria-pressed", "true");
+  togglePlan();
+  expect(screen.queryByText("Plan mode")).toBeVisible();
   await act(async () => app.quit());
   expect(accepted.size).toBe(1);
   expect(app.ipc.appConfirmQuit).toHaveBeenCalledWith(false);
@@ -1197,7 +1254,7 @@ it("keeps both messages retryable while storage is unavailable and never retries
 
 it("uses the same receipt for a retry after changing Plan mode", async () => {
   const { editor, app, accepted } = await loseIndependentReply();
-  fireEvent.click(screen.getByRole("button", { name: "Plan mode" }));
+  togglePlan();
   await act(async () => app.hide());
   fireEvent.keyDown(editor, { key: "Enter" });
   await waitFor(() => expect(app.ipc.threadStart).toHaveBeenCalledTimes(2));

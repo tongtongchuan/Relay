@@ -380,6 +380,30 @@ async fn approval_request_is_emitted_and_response_completes_turn() {
 }
 
 #[tokio::test]
+async fn optional_question_keeps_running_through_a_status_event_and_resync_without_notifying() {
+    let h = harness("optional_question").await;
+    let id = start_with_model(&h, "gpt-5").await;
+    let snapshot = wait_snapshot(&h.runtime, &id, "question and status flag", |s| {
+        s.title.as_deref() == Some("question sent")
+    })
+    .await;
+    assert_eq!(snapshot.status, ThreadLifecycleStatus::Running);
+    assert_eq!(snapshot.pending_requests.len(), 1);
+    let synced = h.runtime.resync_thread(&id).await.unwrap();
+    assert_eq!(synced.status, ThreadLifecycleStatus::Running);
+    assert_eq!(synced.pending_requests.len(), 1);
+    assert!(h.sink.app_notifications().is_empty());
+    assert!(
+        !h.sink
+            .events()
+            .iter()
+            .any(|e| matches!(e, CoreEvent::Thread { event, .. }
+        if event.pending_count() == Some(1)))
+    );
+    h.runtime.close_all().await.unwrap();
+}
+
+#[tokio::test]
 async fn user_question_response_is_sent() {
     let harness = harness("question").await;
     let snapshot = harness
@@ -403,6 +427,10 @@ async fn user_question_response_is_sent() {
     )
     .await;
     let pending = waiting.pending_requests[0].clone();
+    assert_eq!(
+        harness.sink.app_notifications()[0].kind,
+        NotificationKind::UserInput
+    );
     assert!(matches!(
         &pending.kind,
         PendingRequestKind::UserInput { questions, .. }
@@ -486,6 +514,73 @@ async fn rename_after_exit_updates_the_retained_snapshot_and_emits_the_new_title
 }
 
 #[tokio::test]
+async fn notification_uses_only_current_turn_and_ignores_duplicate_completions() {
+    let h = harness("notification_turns").await;
+    let rt = &h.runtime;
+    let id = rt
+        .start_thread(
+            &ConversationTarget::project(h.project_id),
+            message("private"),
+        )
+        .await
+        .unwrap()
+        .thread_id;
+    wait_snapshot(rt, &id, "first reply", |s| {
+        s.status == ThreadLifecycleStatus::Idle
+    })
+    .await;
+    for text in ["empty", "failed"] {
+        rt.send(&id, text, &[]).await.unwrap();
+        wait_snapshot(rt, &id, text, |s| s.title.as_deref() == Some(text)).await;
+    }
+    let alerts = h.sink.app_notifications();
+    assert_eq!(alerts.len(), 3);
+    assert_eq!(alerts[0].body, "Echo: private");
+    assert_eq!(alerts[1].kind, NotificationKind::TurnCompleted);
+    assert_eq!(alerts[1].body, "The turn finished.");
+    assert_eq!(alerts[2].kind, NotificationKind::TurnFailed);
+    assert_eq!(alerts[2].body, "The turn failed.");
+    rt.close_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn goal_notification_waits_for_completion_in_either_event_order() {
+    for early in [true, false] {
+        let h = harness("notification_turns").await;
+        let rt = &h.runtime;
+        let id = rt
+            .start_thread(&ConversationTarget::project(h.project_id), message("seed"))
+            .await
+            .unwrap()
+            .thread_id;
+        wait_snapshot(rt, &id, "seed", |s| s.status == ThreadLifecycleStatus::Idle).await;
+        rt.set_goal(&id, "Proceed").await.unwrap();
+        rt.send(&id, "intermediate", &[]).await.unwrap();
+        wait_snapshot(rt, &id, "intermediate", |s| {
+            s.status == ThreadLifecycleStatus::Idle
+        })
+        .await;
+        assert_eq!(h.sink.app_notifications().len(), 1);
+        if !early {
+            std::fs::write(h.state_dir.join("complete-goal"), "").unwrap();
+        }
+        let final_text = if early { "finish goal" } else { "last" };
+        rt.send(&id, final_text, &[]).await.unwrap();
+        wait_snapshot(rt, &id, "goal done", |s| {
+            s.status == ThreadLifecycleStatus::Idle
+                && s.goal.as_ref().is_some_and(|g| g.status == "complete")
+        })
+        .await;
+        rt.resync_thread(&id).await.unwrap();
+        let alerts = h.sink.app_notifications();
+        assert_eq!(alerts.len(), 2);
+        assert_eq!(alerts[1].kind, NotificationKind::GoalCompleted);
+        assert_eq!(alerts[1].body, format!("Echo: {final_text}"));
+        rt.close_all().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn interrupted_queue_waits_for_resume_and_sends_one_turn_at_a_time() {
     let harness = harness("hold_first").await;
     let snapshot = harness
@@ -543,6 +638,7 @@ async fn interrupted_queue_waits_for_resume_and_sends_one_turn_at_a_time() {
     })
     .await;
     assert_eq!(stopped.queue[0].pause, Some(QueuePause::Stopped));
+    assert!(harness.sink.app_notifications().is_empty());
     runtime.send(&thread_id, "manual", &[]).await.unwrap();
     let idle = wait_snapshot(runtime, &thread_id, "manual delivered", |s| {
         s.status == ThreadLifecycleStatus::Idle
@@ -557,6 +653,12 @@ async fn interrupted_queue_waits_for_resume_and_sends_one_turn_at_a_time() {
     .await;
     let starts = requests(&harness.log_path, "turn/start");
     assert_eq!(starts.len(), 4);
+    let alerts = harness.sink.app_notifications();
+    assert_eq!(alerts.len(), 2);
+    assert_eq!(alerts[0].kind, NotificationKind::TurnCompleted);
+    assert_eq!(alerts[0].body, "Echo: manual");
+    assert_eq!(alerts[1].kind, NotificationKind::QueueCompleted);
+    assert_eq!(alerts[1].body, "Echo: third message");
     assert_eq!(starts[2]["params"]["input"][0]["text"], "second message");
     assert_eq!(starts[3]["params"]["input"][0]["text"], "third message");
     assert_ne!(
@@ -847,13 +949,27 @@ async fn a_first_message_with_images_needs_a_model_that_reads_them() {
     harness.runtime.close_all().await.unwrap();
 }
 
-// A new model applies to the next turn, so steering depends on the one at work.
+// A rejected model edit must not change which images can be steered.
 #[tokio::test]
 async fn steering_with_images_checks_the_model_of_the_active_turn() {
     for (active, chosen, delivered) in [(TEXT_ONLY, "gpt-5", false), ("gpt-5", TEXT_ONLY, true)] {
         let harness = harness("hold_first").await;
         let thread_id = start_with_model(&harness, active).await;
-        choose_model(&harness, &thread_id, chosen).await;
+        assert_eq!(
+            harness
+                .runtime
+                .set_options(
+                    &thread_id,
+                    ThreadOptions {
+                        model: Some(chosen.into()),
+                        ..Default::default()
+                    }
+                )
+                .await
+                .unwrap_err()
+                .code,
+            codes::OPTIONS_BUSY
+        );
 
         let result = harness
             .runtime
@@ -1013,6 +1129,10 @@ async fn failed_turn_pauses_the_queue_and_cancels_automatic_goal_resume() {
     })
     .await;
     assert_eq!(finished.goal.unwrap().status, "paused");
+    let alerts = h.sink.app_notifications();
+    assert_eq!(alerts.len(), 2);
+    assert_eq!(alerts[0].kind, NotificationKind::TurnFailed);
+    assert_eq!(alerts[1].kind, NotificationKind::QueueCompleted);
     rt.close_all().await.unwrap();
 }
 
@@ -1063,7 +1183,21 @@ async fn steering_checks_every_model_that_may_go_on_with_a_goal() {
     let runtime = &harness.runtime;
     let thread_id = start_with_model(&harness, TEXT_ONLY).await;
     runtime.set_goal(&thread_id, "Ship").await.unwrap();
-    choose_model(&harness, &thread_id, "gpt-5").await;
+    assert_eq!(
+        harness
+            .runtime
+            .set_options(
+                &thread_id,
+                ThreadOptions {
+                    model: Some("gpt-5".into()),
+                    ..Default::default()
+                }
+            )
+            .await
+            .unwrap_err()
+            .code,
+        codes::OPTIONS_BUSY
+    );
     runtime.send(&thread_id, "queued", &[]).await.unwrap();
     std::fs::write(harness.state_dir.join("hold"), "").unwrap();
     runtime
@@ -1534,6 +1668,13 @@ async fn plan_mode_is_rejected_when_codex_does_not_advertise_it() {
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
+    wait_snapshot(
+        &harness.runtime,
+        &thread_id,
+        "initial turn to finish",
+        |snapshot| snapshot.status == ThreadLifecycleStatus::Idle,
+    )
+    .await;
     let error = harness
         .runtime
         .set_options(
@@ -1972,7 +2113,7 @@ async fn redirected_cwd_blocks_start_resume_and_unarchive_retry_before_rpc() {
     for (start, pause, expected_resumes) in [
         (true, "initialize", 0),
         (false, "initialize", 0),
-        (false, "thread/unarchive", 1),
+        (false, "thread/unarchive", 0),
     ] {
         let h = harness("paused_cwd").await;
         let target = ConversationTarget::project(h.project_id);
@@ -1991,6 +2132,14 @@ async fn redirected_cwd_blocks_start_resume_and_unarchive_retry_before_rpc() {
             h.runtime.close_thread(&snapshot.thread_id).await.unwrap();
             Some(snapshot.thread_id)
         };
+        if pause == "thread/unarchive" {
+            let id = existing.as_deref().unwrap();
+            let path = thread_state_path(&h.state_dir, id);
+            let mut thread: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            thread["archived"] = true.into();
+            fs::write(path, thread.to_string()).unwrap();
+            h.store.set_session_archived(id, None).unwrap();
+        }
         fs::write(h.state_dir.join("pause"), pause).unwrap();
         let operation = async {
             match &existing {
@@ -2023,44 +2172,48 @@ async fn redirected_cwd_blocks_start_resume_and_unarchive_retry_before_rpc() {
         );
         assert_eq!(
             requests(&h.log_path, "thread/unarchive").len(),
-            expected_resumes
+            usize::from(pause == "thread/unarchive")
         );
         h.runtime.close_all().await.unwrap();
     }
 }
 
 #[tokio::test]
-async fn stale_codex_archive_is_converged_before_open() {
-    let harness = harness("complete").await;
-    let snapshot = harness
-        .runtime
-        .start_thread(
-            &ConversationTarget::project(harness.project_id),
-            message("archive me"),
-        )
-        .await
-        .unwrap();
-    let thread_id = snapshot.thread_id.clone();
-    wait_snapshot(&harness.runtime, &thread_id, "idle", |snapshot| {
-        snapshot.status == ThreadLifecycleStatus::Idle
-    })
-    .await;
-    harness.runtime.close_thread(&thread_id).await.unwrap();
+async fn codex_archive_before_or_during_resume_never_triggers_an_implicit_restore() {
+    for scenario in ["complete", "archive_on_resume"] {
+        let harness = harness(scenario).await;
+        let snapshot = harness
+            .runtime
+            .start_thread(
+                &ConversationTarget::project(harness.project_id),
+                message("archive me"),
+            )
+            .await
+            .unwrap();
+        let thread_id = snapshot.thread_id.clone();
+        wait_snapshot(&harness.runtime, &thread_id, "idle", |snapshot| {
+            snapshot.status == ThreadLifecycleStatus::Idle
+        })
+        .await;
+        harness.runtime.close_thread(&thread_id).await.unwrap();
 
-    let state_path = thread_state_path(&harness.state_dir, &thread_id);
-    let mut state: Value =
-        serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
-    state["archived"] = Value::Bool(true);
-    std::fs::write(&state_path, serde_json::to_string(&state).unwrap()).unwrap();
+        let state_path = thread_state_path(&harness.state_dir, &thread_id);
+        let mut state: Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+        state["archived"] = Value::Bool(scenario == "complete");
+        std::fs::write(&state_path, serde_json::to_string(&state).unwrap()).unwrap();
 
-    let reopened = harness.runtime.open_thread(&thread_id).await.unwrap();
-    assert!(
-        assistant_texts(&reopened)
-            .iter()
-            .any(|text| text.contains("Echo: archive me"))
-    );
-    assert_eq!(requests(&harness.log_path, "thread/unarchive").len(), 1);
-    harness.runtime.close_all().await.unwrap();
+        let error = harness.runtime.open_thread(&thread_id).await.unwrap_err();
+        assert_eq!(error.code, codes::THREAD_NOT_READY);
+        let local = harness.store.visible_session(&thread_id).unwrap();
+        assert!(local.is_archived() && !local.codex_archive_pending);
+        assert!(requests(&harness.log_path, "thread/unarchive").is_empty());
+        assert_eq!(
+            requests(&harness.log_path, "thread/resume").len(),
+            usize::from(scenario == "archive_on_resume")
+        );
+        harness.runtime.close_all().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -2578,4 +2731,33 @@ async fn late_turn_ack_keeps_the_newer_session_draft_and_missing_images_are_reco
     assert!(h.store.held_drafts(&target).unwrap().is_empty());
     assert_eq!(h.store.get_draft(&target).unwrap(), Some(newer));
     h.runtime.close_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn pausing_an_automatic_goal_keeps_its_last_intermediate_reply_quiet() {
+    let h = harness("automatic_goal_pause").await;
+    let rt = &h.runtime;
+    let id = rt
+        .start_thread(&ConversationTarget::project(h.project_id), message("seed"))
+        .await
+        .unwrap()
+        .thread_id;
+    wait_snapshot(rt, &id, "seed", |s| s.status == ThreadLifecycleStatus::Idle).await;
+    rt.set_goal(&id, "Proceed").await.unwrap();
+    wait_snapshot(rt, &id, "goal turn", |s| {
+        s.active_turn_id.as_deref() == Some("auto")
+    })
+    .await;
+    rt.set_goal_paused(&id, true).await.unwrap();
+    wait_snapshot(rt, &id, "goal paused", |s| {
+        s.status == ThreadLifecycleStatus::Idle
+    })
+    .await;
+    assert_eq!(h.sink.app_notifications().len(), 1);
+    rt.send(&id, "ordinary turn", &[]).await.unwrap();
+    wait_snapshot(rt, &id, "user turn", |s| {
+        s.status == ThreadLifecycleStatus::Idle
+    })
+    .await;
+    assert_eq!(h.sink.app_notifications().len(), 2);
 }

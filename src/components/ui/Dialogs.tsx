@@ -98,6 +98,7 @@ export function ConfirmModal({
   cancelLabel,
   formatError,
   danger = false,
+  disabled = false,
   children,
   onCancel,
   onConfirm,
@@ -109,6 +110,7 @@ export function ConfirmModal({
   cancelLabel: string;
   formatError?: (error: unknown) => string;
   danger?: boolean;
+  disabled?: boolean;
   children?: React.ReactNode;
   onCancel: () => void;
   onConfirm: () => void | Promise<void>;
@@ -117,7 +119,7 @@ export function ConfirmModal({
   const [error, setError] = useState<string | null>(null);
 
   const confirm = async () => {
-    if (busy) return;
+    if (busy || disabled) return;
     setBusy(true);
     setError(null);
     try {
@@ -145,7 +147,7 @@ export function ConfirmModal({
           <Button
             variant={danger ? "danger" : "primary"}
             onClick={() => void confirm()}
-            disabled={busy}
+            disabled={busy || disabled}
           >
             {confirmLabel}
           </Button>

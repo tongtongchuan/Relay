@@ -1,4 +1,6 @@
 import { useRef, useState } from "react";
+import { useDeletionReview } from "./useDeletionReview";
+import type { ThreadReplica } from "../stores/threadStore";
 import { useI18n } from "../i18n";
 import { errorMessage } from "../lib/errors";
 import type { SessionSummary } from "../lib/ipc";
@@ -12,7 +14,7 @@ interface BatchTarget {
   label: string;
 }
 
-export function useBatch(rows: SessionSummary[], perform: BatchAction, owner: (projectId: number | null) => string) {
+export function useBatch(rows: SessionSummary[], perform: BatchAction, owner: (projectId: number | null) => string, replicas?: Record<string, ThreadReplica>) {
   const { t } = useI18n();
   const [selected, setSelected] = useState(new Set<string>());
   const [confirmation, setConfirmation] = useState<BatchTarget[] | null>(null);
@@ -36,6 +38,9 @@ export function useBatch(rows: SessionSummary[], perform: BatchAction, owner: (p
       if (labels.get(target.label)! > 1) target.label += ` · ${target.threadId}`;
     }
   }
+
+  const review = useDeletionReview((confirmation ?? targets).map((row) => row.threadId),
+    { confirmed: !!confirmation, replicas });
 
   const reset = () => {
     setSelected(new Set());
@@ -81,5 +86,5 @@ export function useBatch(rows: SessionSummary[], perform: BatchAction, owner: (p
         }} />
     );
   };
-  return { targets, checkbox, reports, busy, confirmation, setConfirmation, reset, run };
+  return { targets, checkbox, reports, busy, review, confirmation, setConfirmation, reset, run };
 }

@@ -16,7 +16,7 @@ export interface ActiveSubagentRef {
   childThreadId: string;
 }
 
-export type QuitPromptAction = "quit" | "update";
+export type QuitPromptAction = "quit" | "update" | "restart";
 
 interface AppStoreState {
   settings: AppSettings | null;
@@ -46,6 +46,7 @@ interface AppStoreState {
   sidebarLayout: SidebarLayout;
   unreadThreads: Record<string, boolean>;
   drafts: Record<string, boolean>;
+  submittingTargets: ReadonlySet<string>;
   setDraftPresent: (key: string, present: boolean) => void;
   toast: ToastMessage | null;
 
@@ -100,6 +101,7 @@ const initialAppState = {
     collapsedProjects: [], expandedProjects: [],
   } as SidebarLayout,
   drafts: {} as Record<string, boolean>,
+  submittingTargets: new Set<string>(),
   unreadThreads: {} as Record<string, boolean>,
   toast: null as ToastMessage | null,
 };

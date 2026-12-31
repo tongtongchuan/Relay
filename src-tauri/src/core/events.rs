@@ -22,6 +22,8 @@ pub enum NotificationKind {
     Approval,
     UserInput,
     TurnCompleted,
+    QueueCompleted,
+    GoalCompleted,
     TurnFailed,
 }
 
@@ -35,6 +37,19 @@ pub struct AppNotification {
     pub request_id: Option<String>,
 }
 
+impl NotificationKind {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Approval => "Approval requested",
+            Self::UserInput => "Input requested",
+            Self::TurnCompleted => "Turn completed",
+            Self::QueueCompleted => "Queue completed",
+            Self::GoalCompleted => "Goal completed",
+            Self::TurnFailed => "Turn failed",
+        }
+    }
+}
+
 impl AppNotification {
     pub(super) fn new(
         thread_id: &str,
@@ -46,12 +61,7 @@ impl AppNotification {
         let title = title
             .map(str::to_owned)
             .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| match kind {
-                NotificationKind::Approval => "Approval requested".to_string(),
-                NotificationKind::UserInput => "Input requested".to_string(),
-                NotificationKind::TurnCompleted => "Turn completed".to_string(),
-                NotificationKind::TurnFailed => "Turn failed".to_string(),
-            });
+            .unwrap_or_else(|| kind.label().to_string());
         Self {
             kind,
             thread_id: thread_id.to_owned(),
@@ -65,15 +75,16 @@ impl AppNotification {
         thread_id: &str,
         title: Option<&str>,
         pending: &PendingRequest,
-    ) -> Self {
+    ) -> Option<Self> {
+        pending.waiting_status()?;
         let (kind, body) = notification_for_pending(pending);
-        Self::new(
+        Some(Self::new(
             thread_id,
             title,
             kind,
             body,
             Some(pending.request_id.clone()),
-        )
+        ))
     }
 }
 
@@ -125,6 +136,9 @@ fn notification_for_pending(pending: &PendingRequest) -> (NotificationKind, Stri
 pub enum ThreadEvent {
     Snapshot {
         snapshot: Box<ThreadSnapshot>,
+    },
+    TurnUpdated {
+        turn: super::history::TurnBoundary,
     },
     TimelineItemUpsert {
         item: TimelineItem,
@@ -181,7 +195,12 @@ impl ThreadEvent {
 
     /// Both full replicas and incremental updates replace the pending request list.
     pub fn pending_count(&self) -> Option<usize> {
-        self.pending_requests().map(<[_]>::len)
+        self.pending_requests().map(|requests| {
+            requests
+                .iter()
+                .filter(|r| r.waiting_status().is_some())
+                .count()
+        })
     }
 
     pub(crate) fn pending_requests(&self) -> Option<&[PendingRequest]> {

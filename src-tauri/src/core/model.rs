@@ -411,6 +411,7 @@ pub enum ReferenceAuthor {
     User,
     Assistant,
     Plan,
+    Tool,
 }
 
 impl ReferenceAuthor {
@@ -419,6 +420,7 @@ impl ReferenceAuthor {
             Self::User => "user",
             Self::Assistant => "assistant",
             Self::Plan => "plan",
+            Self::Tool => "tool",
         }
     }
 }
@@ -466,6 +468,9 @@ pub struct DraftInput {
     /// Stable across retries and restarts, independent of the editor revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submission_id: Option<SubmissionId>,
+    /// The first message doubles as the requested Goal after acknowledgement.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start_goal: bool,
     pub text: String,
     pub attachments: Vec<Attachment>,
     #[serde(default, skip_serializing_if = "DraftOptions::is_default")]
@@ -508,6 +513,9 @@ pub struct FirstRecovery {
 pub struct Draft {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<FirstRecovery>,
+    /// Held drafts with an unresolved delivery are read-only until it is settled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_receipt_id: Option<String>,
     pub target: ConversationTarget,
     pub revision: i64,
     pub input: DraftInput,
@@ -555,6 +563,7 @@ pub enum ReceiptAction {
 #[serde(rename_all = "camelCase")]
 pub enum ReceiptOutcome {
     Unknown,
+    GoalFailed,
     Delivered,
     Retried,
     Cancelled,
@@ -575,9 +584,6 @@ pub struct QueuedMessage {
     pub references: Vec<ReferenceSnapshot>,
     #[serde(default)]
     pub delivery_uncertain: bool,
-    /// The model that would get this message cannot read its images.
-    #[serde(default)]
-    pub held_for_images: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -640,9 +646,47 @@ pub struct CodexHome {
     pub source: CodexHomeSource,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum SourceEditor {
+    #[default]
+    System,
+    VsCode,
+    Cursor,
+    Zed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NotificationSettings {
+    pub approval: bool,
+    pub user_input: bool,
+    pub turn_completed: bool,
+    pub queue_completed: bool,
+    pub goal_completed: bool,
+    pub turn_failed: bool,
+    pub hide_content: bool,
+}
+
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        Self {
+            approval: true,
+            user_input: true,
+            turn_completed: true,
+            queue_completed: true,
+            goal_completed: true,
+            turn_failed: true,
+            hide_content: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    pub notifications: NotificationSettings,
+    pub muted_project_ids: Vec<i64>,
     /// Saved override for the next launch. The current process stays pinned.
     pub codex_home: Option<String>,
     pub active_codex_home: Option<CodexHome>,
@@ -650,6 +694,7 @@ pub struct AppSettings {
     pub independent_root: Option<String>,
     pub last_independent_draft: bool,
     pub theme: Theme,
+    pub source_editor: SourceEditor,
     pub language: Language,
     pub default_approval_preset: ApprovalPreset,
     pub codex_path: Option<String>,
@@ -662,12 +707,15 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            notifications: NotificationSettings::default(),
+            muted_project_ids: Vec::new(),
             codex_home: None,
             active_codex_home: None,
             next_codex_home: None,
             independent_root: None,
             last_independent_draft: false,
             theme: Theme::System,
+            source_editor: SourceEditor::default(),
             language: Language::System,
             default_approval_preset: ApprovalPreset::CodexDefault,
             codex_path: None,
@@ -682,11 +730,14 @@ impl Default for AppSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SettingsUpdate {
+    pub notifications: Option<NotificationSettings>,
+    pub muted_project_ids: Option<Vec<i64>>,
     pub codex_home: Option<String>,
     pub clear_codex_home: bool,
     pub independent_root: Option<String>,
     pub clear_independent_root: bool,
     pub theme: Option<Theme>,
+    pub source_editor: Option<SourceEditor>,
     pub language: Option<Language>,
     pub default_approval_preset: Option<ApprovalPreset>,
     pub codex_path: Option<String>,
@@ -832,6 +883,8 @@ pub struct ThreadGoal {
 #[serde(rename_all = "camelCase")]
 pub struct FileDiff {
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_path: Option<String>,
     pub kind: String,
     pub diff: String,
 }
@@ -839,6 +892,8 @@ pub struct FileDiff {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct SubAgentState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub thread_id: String,
     pub status: String,
     pub message: Option<String>,
@@ -913,6 +968,9 @@ pub enum TimelineItemKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct TimelineItem {
+    /// Assistant message phase as emitted by Codex. Older models omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
     pub id: String,
     pub turn_id: Option<String>,
     pub created_at: i64,
@@ -998,6 +1056,18 @@ pub struct PendingRequest {
     pub kind: PendingRequestKind,
 }
 
+impl PendingRequest {
+    pub(crate) fn waiting_status(&self) -> Option<ThreadLifecycleStatus> {
+        match self.kind {
+            PendingRequestKind::UserInput {
+                is_blocking: false, ..
+            } => None,
+            PendingRequestKind::UserInput { .. } => Some(ThreadLifecycleStatus::WaitingInput),
+            _ => Some(ThreadLifecycleStatus::WaitingApproval),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct QuestionAnswer {
@@ -1060,7 +1130,11 @@ pub struct ThreadSnapshot {
     /// A presentation hint only, never an override for a subsequent turn.
     pub codex_approval_preset: Option<ApprovalPreset>,
     pub goal: Option<ThreadGoal>,
+    /// A fork can inherit an active Goal while Codex waits for the first input.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub goal_continuation_deferred: bool,
     pub items: Vec<TimelineItem>,
+    pub turns: Vec<super::history::TurnBoundary>,
     pub pending_requests: Vec<PendingRequest>,
     pub queue: Vec<QueuedMessage>,
     pub active_turn_id: Option<String>,

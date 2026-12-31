@@ -1,11 +1,14 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWebview, type DragDropEvent } from "@tauri-apps/api/webview";
 
 import { commands, events } from "./bindings";
 
 import type {
+  Inspection, InspectionResult,
   AppInfo,
   AppSettings,
   Attachment,
+  AttachmentBatch, AttachmentSource, ImagePreview,
   CodexDefaults,
   CodexProbe,
   CollaborationModeInfo,
@@ -25,6 +28,7 @@ import type {
   PendingResponse,
   Project,
   ProjectAddResult,
+  QueuedMessage,
   DeliveryIntent,
   DeliveryReceipt, QueueContext, ReceiptAction, ReceiptOutcome,
   ReadingState,
@@ -37,7 +41,7 @@ import type {
   ThreadOptions,
   ThreadOptionsUpdate,
   ThreadSnapshot,
-  TimelineItem,
+  TimelineHistory,
   UpdateCheckResult,
 } from "./types";
 
@@ -55,6 +59,8 @@ export interface RelayIpc {
   sessionsGet(threadId: string): Promise<Session>;
   resolveTarget(target: ConversationTarget): Promise<SessionLocation | null>;
   sessionsList(scope: SessionScope, includeArchived?: boolean): Promise<SessionSummary[]>;
+  threadUnsent(threadId: string): Promise<[Draft[], QueuedMessage[]]>;
+  recoverUnsent(threadId: string): Promise<ConversationTarget>;
   draftsListTargets(): Promise<ConversationTarget[]>;
   readingSave(threadId: string, reading: ReadingState): Promise<void>;
   draftsHold(target: ConversationTarget, revision: number): Promise<void>;
@@ -68,11 +74,11 @@ export interface RelayIpc {
   referenceMessages(threadId: string): Promise<ReferenceSnapshot[]>;
   referencePreview(input: DraftInput): Promise<string>;
   referenceLinks(threadId: string, clientId: string, text: string): Promise<ReferenceSnapshot[]>;
-  threadHistory(threadId: string): Promise<TimelineItem[]>;
-  threadFind(threadId: string, query: string, offset: number): Promise<FindPage>;
+  threadHistory(threadId: string): Promise<TimelineHistory>;
+  threadFind(threadId: string, query: string, offset: number, includeTools: boolean): Promise<FindPage>;
   searchConversations(request: SearchRequest): Promise<SearchPage>;
   searchIndex(action: SearchAction): Promise<void>;
-  threadReadArchived(threadId: string): Promise<TimelineItem[]>;
+  threadReadArchived(threadId: string): Promise<TimelineHistory>;
   threadExport(threadId: string, options: ExportOptions): Promise<boolean>;
   threadStart(target: ConversationTarget, input: DraftInput, revision: number): Promise<ThreadSnapshot>;
   threadResync(threadId: string): Promise<ThreadSnapshot>;
@@ -102,6 +108,7 @@ export interface RelayIpc {
 
   modelsList(): Promise<ModelInfo[]>;
   collaborationModesList(): Promise<CollaborationModeInfo[]>;
+  composerInspect(target: ConversationTarget, query: Inspection): Promise<InspectionResult>;
   filesSearch(target: ConversationTarget, query: string): Promise<FileSearchResult[]>;
 
   settingsGet(): Promise<AppSettings>;
@@ -109,13 +116,18 @@ export interface RelayIpc {
 
   attachmentSave(fileName: string, bytesBase64: string): Promise<Attachment>;
   dialogPickDirectory(): Promise<string | null>;
-  dialogPickImage(): Promise<string | null>;
+  attachmentAdd(source: AttachmentSource, allowImages: boolean): Promise<AttachmentBatch>;
+  subscribeFileDrop(handler: (event: DragDropEvent) => void): Promise<UnlistenFn>;
+  imagePreview(target: ConversationTarget, path: string, confirmedPath: string | null): Promise<ImagePreview>;
+  shellOpenFile(target: ConversationTarget, path: string, line: number | null): Promise<void>;
   shellOpenPath(target: ConversationTarget): Promise<void>;
   shellOpenUrl(url: string): Promise<void>;
   updaterCheck(): Promise<UpdateCheckResult>;
   updaterInstall(confirmRunning: boolean): Promise<void>;
   appSetActiveThread(threadId: string | null): Promise<void>;
   appHasQueue(): Promise<boolean>;
+  appRestart(confirmed: boolean): Promise<boolean>;
+  localMessages(threadId: string, offset: number): Promise<string[]>;
   appConfirmQuit(confirmed?: boolean): Promise<void>;
 
   subscribe(handler: (event: CoreEvent) => void): Promise<UnlistenFn>;
@@ -144,6 +156,8 @@ export const tauriIpc: RelayIpc = {
   resolveTarget: (target) => commands.resolveTarget(target),
   sessionsList: (scope, includeArchived = false) =>
     commands.sessionsList(scope, includeArchived),
+  threadUnsent: (threadId) => commands.threadUnsent(threadId),
+  recoverUnsent: (threadId) => commands.recoverUnsent(threadId),
   draftsListTargets: () => commands.draftsListTargets(),
   readingSave: (id, reading) => voidCommand(commands.readingSave(id, reading)),
   draftsHold: (target, revision) => voidCommand(commands.draftsHold(target, revision)),
@@ -158,7 +172,7 @@ export const tauriIpc: RelayIpc = {
   referencePreview: (input) => commands.referencePreview(input),
   referenceLinks: (threadId, clientId, text) => commands.referenceLinks(threadId, clientId, text),
   threadHistory: (threadId) => commands.threadHistory(threadId),
-  threadFind: (threadId, query, offset) => commands.threadFind(threadId, query, offset),
+  threadFind: (threadId, query, offset, includeTools) => commands.threadFind(threadId, query, offset, includeTools),
   searchConversations: (request) => commands.searchConversations(request),
   searchIndex: (action) => voidCommand(commands.searchIndex(action)),
   threadReadArchived: (threadId) => commands.threadReadArchived(threadId),
@@ -195,6 +209,7 @@ export const tauriIpc: RelayIpc = {
 
   modelsList: () => commands.modelsList(),
   collaborationModesList: () => commands.collaborationModesList(),
+  composerInspect: (target, query) => commands.composerInspect(target, query),
   filesSearch: (target, query) => commands.filesSearch(target, query),
 
   settingsGet: () => commands.settingsGet(),
@@ -203,7 +218,10 @@ export const tauriIpc: RelayIpc = {
   attachmentSave: (fileName, bytesBase64) =>
     commands.attachmentSave(fileName, bytesBase64),
   dialogPickDirectory: () => commands.dialogPickDirectory(),
-  dialogPickImage: () => commands.dialogPickImage(),
+  attachmentAdd: (source, allowImages) => commands.attachmentAdd(source, allowImages),
+  subscribeFileDrop: async (handler) => getCurrentWebview().onDragDropEvent(({ payload }) => handler(payload)),
+  imagePreview: (target, path, confirmedPath) => commands.imagePreview(target, path, confirmedPath),
+  shellOpenFile: (target, path, line) => voidCommand(commands.shellOpenFile(target, path, line)),
   shellOpenPath: (target) => voidCommand(commands.shellOpenPath(target)),
   shellOpenUrl: (url) => voidCommand(commands.shellOpenUrl(url)),
   updaterCheck: () => commands.updaterCheck(),
@@ -211,6 +229,8 @@ export const tauriIpc: RelayIpc = {
     voidCommand(commands.updaterInstall(confirmRunning)),
   appSetActiveThread: (threadId) => commands.appSetActiveThread(threadId),
   appHasQueue: () => commands.appHasQueue(),
+  appRestart: (confirmed) => commands.appRestart(confirmed),
+  localMessages: (id, offset) => commands.localMessages(id, offset),
   appConfirmQuit: (confirmed = true) => voidCommand(commands.appConfirmQuit(confirmed)),
 
   subscribe: (handler) =>

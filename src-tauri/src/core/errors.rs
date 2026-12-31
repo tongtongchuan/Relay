@@ -17,6 +17,8 @@ pub mod codes {
     pub const CODEX_UNAVAILABLE: &str = "codex.unavailable";
     pub const CODEX_PROTOCOL_ERROR: &str = "codex.protocol_error";
     pub const CODEX_PROCESS_EXITED: &str = "codex.process_exited";
+    pub const PROJECT_BUSY: &str = "project.busy";
+    pub const OPTIONS_BUSY: &str = "thread.options_busy";
     pub const PROJECT_NOT_FOUND: &str = "project.not_found";
     pub const PROJECT_PATH_INVALID: &str = "project.path_invalid";
     pub const PROJECT_ALREADY_EXISTS: &str = "project.already_exists";
@@ -46,6 +48,8 @@ pub mod codes {
     pub const STORE_ERROR: &str = "store.error";
     pub const IO_ERROR: &str = "io.error";
     pub const ATTACHMENT_INVALID: &str = "attachment.invalid";
+    pub const FILE_UNAVAILABLE: &str = "file.unavailable";
+    pub const FILE_UNSAFE: &str = "file.unsafe";
     pub const ATTACHMENT_TOO_LARGE: &str = "attachment.too_large";
     pub const IMAGES_UNSUPPORTED: &str = "attachment.images_unsupported";
     pub const TURN_IMAGES_UNSUPPORTED: &str = "attachment.images_unsupported_by_turn";

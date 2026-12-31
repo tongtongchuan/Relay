@@ -37,6 +37,7 @@ export function QuitConfirmModal({ runningCount }: { runningCount?: number } = {
   if (!open) return null;
 
   const isUpdate = action === "update";
+  const restart = action === "restart";
   const activeCount = runningCount ?? storedRunningCount;
 
   const confirm = async () => {
@@ -46,6 +47,7 @@ export function QuitConfirmModal({ runningCount }: { runningCount?: number } = {
     try {
       await flushWorkspace(ipc, queryClient);
       if (isUpdate) await ipc.updaterInstall(true);
+      else if (restart) await ipc.appRestart(true);
       else await ipc.appConfirmQuit();
       setBusy(false);
     } catch (cause) {
@@ -58,7 +60,7 @@ export function QuitConfirmModal({ runningCount }: { runningCount?: number } = {
     <Modal
       open={open}
       onClose={busy ? undefined : () => setOpen(false)}
-      title={isUpdate ? t("quit.updateTitle") : t("quit.title")}
+      title={restart ? t("quit.restartTitle") : isUpdate ? t("quit.updateTitle") : t("quit.title")}
       size="sm"
       closeLabel={t("common.close")}
       footer={
@@ -77,7 +79,7 @@ export function QuitConfirmModal({ runningCount }: { runningCount?: number } = {
                 : t("quit.quitting")
               : isUpdate
                 ? t("quit.updateConfirm")
-                : t("quit.confirm")}
+                : t(restart ? "settings.home.restartNow" : "quit.confirm")}
           </Button>
         </>
       }

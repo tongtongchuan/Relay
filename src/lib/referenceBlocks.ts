@@ -40,6 +40,23 @@ function splitUserMessage(text: string) {
   return parts;
 }
 
+// Call only with the count of exact links verified by Relay. A copied
+// Markdown fence without an attributable source stays in the draft as text.
+export function withoutSentReferences(text: string, count: number) {
+  if (!count) return text;
+  const parts = splitUserMessage(text);
+  if (parts.filter((part) => part.reference).length !== count) return null;
+  return parts.flatMap((part, index) => {
+    if (part.reference) return [];
+    // splitUserMessage consumes one line break around a block. The
+    // composer inserts two. Keep all remaining indentation and spaces.
+    let value = part.text;
+    if (parts[index - 1]?.reference) value = value.replace(/^\n/, "");
+    if (parts[index + 1]?.reference) value = value.replace(/\n$/, "");
+    return value ? [value] : [];
+  }).join("\n\n");
+}
+
 type MarkdownNode = { type: string; identifier?: string; children?: MarkdownNode[] };
 
 // GFM numbers notes after combining the trees. Keep identifiers local to

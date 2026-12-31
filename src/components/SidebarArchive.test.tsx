@@ -181,6 +181,7 @@ it("does not interrupt a turn that started after confirming a bulk deletion", as
   fireEvent.click(screen.getByRole("checkbox", { name: "Select Alpha" }));
   fireEvent.click(screen.getByRole("checkbox", { name: "Select Beta" }));
   fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Delete permanently" })).toBeEnabled());
   fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
   await waitFor(() => expect(ipc.threadDelete).toHaveBeenCalledTimes(1));
   act(() => useThreadStore.getState().upsertSnapshot(

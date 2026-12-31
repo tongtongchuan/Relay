@@ -65,9 +65,9 @@ export function useShortcuts(actions: ReturnType<typeof useThreadActions>, enabl
       if (event.key === ".") {
         event.preventDefault();
         const threadId = app.activeThreadId;
-        if (!threadId) return;
+        if (!threadId || app.activeSubagent) return;
         const replica = useThreadStore.getState().threads[threadId];
-        if (replica && isActiveTurnStatus(replica.snapshot.status)) {
+        if (replica && !replica.snapshot.readOnly && isActiveTurnStatus(replica.snapshot.status)) {
           void actions.interrupt(threadId).catch(() => undefined);
         }
         return;

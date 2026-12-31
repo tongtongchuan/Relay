@@ -8,10 +8,12 @@ import {
   X,
 } from "lucide-react";
 
+import { forgetAnswers, requestKey, usePendingAnswers } from "../hooks/usePendingAnswers";
+import { FileDiffView } from "./FileDiffView";
 import { useI18n } from "../i18n";
 import { errorMessage } from "../lib/errors";
 import { prettyJson } from "../lib/format";
-import type { ApprovalChoice, PendingRequest, PendingResponse, UserQuestion } from "../lib/ipc";
+import type { ApprovalChoice, PendingRequest, PendingResponse, TimelineItem, UserQuestion } from "../lib/ipc";
 import { Button } from "./ui/Button";
 import { Badge } from "./ui/Status";
 
@@ -48,6 +50,7 @@ interface ElicitationField {
   type: ElicitationFieldType;
   options?: ElicitationOption[];
   format?: string;
+  sensitive: boolean;
   defaultValue?: ElicitationValue;
   minimum?: number;
   maximum?: number;
@@ -166,6 +169,8 @@ function parseElicitationField(name: string, raw: unknown): ElicitationField | n
   const base = {
     name,
     label: typeof raw.title === "string" ? raw.title : name,
+    sensitive: raw.writeOnly === true || raw.isSecret === true || raw.sensitive === true ||
+      raw.format === "password" || /password|passphrase|secret|token|api[-_ ]?key|credential/i.test(name),
     description: typeof raw.description === "string" ? raw.description : undefined,
   };
   let field: Omit<ElicitationField, "defaultValue">;
@@ -376,10 +381,14 @@ function elicitationInputType(
 }
 
 export function PendingRequestCard({
+  threadId = "",
+  items = [],
   request,
   onRespond,
   onOpenUrl,
 }: {
+  threadId?: string;
+  items?: TimelineItem[];
   request: PendingRequest;
   onRespond: (requestId: string, response: PendingResponse) => Promise<void>;
   onOpenUrl?: (url: string) => void;
@@ -388,6 +397,11 @@ export function PendingRequestCard({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { kind } = request;
+  const memoryKey = requestKey(threadId, request);
+  const [answered, setAnswered] = useState(false);
+  const change = kind.type === "fileChangeApproval" ? items.find((item) =>
+    item.id === kind.itemId && item.turnId === kind.turnId && item.kind.type === "fileChange") : null;
+  const files = change?.kind.type === "fileChange" ? change.kind.files : [];
 
   const respond = async (response: PendingResponse) => {
     if (submitting) return;
@@ -395,6 +409,8 @@ export function PendingRequestCard({
     setError(null);
     try {
       await onRespond(request.requestId, response);
+      forgetAnswers(memoryKey);
+      setAnswered(true);
     } catch (cause) {
       setError(errorMessage(cause, t));
     } finally {
@@ -422,9 +438,12 @@ export function PendingRequestCard({
     ) : kind.type === "fileChangeApproval" ? (
       <div className="space-y-3">
         {kind.reason ? <InfoLine label={t("pending.reason")} value={kind.reason} /> : null}
-        {kind.grantRoot ? (
-          <InfoLine label={t("pending.grantRoot")} value={kind.grantRoot} mono />
-        ) : null}
+        <InfoLine label={t("pending.grantRoot")} value={kind.grantRoot || t("pending.noGrantRoot")} mono />
+        <div className="divide-y divide-line">
+          {files.map((file, index) => <FileDiffView key={index} file={file} defaultOpen={false} />)}
+        </div>
+        {(!files.length || files.some((file) => !file.diff.trim())) &&
+          <p className="text-xs text-warning">{t("pending.noDiff")}</p>}
         <DecisionRow decisions={kind.decisions} submitting={submitting} onDecision={(decision) => void respond({ kind: "approval", decision })} />
       </div>
     ) : kind.type === "permissionsApproval" ? (
@@ -449,12 +468,16 @@ export function PendingRequestCard({
       </div>
     ) : kind.type === "userInput" ? (
       <UserInputForm
+        memoryKey={memoryKey}
+        threadId={threadId}
         questions={kind.questions}
         submitting={submitting}
         onSubmit={(answers) => void respond({ kind: "userInput", answers })}
       />
     ) : (
       <ElicitationForm
+        memoryKey={memoryKey}
+        threadId={threadId}
         request={kind}
         submitting={submitting}
         onOpenUrl={onOpenUrl}
@@ -498,7 +521,7 @@ export function PendingRequestCard({
           <Badge tone="warning">{t("pending.blocking")}</Badge>
         )}
       </header>
-      {approvalContent}
+      {answered ? <p role="status" className="text-xs text-muted">{t("pending.answerSent")}</p> : approvalContent}
       {error ? (
         <div role="alert" className="mt-3 rounded-lg border border-danger/25 bg-danger-soft px-3 py-2 text-xs text-danger">
           {error}
@@ -565,17 +588,22 @@ function questionValue(
 }
 
 function UserInputForm({
+  memoryKey,
+  threadId,
   questions,
   submitting,
   onSubmit,
 }: {
+  memoryKey: string;
+  threadId: string;
   questions: UserQuestion[];
   submitting: boolean;
   onSubmit: (answers: Array<{ questionId: string; answers: string[] }>) => void;
 }) {
   const { t } = useI18n();
-  const [selected, setSelected] = useState<Record<string, string>>({});
-  const [other, setOther] = useState<Record<string, string>>({});
+  const sensitive = questions.filter((question) => question.isSecret).map((question) => question.id);
+  const [selected, setSelected] = usePendingAnswers<Record<string, string>>(memoryKey, threadId, "selected", {}, sensitive);
+  const [other, setOther] = usePendingAnswers<Record<string, string>>(memoryKey, threadId, "other", {}, sensitive);
   const [validation, setValidation] = useState<string | null>(null);
 
   const submit = () => {
@@ -662,6 +690,7 @@ function UserInputForm({
                 <input
                   id={inputId}
                   type={question.isSecret ? "password" : "text"}
+                  autoComplete="off"
                   value={otherValue}
                   onChange={(event) => {
                     setOther((current) => ({ ...current, [question.id]: event.target.value }));
@@ -694,11 +723,15 @@ function UserInputForm({
 }
 
 function ElicitationForm({
+  memoryKey,
+  threadId,
   request,
   submitting,
   onOpenUrl,
   onSubmit,
 }: {
+  memoryKey: string;
+  threadId: string;
   request: Extract<PendingRequest["kind"], { type: "mcpElicitation" }>;
   submitting: boolean;
   onOpenUrl?: (url: string) => void;
@@ -706,9 +739,8 @@ function ElicitationForm({
 }) {
   const { t } = useI18n();
   const schema = useMemo(() => parseElicitationSchema(request.schemaJson), [request.schemaJson]);
-  const [values, setValues] = useState<Record<string, ElicitationFormValue>>(() =>
-    initialElicitationValues(schema),
-  );
+  const sensitive = schema.fields.filter((field) => field.sensitive).map((field) => field.name);
+  const [values, setValues] = usePendingAnswers(memoryKey, threadId, "form", initialElicitationValues(schema), sensitive);
   const [rawJson, setRawJson] = useState("");
   const [validation, setValidation] = useState<string | null>(null);
 
@@ -866,7 +898,8 @@ function ElicitationForm({
                 ) : (
                   <input
                     id={inputId}
-                    type={
+                    autoComplete="off"
+                    type={field.sensitive ? "password" :
                       field.type === "number" || field.type === "integer"
                         ? "number"
                         : elicitationInputType(field.format)

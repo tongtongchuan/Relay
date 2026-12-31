@@ -68,9 +68,11 @@ it("updates the open pin context menu after the active turn ends", async () => {
   const pins = within(await screen.findByRole("region", { name: "Pinned" }));
   fireEvent.contextMenu(pins.getByText("Example"));
   expect(screen.getByRole("menuitem", { name: /Archive/ })).toBeDisabled();
+  expect(screen.getByRole("menuitem", { name: "Delete" })).toBeDisabled();
   act(() => useThreadStore.getState().upsertSnapshot(makeSnapshot({ status: "idle", seq: 2, activeTurnId: null })));
   expect(screen.queryByRole("img", { name: /Running/ })).toBeNull();
   expect(screen.getByRole("menuitem", { name: /Archive/ })).toBeEnabled();
+  expect(screen.getByRole("menuitem", { name: "Delete" })).toBeEnabled();
   expect(screen.queryByRole("menuitem", { name: /Interrupt/ })).toBeNull();
 });
 
@@ -104,6 +106,10 @@ it("disambiguates duplicate archived titles within one owner through confirmatio
   const ipc = createMockIpc({
     sessionsList: async (scope) => scope.kind === "project" ? ["a", "b"].map((threadId) =>
       makeSessionSummary({ title: "Notes", session: makeSession({ threadId, archivedAt: 1000 }) })) : [],
+    threadUnsent: async (threadId) => [[{
+      input: { text: "unsent content", attachments: [] }, revision: 2, updatedAt: 1,
+      target: { kind: "session", threadId },
+    }], []],
     threadDelete: vi.fn(async () => { throw { code: "archive.running", message: "busy" }; }),
   });
   renderWithProviders(<WorkspaceWithEvents />, { ipc });
@@ -112,7 +118,32 @@ it("disambiguates duplicate archived titles within one owner through confirmatio
   fireEvent.click(screen.getByRole("button", { name: "Delete" }));
   const labels = within(screen.getByRole("alert")).getAllByRole("listitem").map((row) => row.textContent);
   expect(labels).toEqual(["Notes · Demo Project · a", "Notes · Demo Project · b"]);
+  await waitFor(() => expect(screen.getByRole("button", { name: "Delete permanently" })).toBeEnabled());
+  expect(screen.getByText(/also remove unsent drafts/)).toBeVisible();
+  expect(screen.queryByText("unsent content")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
   await screen.findByText("0 of 2 updated");
   for (const label of labels) expect(screen.getByText(label + " · Wait for the turn to finish")).toBeVisible();
+});
+
+it("names the conversation and warns about a local queue, then locks deletion if a turn starts", async () => {
+  const ipc = createMockIpc({
+    threadUnsent: async (threadId) => [[], [{
+      threadId, id: 1, orderIndex: 0, createdAt: 12, text: "private queued message", attachments: [],
+      deliveryUncertain: false,
+    }]],
+  });
+  renderWithProviders(<WorkspaceWithEvents />, { ipc });
+  fireEvent.contextMenu(await screen.findByText("Fix the failing test"));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  expect(dialog.getByText("Fix the failing test")).toBeVisible();
+  expect(await dialog.findByText(/also remove unsent drafts/)).toBeVisible();
+  expect(dialog.queryByText("private queued message")).toBeNull();
+  const remove = dialog.getByRole("button", { name: "Delete permanently" });
+  expect(remove).toBeEnabled();
+  act(() => useThreadStore.getState().upsertSnapshot(makeSnapshot({ status: "running" })));
+  expect(remove).toBeDisabled();
+  fireEvent.click(remove);
+  expect(ipc.threadDelete).not.toHaveBeenCalled();
 });

@@ -15,7 +15,7 @@ beforeEach(() => {
 
 const head: QueuedMessage = {
   id: 4, text: "later", attachments: [], threadId: "original", createdAt: 1,
-  orderIndex: 0, deliveryUncertain: false, heldForImages: false,
+  orderIndex: 0, deliveryUncertain: false,
 };
 const target = projectTarget(5);
 const receipt: DeliveryReceipt = { threadId: "original", clientId: "lost", revision: 21, queueId: null };

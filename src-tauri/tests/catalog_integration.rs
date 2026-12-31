@@ -247,7 +247,7 @@ async fn projects_remove_hides_sessions_and_readd_restores_them() {
     let db_path = temp.path().join("relay.sqlite");
 
     let store = Arc::new(Store::open(&db_path).unwrap());
-    assert_eq!(store.schema_version().unwrap(), 4);
+    assert_eq!(store.schema_version().unwrap(), 5);
     let codex = Arc::new(FakeCodex::default());
     let sink = Arc::new(RecordingSink::default());
     let service = new_service(store.clone(), codex.clone(), sink.clone());
@@ -327,7 +327,7 @@ async fn projects_remove_hides_sessions_and_readd_restores_them() {
     drop(store);
 
     let reopened = Store::open(&db_path).unwrap();
-    assert_eq!(reopened.schema_version().unwrap(), 4);
+    assert_eq!(reopened.schema_version().unwrap(), 5);
     assert_eq!(reopened.list_projects().unwrap().len(), 1);
     assert_eq!(reopened.list_queue("thread-1").unwrap().len(), 1);
     assert_eq!(
@@ -440,7 +440,7 @@ async fn sessions_only_include_relay_roots_and_track_missing_threads() {
 }
 
 #[tokio::test]
-async fn archive_dual_write_keeps_relay_authoritative_and_retries_pending() {
+async fn archive_sync_retries_only_pending_local_operations() {
     let temp = tempdir().unwrap();
     let project_dir = temp.path().join("project");
     fs::create_dir(&project_dir).unwrap();
@@ -466,10 +466,12 @@ async fn archive_dual_write_keeps_relay_authoritative_and_retries_pending() {
     assert_eq!(codex.state.lock().archive_calls.len(), 2);
 
     codex.state.lock().archived.remove("thread-1");
-    service.reconcile_archive("thread-1").await.unwrap();
-    assert!(codex.state.lock().archived.contains("thread-1"));
-    assert_eq!(codex.state.lock().archive_calls.len(), 3);
+    let restored = service.reconcile_archive("thread-1").await.unwrap();
+    assert!(!restored.is_archived());
+    assert!(!restored.codex_archive_pending);
+    assert_eq!(codex.state.lock().archive_calls.len(), 2);
 
+    service.thread_archive("thread-1").await.unwrap();
     codex.state.lock().fail_unarchive = true;
     let unarchived = service.thread_unarchive("thread-1").await.unwrap();
     assert!(unarchived.archived_at.is_none());
@@ -484,15 +486,16 @@ async fn archive_dual_write_keeps_relay_authoritative_and_retries_pending() {
     assert!(!codex.state.lock().archived.contains("thread-1"));
 
     codex.state.lock().archived.insert("thread-1".to_string());
-    service.reconcile_archive("thread-1").await.unwrap();
-    assert!(!codex.state.lock().archived.contains("thread-1"));
-    assert!(
-        codex
-            .state
-            .lock()
-            .unarchive_calls
-            .contains(&"thread-1".to_string())
-    );
+    let archived = service.reconcile_archive("thread-1").await.unwrap();
+    assert!(archived.is_archived());
+    assert!(!archived.codex_archive_pending);
+    assert_eq!(codex.state.lock().unarchive_calls.len(), 2);
+
+    // A missing reply is already confirmed by the authoritative index.
+    store.set_archive_pending("thread-1", true).unwrap();
+    let confirmed = service.reconcile_archive("thread-1").await.unwrap();
+    assert!(!confirmed.codex_archive_pending);
+    assert_eq!(codex.state.lock().archive_calls.len(), 3);
 }
 
 #[tokio::test]
@@ -694,7 +697,7 @@ async fn project_validation_rename_models_and_search_work() {
 }
 
 #[tokio::test]
-async fn startup_reconciliation_converges_external_archive_changes_and_missing_threads() {
+async fn startup_reconciliation_adopts_external_archive_changes_and_marks_missing_threads() {
     let temp = tempdir().unwrap();
     let project_dir = temp.path().join("project");
     fs::create_dir(&project_dir).unwrap();
@@ -709,6 +712,7 @@ async fn startup_reconciliation_converges_external_archive_changes_and_missing_t
     store
         .set_session_archived("relay-archived", Some(1_000))
         .unwrap();
+    store.set_archive_pending("relay-archived", false).unwrap();
     seed_session(&store, project.id, "relay-missing");
 
     codex.add_thread("relay-active", Some("Active"), "", 1_000);
@@ -723,33 +727,17 @@ async fn startup_reconciliation_converges_external_archive_changes_and_missing_t
     assert!(errors.is_empty(), "unexpected errors: {errors:?}");
 
     let codex_state = codex.state.lock();
-    assert!(!codex_state.archived.contains("relay-active"));
-    assert!(codex_state.archived.contains("relay-archived"));
-    assert!(
-        codex_state
-            .unarchive_calls
-            .contains(&"relay-active".to_string())
-    );
-    assert!(
-        codex_state
-            .archive_calls
-            .contains(&"relay-archived".to_string())
-    );
-    assert!(
-        !codex_state
-            .archive_calls
-            .contains(&"relay-missing".to_string())
-    );
+    assert!(codex_state.archived.contains("relay-active"));
+    assert!(!codex_state.archived.contains("relay-archived"));
+    assert!(codex_state.archive_calls.is_empty());
+    assert!(codex_state.unarchive_calls.is_empty());
     drop(codex_state);
 
-    assert!(!store.get_session("relay-active").unwrap().unwrap().missing);
-    assert!(
-        !store
-            .get_session("relay-archived")
-            .unwrap()
-            .unwrap()
-            .missing
-    );
+    for (id, archived) in [("relay-active", true), ("relay-archived", false)] {
+        let local = store.visible_session(id).unwrap();
+        assert_eq!(local.is_archived(), archived);
+        assert!(!local.missing && !local.codex_archive_pending);
+    }
     assert!(store.get_session("relay-missing").unwrap().unwrap().missing);
     assert!(sink.changed_project(project.id));
 }
