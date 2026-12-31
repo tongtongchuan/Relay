@@ -17,6 +17,8 @@ pub mod codes {
     pub const CODEX_UNAVAILABLE: &str = "codex.unavailable";
     pub const CODEX_PROTOCOL_ERROR: &str = "codex.protocol_error";
     pub const CODEX_PROCESS_EXITED: &str = "codex.process_exited";
+    pub const PROJECT_BUSY: &str = "project.busy";
+    pub const OPTIONS_BUSY: &str = "thread.options_busy";
     pub const PROJECT_NOT_FOUND: &str = "project.not_found";
     pub const PROJECT_PATH_INVALID: &str = "project.path_invalid";
     pub const PROJECT_ALREADY_EXISTS: &str = "project.already_exists";

@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -178,6 +178,31 @@ describe("Timeline", () => {
     expect(screen.queryByText("+second")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /one.ts/ }));
     expect(screen.queryByText("+first")).toBeNull();
+  });
+
+  it("pairs each file approval by turn and item and waits even if the diff is missing", async () => {
+    const onRespond = vi.fn(async () => undefined);
+    const requests = ["t1", "different"].map((turnId): PendingRequest => ({
+      createdAt: 2, requestId: turnId, kind: {
+        type: "fileChangeApproval", turnId, itemId: "f1", reason: null, grantRoot: "/repo",
+        decisions: [{ id: "allow", kind: "accept", description: null }],
+      },
+    }));
+    renderWithProviders(
+      <Timeline snapshot={snapshotWith({ items: timelineItems, pendingRequests: requests })} onRespond={onRespond} />,
+    );
+    const [first, second] = screen.getAllByRole("region", { name: "File change approval" }).map((node) => within(node));
+    expect(first.getByText("/repo")).toBeVisible();
+    const diff = first.getByRole("button", { name: /src\/main.rs/ });
+    expect(diff).toHaveAttribute("aria-expanded", "false");
+    expect(first.queryByText("+new")).toBeNull();
+    fireEvent.click(diff);
+    expect(first.getByText("+new")).toBeVisible();
+    expect(second.queryByText("src/main.rs")).toBeNull();
+    expect(second.getByText(/changes have no diff/)).toBeVisible();
+    expect(onRespond).not.toHaveBeenCalled();
+    fireEvent.click(second.getByText("Approve"));
+    await waitFor(() => expect(onRespond).toHaveBeenCalledExactlyOnceWith("different", { kind: "approval", decision: "allow" }));
   });
 
   it("shows amendment details and responds with the selected choice ID", async () => {

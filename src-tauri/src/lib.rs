@@ -38,6 +38,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             shell::commands::sessions_get,
             shell::commands::resolve_target,
             shell::commands::sessions_list,
+            shell::commands::thread_unsent,
+            shell::commands::recover_unsent,
             shell::commands::drafts_list_targets,
             shell::commands::reading_save,
             shell::commands::drafts_hold,

@@ -260,6 +260,7 @@ describe("Sidebar", () => {
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     fireEvent.click(screen.getByRole("checkbox", { name: "Select Later" }));
     fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Delete permanently" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
     expect(await screen.findByText("2 of 2 updated")).toBeVisible();
     expect(props.onBatch).toHaveBeenCalledTimes(2);

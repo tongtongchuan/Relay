@@ -847,13 +847,27 @@ async fn a_first_message_with_images_needs_a_model_that_reads_them() {
     harness.runtime.close_all().await.unwrap();
 }
 
-// A new model applies to the next turn, so steering depends on the one at work.
+// A rejected model edit must not change which images can be steered.
 #[tokio::test]
 async fn steering_with_images_checks_the_model_of_the_active_turn() {
     for (active, chosen, delivered) in [(TEXT_ONLY, "gpt-5", false), ("gpt-5", TEXT_ONLY, true)] {
         let harness = harness("hold_first").await;
         let thread_id = start_with_model(&harness, active).await;
-        choose_model(&harness, &thread_id, chosen).await;
+        assert_eq!(
+            harness
+                .runtime
+                .set_options(
+                    &thread_id,
+                    ThreadOptions {
+                        model: Some(chosen.into()),
+                        ..Default::default()
+                    }
+                )
+                .await
+                .unwrap_err()
+                .code,
+            codes::OPTIONS_BUSY
+        );
 
         let result = harness
             .runtime
@@ -1063,7 +1077,21 @@ async fn steering_checks_every_model_that_may_go_on_with_a_goal() {
     let runtime = &harness.runtime;
     let thread_id = start_with_model(&harness, TEXT_ONLY).await;
     runtime.set_goal(&thread_id, "Ship").await.unwrap();
-    choose_model(&harness, &thread_id, "gpt-5").await;
+    assert_eq!(
+        harness
+            .runtime
+            .set_options(
+                &thread_id,
+                ThreadOptions {
+                    model: Some("gpt-5".into()),
+                    ..Default::default()
+                }
+            )
+            .await
+            .unwrap_err()
+            .code,
+        codes::OPTIONS_BUSY
+    );
     runtime.send(&thread_id, "queued", &[]).await.unwrap();
     std::fs::write(harness.state_dir.join("hold"), "").unwrap();
     runtime
@@ -1534,6 +1562,13 @@ async fn plan_mode_is_rejected_when_codex_does_not_advertise_it() {
         .await
         .unwrap();
     let thread_id = snapshot.thread_id.clone();
+    wait_snapshot(
+        &harness.runtime,
+        &thread_id,
+        "initial turn to finish",
+        |snapshot| snapshot.status == ThreadLifecycleStatus::Idle,
+    )
+    .await;
     let error = harness
         .runtime
         .set_options(

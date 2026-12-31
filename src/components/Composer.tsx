@@ -43,6 +43,7 @@ import type {
 import { useIpc } from "../lib/ipc/context";
 import { queryKeys } from "../lib/queries";
 import { DeliveryRecovery, QueueControls } from "./DeliveryStatus";
+import { isThreadBusy } from "../stores/threadStore";
 import { ReferenceCards, ReferencePicker, ReferencePreview } from "./References";
 import { Button } from "./ui/Button";
 import { DropdownMenu, type MenuAction } from "./ui/Menu";
@@ -265,6 +266,7 @@ export function Composer({
   const references = input.value.references ?? [];
   const hasContent = text.trim().length > 0 || attachments.length > 0 || !!references.length;
   const controlsDisabled = draftLoading || archived || busyAction !== null;
+  const optionsLocked = !!snapshot && isThreadBusy(snapshot);
   // An existing thread can render its queue before its own draft arrives.
   const fetchingDraft = useIsFetching({ queryKey: queryKeys.draft(target) });
   const canRestore = !controlsDisabled && draft !== undefined && !fetchingDraft &&
@@ -760,7 +762,7 @@ export function Composer({
             <button
               type="button"
               aria-pressed={planMode}
-              disabled={controlsDisabled || (!planAvailable && !planBlocked)}
+              disabled={optionsLocked || controlsDisabled || (!planAvailable && !planBlocked)}
               title={planAvailable ? t("composer.planMode") : t("composer.planUnavailable")}
               onClick={() => void changeOptions({ planMode: !planMode })}
               className={cn(
@@ -795,9 +797,9 @@ export function Composer({
               defaultLabel={isDraft ? t("composer.approvalDefault") : undefined}
               effectiveLabel={approvalLabel(approvalPreset)}
               options={approvalChoices.map((id) => ({ id, label: approvalLabel(id) }))}
-              disabled={draftLoading || archived}
+              disabled={draftLoading || archived || optionsLocked || busyAction === "send"}
               busy={busyAction !== null}
-              title={t(`composer.presetDesc.${approvalPreset}`)}
+              title={optionsLocked ? t("composer.optionsLocked") : t(`composer.presetDesc.${approvalPreset}`)}
               onChange={(value) => void changeOptions({ approvalPreset: (value || null) as ApprovalPreset | null })}
             />
           </div>
@@ -810,9 +812,9 @@ export function Composer({
               defaultLabel={t("composer.modelDefault")}
               effectiveLabel={modelLabel}
               options={visibleModels.map((model) => ({ id: model.id, label: model.displayName }))}
-              disabled={draftLoading || archived}
+              disabled={draftLoading || archived || optionsLocked || busyAction === "send"}
               busy={busyAction !== null}
-              title={t("composer.model")}
+              title={t(optionsLocked ? "composer.optionsLocked" : "composer.model")}
               onChange={(value) => void changeOptions(changeModel(value))}
             />
 
@@ -828,7 +830,7 @@ export function Composer({
               }))}
               disabled={draftLoading || archived || reasoningOptions.length === 0}
               busy={busyAction !== null}
-              title={t("composer.reasoning")}
+              title={t(optionsLocked ? "composer.nextEffort" : "composer.reasoning")}
               onChange={(value) => void changeOptions({ thinking: value || null })}
             />
 
@@ -957,6 +959,7 @@ function CompactSelect({
       selectedId={value}
       items={items.map((item, index) => ({
         ...item,
+        disabled,
         separatorBefore: Boolean(defaultLabel) && index === 1,
         onSelect: () => {
           if (item.id !== value) onChange(item.id);

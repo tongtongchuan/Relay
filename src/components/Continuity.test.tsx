@@ -897,6 +897,57 @@ it("keeps an unfinished answer when the current sidebar row is selected again", 
   expect(answer).toHaveValue("Keep this response");
 });
 
+it("retains ordinary answers per thread and request, forgetting secrets, submitted and expired forms", async () => {
+  const app = setup({
+    threadOpen: async (threadId) => makeSnapshot({
+      threadId, status: "waitingInput", activeTurnId: "turn-9", projectId: threadId === "solo" ? null : 1,
+      pendingRequests: [
+        { requestId: "ask", createdAt: 11, kind: {
+          type: "userInput", itemId: "item-9", turnId: "turn-9", isBlocking: true,
+          questions: [
+            { id: "a", header: "Details", question: "Name?", options: [], isOther: true, isSecret: false },
+            { id: "b", header: "Secret", question: "Code?", options: [], isOther: true, isSecret: true },
+          ],
+        } },
+        { requestId: "form", createdAt: 12, kind: {
+          type: "mcpElicitation", mode: "form", serverName: "local", message: "Contact", url: null,
+          elicitationId: "abc", schemaJson: JSON.stringify({ type: "object", properties: {
+            nickname: { type: "string" }, key: { type: "string", writeOnly: true },
+          } }),
+        } },
+      ],
+    }),
+  });
+  renderWithProviders(<App />, { ipc: app.ipc });
+  const answer = await screen.findByLabelText("Name?", {}, { timeout: 4000 });
+  fireEvent.change(answer, { target: { value: "Alice" } });
+  fireEvent.change(screen.getByLabelText("Code?"), { target: { value: "1234" } });
+  fireEvent.change(screen.getByLabelText("nickname"), { target: { value: "Al" } });
+  fireEvent.change(screen.getByLabelText("key"), { target: { value: "priv" } });
+  fireEvent.click(screen.getByText("Travel"));
+  await waitFor(() => expect(answer).not.toBeInTheDocument());
+  expect(await screen.findByLabelText("Name?")).toHaveValue("");
+  fireEvent.click(screen.getByText("Budget"));
+  expect(await screen.findByLabelText("Name?")).toHaveValue("Alice");
+  expect(screen.getByLabelText("Code?")).toHaveValue("");
+  expect(screen.getByLabelText("nickname")).toHaveValue("Al");
+  expect(screen.getByLabelText("key")).toHaveValue("");
+  expect(app.ipc.draftsSave).not.toHaveBeenCalled();
+  fireEvent.change(screen.getByLabelText("Code?"), { target: { value: "456" } });
+  fireEvent.click(screen.getByRole("button", { name: "Send answer" }));
+  await screen.findByText("Response sent");
+  fireEvent.click(screen.getByText("Travel"));
+  const store = useThreadStore.getState();
+  const snapshot = store.threads.project.snapshot;
+  act(() => {
+    store.upsertSnapshot({ ...snapshot, seq: 2, pendingRequests: [snapshot.pendingRequests[0]] });
+    store.upsertSnapshot({ ...snapshot, seq: 3 });
+  });
+  fireEvent.click(screen.getByText("Budget"));
+  expect(await screen.findByLabelText("Name?")).toHaveValue("");
+  expect(screen.getByLabelText("nickname")).toHaveValue("");
+});
+
 it("ignores mouse Back during IME composition", async () => {
   const app = setup();
   renderWithProviders(<App />, { ipc: app.ipc });

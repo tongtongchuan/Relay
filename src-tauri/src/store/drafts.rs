@@ -53,6 +53,41 @@ impl Store {
         Ok(())
     }
 
+    // Recovery copies never occupy the active editor or reuse a delivery
+    // identity. Negative keys cannot collide with positive draft revisions.
+    pub(crate) fn recover_inputs(
+        &self,
+        target: &ConversationTarget,
+        inputs: impl Iterator<Item = DraftInput>,
+    ) -> CoreResult<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (project, thread) = keys(target);
+        let mut revision: i64 = tx.query_row(
+            "SELECT MIN(0, COALESCE(MIN(revision), 0)) FROM held_drafts",
+            [],
+            |row| row.get(0),
+        )?;
+        for mut input in inputs {
+            input.submission_id = None;
+            input.options = Default::default();
+            revision -= 1;
+            tx.execute(
+                "INSERT INTO held_drafts(revision,project_id,thread_id,input_json,updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    revision,
+                    project,
+                    thread,
+                    serde_json::to_string(&input)?,
+                    crate::codex::mapping::now_ms()
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn held_drafts(&self, target: &ConversationTarget) -> CoreResult<Vec<Draft>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(

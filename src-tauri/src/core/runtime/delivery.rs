@@ -111,6 +111,14 @@ impl RuntimeState {
             )
     }
 
+    // Between automatic Goal turns there may be no active turn id yet.
+    // Keep delivery's narrower busy() predicate separate for queue handling.
+    pub(super) fn busy_for_edits(&self) -> bool {
+        self.busy()
+            || !self.pending.is_empty()
+            || (self.status == ThreadLifecycleStatus::Idle && self.goes_on_by_itself())
+    }
+
     /// With an active goal, Codex starts another turn as soon as one has ended, on the model
     /// that it keeps. It adds a message that arrives meanwhile to that turn, whichever model
     /// the message names. After a stop and in Plan mode it waits for the user.

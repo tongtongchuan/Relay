@@ -25,6 +25,7 @@ import type {
   PendingResponse,
   Project,
   ProjectAddResult,
+  QueuedMessage,
   DeliveryIntent,
   DeliveryReceipt, QueueContext, ReceiptAction, ReceiptOutcome,
   ReadingState,
@@ -55,6 +56,8 @@ export interface RelayIpc {
   sessionsGet(threadId: string): Promise<Session>;
   resolveTarget(target: ConversationTarget): Promise<SessionLocation | null>;
   sessionsList(scope: SessionScope, includeArchived?: boolean): Promise<SessionSummary[]>;
+  threadUnsent(threadId: string): Promise<[Draft[], QueuedMessage[]]>;
+  recoverUnsent(threadId: string): Promise<ConversationTarget>;
   draftsListTargets(): Promise<ConversationTarget[]>;
   readingSave(threadId: string, reading: ReadingState): Promise<void>;
   draftsHold(target: ConversationTarget, revision: number): Promise<void>;
@@ -144,6 +147,8 @@ export const tauriIpc: RelayIpc = {
   resolveTarget: (target) => commands.resolveTarget(target),
   sessionsList: (scope, includeArchived = false) =>
     commands.sessionsList(scope, includeArchived),
+  threadUnsent: (threadId) => commands.threadUnsent(threadId),
+  recoverUnsent: (threadId) => commands.recoverUnsent(threadId),
   draftsListTargets: () => commands.draftsListTargets(),
   readingSave: (id, reading) => voidCommand(commands.readingSave(id, reading)),
   draftsHold: (target, revision) => voidCommand(commands.draftsHold(target, revision)),

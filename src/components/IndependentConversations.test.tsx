@@ -143,6 +143,7 @@ it.each([false, true])("places independent sessions after projects and asks sepa
   const box = await dialog.findByRole("checkbox", { name: /Move working folder to trash/ });
   expect(box).not.toBeChecked();
   if (checked) fireEvent.click(box);
+  await waitFor(() => expect(dialog.getByRole("button", { name: "Delete permanently" })).toBeEnabled());
   fireEvent.click(dialog.getByRole("button", { name: "Delete permanently" }));
   await waitFor(() => expect(ipc.threadDelete).toHaveBeenCalledExactlyOnceWith("solo", { trashPath: checked ? "/tmp/notes" : undefined }));
   if (checked) {
@@ -281,7 +282,9 @@ it("refreshes the open draft after deleting an empty thread despite a higher glo
   const reads = vi.mocked(ipc.draftsGet).mock.calls.length;
   fireEvent.contextMenu(await screen.findByText("Meeting notes"));
   fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
-  fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Delete permanently" }));
+  const removal = within(await screen.findByRole("dialog")).getByRole("button", { name: "Delete permanently" });
+  await waitFor(() => expect(removal).toBeEnabled());
+  fireEvent.click(removal);
   await waitFor(() => expect(vi.mocked(ipc.draftsGet).mock.calls.length).toBeGreaterThan(reads));
   expect(screen.getByRole("button", { name: "Approval, Read only" })).toBeEnabled();
   fireEvent.click(screen.getByRole("button", { name: "Send" }));

@@ -190,6 +190,8 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
     sessionsList: vi.fn<RelayIpc["sessionsList"]>(async (scope) => scope.kind === "independent" ? [] : [
       makeSessionSummary({ session: makeSession({ projectId: scope.projectId }) }),
     ]),
+    threadUnsent: vi.fn<RelayIpc["threadUnsent"]>(async () => [[], []]),
+    recoverUnsent: vi.fn<RelayIpc["recoverUnsent"]>(async () => ({ kind: "newProject", projectId: 1 })),
     draftsListTargets: vi.fn(async () => []),
     readingSave: vi.fn(async () => undefined),
     draftsHold: vi.fn<RelayIpc["draftsHold"]>(async (target, revision) => {

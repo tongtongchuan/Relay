@@ -175,6 +175,7 @@ export function DropdownMenu({
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape" || event.key === "Tab") {
+        event.preventDefault();
         setOpen(false);
         container.querySelector("button")?.focus({ preventScroll: true });
       }

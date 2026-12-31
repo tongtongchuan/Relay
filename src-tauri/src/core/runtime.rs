@@ -9,7 +9,7 @@ mod open;
 use location::{ensure_response_roots, validate_location};
 use open::OpenOperation;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -41,9 +41,10 @@ use crate::core::events::{
 use crate::core::history::temporary_plan_id;
 use crate::core::model::{
     ApprovalPreset, Attachment, CodexDefaults, ConversationTarget, DeliveryIntent, Draft,
-    DraftInput, ModelInfo, PendingRequest, PendingRequestKind, PendingResponse, QueuedMessage,
-    SendOutcome, Session, SessionLocation, SessionScope, ThreadGoal, ThreadLifecycleStatus,
-    ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem, TimelineItemKind,
+    DraftInput, ModelInfo, PendingRequest, PendingRequestKind, PendingResponse, Project,
+    ProjectSettingsUpdate, QueuedMessage, SendOutcome, Session, SessionLocation, SessionScope,
+    ThreadGoal, ThreadLifecycleStatus, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot,
+    TimelineItem, TimelineItemKind,
 };
 use crate::core::references;
 use crate::store::Store;
@@ -66,7 +67,7 @@ struct RuntimeInner {
     projects: SyncMutex<ProjectRegistrations>,
     open_gates: SyncMutex<HashMap<String, Arc<OpenGate>>>,
     independent: AsyncMutex<()>,
-    starting_drafts: SyncMutex<HashSet<i64>>,
+    starting_drafts: SyncMutex<Vec<(i64, Option<i64>)>>,
     shutdown_lock: AsyncMutex<()>,
     shutdown_in_progress: AtomicBool,
     shutdown_epoch: AtomicU64,
@@ -76,13 +77,16 @@ struct RuntimeInner {
 // Project first sends have no thread operation lock yet. SQLite revisions
 // are unique across draft targets. Release the guard on cancellation too.
 struct StartingDraft<'a> {
-    pending: &'a SyncMutex<HashSet<i64>>,
-    revision: i64,
+    pending: &'a SyncMutex<Vec<(i64, Option<i64>)>>,
+    key: (i64, Option<i64>),
 }
 
 impl Drop for StartingDraft<'_> {
     fn drop(&mut self) {
-        self.pending.lock().remove(&self.revision);
+        let mut pending = self.pending.lock();
+        if let Some(index) = pending.iter().position(|key| *key == self.key) {
+            pending.swap_remove(index);
+        }
     }
 }
 
@@ -205,6 +209,20 @@ fn open_cancelled_error(thread_id: &str, reason: &str) -> CoreError {
     )
 }
 
+fn check_options_edit(current: &ThreadOptions, next: &ThreadOptions, busy: bool) -> CoreResult<()> {
+    if busy
+        && (current.model != next.model
+            || current.plan_mode != next.plan_mode
+            || current.approval_preset != next.approval_preset)
+    {
+        return Err(CoreError::new(
+            codes::OPTIONS_BUSY,
+            "Only reasoning effort can change during a turn",
+        ));
+    }
+    Ok(())
+}
+
 fn shutting_down_error() -> CoreError {
     CoreError::new(codes::THREAD_NOT_READY, "Relay is shutting down")
 }
@@ -319,13 +337,69 @@ impl RuntimeService {
         Ok(LocationLifetime { location, cancel })
     }
 
+    // Hold registration, pending starts and turn preparation through the
+    // synchronous catalog write. Never wait on a turn that could finish
+    // while the user still thinks they are changing an idle project.
+    fn edit_idle_project<T>(
+        &self,
+        project_id: i64,
+        runtimes: &HashMap<String, Arc<ThreadRuntime>>,
+        edit: impl FnOnce() -> CoreResult<T>,
+    ) -> CoreResult<T> {
+        let busy = || CoreError::new(codes::PROJECT_BUSY, "Wait for project tasks to finish");
+        let starts = self.inner.starting_drafts.lock();
+        if starts.iter().any(|(id, _)| *id == project_id) {
+            return Err(busy());
+        }
+        let mut guards = Vec::new();
+        for rt in runtimes.values().filter(|rt| {
+            !rt.read_only
+                && rt.scope().project_id() == Some(project_id)
+                && !rt.transport.is_closed()
+                && !rt.closing.load(Ordering::SeqCst)
+        }) {
+            let options = rt.gate.options.try_lock().map_err(|_| busy())?;
+            let state = rt.state.try_lock().map_err(|_| busy())?;
+            if state.busy_for_edits() {
+                return Err(busy());
+            }
+            guards.push((options, state));
+        }
+        edit()
+    }
+
+    pub(super) async fn update_project_settings(
+        &self,
+        update: &ProjectSettingsUpdate,
+    ) -> CoreResult<Project> {
+        let runtimes = self.inner.runtimes.lock().await;
+        let current = self.inner.store.get_project(update.project_id)?;
+        let name_only = current.folders.len() == update.folders.len()
+            && current
+                .folders
+                .iter()
+                .zip(&update.folders)
+                .all(|(folder, edit)| {
+                    edit.id.as_ref() == Some(&folder.id)
+                        && edit.path == folder.path
+                        && edit.primary == (folder.id == current.primary_folder_id)
+                });
+        let save = || self.catalog.projects_update_settings(update);
+        if name_only {
+            return save();
+        }
+        self.edit_idle_project(update.project_id, &runtimes, save)
+    }
+
     pub(super) async fn remove_project(&self, project_id: i64) -> CoreResult<()> {
         // Registration checks its lifetime under this same lock. Either we cancel
         // an unfinished open/start or we take ownership of its registered runtime.
         let removed = {
             let mut runtimes = self.inner.runtimes.lock().await;
             let mut projects = self.inner.projects.lock();
-            self.catalog.projects_remove(project_id)?;
+            self.edit_idle_project(project_id, &runtimes, || {
+                self.catalog.projects_remove(project_id)
+            })?;
             projects.remove(project_id);
             runtimes
                 .extract_if(|_, runtime| runtime.scope().project_id() == Some(project_id))
@@ -599,17 +673,21 @@ impl RuntimeService {
                 .start_independent(input, shutdown_epoch, revision)
                 .await;
         }
-        let _starting = if let Some(revision) = revision {
+        let ConversationTarget::NewProject { project_id } = target else {
+            unreachable!()
+        };
+        let _starting = {
             let pending = &self.inner.starting_drafts;
-            if !pending.lock().insert(revision) {
+            let key = (*project_id, revision);
+            let mut starts = pending.lock();
+            if revision.is_some() && starts.contains(&key) {
                 return Err(CoreError::new(
                     codes::THREAD_NOT_READY,
                     "Draft submission already in progress",
                 ));
             }
-            Some(StartingDraft { pending, revision })
-        } else {
-            None
+            starts.push(key);
+            StartingDraft { pending, key }
         };
         let lifetime = self.target_lifetime(target)?;
         let location = &lifetime.location;
@@ -853,7 +931,21 @@ impl RuntimeService {
         // Validation is part of the edit. A later preset must not commit first
         // and then be replaced by an older request that was waiting on Codex.
         let _options = gate.options.lock().await;
-        if options.plan_mode {
+        // Reject locked changes before a slow Plan lookup and recheck at
+        // commit. During a turn only effort can change, with no new mode
+        // negotiation. Idle edits still validate the complete Plan choice.
+        let busy = if let Some(runtime) = self.registered_runtime(thread_id).await {
+            let state = runtime.state.lock().await;
+            let busy = state.busy_for_edits() || gate.first_delivery.is_pending();
+            check_options_edit(&state.options, &options, busy)?;
+            busy
+        } else {
+            let current = self.inner.store.visible_session(thread_id)?.options;
+            let busy = gate.first_delivery.is_pending();
+            check_options_edit(&current, &options, busy)?;
+            busy
+        };
+        if options.plan_mode && !busy {
             ensure_plan_mode_available(&self.inner.engine).await?;
         }
         let _publication = gate.publication.lock().await;
@@ -863,6 +955,10 @@ impl RuntimeService {
                 self.inner.event_sink.sessions_changed(runtime.scope());
             }
             return Ok(update);
+        }
+        if gate.first_delivery.is_pending() {
+            let current = self.inner.store.visible_session(thread_id)?.options;
+            check_options_edit(&current, &options, true)?;
         }
         let session = self
             .inner
@@ -1076,7 +1172,7 @@ impl RuntimeService {
             .await
     }
 
-    // Archive and bulk delete may close an idle runtime, but may never cancel
+    // Archive and all forms of deletion may close an idle runtime, but may never cancel
     // an open, first delivery, queue drain or in-flight turn/start.
     pub(super) async fn with_idle_thread<T>(
         &self,
@@ -1115,7 +1211,7 @@ impl RuntimeService {
                 if state.status == ThreadLifecycleStatus::Starting {
                     return Err(starting());
                 }
-                if state.busy() {
+                if state.busy_for_edits() {
                     return Err(CoreError::new(
                         codes::ARCHIVE_RUNNING,
                         "Wait for the turn to finish first",
@@ -1308,7 +1404,7 @@ impl RuntimeService {
         let mut running = Vec::new();
         for runtime in candidates {
             let state = runtime.state.lock().await;
-            if state.busy() || runtime.gate.first_delivery.is_pending() {
+            if state.busy_for_edits() || runtime.gate.first_delivery.is_pending() {
                 running.push(runtime.thread_id.clone());
             }
         }
@@ -2341,6 +2437,13 @@ impl ThreadRuntime {
         let mut state = self.state.lock().await;
         if self.closing.load(Ordering::SeqCst) {
             return Err(CoreError::new(codes::THREAD_NOT_READY, "Thread is closing"));
+        }
+        if draft.is_none() {
+            check_options_edit(
+                &state.options,
+                &options,
+                state.busy_for_edits() || self.gate.first_delivery.is_pending(),
+            )?;
         }
         state.check_permissions(options.approval_preset)?;
         let session = self

@@ -5,6 +5,7 @@ import { useI18n } from "../i18n";
 import { useBatch, type BatchAction } from "../hooks/useBatch";
 import { ThreadExportContext } from "../hooks/useThreadExport";
 import type { Project, SessionSummary } from "../lib/ipc";
+import { UnsentReview } from "./UnsentReview";
 import { Button } from "./ui/Button";
 import { Modal } from "./ui/Modal";
 
@@ -21,6 +22,7 @@ export function BatchToolbar({ batch, onCancel }: {
       {confirmation ? (
         <div className="space-y-2" role="alert">
           <p>{t("sidebar.confirmBatch")}</p>
+          <UnsentReview review={batch.review} />
           <ul className="max-h-24 overflow-auto text-muted">
             {confirmation.map(({ threadId, label }) => (
               <li key={threadId} className="wrap-anywhere">{label}</li>
@@ -28,7 +30,7 @@ export function BatchToolbar({ batch, onCancel }: {
           </ul>
           <div className="flex flex-wrap gap-2">
             <Button size="xs" autoFocus onClick={() => setConfirmation(null)}>{t("common.cancel")}</Button>
-            <Button size="xs" variant="danger" onClick={() => void run("delete")}>{t("sidebar.deleteThreadAction")}</Button>
+            <Button size="xs" variant="danger" disabled={batch.review.busy || batch.review.pending || !!batch.review.error} onClick={() => void run("delete")}>{t("sidebar.deleteThreadAction")}</Button>
           </div>
         </div>
       ) : (
@@ -39,7 +41,7 @@ export function BatchToolbar({ batch, onCancel }: {
             {t(archived ? "sidebar.menu.unarchive" : "sidebar.menu.archive")}
           </Button>
           <Button size="xs" variant="ghost" className="text-danger" icon={Trash2}
-            disabled={disabled} onClick={() => setConfirmation(targets)}>{t("sidebar.menu.delete")}</Button>
+            disabled={disabled || batch.review.busy} title={batch.review.busy ? t("sidebar.archiveRunning") : undefined} onClick={() => setConfirmation(targets)}>{t("sidebar.menu.delete")}</Button>
           {onCancel && <Button size="icon-sm" variant="ghost" disabled={busy} aria-label={t("common.cancel")} onClick={onCancel}><X className="size-4" /></Button>}
         </div>
       )}

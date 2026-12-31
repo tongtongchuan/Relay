@@ -28,10 +28,11 @@ interface FolderDraft {
 
 export interface ProjectSettingsModalProps {
   project: Project;
+  foldersLocked?: boolean;
   onClose: () => void;
 }
 
-export function ProjectSettingsModal({ project, onClose }: ProjectSettingsModalProps) {
+export function ProjectSettingsModal({ project, foldersLocked, onClose }: ProjectSettingsModalProps) {
   const { t } = useI18n();
   const ipc = useIpc();
   const queryClient = useQueryClient();
@@ -123,9 +124,14 @@ export function ProjectSettingsModal({ project, onClose }: ProjectSettingsModalP
     }
   };
 
+  const blockedEdit = foldersLocked && (folders.length !== project.folders.length || folders.some(
+    ({ id, path, primary }, index) => id !== project.folders[index]?.id ||
+      path !== project.folders[index]?.path || primary !== (id === project.primaryFolderId),
+  ));
+
   const save = async (event?: FormEvent) => {
     event?.preventDefault();
-    if (busy !== null || conflict) return;
+    if (busy !== null || blockedEdit || conflict) return;
     const name = displayName.trim();
     if (!name || folders.length === 0) return;
     setBusy("save");
@@ -181,7 +187,7 @@ export function ProjectSettingsModal({ project, onClose }: ProjectSettingsModalP
             variant="primary"
             type="submit"
             form="project-settings-form"
-            disabled={busy !== null || conflict || !displayName.trim() || folders.length === 0}
+            disabled={busy !== null || blockedEdit || conflict || !displayName.trim() || folders.length === 0}
           >
             {busy === "save" ? (
               <>
@@ -251,7 +257,8 @@ export function ProjectSettingsModal({ project, onClose }: ProjectSettingsModalP
           />
         </div>
 
-        <fieldset className="min-w-0">
+        {foldersLocked && <Banner tone="info">{t("sidebar.projectBusy")}</Banner>}
+        <fieldset disabled={foldersLocked} className="min-w-0 disabled:opacity-60">
           <legend className="text-xs font-semibold text-ink-soft">
             {t("projectSettings.folders")}
           </legend>

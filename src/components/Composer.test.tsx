@@ -354,6 +354,21 @@ describe("Composer", () => {
     expect(input).toHaveValue("keep me");
   });
 
+  it.each(["starting", "running", "waitingInput", "waitingApproval"] as const)(
+    "locks model, permissions and Plan while %s but accepts the next thinking level", async (status) => {
+      const props = baseProps({ snapshot: makeSnapshot({ status }) });
+      const { ipc } = renderWithProviders(<Composer {...props} />);
+      expect(screen.getByRole("button", { name: /Model,/ })).toBeDisabled();
+      expect(screen.getByRole("button", { name: /Approval,/ })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Plan mode" })).toBeDisabled();
+      fireEvent.click(screen.getByRole("button", { name: /Thinking level,/ }));
+      fireEvent.click(screen.getByRole("menuitemradio", { name: "High" }));
+      await waitFor(() => expect(ipc.threadSetOptions).toHaveBeenCalledWith("thread-1", {
+        ...props.snapshot!.options, thinking: "high",
+      }));
+    },
+  );
+
   it("removes queued messages and updates approval, plan mode and model options", async () => {
     const props = baseProps({
       snapshot: makeSnapshot({

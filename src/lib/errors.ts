@@ -47,6 +47,8 @@ const CODE_TO_KEY: Record<string, string> = {
   "codex.unavailable": "error.codexUnavailable",
   "codex.protocol_error": "error.codexProtocol",
   "codex.process_exited": "error.codexProcessExited",
+  "project.busy": "sidebar.projectBusy",
+  "thread.options_busy": "composer.optionsLocked",
   "project.not_found": "error.projectNotFound",
   "project.path_invalid": "error.projectPathInvalid",
   "project.already_exists": "error.projectAlreadyExists",

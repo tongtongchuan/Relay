@@ -87,5 +87,9 @@ describe("useShortcuts", () => {
 
     fireEvent.keyDown(window, { key: ".", ctrlKey: true });
     await waitFor(() => expect(actions.interrupt).toHaveBeenCalledWith("thread-1"));
+    useAppStore.getState().openSubagent("thread-1", "child");
+    fireEvent.keyDown(window, { key: ".", ctrlKey: true });
+    fireEvent.keyDown(window, { key: ".", metaKey: true });
+    expect(actions.interrupt).toHaveBeenCalledOnce();
   });
 });

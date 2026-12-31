@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 
 import { useTimelinePosition, type TimelineVisit } from "../hooks/useTimelinePosition";
+import { requestKey } from "../hooks/usePendingAnswers";
 import { useFind } from "../hooks/useSearch";
 import { FindBar } from "./FindBar";
 import { useI18n } from "../i18n";
@@ -636,7 +637,9 @@ export function Timeline({
 
           {snapshot.pendingRequests.map((request) => (
             <PendingRequestCard
-              key={request.requestId}
+              key={requestKey(visit?.threadId ?? "", request)}
+              threadId={visit?.threadId}
+              items={snapshot.items}
               request={request}
               onRespond={respond}
               onOpenUrl={onOpenUrl}

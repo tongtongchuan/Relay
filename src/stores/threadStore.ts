@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { projectTarget, sessionTarget, targetKey } from "../lib/conversations";
 
 import type {
   ThreadEvent,
@@ -311,12 +312,25 @@ export function isWaiting(replica?: ThreadReplica) {
   return !!replica && (replica.snapshot.pendingRequests.length > 0 || isWaitingStatus(replica.snapshot.status));
 }
 
+export function isThreadBusy(snapshot: ThreadSnapshot) {
+  return isActiveTurnStatus(snapshot.status) || !!snapshot.activeTurnId || snapshot.pendingRequests.length > 0 ||
+    (snapshot.status === "idle" && snapshot.goal?.status === "active" &&
+      !snapshot.lastInterrupted && !snapshot.options.planMode);
+}
+
+export function projectBusy(
+  projectId: number, threads: Record<string, ThreadReplica>, submitting: ReadonlySet<string>,
+) {
+  return submitting.has(targetKey(projectTarget(projectId))) || Object.values(threads).some(({ snapshot }) =>
+    !snapshot.readOnly && snapshot.projectId === projectId &&
+    (isThreadBusy(snapshot) || submitting.has(targetKey(sessionTarget(snapshot.threadId)))));
+}
+
 export function idleBlocker(replica?: ThreadReplica) {
   if (!replica) return null;
   if (isWaiting(replica)) return "sidebar.archiveWaiting";
-  const { status, activeTurnId } = replica.snapshot;
-  if (status === "starting") return "sidebar.archiveStarting";
-  return activeTurnId || isRunningStatus(status) ? "sidebar.archiveRunning" : null;
+  if (replica.snapshot.status === "starting") return "sidebar.archiveStarting";
+  return isThreadBusy(replica.snapshot) ? "sidebar.archiveRunning" : null;
 }
 
 export function isActiveTurnStatus(status: ThreadLifecycleStatus): boolean {

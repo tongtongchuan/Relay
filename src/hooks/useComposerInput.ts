@@ -94,6 +94,12 @@ class ComposerInput {
     this.dirty = dirty;
     if (input) useAppStore.getState().setDraftPresent(this.key, this.hasHeld || hasContent(input));
     const busy = this.submitting ? "send" : this.attaching ? "attach" : this.loading ? "load" : null;
+    if ((busy === "send") !== (this.state.busy === "send")) {
+      const submittingTargets = new Set(useAppStore.getState().submittingTargets);
+      if (busy === "send") submittingTargets.add(this.key);
+      else submittingTargets.delete(this.key);
+      useAppStore.setState({ submittingTargets });
+    }
     // A pending attachment still needs the latest text, even if its save
     // finished after the last editor unmounted.
     const value = dirty || busy || this.listeners.size ? input : null;

@@ -347,6 +347,12 @@ async fn facade_covers_draft_start_stream_compact_fork_goal_archive_and_delete()
         .unwrap_err();
     assert_eq!(stale.code, codes::THREAD_NOT_ACTIVE);
 
+    assert_eq!(
+        core.delete_thread(&thread_id).await.unwrap_err().code,
+        codes::ARCHIVE_RUNNING
+    );
+    core.clear_goal(&thread_id).await.unwrap();
+
     let forked = core.fork_thread(&thread_id).await.unwrap();
     assert_ne!(forked.thread_id, thread_id);
     let sessions = core
@@ -656,6 +662,31 @@ async fn archive_leaves_active_runtime_and_queue_untouched() {
             .code,
         codes::ARCHIVE_RUNNING
     );
+    assert_eq!(
+        core.delete_thread(&started.thread_id)
+            .await
+            .unwrap_err()
+            .code,
+        codes::ARCHIVE_RUNNING
+    );
+    assert_eq!(
+        core.delete_with_trash(&started.thread_id, "invalid")
+            .await
+            .unwrap_err()
+            .code,
+        codes::ARCHIVE_RUNNING
+    );
+    assert_eq!(
+        core.remove_project(project.id).await.unwrap_err().code,
+        codes::PROJECT_BUSY
+    );
+    assert_eq!(
+        core.rename_project(project.id, "Still running")
+            .await
+            .unwrap()
+            .display_name,
+        "Still running"
+    );
     assert!(harness.request_messages("thread/delete").is_empty());
     assert!(harness.request_messages("turn/interrupt").is_empty());
     assert!(harness.request_messages("thread/archive").is_empty());
@@ -869,11 +900,33 @@ async fn live_session_edits_and_queue_removal_use_the_same_interface_as_the_shel
             .code,
         codes::SESSION_NOT_FOUND
     );
+    let initial = core.visible_session(&id).unwrap().options;
+    for changed in [
+        ThreadOptions {
+            model: Some("gpt-5".into()),
+            ..initial.clone()
+        },
+        ThreadOptions {
+            approval_preset: ApprovalPreset::WorkspaceWrite,
+            ..initial.clone()
+        },
+        ThreadOptions {
+            plan_mode: true,
+            ..initial.clone()
+        },
+    ] {
+        assert_eq!(
+            core.set_thread_options(&id, changed)
+                .await
+                .unwrap_err()
+                .code,
+            codes::OPTIONS_BUSY
+        );
+        assert_eq!(core.visible_session(&id).unwrap().options, initial);
+    }
     let options = ThreadOptions {
-        model: Some("gpt-5".into()),
         thinking: Some("high".into()),
-        approval_preset: ApprovalPreset::WorkspaceWrite,
-        plan_mode: true,
+        ..initial
     };
     core.set_thread_options(&id, options.clone()).await.unwrap();
     let files = vec![Attachment {
@@ -952,7 +1005,7 @@ async fn removing_a_project_cancels_an_inflight_resume_and_keeps_history() {
 }
 
 #[tokio::test]
-async fn project_removal_cancels_creation_before_the_first_turn() {
+async fn project_removal_is_blocked_during_creation_and_the_first_turn() {
     let (harness, path) = harness("delayed_start").await;
     let core = &harness.core;
     let project = add_project(core, &path).await;
@@ -965,42 +1018,19 @@ async fn project_removal_cancels_creation_before_the_first_turn() {
     });
     wait_for_rpc(&harness, "thread/start").await;
 
-    tokio::time::timeout(Duration::from_secs(2), core.remove_project(project.id))
-        .await
-        .expect("removal should cancel a pending start")
-        .unwrap();
-    assert!(core.list_projects().await.unwrap().is_empty());
-    // Re-adding the same path must not revive work from the previous registration.
-    let restored = add_project(core, &path).await;
-    assert_eq!(restored.id, project.id);
-    std::fs::write(harness._dir.path().join("state/release-start"), "").unwrap();
     assert_eq!(
-        starting.await.unwrap().unwrap_err().code,
-        codes::PROJECT_NOT_FOUND
+        core.remove_project(project.id).await.unwrap_err().code,
+        codes::PROJECT_BUSY
     );
-    assert!(!core.has_running_threads().await);
-    assert!(
-        core.list_sessions(
-            SessionScope::Project {
-                project_id: project.id
-            },
-            true
-        )
-        .await
-        .unwrap()
-        .is_empty()
-    );
-    assert!(
-        !std::fs::read_to_string(harness._dir.path().join("fake-codex.jsonl"))
-            .unwrap()
-            .contains("\"turn/start\"")
-    );
-    core.start_thread(&ConversationTarget::project(restored.id), message("fresh"))
-        .await
-        .unwrap();
+    assert_eq!(core.list_projects().await.unwrap()[0].id, project.id);
+    std::fs::write(harness._dir.path().join("state/release-start"), "").unwrap();
+    starting.await.unwrap().unwrap();
     assert!(core.has_running_threads().await);
-    core.remove_project(restored.id).await.unwrap();
-    assert!(!core.has_running_threads().await);
+    assert_eq!(
+        core.remove_project(project.id).await.unwrap_err().code,
+        codes::PROJECT_BUSY
+    );
+    assert!(harness.request_messages("turn/interrupt").is_empty());
     core.shutdown().await.unwrap();
 }
 
@@ -3243,7 +3273,7 @@ async fn independent_app_default_reset_is_consumed_even_when_the_turn_is_rejecte
 }
 
 #[tokio::test]
-async fn independent_retry_honors_an_edit_completed_during_preflight_and_preserves_newer_drafts() {
+async fn independent_retry_blocks_permission_edits_during_preflight_and_preserves_newer_drafts() {
     for (reset, explicit) in [(false, false), (false, true), (true, false)] {
         let (h, root) = harness("turn_start_error").await;
         h.set_root(&root).await;
@@ -3278,7 +3308,14 @@ async fn independent_retry_honors_an_edit_completed_during_preflight_and_preserv
         if !reset {
             let mut options = h.core.visible_session(&id).unwrap().options;
             options.approval_preset = ApprovalPreset::ReadOnly;
-            h.core.set_thread_options(&id, options).await.unwrap();
+            assert_eq!(
+                h.core
+                    .set_thread_options(&id, options)
+                    .await
+                    .unwrap_err()
+                    .code,
+                codes::OPTIONS_BUSY
+            );
         }
         let mut newer = independent_input();
         newer.text = "newer draft".into();
@@ -3291,11 +3328,19 @@ async fn independent_retry_honors_an_edit_completed_during_preflight_and_preserv
         );
         assert_eq!(
             h.core.visible_session(&id).unwrap().options.approval_preset,
-            ApprovalPreset::ReadOnly
+            if reset {
+                ApprovalPreset::ReadOnly
+            } else {
+                ApprovalPreset::FullAccess
+            }
         );
         assert_eq!(
             h.last_turn_start()["message"]["params"]["sandboxPolicy"]["type"],
-            "readOnly"
+            if reset {
+                "readOnly"
+            } else {
+                "dangerFullAccess"
+            }
         );
         assert_eq!(h.core.get_draft(&target).await.unwrap(), Some(saved));
         assert_eq!(h.count_rpc("turn/start"), 2);
@@ -4695,7 +4740,7 @@ async fn project_start_omits_extra_that_goes_offline_during_initialization() {
 }
 
 #[tokio::test]
-async fn project_codex_default_requires_new_runtime_before_manual_or_queued_delivery() {
+async fn project_codex_default_requires_new_runtime_after_an_idle_primary_switch() {
     for queued in [false, true] {
         let (h, path) = harness("folder_defaults").await;
         let project = add_project(&h.core, &path).await;
@@ -4720,10 +4765,27 @@ async fn project_codex_default_requires_new_runtime_before_manual_or_queued_deli
         let draft = message("manual");
         h.core.save_draft(&target, draft.clone()).await.unwrap();
         if queued {
-            h.core
+            let row = h
+                .core
                 .queue_message(id, "still queued", &[], "turn-1")
                 .await
                 .unwrap();
+            assert_eq!(
+                h.core
+                    .update_project_settings(edit_folders(&project, 1))
+                    .await
+                    .unwrap_err()
+                    .code,
+                codes::PROJECT_BUSY
+            );
+            assert_eq!(
+                h.core.open_thread(id).await.unwrap().queue,
+                vec![row.clone()]
+            );
+            h.core.remove_queue_item(id, row.id).await.unwrap();
+            std::fs::remove_file(&hold).unwrap();
+            h.core.interrupt_thread(id).await.unwrap();
+            wait_for_status(&mut events, id, ThreadLifecycleStatus::Interrupted).await;
         } else {
             wait_for_idle_and_empty_queue(&h.core, id).await;
         }
@@ -4731,35 +4793,17 @@ async fn project_codex_default_requires_new_runtime_before_manual_or_queued_deli
             .update_project_settings(edit_folders(&project, 1))
             .await
             .unwrap();
-        if queued {
-            std::fs::remove_file(&hold).unwrap();
-            interrupt_and_resume(&h.core, id).await;
-            wait_for_status(&mut events, id, ThreadLifecycleStatus::Error).await;
-        } else {
-            let err = h.core.send_message(id, "manual", &[]).await.unwrap_err();
-            assert_eq!(err.code, codes::PROJECT_REOPEN_REQUIRED);
-        }
+        let err = h.core.send_message(id, "manual", &[]).await.unwrap_err();
+        assert_eq!(err.code, codes::PROJECT_REOPEN_REQUIRED);
         assert_eq!(h.count_rpc("turn/start"), 1);
         assert_eq!(
             h.core.get_draft(&target).await.unwrap().unwrap().input,
             draft
         );
-        if queued {
-            let reopened = h.core.open_thread(id).await.unwrap();
-            assert_eq!(
-                reopened.codex_approval_preset,
-                Some(ApprovalPreset::ReadOnly)
-            );
-            assert_eq!(reopened.queue[0].text, "still queued");
-            assert!(!reopened.queue[0].delivery_uncertain);
-            h.core.resume_queue(id, None).await.unwrap();
-            confirm_changed_queue(&h.core, id).await;
-            wait_for_idle_and_empty_queue(&h.core, id).await;
-        }
         // Retrying the manual send must also reopen without an explicit open.
         h.core.send_message(id, "manual", &[]).await.unwrap();
         wait_for_idle_and_empty_queue(&h.core, id).await;
-        assert_eq!(h.count_rpc("turn/start"), if queued { 3 } else { 2 });
+        assert_eq!(h.count_rpc("turn/start"), 2);
         let resume = h.request_messages("thread/resume").pop().unwrap();
         assert_eq!(resume["params"]["cwd"], project.folders[1].path);
         assert!(resume["params"].get("sandbox").is_none());
@@ -4835,9 +4879,10 @@ async fn project_config_failure_keeps_history_readable_and_retries_before_sendin
 }
 
 #[tokio::test]
-async fn project_manual_send_rechecks_primary_after_image_lookup() {
+async fn project_manual_send_protects_primary_during_image_lookup() {
     let (h, path) = harness("complete").await;
     let project = add_project(&h.core, &path).await;
+    let project = add_extra_folder(&h, &project, false).await;
     let mut input = message("first");
     input.options.approval_preset = Some(DraftApproval::Preset(ApprovalPreset::ReadOnly));
     let first = h
@@ -4858,19 +4903,27 @@ async fn project_manual_send_rechecks_primary_after_image_lookup() {
     let send = h.core.send_message(&id, "image", &images);
     let change = async {
         wait_for_rpc(&h, "model/list").await;
-        let changed = add_extra_folder(&h, &project, true).await;
+        assert_eq!(
+            h.core
+                .update_project_settings(edit_folders(&project, 1))
+                .await
+                .unwrap_err()
+                .code,
+            codes::PROJECT_BUSY
+        );
         std::fs::write(state.join("release"), "").unwrap();
-        changed
     };
-    let (result, changed) = tokio::join!(send, change);
-    assert_eq!(result.unwrap_err().code, codes::THREAD_NOT_READY);
+    let (result, ()) = tokio::join!(send, change);
+    result.unwrap();
+    wait_for_idle_and_empty_queue(&h.core, &id).await;
+    let changed = switch_primary(&h, &project).await;
     let error = h
         .core
         .send_message(&id, "image", &images)
         .await
         .unwrap_err();
     assert_eq!(error.code, codes::IMAGES_UNSUPPORTED);
-    assert_eq!(h.count_rpc("turn/start"), 1);
+    assert_eq!(h.count_rpc("turn/start"), 2);
     h.core.send_message(&id, "text", &[]).await.unwrap();
     let turn = h.last_turn_start();
     let params = &turn["message"]["params"];
@@ -4932,7 +4985,7 @@ async fn project_primary_switch_refreshes_inherited_plan_settings_only() {
 }
 
 #[tokio::test]
-async fn live_project_changes_apply_to_queued_and_next_deliveries_without_touching_active_turn() {
+async fn project_changes_wait_for_the_active_and_queued_turns() {
     use std::fs;
     let (h, project_dir) = harness("steer_complete").await;
     let core = &h.core;
@@ -4974,20 +5027,26 @@ async fn live_project_changes_apply_to_queued_and_next_deliveries_without_touchi
         .unwrap();
 
     // Change the primary and add a third folder while the first turn is active.
-    let changed = core
-        .update_project_settings(ProjectSettingsUpdate {
-            project_id: project.id,
-            display_name: project.display_name.clone(),
-            expected_folder_revision: 2,
-            folders: vec![
-                folder_edit(Some(&project.primary_folder_id), primary.clone(), false),
-                folder_edit(Some(&extra_id), extra.clone(), true),
-                folder_edit(None, third.clone(), false),
-            ],
-        })
-        .await
-        .unwrap();
-    assert_eq!(changed.folder_revision, 3);
+    let edit = ProjectSettingsUpdate {
+        project_id: project.id,
+        display_name: project.display_name.clone(),
+        expected_folder_revision: 2,
+        folders: vec![
+            folder_edit(Some(&project.primary_folder_id), primary.clone(), false),
+            folder_edit(Some(&extra_id), extra.clone(), true),
+            folder_edit(None, third.clone(), false),
+        ],
+    };
+    assert_eq!(
+        core.update_project_settings(edit.clone())
+            .await
+            .unwrap_err()
+            .code,
+        codes::PROJECT_BUSY
+    );
+    let mut options = snapshot.options;
+    options.thinking = Some("high".into());
+    core.set_thread_options(&thread_id, options).await.unwrap();
     assert_eq!(h.requests_for_thread("turn/start", &thread_id).len(), 1);
     // Steer stays inside the active turn and does not carry new roots.
     core.steer_message(&thread_id, "steer active", &[], "turn-1")
@@ -5004,14 +5063,15 @@ async fn live_project_changes_apply_to_queued_and_next_deliveries_without_touchi
     confirm_changed_queue(core, &thread_id).await;
     let turns = wait_for_turn_requests(&h, &thread_id, 2).await;
     let queued = &turns[1]["params"];
-    assert_eq!(queued["cwd"], extra);
+    assert_eq!(queued["cwd"], primary);
+    assert_eq!(queued["effort"], "high");
     assert_eq!(
         queued["runtimeWorkspaceRoots"],
-        serde_json::json!([primary, extra, third])
+        serde_json::json!([primary, extra])
     );
     assert_eq!(
         queued["sandboxPolicy"]["writableRoots"],
-        serde_json::json!([primary, extra, third])
+        serde_json::json!([primary, extra])
     );
     assert!(
         queued["input"][0]["text"]
@@ -5021,7 +5081,9 @@ async fn live_project_changes_apply_to_queued_and_next_deliveries_without_touchi
     );
     wait_for_idle_and_empty_queue(core, &thread_id).await;
     let snapshot = core.open_thread(&thread_id).await.unwrap();
-    assert_eq!(snapshot.folder_revision, Some(3));
+    assert_eq!(snapshot.folder_revision, Some(2));
+    let changed = core.update_project_settings(edit).await.unwrap();
+    assert_eq!(changed.folder_revision, 3);
 
     // Removing a folder narrows authorization on the following manual turn.
     core.update_project_settings(ProjectSettingsUpdate {
@@ -7099,4 +7161,61 @@ async fn check_ambiguous_source(suffix: &str) {
     assert!(text.contains("from A") && text.contains("from B"));
     assert!(core.reference_links(id, key, text).unwrap().is_empty());
     core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_thread_recovers_draft_held_copy_and_queue_without_replacing_current_input() {
+    use relay_lib::core::model::{Attachment, Session};
+    use relay_lib::store::Store;
+    let (h, path) = harness("complete").await;
+    let project = add_project(&h.core, &path).await;
+    let destination = ConversationTarget::project(project.id);
+    let store = Store::open(&h._dir.path().join("relay.sqlite")).unwrap();
+    let location = store.resolve_target(&destination).unwrap().unwrap();
+    let source = ConversationTarget::session("gone");
+    store
+        .insert_session(&Session::new(
+            "gone".into(),
+            &location,
+            ThreadOptions::default(),
+            1,
+        ))
+        .unwrap();
+    let previous = store
+        .save_draft(&destination, message("already writing"), 1)
+        .unwrap();
+    let held = store.save_draft(&source, message("rejected"), 2).unwrap();
+    store.hold_draft(&source, held.revision).unwrap();
+    let current = store.save_draft(&source, message("unsent"), 3).unwrap();
+    store.hold_draft(&source, current.revision).unwrap();
+    let file = Attachment {
+        id: "file".into(),
+        path: "/tmp/image.png".into(),
+        ..Default::default()
+    };
+    store
+        .enqueue_message("gone", "queued", std::slice::from_ref(&file), &[], 4)
+        .unwrap();
+    assert!(h.core.recover_unsent("gone").is_err());
+    store.set_session_missing("gone", true).unwrap();
+
+    let (drafts, queue) = h.core.thread_unsent("gone").unwrap();
+    assert_eq!(drafts, [current, held]);
+    assert_eq!(queue[0].text, "queued");
+    assert_eq!(h.core.recover_unsent("gone").unwrap(), destination);
+    assert!(h.request_messages("thread/resume").is_empty());
+    assert!(h.request_messages("turn/start").is_empty());
+    h.core.cleanup_missing_thread("gone").await.unwrap();
+    assert!(h.core.thread_unsent("gone").is_err());
+    assert_eq!(store.get_draft(&destination).unwrap(), Some(previous));
+    let retained = h.core.held_drafts(&destination).unwrap();
+    assert_eq!(
+        retained
+            .iter()
+            .map(|row| row.input.text.as_str())
+            .collect::<Vec<_>>(),
+        ["unsent", "rejected", "queued"]
+    );
+    assert_eq!(retained[2].input.attachments, [file]);
+    h.core.shutdown().await.unwrap();
 }

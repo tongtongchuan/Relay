@@ -13,7 +13,7 @@ use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{
     AppInfo, AppSettings, Attachment, CodexDefaults, CodexProbe, CollaborationModeInfo,
     ConversationTarget, DeliveryIntent, Draft, DraftInput, FileSearchResult, ForkPoint, ModelInfo,
-    PendingResponse, Project, ProjectAddResult, ProjectSettingsUpdate, ReadingState,
+    PendingResponse, Project, ProjectAddResult, ProjectSettingsUpdate, QueuedMessage, ReadingState,
     ReferenceSnapshot, SendOutcome, Session, SessionLocation, SessionScope, SessionSummary,
     SettingsUpdate, SidebarChange, SubmissionId, ThreadGoal, ThreadOptions, ThreadOptionsUpdate,
     ThreadSnapshot, TimelineItem, UpdateCheckResult,
@@ -97,6 +97,22 @@ pub async fn sessions_list(
     include_archived: bool,
 ) -> CoreResult<Vec<SessionSummary>> {
     state.core.list_sessions(scope, include_archived).await
+}
+
+#[tauri::command]
+pub async fn thread_unsent(
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> CoreResult<(Vec<Draft>, Vec<QueuedMessage>)> {
+    state.core.thread_unsent(&thread_id)
+}
+
+#[tauri::command]
+pub async fn recover_unsent(
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> CoreResult<ConversationTarget> {
+    state.core.recover_unsent(&thread_id)
 }
 
 #[tauri::command]

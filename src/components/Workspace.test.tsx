@@ -631,9 +631,40 @@ describe("Workspace", () => {
     expect(ipc.threadOpen).not.toHaveBeenCalled();
     fireEvent.click(screen.getAllByRole("button", { name: "Clean up record" })[0]);
     const dialog = await screen.findByRole("dialog");
+    await waitFor(() => expect(within(dialog).getByRole("button", { name: "Clean up record" })).toBeEnabled());
     fireEvent.click(within(dialog).getByRole("button", { name: "Clean up record" }));
     await waitFor(() => expect(ipc.threadCleanupMissing).toHaveBeenCalledWith("missing-1"));
     expect(ipc.threadDelete).not.toHaveBeenCalled();
+  });
+
+  it("reviews and copies missing-thread inputs and can retain them before cleanup", async () => {
+    const session = makeSession({ threadId: "missing", missing: true });
+    const ipc = createMockIpc({
+      sessionsList: async (scope) => scope.kind === "project" ? [makeSessionSummary({ session, title: "Lost" })] : [],
+      threadUnsent: async () => [[{
+        target: { kind: "session", threadId: "missing" }, revision: 1, updatedAt: 12,
+        input: { text: "my draft", attachments: [] },
+      }], [{
+        id: 1, orderIndex: 1, threadId: "missing", text: "my queue", createdAt: 2,
+        deliveryUncertain: false, heldForImages: false,
+        attachments: [{ id: "i", path: "/repo/picture.png", name: "picture.png", mimeType: null }],
+      }]],
+    });
+    const copy = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText: copy }, configurable: true });
+    useAppStore.setState({ activeProjectId: 1, activeThreadId: session.threadId });
+    renderWithProviders(<Workspace />, { ipc });
+    fireEvent.click((await screen.findAllByRole("button", { name: "Clean up record" }))[0]);
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(await dialog.findByText("my draft")).toBeVisible();
+    expect(dialog.getByText(/my queue/)).toHaveTextContent("/repo/picture.png");
+    fireEvent.click(dialog.getAllByRole("button", { name: /Copy message/ })[1]);
+    expect(copy).toHaveBeenCalledWith("my queue\n\n/repo/picture.png");
+    fireEvent.click(dialog.getByRole("button", { name: "Save all to retained drafts" }));
+    expect(await dialog.findByText(/Saved. Open a new conversation/)).toBeVisible();
+    expect(ipc.recoverUnsent).toHaveBeenCalledExactlyOnceWith("missing");
+    expect(ipc.threadCleanupMissing).not.toHaveBeenCalled();
+    expect(ipc.threadSubmitDraft).not.toHaveBeenCalled();
   });
 
   it("re-reads Codex defaults after changing the primary folder and keeps explicit draft choices", async () => {
@@ -725,14 +756,21 @@ describe("Workspace", () => {
     const ipc = primarySwitchIpc(snapshot);
     useAppStore.setState({ activeProjectId: 1, activeThreadId: "thread-1" });
     renderWithProviders(<Workspace />, { ipc });
-    await screen.findByRole("button", { name: "Model, Model A" });
-    await switchPrimary();
-    expect(screen.getByRole("button", { name: "Model, Model A" })).toBeVisible();
+    expect(await screen.findByRole("button", { name: "Model, Model A" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Project actions" }));
+    expect(await screen.findByRole("menuitem", { name: "Remove from Relay" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Project settings" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Project settings" }));
+    expect(dialog.getByRole("radio", { name: "Make /repo/extra the primary folder" })).toBeDisabled();
+    expect(dialog.getByRole("textbox", { name: "Project name" })).toBeEnabled();
+    expect(ipc.projectsUpdateSettings).not.toHaveBeenCalled();
+    fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
     act(() => {
       useThreadStore.getState().applyEvent("thread-1", snapshot.seq + 1, {
         type: "statusChanged", status: "idle", activeTurnId: null, error: null,
       });
     });
+    await switchPrimary();
     expect(await screen.findByRole("button", { name: "Model, Model B" })).toBeEnabled();
   });
 
