@@ -116,13 +116,13 @@ impl ThreadRuntime {
     }
 
     pub(super) async fn defer_goal_locked(&self) -> CoreResult<()> {
-        if !self
+        if self
             .state
             .lock()
             .await
             .goal
             .as_ref()
-            .is_some_and(|goal| goal.status == "active")
+            .is_none_or(|goal| goal.status != "active")
         {
             return Ok(());
         }
