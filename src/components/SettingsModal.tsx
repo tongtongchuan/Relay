@@ -14,7 +14,7 @@ import { flushWorkspace } from "../hooks/useComposerInput";
 import { useI18n } from "../i18n";
 import { errorMessage, normalizeError } from "../lib/errors";
 import { useIpc } from "../lib/ipc/context";
-import type { Theme, Language, UpdateCheckResult } from "../lib/ipc";
+import type { Theme, Language, SourceEditor, UpdateCheckResult } from "../lib/ipc";
 import { approvalPresets } from "../lib/composerOptions";
 import { queryKeys, useUpdateSettings } from "../lib/queries";
 import { useAppStore } from "../stores/appStore";
@@ -253,6 +253,18 @@ export function SettingsModal({ initialTab = "general" }: { initialTab?: Setting
                     />
                   ))}
                 </div>
+              </section>
+              <section>
+                <label className="block text-base font-bold" htmlFor="source-editor">{t("file.editor")}</label>
+                <select id="source-editor" className="mt-2 rounded-lg border border-line bg-panel px-3 py-2 text-sm"
+                  value={settings.sourceEditor} disabled={updateSettings.isPending}
+                  onChange={(event) => void update({ sourceEditor: event.target.value as SourceEditor })}>
+                  <option value="system">{t("file.default")}</option>
+                  <option value="vsCode">Visual Studio Code</option>
+                  <option value="cursor">Cursor</option>
+                  <option value="zed">Zed</option>
+                </select>
+                <p className="mt-1 text-xs text-muted">{t("file.editorHint")}</p>
               </section>
               <section>
                 <h4 className="mb-2 text-base font-bold">{t("directory.root")}</h4>

@@ -327,7 +327,9 @@ fn map_item_kind(item: &ThreadItem) -> TimelineItemKind {
                     id: format!("file-{id}-{}", files.len()),
                     path,
                     name: Some(display_name(name).unwrap_or_else(|| "file".into())),
-                    mime_type: None,
+                    // An explicit path marker is never a localImage, even for
+                    // a directory with an image-like name.
+                    mime_type: Some("application/octet-stream".into()),
                 });
                 text.truncate(start);
             }

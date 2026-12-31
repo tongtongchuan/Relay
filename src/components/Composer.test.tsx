@@ -12,6 +12,12 @@ import { pasteImages } from "../test/pasteImages";
 import { renderWithProviders } from "../test/render";
 import { Composer, type ComposerProps } from "./Composer";
 
+function pickedImage(name: string) {
+  return vi.fn(async () => ({
+    attachments: [{ id: "chosen", path: "/tmp/" + name, name, mimeType: "image/png" }], error: null,
+  }));
+}
+
 function baseProps(overrides: Partial<ComposerProps> = {}): ComposerProps {
   return {
     target: overrides.snapshot === null ? projectTarget(1) : sessionTarget(overrides.snapshot?.threadId ?? "thread-1"),
@@ -115,7 +121,7 @@ describe("Composer", () => {
   });
 
   it("does not treat /compact with attachments as the compact command", async () => {
-    const ipc = createMockIpc({ dialogPickImage: vi.fn(async () => "/tmp/picture.png") });
+    const ipc = createMockIpc({ attachmentAdd: pickedImage("picture.png") });
     renderWithProviders(<Composer {...baseProps()} />, { ipc });
     fireEvent.click(screen.getByRole("button", { name: "Add image" }));
     expect(await screen.findByText("picture.png")).toBeInTheDocument();
@@ -667,7 +673,7 @@ describe("Composer", () => {
     it("leaves it to the running turn whether it can be steered with them", async () => {
       const refused = { code: "attachment.images_unsupported_by_turn", message: "The model for this message cannot read images" };
       const ipc = createMockIpc({
-        dialogPickImage: vi.fn(async () => "/tmp/one.png"),
+        attachmentAdd: pickedImage("one.png"),
         threadSubmitDraft: vi.fn<RelayIpc["threadSubmitDraft"]>()
           .mockRejectedValueOnce(refused).mockResolvedValueOnce({ type: "steered" }),
       });
@@ -738,7 +744,7 @@ describe("Composer", () => {
   });
 
   it("adds picked images to attachments and sends them", async () => {
-    const ipc = createMockIpc({ dialogPickImage: vi.fn(async () => "/tmp/picture.png") });
+    const ipc = createMockIpc({ attachmentAdd: pickedImage("picture.png") });
     renderWithProviders(<Composer {...baseProps()} />, { ipc });
     fireEvent.click(screen.getByRole("button", { name: "Add image" }));
     expect(await screen.findByText("picture.png")).toBeInTheDocument();

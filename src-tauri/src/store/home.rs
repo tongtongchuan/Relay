@@ -14,7 +14,13 @@ use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{CodexHome, CodexHomeSource};
 
 const PREFERENCES: &str = "relay-preferences.sqlite3";
-const GLOBAL_KEYS: [&str; 4] = ["codex_home", "codex_path", "theme", "language"];
+const GLOBAL_KEYS: [&str; 5] = [
+    "codex_home",
+    "codex_path",
+    "theme",
+    "language",
+    "source_editor",
+];
 
 fn catalog_path(home: &Path) -> PathBuf {
     home.join("relay").join(DATABASE_FILENAME)
@@ -438,6 +444,7 @@ mod tests {
                 theme: Some(Theme::Dark),
                 language: Some(Language::ZhCn),
                 codex_path: Some("my-cli".into()),
+                source_editor: Some(crate::core::model::SourceEditor::Cursor),
                 default_approval_preset: Some(ApprovalPreset::FullAccess),
                 independent_root: Some(path(&project)),
                 last_project_id: Some(1),
@@ -458,6 +465,10 @@ mod tests {
         assert_eq!(other.theme, Theme::Dark);
         assert_eq!(other.language, Language::ZhCn);
         assert_eq!(other.codex_path.as_deref(), Some("my-cli"));
+        assert_eq!(
+            other.source_editor,
+            crate::core::model::SourceEditor::Cursor
+        );
         assert_eq!(other.default_approval_preset, ApprovalPreset::CodexDefault);
         assert!(other.independent_root.is_none() && other.last_project_id.is_none());
         assert!(store.list_projects().unwrap().is_empty());

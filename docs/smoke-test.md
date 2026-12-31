@@ -44,6 +44,13 @@ Linux only offers recycling with an existing private, writable FreeDesktop home 
 
 The Linux 0.179.0 protocol probe used a temporary Codex profile, a read-only sandbox and a local offline model endpoint. It confirmed a turn acknowledgement and history item, single-root file search, whole-thread fork with the same cwd and parent ID, archive and unarchive. A separate oversized rejection left no rollout after restart. Relay reused the folder and the replacement turn recorded read-only access. The probes did not exercise a model response or a system trash service.
 
+## Local files and images
+
+- In **Settings → General**, choose an installed source editor. Open Markdown links to `src/main.rs#L12`, an absolute path with spaces and `file:///…/src/main.rs:12`. Verify line 12 opens. Select an unavailable editor and check that Relay falls back to the system app. Check a PDF and a folder with the editor preference still set.
+- Link to a file outside the working folder, then link to it through a symlink inside the folder. Both prompts should show the full resolved path. Cancel once and verify nothing opens. Confirm and verify the intended file opens.
+- Select multiple images with identical names, then drop a mix of images, files and folders onto the composer. Check that dropping elsewhere adds nothing. Check the thumbnails, open an image at its original size, and press Esc. Verify that the draft survives. Send and verify that only the image files are copied into Relay and the other items retain their original paths.
+- Check image thumbnails in history and open a generated picture at full size. Verify an outside Markdown image asks for confirmation and a remote image makes no network request.
+
 ## Forking at a message (P09)
 
 Use a disposable profile with an independent conversation and a project with two folders. For both, send two turns. Include a Steer and an intermediate reply in one turn. Leave a separate unsent draft in the original.

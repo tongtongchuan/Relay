@@ -576,11 +576,6 @@ pub(super) async fn store_attachment_bytes(
     check_size(bytes.len() as u64)?;
     let id = Uuid::new_v4().to_string();
     let safe_name = sanitize_file_name(file_name);
-    let extension = Path::new(&safe_name)
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or("bin")
-        .to_string();
     let directory = app_data_dir.join("attachments").join(&id);
     tokio::fs::create_dir_all(&directory).await?;
     let path = directory.join(&safe_name);
@@ -590,7 +585,7 @@ pub(super) async fn store_attachment_bytes(
         id,
         path: path.to_string_lossy().into_owned(),
         name: Some(safe_name),
-        mime_type: guess_mime_type(&extension).map(str::to_string),
+        mime_type: crate::core::attachments::image_mime(&path).map(str::to_string),
     })
 }
 
@@ -612,19 +607,6 @@ fn sanitize_file_name(file_name: &str) -> String {
     }
 }
 
-fn guess_mime_type(extension: &str) -> Option<&'static str> {
-    match extension.to_ascii_lowercase().as_str() {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "webp" => Some("image/webp"),
-        "gif" => Some("image/gif"),
-        "bmp" => Some("image/bmp"),
-        "pdf" => Some("application/pdf"),
-        "txt" | "md" => Some("text/plain"),
-        _ => None,
-    }
-}
-
 #[tauri::command]
 pub async fn dialog_pick_directory(app: AppHandle) -> CoreResult<Option<String>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -637,36 +619,6 @@ pub async fn dialog_pick_directory(app: AppHandle) -> CoreResult<Option<String>>
     Ok(picked
         .and_then(|file_path| file_path.into_path().ok())
         .map(path_to_string))
-}
-
-#[tauri::command]
-pub async fn dialog_pick_image(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> CoreResult<Option<String>> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    app.dialog()
-        .file()
-        .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
-        .pick_file(move |path| {
-            let _ = tx.send(path);
-        });
-    let picked = rx
-        .await
-        .map_err(|_| CoreError::internal("Image picker closed unexpectedly"))?;
-    let Some(source) = picked.and_then(|file_path| file_path.into_path().ok()) else {
-        return Ok(None);
-    };
-    let metadata = tokio::fs::metadata(&source).await?;
-    check_size(metadata.len())?;
-    let bytes = tokio::fs::read(&source).await?;
-    let file_name = source
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or("image")
-        .to_string();
-    let cached = store_attachment_bytes(&state.app_data_dir, &file_name, bytes).await?;
-    Ok(Some(cached.path))
 }
 
 fn path_to_string(path: PathBuf) -> String {

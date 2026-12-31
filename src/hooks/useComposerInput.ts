@@ -10,6 +10,7 @@ import { flushReadings } from "../stores/reading";
 import { useAppStore } from "../stores/appStore";
 import type { Destination } from "../stores/navigation";
 
+type Upload = Promise<{ attachments: Attachment[]; error: unknown }>;
 type Write = (input: Input, displaced: Input[]) => Promise<boolean>;
 type Edit = Partial<Omit<Input, "options">> & { options?: Partial<DraftOptions> };
 type Attempt = {
@@ -64,7 +65,7 @@ class ComposerInput {
     inputError: unknown;
   } = { value: null, busy: null, inputError: null };
   private loading: Promise<void> | null = null;
-  private pendingImages: Attachment[] = [];
+  private pendingAttachments: Attachment[] = [];
   private readFailed = false;
   private attaching: Promise<void> | null = null;
   private dirty = false;
@@ -179,10 +180,10 @@ class ComposerInput {
       }
       const overrides = this.pendingOptions;
       this.pendingOptions = undefined;
-      if (this.dirty || this.pendingImages.length) {
+      if (this.dirty || this.pendingAttachments.length) {
         const pending = this.state.value;
-        const pasted = this.pendingImages;
-        this.pendingImages = [];
+        const pasted = this.pendingAttachments;
+        this.pendingAttachments = [];
         // Clearing a temporary edit must not erase a draft the user never saw.
         const edit = pending && (retry || hasContent(pending)) ? pending : null;
         if (draft && !edit && !pasted.length) {
@@ -221,25 +222,21 @@ class ComposerInput {
     this.publish(this.state.value, this.dirty);
   }
 
-  attach(base: Input, files: Promise<Attachment | null>[], write: Write) {
+  attach(base: Input, files: Upload, write: Write) {
     // Start all saves immediately. Apply batches in paste order to the current
     // revision, and keep the delivery guard until every file has settled.
-    const saves = Promise.allSettled(files);
-    const batch = Promise.all([this.attaching, this.loading, saves]).then(([, , results]) => {
-      const images = results.flatMap((result) =>
-        result.status === "fulfilled" && result.value ? [result.value] : [],
-      );
+    const saves = files.catch((error: unknown) => ({ attachments: [], error }));
+    const batch = Promise.all([this.attaching, this.loading, saves]).then(([, , { attachments, error }]) => {
       // An upload can finish before, during, or after the retry. Keep
-      // successful images in paste order until we have a complete draft.
+      // successful attachments in input order until we have a complete draft.
       if (this.readFailed || this.loading) {
-        this.pendingImages.push(...images);
-      } else if (images.length) {
+        this.pendingAttachments.push(...attachments);
+      } else if (attachments.length) {
         const latest = this.state.value ?? base;
-        this.edit({ ...latest, attachments: [...latest.attachments, ...images] }, write);
+        this.edit({ ...latest, attachments: [...latest.attachments, ...attachments] }, write);
         if (!this.listeners.size) this.flush();
       }
-      const failure = results.find((result) => result.status === "rejected");
-      if (failure) this.publish(this.state.value, this.dirty, failure.reason);
+      if (error) this.publish(this.state.value, this.dirty, error);
     }).finally(() => {
       if (this.attaching === batch) {
         this.attaching = null;
@@ -374,7 +371,7 @@ class ComposerInput {
       checkpoint = this.writes;
       await checkpoint;
     }
-    if (this.writes === checkpoint && !this.pending && (this.failedWrite || (this.readFailed && (this.dirty || this.pendingImages.length)))) {
+    if (this.writes === checkpoint && !this.pending && (this.failedWrite || (this.readFailed && (this.dirty || this.pendingAttachments.length)))) {
       throw { code: "draft.unsaved", message: "Could not save the draft" };
     }
     return () => !this.loading && !this.attaching && !this.pending && this.writes === checkpoint;
@@ -644,7 +641,7 @@ export function useComposerInput(
     editor.patch(previous, patch, write);
   }
 
-  function attach(files: Promise<Attachment | null>[]) {
+  function attach(files: Upload) {
     loadInitialDraft(true);
     editor.attach(value, files, write);
   }

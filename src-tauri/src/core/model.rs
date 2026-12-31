@@ -642,6 +642,16 @@ pub struct CodexHome {
     pub source: CodexHomeSource,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum SourceEditor {
+    #[default]
+    System,
+    VsCode,
+    Cursor,
+    Zed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -652,6 +662,7 @@ pub struct AppSettings {
     pub independent_root: Option<String>,
     pub last_independent_draft: bool,
     pub theme: Theme,
+    pub source_editor: SourceEditor,
     pub language: Language,
     pub default_approval_preset: ApprovalPreset,
     pub codex_path: Option<String>,
@@ -670,6 +681,7 @@ impl Default for AppSettings {
             independent_root: None,
             last_independent_draft: false,
             theme: Theme::System,
+            source_editor: SourceEditor::default(),
             language: Language::System,
             default_approval_preset: ApprovalPreset::CodexDefault,
             codex_path: None,
@@ -689,6 +701,7 @@ pub struct SettingsUpdate {
     pub independent_root: Option<String>,
     pub clear_independent_root: bool,
     pub theme: Option<Theme>,
+    pub source_editor: Option<SourceEditor>,
     pub language: Option<Language>,
     pub default_approval_preset: Option<ApprovalPreset>,
     pub codex_path: Option<String>,

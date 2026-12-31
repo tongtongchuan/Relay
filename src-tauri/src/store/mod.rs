@@ -578,6 +578,9 @@ impl Store {
         if let Some(value) = values.get("theme") {
             settings.theme = theme_from_str(value);
         }
+        if let Some(value) = values.get("source_editor") {
+            settings.source_editor = serde_json::from_str(value).unwrap_or_default();
+        }
         if let Some(value) = values.get("language") {
             settings.language = language_from_str(value);
         }
@@ -617,6 +620,9 @@ impl Store {
         };
         if let Some(theme) = update.theme {
             preference("theme", Some(theme_to_str(theme)))?;
+        }
+        if let Some(editor) = update.source_editor {
+            preference("source_editor", Some(&serde_json::to_string(&editor)?))?;
         }
         if let Some(language) = update.language {
             preference("language", Some(language_to_str(language)))?;

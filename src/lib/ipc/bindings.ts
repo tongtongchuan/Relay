@@ -74,7 +74,9 @@ export const commands = {
 	settingsUpdate: (update: SettingsUpdate_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<AppSettings_Serialize>("settings_update", { update }, options),
 	attachmentSave: (fileName: string, bytesBase64: string, options?: InvokeOptions) => __TAURI_INVOKE<Attachment_Serialize>("attachment_save", { fileName, bytesBase64 }, options),
 	dialogPickDirectory: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("dialog_pick_directory", undefined, options),
-	dialogPickImage: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("dialog_pick_image", undefined, options),
+	attachmentAdd: (source: AttachmentSource, allowImages: boolean, options?: InvokeOptions) => __TAURI_INVOKE<AttachmentBatch_Serialize>("attachment_add", { source, allowImages }, options),
+	imagePreview: (target: ConversationTarget, path: string, confirmedPath: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ImagePreview>("image_preview", { target, path, confirmedPath }, options),
+	shellOpenFile: (target: ConversationTarget, path: string, line: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("shell_open_file", { target, path, line }, options),
 	shellOpenPath: (target: ConversationTarget, options?: InvokeOptions) => __TAURI_INVOKE<null>("shell_open_path", { target }, options),
 	shellOpenUrl: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("shell_open_url", { url }, options),
 	updaterCheck: (options?: InvokeOptions) => __TAURI_INVOKE<UpdateCheckResult_Serialize>("updater_check", undefined, options),
@@ -173,6 +175,7 @@ export type AppSettings_Deserialize = {
 	independentRoot?: string | null,
 	lastIndependentDraft: boolean,
 	theme: Theme,
+	sourceEditor: SourceEditor,
 	language: Language,
 	defaultApprovalPreset: ApprovalPreset,
 	codexPath?: string | null,
@@ -190,6 +193,7 @@ export type AppSettings_Serialize = {
 	independentRoot: string | null,
 	lastIndependentDraft: boolean,
 	theme: Theme,
+	sourceEditor: SourceEditor,
 	language: Language,
 	defaultApprovalPreset: ApprovalPreset,
 	codexPath: string | null,
@@ -228,6 +232,20 @@ export type ApprovalChoice_Serialize = {
 export type ApprovalPreset = "codexDefault" | "readOnly" | "workspaceWrite" | "autoReview" | "fullAccess";
 
 export type Attachment = Attachment_Serialize | Attachment_Deserialize;
+
+export type AttachmentBatch = AttachmentBatch_Serialize | AttachmentBatch_Deserialize;
+
+export type AttachmentBatch_Deserialize = {
+	attachments: Attachment_Deserialize[],
+	error?: CoreError_Deserialize | null,
+};
+
+export type AttachmentBatch_Serialize = {
+	attachments: Attachment_Serialize[],
+	error: CoreError_Serialize | null,
+};
+
+export type AttachmentSource = { kind: "images" } | { kind: "files" } | { kind: "folders" } | { kind: "drop"; paths: string[] };
 
 export type Attachment_Deserialize = {
 	id: string,
@@ -528,6 +546,8 @@ export type ForkPoint = {
 	position: ItemPosition,
 	boundary: ForkBoundary,
 };
+
+export type ImagePreview = { kind: "ready"; src: string } | { kind: "outside"; path: string };
 
 export type Inspection = "skills" | "mcp" | "status";
 
@@ -1036,6 +1056,7 @@ export type SettingsUpdate_Deserialize = {
 	independentRoot?: string | null,
 	clearIndependentRoot?: boolean,
 	theme?: Theme | null,
+	sourceEditor?: SourceEditor | null,
 	language?: Language | null,
 	defaultApprovalPreset?: ApprovalPreset | null,
 	codexPath?: string | null,
@@ -1054,6 +1075,7 @@ export type SettingsUpdate_Serialize = {
 	independentRoot: string | null,
 	clearIndependentRoot: boolean,
 	theme: Theme | null,
+	sourceEditor: SourceEditor | null,
 	language: Language | null,
 	defaultApprovalPreset: ApprovalPreset | null,
 	codexPath: string | null,
@@ -1090,6 +1112,8 @@ export type SkillInfo_Serialize = {
 	name: string,
 	description: string,
 };
+
+export type SourceEditor = "system" | "vsCode" | "cursor" | "zed";
 
 export type SubAgentState = SubAgentState_Serialize | SubAgentState_Deserialize;
 
