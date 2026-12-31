@@ -19,9 +19,20 @@ describe("QuitConfirmModal", () => {
     renderWithProviders(<QuitConfirmModal runningCount={2} />, { ipc });
 
     expect(screen.getByText("Install update and restart?")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Install and restart" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Install and restart" }));
 
     await waitFor(() => expect(ipc.updaterInstall).toHaveBeenCalledWith(true));
+    expect(ipc.appConfirmQuit).not.toHaveBeenCalled();
+  });
+
+  it("warns about discarded queues even if nothing is running", async () => {
+    useAppStore.getState().setQuitPromptOpen(true);
+    const ipc = createMockIpc({ appHasQueue: async () => true });
+    renderWithProviders(<QuitConfirmModal runningCount={0} />, { ipc });
+    expect(await screen.findByText("Unsent queued messages will be discarded when Relay quits.")).toBeInTheDocument();
+    expect(screen.queryByText(/still running/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(ipc.appConfirmQuit).not.toHaveBeenCalled();
   });
 
@@ -33,6 +44,7 @@ describe("QuitConfirmModal", () => {
     renderWithProviders(<QuitConfirmModal runningCount={1} />, { ipc });
 
     expect(screen.getByText("Quit Relay?")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Quit anyway" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Quit anyway" }));
 
     await waitFor(() => expect(ipc.appConfirmQuit).toHaveBeenCalled());

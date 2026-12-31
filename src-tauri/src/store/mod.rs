@@ -4,6 +4,7 @@ mod forks;
 pub(crate) mod home;
 mod independent;
 mod queue;
+mod receipts;
 mod schema;
 mod search;
 mod sidebar;

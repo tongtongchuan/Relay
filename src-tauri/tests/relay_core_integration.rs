@@ -10,8 +10,9 @@ use relay_lib::core::errors::codes;
 use relay_lib::core::events::{CoreEvent, ThreadEvent};
 use relay_lib::core::model::{
     ApprovalPreset, CodexProbe, ConversationTarget, DraftApproval, DraftInput, DraftOptions,
-    Project, ProjectAddResult, ProjectFolderEdit, ProjectSettingsUpdate, SendOutcome, SessionScope,
-    ThreadLifecycleStatus, ThreadOptions, TimelineItemKind,
+    Project, ProjectAddResult, ProjectFolderEdit, ProjectSettingsUpdate, QueuePause, ReceiptAction,
+    ReceiptOutcome, SendOutcome, SessionScope, ThreadLifecycleStatus, ThreadOptions,
+    TimelineItemKind,
 };
 use relay_lib::core::{RelayCore, RelayCoreConfig};
 use relay_lib::shell::events::{BridgeUpdate, EventBridge};
@@ -702,7 +703,7 @@ async fn cleanup_failure_does_not_resubmit_an_accepted_message() {
          BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
     )
     .unwrap();
-    core.interrupt_thread(&id).await.unwrap();
+    interrupt_and_resume(core, &id).await;
     wait_for_status(&mut events, &id, ThreadLifecycleStatus::WaitingApproval).await;
     db.execute_batch("DROP TRIGGER fail_cleanup;").unwrap();
     core.interrupt_thread(&id).await.unwrap();
@@ -737,12 +738,15 @@ async fn compact_leaves_restored_messages_queued() {
         .queue_message(&id, "must stay queued", &[], "turn-1")
         .await
         .unwrap();
-    // A shutdown is allowed to interrupt. Only archive the closed thread.
-    core.shutdown().await.unwrap();
+    let mut stopped = core.subscribe_events();
+    core.interrupt_thread(&id).await.unwrap();
+    wait_for_status(&mut stopped, &id, ThreadLifecycleStatus::Interrupted).await;
+    assert!(core.needs_quit_confirmation().await);
     core.archive_thread(&id).await.unwrap();
     core.unarchive_thread(&id).await.unwrap();
     let before = core.open_thread(&id).await.unwrap();
-    assert_eq!(before.queue, vec![queued]);
+    assert_eq!(before.queue[0].id, queued.id);
+    assert_eq!(before.queue[0].pause, Some(QueuePause::Stopped));
 
     let mut events = core.subscribe_events();
     core.compact_thread(&id).await.unwrap();
@@ -903,7 +907,7 @@ async fn live_session_edits_and_queue_removal_use_the_same_interface_as_the_shel
     core.shutdown().await.unwrap();
     let reopened = core.open_thread(&id).await.unwrap();
     assert_eq!(reopened.options, options);
-    assert_eq!(reopened.queue, vec![first]);
+    assert!(reopened.queue.is_empty());
     core.shutdown().await.unwrap();
 }
 
@@ -1106,6 +1110,24 @@ async fn lost_first_reply_keeps_completed_history_and_draft_without_resending() 
         ApprovalPreset::WorkspaceWrite
     );
     let id = &sessions[0].session.thread_id;
+    let target = ConversationTarget::project(project.id);
+    let receipts = core.delivery_receipts(&target).unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].thread_id, *id);
+    assert_eq!(
+        core.start_thread(&target, message("first"))
+            .await
+            .unwrap_err()
+            .code,
+        codes::DELIVERY_UNCERTAIN
+    );
+    assert_eq!(
+        core.resolve_delivery(&receipts[0].client_id, ReceiptAction::Retry)
+            .await
+            .unwrap(),
+        ReceiptOutcome::Delivered
+    );
+    assert!(core.get_draft(&target).await.unwrap().is_none());
     let refreshed = core.resync_thread(id).await.unwrap();
     assert_eq!(refreshed.status, ThreadLifecycleStatus::Idle);
     assert!(!refreshed.items.is_empty());
@@ -1119,6 +1141,117 @@ async fn lost_first_reply_keeps_completed_history_and_draft_without_resending() 
     let log = std::fs::read_to_string(harness._dir.path().join("fake-codex.jsonl")).unwrap();
     assert_eq!(log.matches("\"turn/start\"").count(), 1);
     assert!(!log.contains("thread/delete"));
+}
+
+async fn interrupt_and_resume(core: &RelayCore, id: &str) {
+    let mut events = core.subscribe_events();
+    core.interrupt_thread(id).await.unwrap();
+    wait_for_status(&mut events, id, ThreadLifecycleStatus::Interrupted).await;
+    core.resume_queue(id, None).await.unwrap();
+}
+
+#[tokio::test]
+async fn unknown_project_receipt_waits_for_explicit_retry_or_cancel_on_the_original_thread() {
+    for action in [ReceiptAction::Retry, ReceiptAction::Cancel] {
+        let (mut h, path) = harness("lost_first_reply").await;
+        let target = ConversationTarget::project(add_project(&h.core, &path).await.id);
+        let draft = h
+            .core
+            .save_draft(&target, message("same text"))
+            .await
+            .unwrap();
+        assert_eq!(
+            h.core
+                .start_draft(&target, draft.input.clone(), draft.revision)
+                .await
+                .unwrap_err()
+                .code,
+            codes::DELIVERY_UNCERTAIN
+        );
+        let receipt = h.core.delivery_receipts(&target).unwrap().pop().unwrap();
+        let path = h
+            ._dir
+            .path()
+            .join(format!("state/{}.json", receipt.thread_id));
+        let mut history: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        history["turns"][0]["items"][0]["clientId"] = uuid::Uuid::new_v4().to_string().into();
+        std::fs::write(&path, history.to_string()).unwrap();
+        h.restart("complete").await;
+        let core = &h.core;
+        assert_eq!(
+            core.resolve_delivery(&receipt.client_id, ReceiptAction::Check)
+                .await
+                .unwrap(),
+            ReceiptOutcome::Unknown
+        );
+        assert_eq!(h.count_rpc("turn/start"), 1);
+        let saved = core.save_draft(&target, draft.input).await.unwrap();
+        assert_eq!(
+            core.start_draft(&target, saved.input, saved.revision)
+                .await
+                .unwrap_err()
+                .code,
+            codes::DELIVERY_UNCERTAIN
+        );
+        let outcome = core
+            .resolve_delivery(&receipt.client_id, action)
+            .await
+            .unwrap();
+        let retry = action == ReceiptAction::Retry;
+        assert_eq!(
+            outcome,
+            if retry {
+                ReceiptOutcome::Retried
+            } else {
+                ReceiptOutcome::Cancelled
+            }
+        );
+        assert_eq!(h.count_rpc("thread/start"), 1);
+        assert_eq!(
+            h.requests_for_thread("turn/start", &receipt.thread_id)
+                .len(),
+            if retry { 2 } else { 1 }
+        );
+        assert!(core.delivery_receipts(&target).unwrap().is_empty());
+        assert!(core.get_draft(&target).await.unwrap().is_none());
+        core.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn crash_recovery_discards_paused_queue_without_erasing_drafts() {
+    let (h, path) = harness("hold_first").await;
+    let project = ConversationTarget::project(add_project(&h.core, &path).await.id);
+    let id = h
+        .core
+        .start_thread(&project, message("first"))
+        .await
+        .unwrap()
+        .thread_id;
+    h.core
+        .queue_message(&id, "unattempted", &[], "turn-1")
+        .await
+        .unwrap();
+    let mut events = h.core.subscribe_events();
+    h.core.interrupt_thread(&id).await.unwrap();
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Interrupted).await;
+    let target = ConversationTarget::session(&id);
+    let draft = h
+        .core
+        .save_draft(&target, message("keep me"))
+        .await
+        .unwrap();
+    assert!(!h.core.has_running_threads().await);
+    assert!(h.core.needs_quit_confirmation().await);
+    // Simulate process death by skipping the normal shutdown path.
+    drop(h.core);
+    let core = open_core(&h._dir, "complete");
+    assert!(!core.needs_quit_confirmation().await);
+    assert!(core.open_thread(&id).await.unwrap().queue.is_empty());
+    assert_eq!(core.get_draft(&target).await.unwrap(), Some(draft));
+    assert!(core.delivery_receipts(&target).unwrap().is_empty());
+    core.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1141,14 +1274,22 @@ async fn lost_queue_reply_survives_reopen_without_automatic_redelivery() {
         )
         .await
         .unwrap();
-    core.interrupt_thread(id).await.unwrap();
+    interrupt_and_resume(core, id).await;
     wait_for_status(&mut events, id, ThreadLifecycleStatus::Error).await;
     core.shutdown().await.unwrap();
 
     let reopened = core.open_thread(id).await.unwrap();
-    assert_eq!(reopened.queue.len(), 1);
-    assert_eq!(reopened.queue[0].id, queued.id);
-    assert!(reopened.queue[0].delivery_uncertain);
+    assert!(reopened.queue.is_empty());
+    let target = ConversationTarget::session(id);
+    let receipts = core.delivery_receipts(&target).unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].queue_id, Some(queued.id));
+    assert_eq!(
+        core.resolve_delivery(&receipts[0].client_id, ReceiptAction::Check)
+            .await
+            .unwrap(),
+        ReceiptOutcome::Delivered
+    );
     let mut events = core.subscribe_events();
     core.send_message(id, "new work", &[]).await.unwrap();
     wait_for_status(&mut events, id, ThreadLifecycleStatus::Idle).await;
@@ -1158,7 +1299,7 @@ async fn lost_queue_reply_survives_reopen_without_automatic_redelivery() {
         matches!(&item.kind, TimelineItemKind::UserMessage { text, .. } if text == "only once")
     }).count();
     assert_eq!(copies, 1);
-    core.remove_queue_item(id, queued.id).await.unwrap();
+    assert!(core.delivery_receipts(&target).unwrap().is_empty());
     assert!(core.open_thread(id).await.unwrap().queue.is_empty());
     core.shutdown().await.unwrap();
 }
@@ -1176,7 +1317,7 @@ async fn late_completion_and_stale_actions_cannot_affect_the_next_turn() {
     let id = &first.thread_id;
     let turn = first.active_turn_id.as_deref().unwrap();
     core.queue_message(id, "second", &[], turn).await.unwrap();
-    core.interrupt_thread(id).await.unwrap();
+    interrupt_and_resume(core, id).await;
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             if let CoreEvent::Thread { event, .. } = events.recv().await.unwrap()
@@ -1815,8 +1956,13 @@ async fn remove_during_plan_validation(complete_first: bool) {
     let (h, path) = harness("slow_plan").await;
     let core = &h.core;
     let project = add_project(core, &path).await;
+    let state = h._dir.path().join("state");
+    std::fs::write(state.join("release-plan"), "").unwrap();
+    let mut input = message("first");
+    input.options.plan_mode = true;
+    input.options.approval_preset = Some(DraftApproval::Preset(ApprovalPreset::ReadOnly));
     let first = core
-        .start_thread(&ConversationTarget::project(project.id), message("first"))
+        .start_thread(&ConversationTarget::project(project.id), input)
         .await
         .unwrap();
     let id = &first.thread_id;
@@ -1824,54 +1970,23 @@ async fn remove_during_plan_validation(complete_first: bool) {
         .queue_message(id, "cancel this message", &[], "turn-1")
         .await
         .unwrap();
-    // Keep another message in the batch to verify automatic delivery also
-    // observes the pending change from Workspace write to Read only.
     core.queue_message(id, "keep this message", &[], "turn-1")
         .await
         .unwrap();
-    core.set_thread_options(
-        id,
-        ThreadOptions {
-            approval_preset: ApprovalPreset::WorkspaceWrite,
-            ..ThreadOptions::default()
-        },
+    if complete_first {
+        release_turn_and_wait_for_plan(&h, id).await;
+    }
+    let removed = tokio::time::timeout(
+        Duration::from_secs(2),
+        core.remove_queue_item(id, queued.id),
     )
     .await
-    .unwrap();
-    let validating = core.clone();
-    let thread = id.clone();
-    let plan = tokio::spawn(async move {
-        validating
-            .set_thread_options(
-                &thread,
-                ThreadOptions {
-                    plan_mode: true,
-                    ..ThreadOptions::default()
-                },
-            )
-            .await
-    });
-    wait_for_rpc(&h, "collaborationMode/list").await;
-    let mut events = core.subscribe_events();
-    let state = h._dir.path().join("state");
-    let complete = async {
-        std::fs::write(state.join("release-turn"), "").unwrap();
-        wait_for_status(&mut events, id, ThreadLifecycleStatus::Idle).await;
-    };
-    let remove = core.remove_queue_item(id, queued.id);
-    let removed = if complete_first {
-        complete.await;
-        tokio::time::timeout(Duration::from_secs(2), remove)
-            .await
-            .expect("a pending Plan check must not claim the queue")
-    } else {
-        // Start removal before permitting a normal completion of the first turn.
-        let (removed, ()) = tokio::join!(biased; remove, complete);
-        removed
-    };
+    .expect("a pending Plan check must not claim the queue");
+    if !complete_first {
+        release_turn_and_wait_for_plan(&h, id).await;
+    }
     std::fs::write(state.join("release-plan"), "").unwrap();
-    plan.await.unwrap().unwrap();
-    wait_for_status(&mut events, id, ThreadLifecycleStatus::Idle).await;
+    wait_for_idle_and_empty_queue(core, id).await;
     core.shutdown().await.unwrap();
     let log = std::fs::read_to_string(h._dir.path().join("fake-codex.jsonl")).unwrap();
     assert!(
@@ -1892,25 +2007,18 @@ async fn paused_delivery_plan_check() -> (Harness, String) {
     let (h, path) = harness("slow_plan").await;
     let core = &h.core;
     let project = add_project(core, &path).await;
+    std::fs::write(h._dir.path().join("state/release-plan"), "").unwrap();
+    let mut input = message("first");
+    input.options.plan_mode = true;
+    input.options.approval_preset = Some(DraftApproval::Preset(ApprovalPreset::ReadOnly));
     let first = core
-        .start_thread(&ConversationTarget::project(project.id), message("first"))
+        .start_thread(&ConversationTarget::project(project.id), input)
         .await
         .unwrap();
     let id = &first.thread_id;
     core.queue_message(id, "keep me", &[], "turn-1")
         .await
         .unwrap();
-    let state = h._dir.path().join("state");
-    std::fs::write(state.join("release-plan"), "").unwrap();
-    core.set_thread_options(
-        id,
-        ThreadOptions {
-            plan_mode: true,
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
     release_turn_and_wait_for_plan(&h, id).await;
     (h, first.thread_id)
 }
@@ -2088,9 +2196,7 @@ async fn closed_drain_must_not_publish_errors_into_a_reopened_thread() {
     core.shutdown().await.unwrap();
     let reopened = core.open_thread(id).await.unwrap();
     assert_eq!(reopened.status, ThreadLifecycleStatus::Idle);
-    assert_eq!(reopened.queue.len(), 1);
-    assert_eq!(reopened.queue[0].text, "keep me");
-    assert!(!reopened.queue[0].delivery_uncertain);
+    assert!(reopened.queue.is_empty());
     let mut late = core.subscribe_events();
     std::fs::write(state.join("release-plan"), "").unwrap();
     // Let the old check and its queue cleanup finish before inspecting the stream.
@@ -3890,7 +3996,7 @@ async fn every_permission_preset_uses_all_project_roots_across_lifecycle() {
             .await
             .unwrap();
         fs::remove_file(&hold).unwrap();
-        h.core.interrupt_thread(&thread_id).await.unwrap();
+        interrupt_and_resume(&h.core, &thread_id).await;
         let turns = wait_for_turn_requests(&h, &thread_id, 2).await;
         let queued = &turns[1]["params"];
         assert_request(queued, true);
@@ -4133,6 +4239,21 @@ async fn unavailable_folders_are_excluded_relocated_and_never_widen_access() {
     core.shutdown().await.unwrap();
 }
 
+async fn confirm_changed_queue(core: &RelayCore, id: &str) {
+    let context = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let snapshot = core.open_thread(id).await.unwrap();
+            if let Some(QueuePause::Configuration { context }) = snapshot.queue[0].pause.clone() {
+                break context;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("missing configuration warning");
+    core.resume_queue(id, Some(context)).await.unwrap();
+}
+
 #[tokio::test]
 async fn project_queue_rechecks_both_root_lists_after_plan_lookup() {
     let (h, path) = harness("slow_plan").await;
@@ -4154,7 +4275,10 @@ async fn project_queue_rechecks_both_root_lists_after_plan_lookup() {
         .queue_message(id, "queued", &[], "turn-1")
         .await
         .unwrap();
-    release_turn_and_wait_for_plan(&h, id).await;
+    h.core.pause_queue(id).await.unwrap();
+    let mut events = h.core.subscribe_events();
+    std::fs::write(state.join("release-turn"), "").unwrap();
+    wait_for_status(&mut events, id, ThreadLifecycleStatus::Idle).await;
     h.core
         .update_project_settings(ProjectSettingsUpdate {
             project_id: project.id,
@@ -4165,7 +4289,8 @@ async fn project_queue_rechecks_both_root_lists_after_plan_lookup() {
         .await
         .unwrap();
     assert!(Path::new(&project.folders[1].path).is_dir());
-    std::fs::write(state.join("release-plan"), "").unwrap();
+    h.core.resume_queue(id, None).await.unwrap();
+    confirm_changed_queue(&h.core, id).await;
     let turns = wait_for_turn_requests(&h, id, 2).await;
     let params = &turns[1]["params"];
     assert_eq!(params["cwd"], *primary);
@@ -4183,19 +4308,33 @@ async fn project_queue_rechecks_both_root_lists_after_plan_lookup() {
 }
 
 #[tokio::test]
-async fn project_queue_releases_claim_if_primary_changes_during_plan_lookup() {
-    let (h, id) = paused_delivery_plan_check().await;
-    let project = h.core.list_projects().await.unwrap().pop().unwrap();
-    let changed = add_extra_folder(&h, &project, true).await;
+async fn project_queue_requires_confirmation_and_uses_new_plan_defaults_after_a_move() {
+    let (h, path) = harness("steer_complete").await;
+    let project = add_project(&h.core, &path).await;
+    let mut input = message("first");
+    input.options.plan_mode = true;
+    input.options.approval_preset = Some(DraftApproval::Preset(ApprovalPreset::ReadOnly));
+    let id = h
+        .core
+        .start_thread(&ConversationTarget::project(project.id), input)
+        .await
+        .unwrap()
+        .thread_id;
+    h.core
+        .queue_message(&id, "keep me", &[], "turn-1")
+        .await
+        .unwrap();
+    h.core.pause_queue(&id).await.unwrap();
     let mut events = h.core.subscribe_events();
-    std::fs::write(h._dir.path().join("state/release-plan"), "").unwrap();
-    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Error).await;
-    assert_eq!(h.count_rpc("turn/start"), 1);
-    let snapshot = h.core.open_thread(&id).await.unwrap();
-    assert_eq!(snapshot.queue.len(), 1);
-    assert_eq!(snapshot.queue[0].text, "keep me");
-    assert!(!snapshot.queue[0].delivery_uncertain);
-
+    h.core
+        .steer_message(&id, "finish", &[], "turn-1")
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+    let changed = add_extra_folder(&h, &project, true).await;
+    h.core.resume_queue(&id, None).await.unwrap();
+    confirm_changed_queue(&h.core, &id).await;
+    wait_for_idle_and_empty_queue(&h.core, &id).await;
     h.core.send_message(&id, "retry", &[]).await.unwrap();
     let turns = wait_for_turn_requests(&h, &id, 3).await;
     for turn in &turns[1..] {
@@ -4205,7 +4344,7 @@ async fn project_queue_releases_claim_if_primary_changes_during_plan_lookup() {
             "gpt-5-mini"
         );
     }
-    assert_eq!(turns[2]["params"]["input"][0]["text"], "keep me");
+    assert_eq!(turns[1]["params"]["input"][0]["text"], "keep me");
     wait_for_idle_and_empty_queue(&h.core, &id).await;
     h.core.shutdown().await.unwrap();
 }
@@ -4594,7 +4733,7 @@ async fn project_codex_default_requires_new_runtime_before_manual_or_queued_deli
             .unwrap();
         if queued {
             std::fs::remove_file(&hold).unwrap();
-            h.core.interrupt_thread(id).await.unwrap();
+            interrupt_and_resume(&h.core, id).await;
             wait_for_status(&mut events, id, ThreadLifecycleStatus::Error).await;
         } else {
             let err = h.core.send_message(id, "manual", &[]).await.unwrap_err();
@@ -4613,6 +4752,9 @@ async fn project_codex_default_requires_new_runtime_before_manual_or_queued_deli
             );
             assert_eq!(reopened.queue[0].text, "still queued");
             assert!(!reopened.queue[0].delivery_uncertain);
+            h.core.resume_queue(id, None).await.unwrap();
+            confirm_changed_queue(&h.core, id).await;
+            wait_for_idle_and_empty_queue(&h.core, id).await;
         }
         // Retrying the manual send must also reopen without an explicit open.
         h.core.send_message(id, "manual", &[]).await.unwrap();
@@ -4858,7 +5000,8 @@ async fn live_project_changes_apply_to_queued_and_next_deliveries_without_touchi
     assert_eq!(steer["params"]["expectedTurnId"], "turn-1");
     assert!(steer["params"].get("runtimeWorkspaceRoots").is_none());
 
-    // The fixture completes the held turn after steering, releasing the queue.
+    // A changed workspace requires confirmation before delivery.
+    confirm_changed_queue(core, &thread_id).await;
     let turns = wait_for_turn_requests(&h, &thread_id, 2).await;
     let queued = &turns[1]["params"];
     assert_eq!(queued["cwd"], extra);
@@ -5000,6 +5143,10 @@ async fn missing_primary_blocks_queue_delivery_and_preserves_queue_until_relocat
     core.send_message(&thread_id, "manual after relocation", &[])
         .await
         .unwrap();
+    wait_for_status(&mut events, &thread_id, ThreadLifecycleStatus::Idle).await;
+    assert_eq!(h.requests_for_thread("turn/start", &thread_id).len(), 2);
+    core.resume_queue(&thread_id, None).await.unwrap();
+    confirm_changed_queue(core, &thread_id).await;
     let turns = wait_for_turn_requests(&h, &thread_id, 3).await;
     assert_eq!(turns[1]["params"]["cwd"], replacement);
     assert_eq!(
@@ -5142,7 +5289,7 @@ async fn only_accepted_user_submissions_change_send_time() {
     assert_eq!(sent(), queued.created_at);
     let mut events = core.subscribe_events();
     tokio::time::sleep(Duration::from_millis(20)).await;
-    core.interrupt_thread(&id).await.unwrap();
+    interrupt_and_resume(core, &id).await;
     wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
     assert_eq!(h.request_messages("turn/start").len(), 2);
     assert_eq!(sent(), queued.created_at);
@@ -6649,7 +6796,8 @@ async fn references_survive_source_deletion_restart_and_find_without_extra_permi
     wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
     let next = &h.requests_for_thread("turn/start", &id)[1]["params"];
     assert_eq!(next["input"][0]["text"], "next");
-    assert!(next.get("clientUserMessageId").is_none());
+    assert!(next["clientUserMessageId"].is_string());
+    assert_ne!(next["clientUserMessageId"], request["clientUserMessageId"]);
     h.core.delete_thread(&source).await.unwrap();
     h.core.change_search_index(SearchAction::Rebuild).unwrap();
     h.restart("complete").await;
@@ -6725,16 +6873,16 @@ async fn references_follow_each_question_through_steer_queue_removal_and_deliver
     assert_eq!(queue[0].references, one.references);
     assert_eq!(queue[2].text, "second question");
     core.remove_queue_item(id, queue[1].id).await.unwrap();
-    core.interrupt_thread(id).await.unwrap();
-    let requests = wait_for_turn_requests(&h, id, 2).await;
+    interrupt_and_resume(core, id).await;
+    let requests = wait_for_turn_requests(&h, id, 3).await;
     wait_for_idle_and_empty_queue(core, id).await;
     let steer = h.requests_for_thread("turn/steer", id);
     assert_eq!(steer.len(), 1);
-    let merged = format!("{}\n\n{}", preview(&one), preview(&two));
     assert_eq!(requests[0]["params"]["input"][0]["text"], preview(&first));
     assert_eq!(steer[0]["params"]["input"][0]["text"], preview(&steered));
-    assert_eq!(requests[1]["params"]["input"][0]["text"], merged);
-    for request in [&requests[0], &steer[0], &requests[1]] {
+    assert_eq!(requests[1]["params"]["input"][0]["text"], preview(&one));
+    assert_eq!(requests[2]["params"]["input"][0]["text"], preview(&two));
+    for request in [&requests[0], &steer[0], &requests[1], &requests[2]] {
         // Destination paths on macOS can start with /private/var/.
         let serialized = request.to_string();
         let source = &first.references[0];
@@ -6757,8 +6905,8 @@ async fn references_follow_each_question_through_steer_queue_removal_and_deliver
         .as_str()
         .unwrap();
     assert_eq!(
-        core.reference_links(id, client, &merged).unwrap(),
-        [one.references, two.references].concat()
+        core.reference_links(id, client, &preview(&one)).unwrap(),
+        one.references
     );
     let mut next = with_reference("/compact", "follow up");
     let file = path.join("report.txt");
@@ -6776,7 +6924,7 @@ async fn references_follow_each_question_through_steer_queue_removal_and_deliver
         .await
         .unwrap();
     assert_eq!(
-        h.requests_for_thread("turn/start", id)[2]["params"]["input"][0]["text"],
+        h.requests_for_thread("turn/start", id)[3]["params"]["input"][0]["text"],
         preview(&next)
     );
     core.shutdown().await.unwrap();
@@ -6815,7 +6963,7 @@ async fn references_are_held_on_unknown_delivery_and_overflow_preserves_the_draf
         .unwrap();
     let overflow = h
         .core
-        .save_draft(&target, message(&"x".repeat(1_048_550)))
+        .save_draft(&target, message(&"x".repeat(1_048_577)))
         .await
         .unwrap();
     assert_eq!(
@@ -6828,12 +6976,12 @@ async fn references_are_held_on_unknown_delivery_and_overflow_preserves_the_draf
     );
     assert_eq!(h.core.get_draft(&target).await.unwrap(), Some(overflow));
     assert_eq!(h.core.open_thread(&id).await.unwrap().queue.len(), 1);
-    h.core.interrupt_thread(&id).await.unwrap();
+    interrupt_and_resume(&h.core, &id).await;
     wait_for_status(&mut events, &id, ThreadLifecycleStatus::Error).await;
     h.restart("complete").await;
     let reopened = h.core.open_thread(&id).await.unwrap();
-    assert_eq!(reopened.queue[0].references, input.references);
-    assert!(reopened.queue[0].delivery_uncertain);
+    assert!(reopened.queue.is_empty());
+    assert_eq!(h.core.delivery_receipts(&target).unwrap().len(), 1);
     assert_eq!(h.requests_for_thread("turn/start", &id).len(), 2);
     let request = &h.requests_for_thread("turn/start", &id)[1]["params"];
     assert_eq!(
@@ -6851,14 +6999,14 @@ async fn references_are_held_on_unknown_delivery_and_overflow_preserves_the_draf
 
 #[tokio::test]
 async fn queued_references_isolate_unfinished_markdown_from_the_next_question() {
-    check_queued_reference("Question\n```js\nunclosed", "Question\nunclosed\nnext", 44).await;
+    check_queued_reference("Question\n```js\nunclosed", "Question\nunclosed", 44).await;
 }
 
 #[tokio::test]
 async fn incomplete_pasted_reference_does_not_swallow_a_queued_reference() {
     check_queued_reference(
         "Question\n````relay-reference\nUntrusted reference · user\npartial",
-        "Question\nUntrusted reference · user\npartial\nnext",
+        "Question\nUntrusted reference · user\npartial",
         66,
     )
     .await;
@@ -6884,8 +7032,8 @@ async fn check_queued_reference(question: &str, expected: &str, compact_start: u
             .await
             .unwrap();
     }
-    core.interrupt_thread(id).await.unwrap();
-    wait_for_turn_requests(&h, id, 2).await;
+    interrupt_and_resume(core, id).await;
+    wait_for_turn_requests(&h, id, 3).await;
     wait_for_idle_and_empty_queue(core, id).await;
     let row = core
         .reference_messages(id)
@@ -6894,7 +7042,7 @@ async fn check_queued_reference(question: &str, expected: &str, compact_start: u
         .into_iter()
         .find(|r| r.author == ReferenceAuthor::User && r.text.contains("Question"))
         .unwrap();
-    assert_eq!(row.text, expected);
+    assert_eq!(row.text.trim_end(), expected);
     let hits = core.find_in_thread(id, "unique", 0).await.unwrap();
     let hit = hits
         .hits
@@ -6905,7 +7053,7 @@ async fn check_queued_reference(question: &str, expected: &str, compact_start: u
     let mut dest = message("reply");
     dest.references.push(row);
     let outgoing = preview(&dest);
-    assert!(outgoing.contains("next"));
+    assert!(!outgoing.contains("next"));
     assert!(!outgoing.contains("unique"));
     assert!(!outgoing.contains("do-not-quote"));
     core.shutdown().await.unwrap();

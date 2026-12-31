@@ -1070,7 +1070,7 @@ def handle_request(request_id, method, params):
         existing = thread.get("goal")
         goal = {
             "threadId": thread["id"],
-            "objective": params.get("objective") or "",
+            "objective": params.get("objective") or (existing or {}).get("objective", ""),
             "status": params.get("status") or (existing or {}).get("status", "active"),
             "tokenBudget": params.get("tokenBudget"),
             "tokensUsed": (existing or {}).get("tokensUsed", 0),

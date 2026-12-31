@@ -42,6 +42,7 @@ import type {
 } from "../lib/ipc";
 import { useIpc } from "../lib/ipc/context";
 import { queryKeys } from "../lib/queries";
+import { DeliveryRecovery, QueueControls } from "./DeliveryStatus";
 import { ReferenceCards, ReferencePicker, ReferencePreview } from "./References";
 import { Button } from "./ui/Button";
 import { DropdownMenu, type MenuAction } from "./ui/Menu";
@@ -293,8 +294,6 @@ export function Composer({
     if (textOnly && item.attachments.length > 0 && !item.deliveryUncertain) return "composer.queueNeedsImages";
     if (!item.heldForImages) return null;
     if (!supportsImages) return "composer.queueNeedsImages";
-    // The chosen model can take it, but Codex goes on with the goal on the previous one.
-    if (snapshot?.goal?.status === "active") return "composer.queueWaitsForGoal";
     return running ? null : "composer.queueNeedsImages";
   };
   const queueHint = (item: QueuedMessage) => {
@@ -530,6 +529,8 @@ export function Composer({
         </div>
       ) : null}
 
+      <DeliveryRecovery key={conversationKey} target={target} queue={snapshot?.queue ?? []}
+        busy={deliveryBusy} archived={archived} onSettled={input.settleReceipt} />
       {input.held.length > 0 && (
         <div className="max-h-32 space-y-2 overflow-y-auto text-xs">
           <p className="text-warning">{t("composer.heldHint")}</p>
@@ -560,13 +561,14 @@ export function Composer({
 
       {snapshot && snapshot.queue.length > 0 ? (
         <div
-          className="flex max-h-16 flex-wrap items-center gap-1.5 overflow-y-auto py-1"
+          className="flex max-h-32 flex-wrap items-center gap-1.5 overflow-y-auto py-1"
           aria-label={t("composer.queueTitle")}
         >
           <span className="mr-0.5 inline-flex items-center gap-1 text-[10px] font-medium uppercase tracking-[0.06em] text-muted">
             <ListPlus className="h-3 w-3" aria-hidden="true" />
             {t("composer.queueTitle")}
           </span>
+          <QueueControls key={snapshot.queue[0].id} head={snapshot.queue[0]} disabled={archived || deliveryBusy} />
           {snapshot.queue.map((item) => (
             <span
               key={item.id}

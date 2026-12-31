@@ -147,6 +147,41 @@ impl Store {
                     .flatten();
             }
         }
+        // Caret and settings changes cannot create a fresh sendable copy of
+        // a message whose delivery is still unknown. Keep a displaced draft
+        // available for an explicit retry without copying it into the receipt.
+        let pending: Option<(i64, DraftInput)> = tx
+            .query_row(
+                "SELECT d.revision, d.input_json FROM drafts d
+             JOIN delivery_receipts r ON d.revision=r.revision
+             WHERE d.project_id IS ?1 AND d.thread_id IS ?2
+               AND NOT EXISTS (SELECT 1 FROM held_drafts h WHERE h.revision=d.revision)",
+                params![project, thread],
+                |row| Ok((row.get(0)?, json_column(row, 1)?)),
+            )
+            .optional()?;
+        if let Some((revision, previous)) = pending {
+            if previous.submission_id == input.submission_id
+                && previous.text.trim() == input.text.trim()
+                && previous.attachments == input.attachments
+                && previous.references == input.references
+            {
+                tx.execute(
+                    "UPDATE drafts SET input_json=?2,updated_at=?3 WHERE revision=?1",
+                    params![revision, serde_json::to_string(&input)?, now],
+                )?;
+                tx.commit()?;
+                return Ok(Draft {
+                    recovery,
+                    target: target.clone(),
+                    revision,
+                    input,
+                    updated_at: now,
+                });
+            }
+            tx.execute("INSERT OR IGNORE INTO held_drafts(revision,project_id,thread_id,input_json,updated_at)
+                SELECT revision,project_id,thread_id,input_json,updated_at FROM drafts WHERE revision=?1", [revision])?;
+        }
         let revision = tx.query_row(
             "INSERT OR REPLACE INTO drafts (project_id, thread_id, input_json, updated_at)
              VALUES (?1, ?2, ?3, ?4) RETURNING revision",

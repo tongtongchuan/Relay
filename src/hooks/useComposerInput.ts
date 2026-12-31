@@ -374,6 +374,14 @@ class ComposerInput {
     return () => !this.loading && !this.attaching && !this.pending && this.writes === checkpoint;
   }
 
+  settleReceipt(revision: number) {
+    const { value, busy } = this.state;
+    if (busy || this.dirty || !value || this.revision(value) !== revision) return;
+    this.attempt = null;
+    this.displaced.delete(value);
+    this.publish(empty, false, null);
+  }
+
   clearIfCurrent(input: Input) {
     if (this.state.value !== input) return false;
     this.failedWrite = undefined;
@@ -665,6 +673,7 @@ export function useComposerInput(
         });
       }
     }
+    if (!cleared) void queryClient.invalidateQueries({ queryKey: ["delivery-receipts", target] });
     if (editor.snapshot().value !== value && !cleared) refreshHeld();
     if (cleared) cache(null);
     return cleared;
@@ -686,6 +695,11 @@ export function useComposerInput(
     held: state.busy === "send" ? [] : (held.data ?? []).filter((row) => row.revision !== draft?.revision),
     restoreHeld,
     discardHeld,
+    settleReceipt: (revision: number) => {
+      editor.settleReceipt(revision);
+      if (queryClient.getQueryData<Draft | null>(queryKeys.draft(target))?.revision === revision) cache(null);
+      refreshHeld();
+    },
     value,
     edit,
     busy: state.busy,

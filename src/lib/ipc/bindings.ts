@@ -41,6 +41,10 @@ export const commands = {
 	threadStart: (target: ConversationTarget, input: DraftInput_Deserialize, revision: number, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("thread_start", { target, input, revision }, options),
 	threadResync: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("thread_resync", { threadId }, options),
 	threadSubmitDraft: (threadId: string, revision: number, intent: DeliveryIntent, options?: InvokeOptions) => __TAURI_INVOKE<SendOutcome_Serialize>("thread_submit_draft", { threadId, revision, intent }, options),
+	deliveryReceipts: (target: ConversationTarget, options?: InvokeOptions) => __TAURI_INVOKE<DeliveryReceipt_Serialize[]>("delivery_receipts", { target }, options),
+	deliveryResolve: (clientId: string, action: ReceiptAction, options?: InvokeOptions) => __TAURI_INVOKE<ReceiptOutcome>("delivery_resolve", { clientId, action }, options),
+	threadQueuePause: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_queue_pause", { threadId }, options),
+	threadQueueResume: (threadId: string, confirmed: QueueContext | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_queue_resume", { threadId, confirmed }, options),
 	threadQueueRemove: (threadId: string, itemId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_queue_remove", { threadId, itemId }, options),
 	threadInterrupt: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_interrupt", { threadId }, options),
 	threadSetOptions: (threadId: string, options: ThreadOptions_Deserialize, _options?: InvokeOptions) => __TAURI_INVOKE<ThreadOptionsUpdate_Serialize>("thread_set_options", { threadId, options }, _options),
@@ -54,6 +58,7 @@ export const commands = {
 	threadCleanupMissing: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_cleanup_missing", { threadId }, options),
 	threadFork: (threadId: string, point: ForkPoint | null, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("thread_fork", { threadId, point }, options),
 	threadSetGoal: (threadId: string, objective: string, options?: InvokeOptions) => __TAURI_INVOKE<ThreadGoal_Serialize | null>("thread_set_goal", { threadId, objective }, options),
+	threadSetGoalPaused: (threadId: string, paused: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_set_goal_paused", { threadId, paused }, options),
 	threadClearGoal: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("thread_clear_goal", { threadId }, options),
 	subagentOpen: (parentThreadId: string, childThreadId: string, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("subagent_open", { parentThreadId, childThreadId }, options),
 	pendingRespond: (threadId: string, requestId: string, response: PendingResponse_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<null>("pending_respond", { threadId, requestId, response }, options),
@@ -70,6 +75,7 @@ export const commands = {
 	shellOpenUrl: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("shell_open_url", { url }, options),
 	updaterCheck: (options?: InvokeOptions) => __TAURI_INVOKE<UpdateCheckResult_Serialize>("updater_check", undefined, options),
 	updaterInstall: (confirmRunning: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("updater_install", { confirmRunning }, options),
+	appHasQueue: (options?: InvokeOptions) => __TAURI_INVOKE<boolean>("app_has_queue", undefined, options),
 	appConfirmQuit: (confirmed: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("app_confirm_quit", { confirmed }, options),
 	appSetActiveThread: (threadId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<void>("app_set_active_thread", { threadId }, options),
 };
@@ -336,6 +342,22 @@ export type CoreEvent_Deserialize = { type: "thread"; threadId: string; seq: num
 export type CoreEvent_Serialize = { type: "thread"; threadId: string; seq: number; event: ThreadEvent_Serialize } | { type: "sessionsChanged"; scope: SessionScope } | { type: "catalogChanged"; catalog: CatalogKind } | { type: "codexStatus"; probe: CodexProbe_Serialize } | { type: "notification"; notification: AppNotification_Serialize };
 
 export type DeliveryIntent = { type: "send" } | { type: "queue"; expectedTurnId: string } | { type: "steer"; expectedTurnId: string };
+
+export type DeliveryReceipt = DeliveryReceipt_Serialize | DeliveryReceipt_Deserialize;
+
+export type DeliveryReceipt_Deserialize = {
+	clientId: string,
+	threadId: string,
+	revision?: number | null,
+	queueId?: number | null,
+};
+
+export type DeliveryReceipt_Serialize = {
+	clientId: string,
+	threadId: string,
+	revision: number | null,
+	queueId: number | null,
+};
 
 export type Directory = {
 	id: number,
@@ -634,9 +656,18 @@ export type QuestionOption = {
 	description: string,
 };
 
+export type QueueContext = {
+	cwd: string,
+	roots: string[],
+	approvalPreset: ApprovalPreset,
+};
+
+export type QueuePause = { type: "manual" } | { type: "stopped" } | { type: "failed" } | { type: "blocked" } | { type: "images" } | { type: "uncertain" } | { type: "configuration"; context: QueueContext };
+
 export type QueuedMessage = QueuedMessage_Serialize | QueuedMessage_Deserialize;
 
 export type QueuedMessage_Deserialize = {
+	pause?: QueuePause | null,
 	id: number,
 	threadId: string,
 	text: string,
@@ -650,6 +681,7 @@ export type QueuedMessage_Deserialize = {
 };
 
 export type QueuedMessage_Serialize = {
+	pause?: QueuePause,
 	id: number,
 	threadId: string,
 	text: string,
@@ -690,6 +722,10 @@ export type ReasoningEffortOption = {
 	reasoningEffort: string,
 	description: string,
 };
+
+export type ReceiptAction = "check" | "retry" | "cancel";
+
+export type ReceiptOutcome = "unknown" | "delivered" | "retried" | "cancelled";
 
 export type ReferenceAttachment = {
 	/**  UTF-16 offsets in the picker's joined body, before selecting an excerpt. */

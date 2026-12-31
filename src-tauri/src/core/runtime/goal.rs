@@ -1,0 +1,158 @@
+use super::*;
+use crate::codex::protocol::ThreadGoalSetParams;
+
+pub(super) struct DeferredGoal {
+    created_at: i64,
+    objective: String,
+    user_requested: bool,
+}
+
+impl DeferredGoal {
+    fn new(goal: &ThreadGoal, user_requested: bool) -> Self {
+        Self {
+            created_at: goal.created_at,
+            objective: goal.objective.clone(),
+            user_requested,
+        }
+    }
+}
+
+impl ThreadRuntime {
+    async fn write_goal_locked(&self, params: ThreadGoalSetParams) -> CoreResult<ThreadGoal> {
+        self.check_active()?;
+        if self.read_only {
+            return Err(CoreError::new(
+                codes::THREAD_READ_ONLY,
+                "Sub-agent timelines are read-only",
+            ));
+        }
+        let response: ThreadGoalSetResponse = self
+            .transport
+            .request(
+                "thread/goal/set",
+                serde_json::to_value(params)?,
+                Some(GOAL_TIMEOUT),
+            )
+            .await?;
+        let goal = mapping::map_goal(response.goal);
+        let mut state = self.state.lock().await;
+        state.goal = Some(goal.clone());
+        self.emit_state_event(
+            &mut state,
+            ThreadEvent::GoalChanged {
+                goal: Some(goal.clone()),
+            },
+        );
+        Ok(goal)
+    }
+
+    async fn change_status_locked(&self, paused: bool, user: bool) -> CoreResult<ThreadGoal> {
+        let status = if paused { "paused" } else { "active" };
+        let goal = self
+            .write_goal_locked(ThreadGoalSetParams {
+                thread_id: self.thread_id.clone(),
+                origin: Some(if user { "user" } else { "automatic" }.into()),
+                objective: None,
+                status: Some(status.into()),
+                token_budget: None,
+            })
+            .await?;
+        if goal.status != status {
+            return Err(CoreError::new(
+                codes::THREAD_NOT_READY,
+                "Codex did not apply the requested goal status",
+            ));
+        }
+        Ok(goal)
+    }
+
+    pub(super) async fn set_goal(&self, objective: &str) -> CoreResult<ThreadGoal> {
+        let _guard = self.op.lock().await;
+        let state = self.state.lock().await;
+        let was_paused = state.goal.as_ref().is_some_and(|g| g.status == "paused");
+        let queued = !state.queue.is_empty() || state.queued_turn;
+        let resume = state.resume_goal.as_ref().map(|g| g.user_requested);
+        drop(state);
+        let mut params = goal_set_params(&self.thread_id, objective);
+        params.status = Some(
+            if was_paused || queued {
+                "paused"
+            } else {
+                "active"
+            }
+            .into(),
+        );
+        let goal = self.write_goal_locked(params).await?;
+        if queued && (!was_paused || resume.is_some()) {
+            self.state.lock().await.resume_goal =
+                Some(DeferredGoal::new(&goal, resume.unwrap_or(true)));
+        }
+        Ok(goal)
+    }
+
+    pub(super) async fn set_goal_paused(&self, paused: bool) -> CoreResult<()> {
+        let _guard = self.op.lock().await;
+        self.check_active()?;
+        if self.read_only {
+            return Err(CoreError::new(
+                codes::THREAD_READ_ONLY,
+                "Sub-agent timelines are read-only",
+            ));
+        }
+        let mut state = self.state.lock().await;
+        let goal = state
+            .goal
+            .as_ref()
+            .filter(|goal| goal.status != "complete")
+            .ok_or_else(|| CoreError::invalid_request("No unfinished goal"))?;
+        if !paused && (!state.queue.is_empty() || state.queued_turn) {
+            state.resume_goal = Some(DeferredGoal::new(goal, true));
+            return Ok(());
+        }
+        state.resume_goal = None;
+        drop(state);
+        self.change_status_locked(paused, true).await?;
+        Ok(())
+    }
+
+    pub(super) async fn defer_goal_locked(&self) -> CoreResult<()> {
+        if !self
+            .state
+            .lock()
+            .await
+            .goal
+            .as_ref()
+            .is_some_and(|goal| goal.status == "active")
+        {
+            return Ok(());
+        }
+        let goal = self.change_status_locked(true, false).await?;
+        self.state.lock().await.resume_goal = Some(DeferredGoal::new(&goal, false));
+        Ok(())
+    }
+
+    pub(super) async fn restore_goal_locked(&self) -> CoreResult<()> {
+        let Some(expected) = self.state.lock().await.resume_goal.take() else {
+            return Ok(());
+        };
+        // An update/clear can already be in the event pipe behind the last
+        // completion. Check Codex before activating the same paused goal.
+        let current: ThreadGoalGetResponse = self
+            .transport
+            .request(
+                "thread/goal/get",
+                json!({"threadId":self.thread_id}),
+                Some(GOAL_TIMEOUT),
+            )
+            .await?;
+        if current.goal.is_some_and(|goal| {
+            goal.status == "paused"
+                && goal.created_at == expected.created_at
+                && goal.objective == expected.objective
+        }) {
+            self.change_status_locked(false, expected.user_requested)
+                .await?;
+        }
+        Ok(())
+    }
+}

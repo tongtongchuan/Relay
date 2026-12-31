@@ -717,8 +717,7 @@ describe("Composer", () => {
         timeUsedSeconds: 0, createdAt: 1, updatedAt: 1,
       };
       rerender(<Composer {...baseProps({ snapshot: { ...running, goal }, models })} />);
-      const note = screen.getByText("Waits for the end of the goal");
-      expect(note.parentElement).toHaveAttribute("title", expect.stringContaining("goes on with the goal"));
+      expect(screen.queryByText("Waits for the end of the goal")).toBeNull();
     });
   });
 

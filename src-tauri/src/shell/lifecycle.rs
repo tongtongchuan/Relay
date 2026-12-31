@@ -37,7 +37,7 @@ pub fn request_app_quit<R: Runtime>(app: &AppHandle<R>) {
     let state = app.state::<AppState>().inner().clone();
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        let running = state.core.has_running_threads().await;
+        let running = state.core.needs_quit_confirmation().await;
         if running {
             show_main_window(&app_handle);
         }

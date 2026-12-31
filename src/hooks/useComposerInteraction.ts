@@ -150,6 +150,7 @@ export function useComposerInteraction(
 
   return {
     held: input.held,
+    settleReceipt: input.settleReceipt,
     restoreHeld: (row: Draft) => run("restore", () => input.restoreHeld(row)),
     discardHeld: (revision: number) => run("restore", () => input.discardHeld(revision)),
     value: input.value,

@@ -233,6 +233,10 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
       } };
       return { type: "turnStarted", turnId: "turn-1" };
     }),
+    deliveryReceipts: vi.fn(async () => []),
+    deliveryResolve: vi.fn(async () => "unknown" as const),
+    threadQueuePause: vi.fn(async () => undefined),
+    threadQueueResume: vi.fn(async () => undefined),
     threadQueueRemove: vi.fn(async () => undefined),
     threadInterrupt: vi.fn(async () => undefined),
     threadSetOptions: vi.fn<RelayIpc["threadSetOptions"]>(async (_, options) => ({ options, seq: ++optionsSeq })),
@@ -246,6 +250,7 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
     directoryRelocate: vi.fn(async () => undefined),
     threadFork: vi.fn<RelayIpc["threadFork"]>(async () => makeSnapshot({ threadId: "thread-fork" })),
     threadSetGoal: vi.fn(async () => null),
+    threadSetGoalPaused: vi.fn(async () => undefined),
     threadClearGoal: vi.fn(async () => undefined),
     subagentOpen: vi.fn(async () => makeSnapshot({ readOnly: true, parentThreadId: "thread-1" })),
     pendingRespond: vi.fn(async () => undefined),
@@ -277,6 +282,7 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
     })),
     updaterInstall: vi.fn(async (_confirmRunning: boolean) => undefined),
     appSetActiveThread: vi.fn(async () => undefined),
+    appHasQueue: vi.fn(async () => false),
     appConfirmQuit: vi.fn(async () => undefined),
     subscribe: vi.fn(async () => () => undefined),
     subscribeHiding: vi.fn(async () => () => undefined),

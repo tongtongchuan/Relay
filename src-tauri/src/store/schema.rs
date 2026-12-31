@@ -2,7 +2,21 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use crate::core::errors::{CoreError, CoreResult};
 
-const VERSION: i64 = 4;
+const VERSION: i64 = 5;
+// Only links survive application exit. Queue IDs are monotonic even after the
+// queue is discarded. They cannot accidentally identify a subsequent item.
+const DELIVERY: &str = "
+    ALTER TABLE queue_items ADD COLUMN context_json TEXT;
+    ALTER TABLE queue_items ADD COLUMN pause_json TEXT;
+    CREATE TABLE delivery_receipts (
+        client_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL REFERENCES sessions(thread_id) ON DELETE CASCADE,
+        revision INTEGER UNIQUE,
+        queue_id INTEGER UNIQUE,
+        CHECK (revision IS NULL OR queue_id IS NULL)
+    );
+    CREATE INDEX idx_delivery_thread ON delivery_receipts(thread_id);
+";
 // Only the destination owns the snapshot, never the source or search index.
 const REFERENCE_LINKS: &str = "
     CREATE TABLE reference_links (
@@ -53,6 +67,7 @@ fn initialize_schema(conn: &mut Connection, schema: &str) -> CoreResult<()> {
             tx.execute_batch(HELD_DRAFTS)?;
             tx.execute_batch(SEARCH)?;
             tx.execute_batch(REFERENCE_LINKS)?;
+            tx.execute_batch(DELIVERY)?;
             tx.pragma_update(None, "application_id", APPLICATION_ID)?;
             tx.pragma_update(None, "user_version", VERSION)?;
         }
@@ -70,6 +85,9 @@ fn initialize_schema(conn: &mut Connection, schema: &str) -> CoreResult<()> {
             if version >= 4 {
                 reference.execute_batch(REFERENCE_LINKS)?;
             }
+            if version >= 5 {
+                reference.execute_batch(DELIVERY)?;
+            }
             if definitions(&tx)? != definitions(&reference)? {
                 return Err(CoreError::internal("Unexpected Relay database structure"));
             }
@@ -86,6 +104,9 @@ fn initialize_schema(conn: &mut Connection, schema: &str) -> CoreResult<()> {
             }
             if version < 4 {
                 tx.execute_batch(REFERENCE_LINKS)?;
+            }
+            if version < 5 {
+                tx.execute_batch(DELIVERY)?;
                 tx.pragma_update(None, "user_version", VERSION)?;
             }
         }
@@ -471,7 +492,7 @@ mod tests {
     }
 
     #[test]
-    fn ordered_queue_claims_and_attachments_survive_restart() {
+    fn queue_exit_discards_payloads_but_preserves_attempted_delivery_ids() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join(DATABASE_FILENAME);
         let store = Store::open(&path).unwrap();
@@ -498,19 +519,26 @@ mod tests {
         let queue = store.list_queue("thread").unwrap();
         assert_eq!(queue.len(), 2);
         assert!(queue.iter().all(|item| !item.delivery_uncertain));
-        let batch = store.claim_queue("thread", &[]).unwrap().unwrap();
-        assert_eq!(batch.input.text, "first\n\nsecond");
-        assert_eq!(batch.input.attachments, vec![image]);
-        store.release_queue(batch).unwrap();
-        let claimed = store.claim_queue("thread", &[]).unwrap().unwrap();
+        let first = &queue[0];
+        assert_eq!(first.attachments, vec![image]);
+        let receipt = crate::core::model::DeliveryReceipt {
+            thread_id: "thread".into(),
+            client_id: uuid::Uuid::new_v4().to_string(),
+            revision: None,
+            queue_id: Some(first.id),
+        };
+        store.begin_delivery(&receipt, None, None).unwrap();
+        assert!(store.list_queue("thread").unwrap()[0].delivery_uncertain);
         drop(store);
 
         let reopened = Store::open(&path).unwrap();
-        assert!(reopened.claim_queue("thread", &[]).unwrap().is_none());
-        let queue = reopened.list_queue("thread").unwrap();
-        assert_eq!(queue.len(), 2);
-        assert!(queue.iter().all(|item| item.delivery_uncertain));
-        reopened.acknowledge_queue(claimed).unwrap();
+        reopened.discard_queues().unwrap();
         assert!(reopened.list_queue("thread").unwrap().is_empty());
+        assert_eq!(
+            reopened
+                .receipts(&ConversationTarget::session("thread"))
+                .unwrap(),
+            vec![receipt]
+        );
     }
 }

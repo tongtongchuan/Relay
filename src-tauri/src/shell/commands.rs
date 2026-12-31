@@ -18,6 +18,7 @@ use crate::core::model::{
     SettingsUpdate, SidebarChange, SubmissionId, ThreadGoal, ThreadOptions, ThreadOptionsUpdate,
     ThreadSnapshot, TimelineItem, UpdateCheckResult,
 };
+use crate::core::model::{DeliveryReceipt, QueueContext, ReceiptAction, ReceiptOutcome};
 use crate::core::search::{FindPage, SearchAction, SearchPage, SearchRequest};
 
 use super::{
@@ -274,6 +275,37 @@ pub async fn thread_submit_draft(
 }
 
 #[tauri::command]
+pub async fn delivery_receipts(
+    state: State<'_, AppState>,
+    target: ConversationTarget,
+) -> CoreResult<Vec<DeliveryReceipt>> {
+    state.core.delivery_receipts(&target)
+}
+
+#[tauri::command]
+pub async fn delivery_resolve(
+    state: State<'_, AppState>,
+    client_id: String,
+    action: ReceiptAction,
+) -> CoreResult<ReceiptOutcome> {
+    state.core.resolve_delivery(&client_id, action).await
+}
+
+#[tauri::command]
+pub async fn thread_queue_pause(state: State<'_, AppState>, thread_id: String) -> CoreResult<()> {
+    state.core.pause_queue(&thread_id).await
+}
+
+#[tauri::command]
+pub async fn thread_queue_resume(
+    state: State<'_, AppState>,
+    thread_id: String,
+    confirmed: Option<QueueContext>,
+) -> CoreResult<()> {
+    state.core.resume_queue(&thread_id, confirmed).await
+}
+
+#[tauri::command]
 pub async fn thread_queue_remove(
     state: State<'_, AppState>,
     thread_id: String,
@@ -389,6 +421,15 @@ pub async fn thread_set_goal(
     objective: String,
 ) -> CoreResult<Option<ThreadGoal>> {
     state.core.set_goal(&thread_id, &objective).await
+}
+
+#[tauri::command]
+pub async fn thread_set_goal_paused(
+    state: State<'_, AppState>,
+    thread_id: String,
+    paused: bool,
+) -> CoreResult<()> {
+    state.core.set_goal_paused(&thread_id, paused).await
 }
 
 #[tauri::command]
@@ -679,7 +720,7 @@ pub async fn updater_install(
             "Relay is already shutting down",
         ));
     }
-    if !confirm_running && state.core.has_running_threads().await {
+    if !confirm_running && state.core.needs_quit_confirmation().await {
         return Err(CoreError::new(
             codes::UPDATER_CONFIRM_REQUIRED,
             "Running threads must be stopped before installing an update",
@@ -707,7 +748,7 @@ pub async fn updater_install(
             "Relay is already shutting down",
         ));
     }
-    if !confirm_running && state.core.has_running_threads().await {
+    if !confirm_running && state.core.needs_quit_confirmation().await {
         return Err(CoreError::new(
             codes::UPDATER_CONFIRM_REQUIRED,
             "Running threads must be stopped before installing an update",
@@ -732,12 +773,17 @@ pub async fn updater_install(
 }
 
 #[tauri::command]
+pub fn app_has_queue(state: State<'_, AppState>) -> bool {
+    state.core.has_queued_messages()
+}
+
+#[tauri::command]
 pub async fn app_confirm_quit(
     app: AppHandle,
     state: State<'_, AppState>,
     confirmed: bool,
 ) -> CoreResult<()> {
-    if !confirmed && state.core.has_running_threads().await {
+    if !confirmed && state.core.needs_quit_confirmation().await {
         super::lifecycle::request_app_quit(&app);
         return Ok(());
     }

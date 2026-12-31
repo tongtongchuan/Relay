@@ -26,6 +26,7 @@ import type {
   Project,
   ProjectAddResult,
   DeliveryIntent,
+  DeliveryReceipt, QueueContext, ReceiptAction, ReceiptOutcome,
   ReadingState,
   ReferenceSnapshot,
   ProjectSettingsUpdate,
@@ -76,6 +77,10 @@ export interface RelayIpc {
   threadStart(target: ConversationTarget, input: DraftInput, revision: number): Promise<ThreadSnapshot>;
   threadResync(threadId: string): Promise<ThreadSnapshot>;
   threadSubmitDraft(threadId: string, revision: number, intent: DeliveryIntent): Promise<SendOutcome>;
+  deliveryReceipts(target: ConversationTarget): Promise<DeliveryReceipt[]>;
+  deliveryResolve(clientId: string, action: ReceiptAction): Promise<ReceiptOutcome>;
+  threadQueuePause(threadId: string): Promise<void>;
+  threadQueueResume(threadId: string, confirmed?: QueueContext): Promise<void>;
   threadQueueRemove(threadId: string, itemId: number): Promise<void>;
   threadInterrupt(threadId: string): Promise<void>;
   threadSetOptions(threadId: string, options: ThreadOptions): Promise<ThreadOptionsUpdate>;
@@ -89,6 +94,7 @@ export interface RelayIpc {
   directoryRelocate(target: ConversationTarget, path: string, submissionId?: string): Promise<void>;
   threadFork(threadId: string, point?: ForkPoint): Promise<ThreadSnapshot>;
   threadSetGoal(threadId: string, objective: string): Promise<ThreadGoal | null>;
+  threadSetGoalPaused(threadId: string, paused: boolean): Promise<void>;
   threadClearGoal(threadId: string): Promise<void>;
   subagentOpen(parentThreadId: string, childThreadId: string): Promise<ThreadSnapshot>;
 
@@ -109,6 +115,7 @@ export interface RelayIpc {
   updaterCheck(): Promise<UpdateCheckResult>;
   updaterInstall(confirmRunning: boolean): Promise<void>;
   appSetActiveThread(threadId: string | null): Promise<void>;
+  appHasQueue(): Promise<boolean>;
   appConfirmQuit(confirmed?: boolean): Promise<void>;
 
   subscribe(handler: (event: CoreEvent) => void): Promise<UnlistenFn>;
@@ -159,6 +166,10 @@ export const tauriIpc: RelayIpc = {
   threadStart: (target, input, revision) => commands.threadStart(target, input, revision),
   threadResync: (threadId) => commands.threadResync(threadId),
   threadSubmitDraft: (id, revision, intent) => commands.threadSubmitDraft(id, revision, intent),
+  deliveryReceipts: (target) => commands.deliveryReceipts(target),
+  deliveryResolve: (clientId, action) => commands.deliveryResolve(clientId, action),
+  threadQueuePause: (threadId) => voidCommand(commands.threadQueuePause(threadId)),
+  threadQueueResume: (threadId, confirmed) => voidCommand(commands.threadQueueResume(threadId, confirmed ?? null)),
   threadQueueRemove: (threadId, itemId) =>
     voidCommand(commands.threadQueueRemove(threadId, itemId)),
   threadInterrupt: (threadId) => voidCommand(commands.threadInterrupt(threadId)),
@@ -174,6 +185,7 @@ export const tauriIpc: RelayIpc = {
   directoryRelocate: (target, path, submissionId) => voidCommand(commands.directoryRelocate(target, path, submissionId ?? null)),
   threadFork: (threadId, point) => commands.threadFork(threadId, point ?? null),
   threadSetGoal: (threadId, objective) => commands.threadSetGoal(threadId, objective),
+  threadSetGoalPaused: (threadId, paused) => voidCommand(commands.threadSetGoalPaused(threadId, paused)),
   threadClearGoal: (threadId) => voidCommand(commands.threadClearGoal(threadId)),
   subagentOpen: (parentThreadId, childThreadId) =>
     commands.subagentOpen(parentThreadId, childThreadId),
@@ -198,6 +210,7 @@ export const tauriIpc: RelayIpc = {
   updaterInstall: (confirmRunning) =>
     voidCommand(commands.updaterInstall(confirmRunning)),
   appSetActiveThread: (threadId) => commands.appSetActiveThread(threadId),
+  appHasQueue: () => commands.appHasQueue(),
   appConfirmQuit: (confirmed = true) => voidCommand(commands.appConfirmQuit(confirmed)),
 
   subscribe: (handler) =>

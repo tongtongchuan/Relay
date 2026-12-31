@@ -15,6 +15,7 @@ use crate::core::model::{
     Session, SessionLocation, SessionScope, SessionSummary, SettingsUpdate, SidebarChange,
     SubmissionId, ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem,
 };
+use crate::core::model::{DeliveryReceipt, QueueContext, ReceiptAction, ReceiptOutcome};
 use crate::core::runtime::RuntimeService;
 use crate::core::search::Indexer;
 use crate::store::Store;
@@ -92,6 +93,9 @@ impl RelayCore {
         engine: Arc<ProcessCodexEngine>,
         fallback_path: Option<String>,
     ) -> CoreResult<Self> {
+        // Pending queue payloads belong to a single app lifetime. This also
+        // removes leftovers from a crash before a runtime can observe them.
+        store.discard_queues()?;
         let store = Arc::new(store);
         let custom_path = store.get_settings()?.codex_path.or(fallback_path);
         if custom_path.is_some() {
@@ -160,8 +164,17 @@ impl RelayCore {
         !self.runtime.running_thread_ids().await.is_empty()
     }
 
+    pub fn has_queued_messages(&self) -> bool {
+        self.store.has_queued_messages().unwrap_or(true)
+    }
+
+    pub async fn needs_quit_confirmation(&self) -> bool {
+        self.has_running_threads().await || self.has_queued_messages()
+    }
+
     pub async fn shutdown(&self) -> CoreResult<()> {
-        self.runtime.close_all().await
+        self.runtime.close_all().await?;
+        self.store.discard_queues()
     }
 
     pub async fn list_projects(&self) -> CoreResult<Vec<Project>> {
@@ -315,6 +328,33 @@ impl RelayCore {
         options: ThreadOptions,
     ) -> CoreResult<ThreadOptionsUpdate> {
         self.runtime.set_options(thread_id, options).await
+    }
+
+    pub fn delivery_receipts(
+        &self,
+        target: &ConversationTarget,
+    ) -> CoreResult<Vec<DeliveryReceipt>> {
+        self.store.receipts(target)
+    }
+
+    pub async fn resolve_delivery(
+        &self,
+        id: &str,
+        action: ReceiptAction,
+    ) -> CoreResult<ReceiptOutcome> {
+        self.runtime.resolve_delivery(id, action).await
+    }
+
+    pub async fn pause_queue(&self, thread_id: &str) -> CoreResult<()> {
+        self.runtime.queue_pause(thread_id).await
+    }
+
+    pub async fn resume_queue(
+        &self,
+        thread_id: &str,
+        confirmed: Option<QueueContext>,
+    ) -> CoreResult<()> {
+        self.runtime.queue_resume(thread_id, confirmed).await
     }
 
     pub async fn remove_queue_item(&self, thread_id: &str, item_id: i64) -> CoreResult<()> {
@@ -524,6 +564,10 @@ impl RelayCore {
         objective: &str,
     ) -> CoreResult<Option<ThreadGoal>> {
         self.runtime.set_goal(thread_id, objective).await.map(Some)
+    }
+
+    pub async fn set_goal_paused(&self, thread_id: &str, paused: bool) -> CoreResult<()> {
+        self.runtime.set_goal_paused(thread_id, paused).await
     }
 
     pub async fn clear_goal(&self, thread_id: &str) -> CoreResult<()> {

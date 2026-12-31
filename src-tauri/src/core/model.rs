@@ -516,7 +516,55 @@ pub struct Draft {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
+pub struct QueueContext {
+    pub cwd: String,
+    pub roots: Vec<String>,
+    pub approval_preset: ApprovalPreset,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum QueuePause {
+    Manual,
+    Stopped,
+    Failed,
+    Blocked,
+    Images,
+    Uncertain,
+    Configuration { context: QueueContext },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryReceipt {
+    pub client_id: String,
+    pub thread_id: String,
+    pub revision: Option<i64>,
+    pub queue_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum ReceiptAction {
+    Check,
+    Retry,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum ReceiptOutcome {
+    Unknown,
+    Delivered,
+    Retried,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
 pub struct QueuedMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause: Option<QueuePause>,
     pub id: i64,
     pub thread_id: String,
     pub text: String,

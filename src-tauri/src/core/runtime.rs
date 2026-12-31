@@ -1,5 +1,6 @@
 mod delivery;
 mod fork;
+mod goal;
 mod history;
 mod independent;
 mod location;
@@ -242,8 +243,10 @@ struct RuntimeState {
     plan_mode_active: bool,
     /// The models that may be at work on the turn that Relay started last.
     turn_models: Vec<Option<String>>,
-    /// Queued messages that wait for a model that reads images.
-    held_images: Vec<i64>,
+    // The final queue entry leaves the list when Codex accepts it. Goal
+    // continuation must still wait for that turn to finish successfully.
+    queued_turn: bool,
+    resume_goal: Option<goal::DeferredGoal>,
     seq: u64,
 }
 
@@ -526,7 +529,15 @@ impl RuntimeService {
         };
         let _publication = open.gate.publication.lock().await;
         let latest = self.inner.store.visible_session(thread_id)?;
-        let queue = self.inner.store.list_queue(thread_id)?;
+        let mut queue = self.inner.store.list_queue(thread_id)?;
+        if queue.first().is_some_and(|head| head.pause.is_none()) {
+            // A replacement process has no matching completion for a prior
+            // runtime's turn. A new manual task must not release its queue.
+            self.inner
+                .store
+                .pause_queue(thread_id, &crate::core::model::QueuePause::Stopped)?;
+            queue = self.inner.store.list_queue(thread_id)?;
+        }
         let mut runtime_state = state_from_thread(
             &thread,
             latest.options,
@@ -609,6 +620,9 @@ impl RuntimeService {
                 && draft.input.references == input.references
                 && revision.is_none_or(|rev| rev == draft.revision)
         });
+        if let Some(draft) = &submitted_draft {
+            self.inner.store.check_unsent(draft.revision)?;
+        }
         if revision.is_some() {
             if submitted_draft.is_none() {
                 return Err(CoreError::invalid_request(
@@ -714,18 +728,16 @@ impl RuntimeService {
         runtime.spawn_event_loop();
 
         match runtime
-            .start_turn_locked(&message, attachments, &input.references, plan_support)
+            .start_turn_locked(
+                &message,
+                attachments,
+                &input.references,
+                plan_support,
+                delivery::Source::draft(submitted_draft.as_ref().map(|d| d.revision)),
+            )
             .await
         {
-            Ok(_) => {
-                if let Some(draft) = submitted_draft {
-                    self.inner
-                        .store
-                        .clear_submitted_draft(&draft)
-                        .map_err(delivery::receipt_error)?;
-                }
-                Ok(runtime.snapshot().await)
-            }
+            Ok(_) => Ok(runtime.snapshot().await),
             Err(RequestFailure::Rejected(error)) => {
                 runtime.mark_error(&error).await;
                 runtime.closing.store(true, Ordering::SeqCst);
@@ -850,10 +862,6 @@ impl RuntimeService {
             if runtime.transport.is_closed() {
                 self.inner.event_sink.sessions_changed(runtime.scope());
             }
-            // Delivery takes the lock of this edit, so it can only follow later.
-            if !runtime.state.lock().await.held_images.is_empty() {
-                tokio::spawn(async move { runtime.release_held_images().await });
-            }
             return Ok(update);
         }
         let session = self
@@ -922,6 +930,13 @@ impl RuntimeService {
         }
         let runtime = self.ensure_runtime(thread_id).await?;
         runtime.set_goal(objective).await
+    }
+
+    pub async fn set_goal_paused(&self, thread_id: &str, paused: bool) -> CoreResult<()> {
+        self.ensure_runtime(thread_id)
+            .await?
+            .set_goal_paused(paused)
+            .await
     }
 
     pub async fn clear_goal(&self, thread_id: &str) -> CoreResult<()> {
@@ -1891,6 +1906,15 @@ impl ThreadRuntime {
                     if next != state.status || active_turn_id != state.active_turn_id {
                         self.set_status(&mut state, next, active_turn_id, None);
                     }
+                    if next == ThreadLifecycleStatus::Error {
+                        drop(state);
+                        if let Err(error) = self
+                            .pause_queue(crate::core::model::QueuePause::Failed)
+                            .await
+                        {
+                            log::warn!("Could not pause queue after a Codex error: {error}");
+                        }
+                    }
                 }
             }
             MappedThreadEvent::TitleChanged(title) => {
@@ -1906,10 +1930,23 @@ impl ThreadRuntime {
                 if state.goal == goal {
                     return;
                 }
+                if !goal
+                    .as_ref()
+                    .is_some_and(|g| matches!(g.status.as_str(), "paused" | "active"))
+                {
+                    state.resume_goal = None;
+                }
+                let defer = goal.as_ref().is_some_and(|g| g.status == "active")
+                    && (!state.queue.is_empty() || state.queued_turn);
                 state.goal = goal.clone();
                 self.emit_state_event(&mut state, ThreadEvent::GoalChanged { goal });
                 drop(state);
-                self.release_held_images_locked().await;
+                if defer && let Err(error) = self.defer_goal_locked().await {
+                    let _ = self
+                        .pause_queue(crate::core::model::QueuePause::Blocked)
+                        .await;
+                    self.mark_error(&error).await;
+                }
             }
             MappedThreadEvent::PendingResolved(request_id) => {
                 self.remove_pending_locked(&request_id).await;
@@ -1987,8 +2024,7 @@ impl ThreadRuntime {
                 state.seq = seq;
                 self.emit_thread(seq, ThreadEvent::snapshot(self.build_snapshot(&state)));
             }
-            let release_queue =
-                state.finish_conversation(&turn, &self.gate) || !state.held_images.is_empty();
+            let release_queue = state.finish_conversation(&turn, &self.gate);
             let had_pending = !state.pending.is_empty();
             if had_pending {
                 self.pending_raw.lock().clear();
@@ -2042,7 +2078,7 @@ impl ThreadRuntime {
             release_queue
         };
         if release_queue {
-            self.drain_queue_locked().await;
+            self.finish_delivery_locked(&turn.status).await;
         }
         if !self.read_only && !self.closing.load(Ordering::SeqCst) {
             self.event_sink.sessions_changed(self.scope());
@@ -2129,6 +2165,12 @@ impl ThreadRuntime {
                 stderr_tail.trim()
             )
         };
+        if let Err(error) = self
+            .pause_queue(crate::core::model::QueuePause::Failed)
+            .await
+        {
+            log::warn!("Could not pause queue on process exit: {error}");
+        }
         let mut state = self.state.lock().await;
         let had_active_turn = state.active_turn_id.is_some();
         let had_pending = !state.pending.is_empty();
@@ -2219,6 +2261,9 @@ impl ThreadRuntime {
             .active_turn_id
             .clone()
             .ok_or_else(|| CoreError::new(codes::THREAD_NOT_ACTIVE, "There is no active turn"))?;
+        // A racing completion can still report success after the user pressed Stop.
+        self.pause_queue(crate::core::model::QueuePause::Stopped)
+            .await?;
         self.transport
             .request_value(
                 "turn/interrupt",
@@ -2362,35 +2407,6 @@ impl ThreadRuntime {
         Ok(true)
     }
 
-    async fn set_goal(&self, objective: &str) -> CoreResult<ThreadGoal> {
-        if self.read_only {
-            return Err(CoreError::new(
-                codes::THREAD_READ_ONLY,
-                "Sub-agent timelines are read-only",
-            ));
-        }
-        let _guard = self.op.lock().await;
-        self.check_active()?;
-        let response: ThreadGoalSetResponse = self
-            .transport
-            .request(
-                "thread/goal/set",
-                serde_json::to_value(goal_set_params(&self.thread_id, objective))?,
-                Some(GOAL_TIMEOUT),
-            )
-            .await?;
-        let goal = mapping::map_goal(response.goal);
-        let mut state = self.state.lock().await;
-        state.goal = Some(goal.clone());
-        self.emit_state_event(
-            &mut state,
-            ThreadEvent::GoalChanged {
-                goal: Some(goal.clone()),
-            },
-        );
-        Ok(goal)
-    }
-
     async fn clear_goal(&self) -> CoreResult<()> {
         if self.read_only {
             return Err(CoreError::new(
@@ -2410,9 +2426,8 @@ impl ThreadRuntime {
             .await?;
         let mut state = self.state.lock().await;
         state.goal = None;
+        state.resume_goal = None;
         self.emit_state_event(&mut state, ThreadEvent::GoalChanged { goal: None });
-        drop(state);
-        self.release_held_images_locked().await;
         Ok(())
     }
 
@@ -2471,13 +2486,11 @@ impl ThreadRuntime {
         state.last_interrupted = lifecycle.last_interrupted;
         state.last_error = lifecycle.last_error;
         let turn_ended = had_active_turn && state.active_turn_id.is_none();
-        let release_queue = turn_ended
-            && (read
-                .thread
-                .turns()
-                .last()
-                .is_some_and(|turn| state.finish_conversation(turn, &self.gate))
-                || !state.held_images.is_empty());
+        let finished = read
+            .thread
+            .turns()
+            .last()
+            .filter(|turn| turn_ended && state.finish_conversation(turn, &self.gate));
         if turn_ended {
             self.pending_raw.lock().clear();
             state.pending.clear();
@@ -2487,8 +2500,8 @@ impl ThreadRuntime {
         let snapshot = self.build_snapshot(&state);
         self.emit_thread(seq, ThreadEvent::snapshot(snapshot.clone()));
         drop(state);
-        if release_queue {
-            self.drain_queue_locked().await;
+        if let Some(turn) = finished {
+            self.finish_delivery_locked(&turn.status).await;
         }
         Ok(snapshot)
     }
@@ -2732,7 +2745,8 @@ fn state_from_thread(
         last_error: lifecycle.last_error,
         plan_mode_active,
         turn_models: Vec::new(),
-        held_images: Vec::new(),
+        queued_turn: false,
+        resume_goal: None,
         seq: 0,
     }
 }
