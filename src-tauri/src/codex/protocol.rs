@@ -630,6 +630,13 @@ pub enum ThreadItem {
         #[serde(default)]
         duration_ms: Option<i64>,
     },
+    #[serde(rename = "functionCallOutput")]
+    FunctionCallOutput {
+        id: String,
+        name: String,
+        namespace: Option<String>,
+        output: Option<Value>,
+    },
     #[serde(rename = "dynamicToolCall")]
     DynamicToolCall {
         id: String,
@@ -710,6 +717,9 @@ impl ThreadItem {
             Self::UserMessage { content, .. } => content.is_some(),
             Self::AgentMessage { text, .. } | Self::Plan { text, .. } => text.is_some(),
             Self::FileChange { changes, .. } => changes.is_some(),
+            Self::FunctionCallOutput { output, .. } => {
+                matches!(output, Some(Value::String(_) | Value::Array(_)))
+            }
             _ => true,
         }
     }
@@ -722,6 +732,7 @@ impl ThreadItem {
             | Self::CommandExecution { id, .. }
             | Self::FileChange { id, .. }
             | Self::McpToolCall { id, .. }
+            | Self::FunctionCallOutput { id, .. }
             | Self::DynamicToolCall { id, .. }
             | Self::Plan { id, .. }
             | Self::ContextCompaction { id }

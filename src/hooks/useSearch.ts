@@ -19,12 +19,12 @@ export function useSettledQuery(text: string) {
   return !text || settled === text;
 }
 
-export function useThreadMatches(threadId: string | undefined, text: string, offset: number) {
+export function useThreadMatches(threadId: string | undefined, text: string, offset: number, includeTools = false) {
   const ipc = useIpc();
   const ready = useSettledQuery(text);
   return useQuery({
-    queryKey: [...queryKeys.threadMatches(threadId), text, offset],
-    queryFn: () => ipc.threadFind(threadId!, text, offset),
+    queryKey: [...queryKeys.threadMatches(threadId), text, offset, includeTools],
+    queryFn: () => ipc.threadFind(threadId!, text, offset, includeTools),
     enabled: !!threadId && !!text && ready,
     gcTime: 0,
     retry: false,
@@ -38,7 +38,7 @@ export function useFind(threadId: string | undefined) {
   const [index, setIndex] = useState(0);
   const offset = Math.floor(index / FIND_PAGE_SIZE) * FIND_PAGE_SIZE;
   const query = request ? trimSearch(text) : "";
-  const matches = useThreadMatches(threadId, query, offset);
+  const matches = useThreadMatches(threadId, query, offset, true);
   const total = matches.data?.total ?? 0;
   const current = index < total ? index : 0;
   if (matches.data && index !== current) setIndex(current);
@@ -90,7 +90,7 @@ export function useSearchHistory(threadId: string | undefined, live: TimelineIte
   const missing = !!threadId && !!target && (!replica || shortened.has(replica));
   const history = useQuery({
     queryKey: ["search-history", threadId],
-    queryFn: async () => ({ original: byId(live), items: await ipc.threadHistory(threadId!) }),
+    queryFn: async () => ({ original: byId(live), ...await ipc.threadHistory(threadId!) }),
     enabled: missing,
     retry: false,
     gcTime: 0,
@@ -104,6 +104,7 @@ export function useSearchHistory(threadId: string | undefined, live: TimelineIte
   const unchanged = replica && (!history.data || history.data.original.get(itemKey(replica)) === replica);
   return {
     items,
+    turns: history.data?.turns,
     waiting: missing && history.isPending,
     failed: missing && history.isError,
     retry: history.refetch,

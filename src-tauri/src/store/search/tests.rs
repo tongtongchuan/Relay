@@ -76,6 +76,7 @@ fn sample(id: &str, text: &str) -> HistorySnapshot {
     .into_iter()
     .enumerate()
     .map(|(n, kind)| TimelineItem {
+        phase: None,
         id: n.to_string(),
         turn_id: Some("turn".into()),
         created_at: 1,
@@ -279,6 +280,7 @@ fn search_workload() {
         }
         let mut cut = sample(&session.thread_id, "");
         cut.items = (0..100).map(|i| TimelineItem {
+        phase: None,
             id: i.to_string(), turn_id: Some("t".into()), created_at: i,
             kind: TimelineItemKind::AssistantMessage {text:format!("整理季度会议纪要及 **Relay** notes 第 {n} 组 / 第 {i} 条，待办 2026_12-27.md")},
         }).collect();

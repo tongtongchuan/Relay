@@ -75,6 +75,8 @@ export type {
   ThreadOptions_Serialize as ThreadOptions,
   ThreadOptionsUpdate_Serialize as ThreadOptionsUpdate,
   ThreadSnapshot_Serialize as ThreadSnapshot,
+  TimelineHistory_Serialize as TimelineHistory,
+  TurnBoundary_Serialize as TurnBoundary,
   TimelineItem_Serialize as TimelineItem,
   TimelineItemKind_Serialize as TimelineItemKind,
   UpdateCheckResult_Serialize as UpdateCheckResult,

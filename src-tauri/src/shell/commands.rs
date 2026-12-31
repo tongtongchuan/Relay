@@ -10,13 +10,14 @@ use uuid::Uuid;
 
 use crate::core::attachments::{MAX_ATTACHMENT_BYTES, check_size};
 use crate::core::errors::{CoreError, CoreResult, codes};
+use crate::core::history::TimelineHistory;
 use crate::core::model::{
     AppInfo, AppSettings, Attachment, CodexDefaults, CodexProbe, CollaborationModeInfo,
     ConversationTarget, DeliveryIntent, Draft, DraftInput, FileSearchResult, ForkPoint, ModelInfo,
     PendingResponse, Project, ProjectAddResult, ProjectSettingsUpdate, QueuedMessage, ReadingState,
     ReferenceSnapshot, SendOutcome, Session, SessionLocation, SessionScope, SessionSummary,
     SettingsUpdate, SidebarChange, SubmissionId, ThreadGoal, ThreadOptions, ThreadOptionsUpdate,
-    ThreadSnapshot, TimelineItem, UpdateCheckResult,
+    ThreadSnapshot, UpdateCheckResult,
 };
 use crate::core::model::{DeliveryReceipt, QueueContext, ReceiptAction, ReceiptOutcome};
 use crate::core::search::{FindPage, SearchAction, SearchPage, SearchRequest};
@@ -215,8 +216,12 @@ pub async fn thread_find(
     thread_id: String,
     query: String,
     offset: u32,
+    include_tools: bool,
 ) -> CoreResult<FindPage> {
-    state.core.find_in_thread(&thread_id, &query, offset).await
+    state
+        .core
+        .find_matches(&thread_id, &query, offset, include_tools)
+        .await
 }
 
 #[tauri::command]
@@ -250,15 +255,15 @@ pub fn reference_links(
 pub async fn thread_history(
     state: State<'_, AppState>,
     thread_id: String,
-) -> CoreResult<Vec<TimelineItem>> {
-    Ok(state.core.read_history(&thread_id).await?.items)
+) -> CoreResult<TimelineHistory> {
+    Ok(state.core.read_history(&thread_id).await?.into())
 }
 
 #[tauri::command]
 pub async fn thread_read_archived(
     state: State<'_, AppState>,
     thread_id: String,
-) -> CoreResult<Vec<TimelineItem>> {
+) -> CoreResult<TimelineHistory> {
     state.core.read_archived_thread(&thread_id).await
 }
 

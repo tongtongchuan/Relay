@@ -126,6 +126,9 @@ pub enum ThreadEvent {
     Snapshot {
         snapshot: Box<ThreadSnapshot>,
     },
+    TurnUpdated {
+        turn: super::history::TurnBoundary,
+    },
     TimelineItemUpsert {
         item: TimelineItem,
     },

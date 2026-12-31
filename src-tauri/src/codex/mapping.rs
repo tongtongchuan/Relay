@@ -62,6 +62,10 @@ pub enum MappedThreadEvent {
     },
     TurnStarted(Turn),
     TurnCompleted(Turn),
+    TurnDiff {
+        turn_id: String,
+        diff: String,
+    },
     PlanUpdated {
         turn_id: String,
         text: String,
@@ -261,6 +265,10 @@ pub fn map_item(turn_id: &str, item: &ThreadItem, created_at: i64) -> TimelineIt
         id: item.id().to_string(),
         turn_id: Some(turn_id.to_string()),
         created_at,
+        phase: match item {
+            ThreadItem::AgentMessage { phase, .. } => phase.clone(),
+            _ => None,
+        },
         kind: map_item_kind(item),
     }
 }
@@ -377,8 +385,32 @@ fn map_item_kind(item: &ThreadItem) -> TimelineItemKind {
             status: status.clone(),
             result_json: result
                 .as_ref()
-                .and_then(|value| serde_json::to_string(value).ok()),
+                .and_then(|value| serde_json::to_string_pretty(value).ok()),
             error: error.as_ref().map(|value| value.message.clone()),
+        },
+        ThreadItem::FunctionCallOutput {
+            name,
+            namespace,
+            output,
+            ..
+        } => TimelineItemKind::DynamicToolCall {
+            tool: name.clone(),
+            namespace: namespace.clone(),
+            arguments_json: String::new(),
+            status: "completed".into(),
+            output_json: match output {
+                Some(Value::String(text)) => Some(text.clone()),
+                Some(Value::Array(parts)) => Some(
+                    parts
+                        .iter()
+                        .filter(|part| part["type"] == "input_text")
+                        .filter_map(|part| part["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                _ => None,
+            },
+            success: None,
         },
         ThreadItem::DynamicToolCall {
             tool,
@@ -395,7 +427,7 @@ fn map_item_kind(item: &ThreadItem) -> TimelineItemKind {
             status: status.clone(),
             output_json: content_items
                 .as_ref()
-                .and_then(|value| serde_json::to_string(value).ok()),
+                .and_then(|value| serde_json::to_string_pretty(value).ok()),
             success: *success,
         },
         ThreadItem::Plan { text, .. } => TimelineItemKind::Plan {
@@ -418,18 +450,29 @@ fn map_item_kind(item: &ThreadItem) -> TimelineItemKind {
             prompt: prompt.clone(),
             model: model.clone(),
             reasoning_effort: reasoning_effort.clone(),
-            agents: agents_states
-                .iter()
-                .map(|(thread_id, state)| SubAgentState {
-                    thread_id: thread_id.clone(),
-                    status: state.status.clone(),
-                    message: state.message.clone(),
-                })
-                .collect(),
+            agents: {
+                receiver_thread_ids
+                    .iter()
+                    .chain(agents_states.keys())
+                    .filter(|id| !id.is_empty())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .map(|id| {
+                        let state = agents_states.get(id);
+                        SubAgentState {
+                            name: None,
+                            thread_id: id.clone(),
+                            status: state.map(|s| s.status.clone()).unwrap_or_default(),
+                            message: state.and_then(|s| s.message.clone()),
+                        }
+                    })
+                    .collect()
+            },
         },
         ThreadItem::SubAgentActivity {
             kind,
             agent_thread_id,
+            agent_path,
             model,
             reasoning_effort,
             ..
@@ -441,6 +484,7 @@ fn map_item_kind(item: &ThreadItem) -> TimelineItemKind {
             model: model.clone(),
             reasoning_effort: reasoning_effort.clone(),
             agents: vec![SubAgentState {
+                name: agent_path.clone(),
                 thread_id: agent_thread_id.clone(),
                 status: kind.clone(),
                 message: None,
@@ -453,7 +497,7 @@ fn map_item_kind(item: &ThreadItem) -> TimelineItemKind {
             status: "completed".to_string(),
             result_json: results
                 .as_ref()
-                .and_then(|value| serde_json::to_string(value).ok()),
+                .and_then(|value| serde_json::to_string_pretty(value).ok()),
             error: None,
         },
         ThreadItem::ImageView { path, .. } => TimelineItemKind::Image { path: path.clone() },
@@ -595,6 +639,18 @@ pub fn map_notification(method: &str, params: &Value) -> CoreResult<MappedThread
         return map_history_update(update, params);
     }
     Ok(match method {
+        // This aggregate is not replayed by thread/read. Keep it on the
+        // ordered control stream, outside the replaceable history updates.
+        "turn/diff/updated" => {
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Params {
+                turn_id: String,
+                diff: String,
+            }
+            let Params { turn_id, diff } = serde_json::from_value(params.clone())?;
+            MappedThreadEvent::TurnDiff { turn_id, diff }
+        }
         "turn/started" => {
             let notification: TurnNotification = serde_json::from_value(params.clone())?;
             MappedThreadEvent::TurnStarted(notification.turn)

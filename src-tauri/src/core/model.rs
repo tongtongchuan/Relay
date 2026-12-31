@@ -411,6 +411,7 @@ pub enum ReferenceAuthor {
     User,
     Assistant,
     Plan,
+    Tool,
 }
 
 impl ReferenceAuthor {
@@ -419,6 +420,7 @@ impl ReferenceAuthor {
             Self::User => "user",
             Self::Assistant => "assistant",
             Self::Plan => "plan",
+            Self::Tool => "tool",
         }
     }
 }
@@ -839,6 +841,8 @@ pub struct FileDiff {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct SubAgentState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub thread_id: String,
     pub status: String,
     pub message: Option<String>,
@@ -913,6 +917,9 @@ pub enum TimelineItemKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct TimelineItem {
+    /// Assistant message phase as emitted by Codex. Older models omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
     pub id: String,
     pub turn_id: Option<String>,
     pub created_at: i64,
@@ -1061,6 +1068,7 @@ pub struct ThreadSnapshot {
     pub codex_approval_preset: Option<ApprovalPreset>,
     pub goal: Option<ThreadGoal>,
     pub items: Vec<TimelineItem>,
+    pub turns: Vec<super::history::TurnBoundary>,
     pub pending_requests: Vec<PendingRequest>,
     pub queue: Vec<QueuedMessage>,
     pub active_turn_id: Option<String>,

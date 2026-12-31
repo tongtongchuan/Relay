@@ -145,6 +145,7 @@ export function makeSnapshot(overrides: Partial<ThreadSnapshot> = {}): ThreadSna
     codexApprovalPreset: null,
     goal: null,
     items: [],
+    turns: [],
     pendingRequests: [],
     queue: [],
     activeTurnId: null,
@@ -210,7 +211,7 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
     })),
     draftsClear: vi.fn(async () => undefined),
     threadOpen: vi.fn(async () => makeSnapshot()),
-    threadHistory: vi.fn(async () => []),
+    threadHistory: vi.fn(async () => ({ items: [], turns: [] })),
     referenceMessages: vi.fn(async () => []),
     referenceLinks: vi.fn(async () => []),
     referencePreview: vi.fn<RelayIpc["referencePreview"]>(async ({ text, references = [] }) =>
@@ -218,7 +219,7 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
     threadFind: vi.fn(async () => ({ total: 0, hits: [] })),
     searchConversations: vi.fn(async () => ({ groups: [], pending: 0, failed: 0, paused: false, hasMore: false })),
     searchIndex: vi.fn(async () => undefined),
-    threadReadArchived: vi.fn(async () => []),
+    threadReadArchived: vi.fn(async () => ({ items: [], turns: [] })),
     threadExport: vi.fn(async () => true),
     threadStart: vi.fn<RelayIpc["threadStart"]>(async (target) => {
       if (target.kind === "newIndependent") return makeSnapshot({ projectId: null, directoryId: 1 });

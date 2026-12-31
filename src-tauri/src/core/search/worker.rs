@@ -4,6 +4,8 @@ use super::{FindPage, SearchAction, SearchPage, SearchRequest, SearchText, fold}
 use crate::core::RelayCore;
 use crate::core::errors::{CoreError, CoreResult};
 use crate::core::events::{CoreEvent, NotificationKind, ThreadEvent};
+use crate::core::history::HistorySnapshot;
+use crate::core::model::TimelineItemKind;
 use crate::store::Store;
 
 #[derive(Default)]
@@ -101,6 +103,16 @@ impl RelayCore {
     }
 
     pub async fn find_in_thread(&self, id: &str, query: &str, offset: u32) -> CoreResult<FindPage> {
+        self.find_matches(id, query, offset, true).await
+    }
+
+    pub(crate) async fn find_matches(
+        &self,
+        id: &str,
+        query: &str,
+        offset: u32,
+        include_tools: bool,
+    ) -> CoreResult<FindPage> {
         let session = self.visible_session(id)?;
         if session.missing {
             return Err(CoreError::not_found("Thread", id));
@@ -112,28 +124,16 @@ impl RelayCore {
         let offset = offset as usize;
         // Find remains usable during a rebuild. Live reads also cover new text
         // since the last completed turn, without indexing token deltas.
-        let page = if !self.runtime.search_is_running(id).await
+        let page = if !include_tools
+            && !self.runtime.search_is_running(id).await
             && let Ok(Some(page)) = self.store.indexed_hits(id, &needle, offset)
         {
             page
         } else {
             let history = self.read_history(id).await?;
-            tokio::task::spawn_blocking(move || {
-                let mut page = FindPage::default();
-                for part in history.fragments() {
-                    SearchText {
-                        turn_id: part.turn_id,
-                        item_id: part.item_id,
-                        attachment_index: part.attachment_index,
-                        display: &part.display,
-                        folded: &fold(&part.display),
-                    }
-                    .collect_hits(&needle, offset, &mut page, false);
-                }
-                page
-            })
-            .await
-            .map_err(|_| CoreError::internal("Find interrupted"))?
+            tokio::task::spawn_blocking(move || find_page(&history, &needle, offset, include_tools))
+                .await
+                .map_err(|_| CoreError::internal("Find interrupted"))?
         };
         let current = self.visible_session(id)?;
         if current.missing || current.archived_at != session.archived_at {
@@ -141,4 +141,58 @@ impl RelayCore {
         }
         Ok(page)
     }
+}
+
+// Local Find walks outputs in item order. They never enter fragments(),
+// SQLite, the global Matches expansion, or the cross-thread quote picker.
+fn find_page(
+    history: &HistorySnapshot,
+    needle: &str,
+    offset: usize,
+    include_tools: bool,
+) -> FindPage {
+    let mut page = FindPage::default();
+    let mut fragments = history.fragments().into_iter().peekable();
+    for (index, item) in history.items.iter().enumerate() {
+        let Some(turn_id) = item.turn_id.as_deref() else {
+            continue;
+        };
+        let mut collect = |display: &str, attachment_index| {
+            SearchText {
+                turn_id,
+                item_id: &item.id,
+                attachment_index,
+                display,
+                folded: &fold(display),
+            }
+            .collect_hits(needle, offset, &mut page, false);
+        };
+        while let Some(part) = fragments.next_if(|part| part.item_index == index) {
+            collect(&part.display, part.attachment_index);
+        }
+        if include_tools {
+            match &item.kind {
+                TimelineItemKind::CommandExecution {
+                    output: Some(text), ..
+                }
+                | TimelineItemKind::DynamicToolCall {
+                    output_json: Some(text),
+                    ..
+                } => collect(text, None),
+                TimelineItemKind::McpToolCall {
+                    result_json, error, ..
+                } => {
+                    let text = [result_json.as_deref(), error.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .filter(|value| !value.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    collect(&text, None);
+                }
+                _ => {}
+            }
+        }
+    }
+    page
 }

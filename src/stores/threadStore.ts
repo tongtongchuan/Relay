@@ -64,6 +64,12 @@ function applyToSnapshot(snapshot: ThreadSnapshot, event: ThreadEvent, seq: numb
   switch (event.type) {
     case "snapshot":
       return { ...event.snapshot, seq };
+    case "turnUpdated": {
+      const turns = snapshot.turns.some((turn) => turn.id === event.turn.id)
+        ? snapshot.turns.map((turn) => turn.id === event.turn.id ? event.turn : turn)
+        : [...snapshot.turns, event.turn];
+      return { ...snapshot, turns, seq };
+    }
     case "timelineItemUpsert": {
       const index = snapshot.items.findIndex((item) => item.id === event.item.id);
       const items =

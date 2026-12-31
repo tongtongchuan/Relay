@@ -1,7 +1,8 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useTimelineRows } from "./useTimelineRows";
 import { useSearchHistory } from "./useSearch";
 import { useI18n } from "../i18n";
-import type { SearchHit, ItemPosition, ReadingState, TimelineItem } from "../lib/ipc";
+import type { SearchHit, ItemPosition, ReadingState, TimelineItem, TurnBoundary } from "../lib/ipc";
 import { useIpc } from "../lib/ipc/context";
 import { useAppStore } from "../stores/appStore";
 import { useThreadStore } from "../stores/threadStore";
@@ -48,7 +49,8 @@ function visible(node: HTMLElement) {
 
 // Reset positioning for a visit without remounting pending answers and cards.
 export function useTimelinePosition(
-  visit: TimelineVisit | undefined, replicaItems: TimelineItem[], activeTurnId: string | null, findHit?: SearchHit,
+  visit: TimelineVisit | undefined, replicaItems: TimelineItem[], turns: TurnBoundary[],
+  activeTurnId: string | null, findHit?: SearchHit,
 ) {
   const { t } = useI18n();
   const ipc = useIpc();
@@ -97,8 +99,10 @@ export function useTimelinePosition(
   const { items, waiting, loadBody } = history;
   const target = anchor ? positionIndex(items, anchor) : -1;
   const jump = scroll.searched ? findHit : initial.jump;
-  const highlight = jump && jump !== "bottom" ? target : -1;
-  const hit = jump && jump !== "bottom" && isSearchHit(jump) ? jump : undefined;
+  const reveal = jump && jump !== "bottom" ? jump : undefined;
+  const { rows: layout, folded, toggle } = useTimelineRows(items, turns, history.turns, activeTurnId, target, reveal);
+  const highlight = reveal ? target : -1;
+  const hit = reveal && isSearchHit(reveal) ? reveal : undefined;
   // Keep only the boundary actually seen in this visit. Manual read and
   // subsequent replies must never resurrect an old saved divider.
   const [seen, setSeen] = useState<{ visit: typeof initial; first: ItemPosition; last: ItemPosition }>();
@@ -133,12 +137,12 @@ export function useTimelinePosition(
     const top = () => node.getBoundingClientRect().top;
 
     const remember = () => {
-      if (!threadId || !items.length || !node.clientHeight) return;
+      if (!threadId || !layout.length || !node.clientHeight) return;
       const bottom = following.current;
       let index = 0;
       if (!bottom) {
         // The first intersecting row, including the partially visible one.
-        let high = items.length - 1;
+        let high = layout.length - 1;
         const edge = top();
         while (index < high) {
           const mid = (index + high) >>> 1;
@@ -146,7 +150,7 @@ export function useTimelinePosition(
           else high = mid;
         }
       }
-      const latestVisible = bottom || rows[items.length - 1].getBoundingClientRect().bottom <= top() + node.clientHeight;
+      const latestVisible = bottom || rows[layout.length - 1].getBoundingClientRect().bottom <= top() + node.clientHeight;
       const replica = useThreadStore.getState().threads[threadId];
       const read = latestVisible && !archived && !activeTurnId && visible(node)
         && !replica?.needsResync && (!replica || replica.snapshot.items === replicaItems)
@@ -156,8 +160,8 @@ export function useTimelinePosition(
       if (read && first && latest) setSeen({ visit: initial, first, last: latest });
       updateReading(ipc, threadId, {
         atBottom: bottom,
-        anchor: bottom ? null : itemPosition(items[index]),
-        anchorIndex: bottom ? null : index,
+        anchor: bottom ? null : itemPosition(items[layout[index].index]),
+        anchorIndex: bottom ? null : layout[index].index,
         offset: bottom ? 0 : Math.round(rows[index].getBoundingClientRect().top - top()),
         ...(read ? { autoUnread: false, firstUnread: undefined, lastRead: latest } : {}),
       }, initial.reading, !read || !automatic);
@@ -168,7 +172,8 @@ export function useTimelinePosition(
       if (following.current) {
         node.scrollTop = node.scrollHeight;
       } else if (restoring.current && anchor && items.length) {
-        const index = target >= 0 ? target : nearest(items, anchor, initial.index);
+        const original = target >= 0 ? target : nearest(items, anchor, initial.index);
+        const index = layout.findIndex((row) => row.index === (folded.get(original) ?? original));
         if (target < 0 && !warned.current) {
           warned.current = true;
           useAppStore.getState().showToast(t("timeline.positionMissing"));
@@ -176,9 +181,14 @@ export function useTimelinePosition(
         const mark = rows[index].querySelector("mark");
         // The same ID can refer to a summary. Check the rendered occurrence
         // because Markdown source offsets differ from visible text offsets.
-        if (hit && target >= 0 && !mark && loadBody) {
+        if (hit && target >= 0 && !folded.has(target) && !mark && loadBody) {
           loadBody();
           return;
+        }
+        const output = mark?.closest<HTMLElement>("[data-tool-output]");
+        if (mark && output) {
+          output.scrollTop += mark.getBoundingClientRect().top - output.getBoundingClientRect().top - 32;
+          output.scrollLeft += mark.getBoundingClientRect().left - output.getBoundingClientRect().left - 24;
         }
         const offset = mark ? Math.round(node.clientHeight * 0.3) : target >= 0 && !findHit ? initial.offset : 20;
         node.scrollTop += (mark ?? rows[index]).getBoundingClientRect().top - top() - offset;
@@ -219,7 +229,7 @@ export function useTimelinePosition(
       window.removeEventListener("focus", remember);
       document.removeEventListener("visibilitychange", remember);
     };
-  }, [items, anchor, findHit, hit, waiting, loadBody, replicaItems, activeTurnId, threadId, archived, ipc, initial, target, automatic, pendingDivider, needsResync, dialogs, t]);
+  }, [items, layout, folded, anchor, findHit, hit, waiting, loadBody, replicaItems, activeTurnId, threadId, archived, ipc, initial, target, automatic, pendingDivider, needsResync, dialogs, t]);
 
   const scrollToLatest = () => {
     const node = scrollerRef.current;
@@ -232,5 +242,6 @@ export function useTimelinePosition(
     setScroll((prev) => ({ ...prev, showLatest: false }));
   };
 
-  return { history, hit, scrollerRef, showLatest, scrollToLatest, highlight, divider, automatic };
+  return { history, layout, toggle, reveal, hit, scrollerRef, showLatest, scrollToLatest, highlight,
+    divider: folded.get(divider) ?? divider, automatic };
 }

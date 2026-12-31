@@ -551,6 +551,7 @@ async fn archived_history_reads_all_turns_without_resuming_or_enabling_writes() 
     let before = std::fs::read_to_string(&log).unwrap();
     let history = core.read_archived_thread(&id).await.unwrap();
     let messages: Vec<_> = history
+        .items
         .iter()
         .filter_map(|item| match &item.kind {
             TimelineItemKind::UserMessage { text, .. }
@@ -615,7 +616,7 @@ async fn archived_history_reads_all_turns_without_resuming_or_enabling_writes() 
     );
     core.unarchive_thread(&id).await.unwrap();
     let restored = core.open_thread(&id).await.unwrap();
-    assert_eq!(restored.items, history);
+    assert_eq!(restored.items, history.items);
     assert!(!restored.read_only);
     core.shutdown().await.unwrap();
 }
@@ -5623,7 +5624,7 @@ async fn independent_history_preserves_reading_state_even_without_a_working_dire
         assert_eq!(history.fragments()[0].display, "独立会话");
         if archived {
             assert_eq!(
-                h.core.read_archived_thread(id).await.unwrap(),
+                h.core.read_archived_thread(id).await.unwrap().items,
                 history.items
             );
         }
@@ -5709,7 +5710,10 @@ async fn history_pages_without_opening_and_rejects_gaps_and_invisible_sessions()
         }
     }
     core.archive_thread(&id).await.unwrap();
-    assert_eq!(core.read_archived_thread(&id).await.unwrap(), loaded.items);
+    assert_eq!(
+        core.read_archived_thread(&id).await.unwrap().items,
+        loaded.items
+    );
     thread["archived"] = true.into();
     thread["turns"].as_array_mut().unwrap().truncate(40);
     for mode in ["missing", "empty", "cycle", "failure", "shrinking"] {
@@ -7258,5 +7262,64 @@ async fn missing_thread_recovers_draft_held_copy_and_queue_without_replacing_cur
         ["unsent", "rejected", "queued"]
     );
     assert_eq!(retained[2].input.attachments, [file]);
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn timeline_keeps_latest_diff_phase_and_private_outputs_across_resync() {
+    let (h, dir) = harness("timeline_outputs").await;
+    let project = add_project(&h.core, &dir).await;
+    let mut events = h.core.subscribe_events();
+    let id = h
+        .core
+        .start_thread(&ConversationTarget::project(project.id), message("inspect"))
+        .await
+        .unwrap()
+        .thread_id;
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+    let snapshot = h.core.resync_thread(&id).await.unwrap();
+    let turn = &snapshot.turns[0];
+    assert_eq!(turn.diff.as_deref(), Some("+latest"));
+    assert_eq!(turn.duration_ms, Some(154000));
+    assert_eq!(turn.status, "completed");
+    assert_eq!(snapshot.items[1].phase.as_deref(), Some("commentary"));
+    assert_eq!(
+        snapshot.items.last().unwrap().phase.as_deref(),
+        Some("final_answer")
+    );
+    let TimelineItemKind::SubAgentActivity { agents, .. } = &snapshot.items[7].kind else {
+        panic!("missing activity");
+    };
+    assert_eq!(agents.len(), 2);
+    assert_eq!(agents[0].message.as_deref(), Some("OK"));
+    assert_eq!(agents[1].thread_id, "z");
+    let hits = h.core.find_in_thread(&id, "e340", 0).await.unwrap();
+    assert_eq!(
+        hits.hits
+            .iter()
+            .map(|h| h.item_id.as_str())
+            .collect::<Vec<_>>(),
+        ["cmd", "mcp", "error", "dyn", "out"]
+    );
+    assert_eq!(hits.hits[0].start, 2);
+    assert_eq!(
+        h.core
+            .find_in_thread(&id, "forbidden", 0)
+            .await
+            .unwrap()
+            .total,
+        0
+    );
+    let cut = h.core.read_history(&id).await.unwrap();
+    assert!(
+        cut.fragments()
+            .iter()
+            .all(|part| !part.display.contains("E340"))
+    );
+    assert!(
+        cut.reference_messages(None)
+            .iter()
+            .all(|part| !part.text.contains("E340"))
+    );
     h.core.shutdown().await.unwrap();
 }

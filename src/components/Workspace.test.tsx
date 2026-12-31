@@ -328,7 +328,7 @@ describe("Workspace", () => {
     ];
     const ipc = createMockIpc({
       sessionsList: vi.fn(async () => [current]),
-      threadReadArchived: vi.fn(async () => history),
+      threadReadArchived: vi.fn(async () => ({ items: history, turns: [] })),
       threadUnarchive: vi.fn(async () => { current = summary; return summary.session; }),
     });
     useAppStore.setState({ activeProjectId: 1, sidebarLayout: { ...sampleSettings.sidebarLayout, collapsedProjects: [1] } });
@@ -363,9 +363,9 @@ describe("Workspace", () => {
     const archived = { ...summary, session: { ...summary.session, archivedAt: 1000 } };
     const ipc = createMockIpc({
       sessionsList: vi.fn(async () => [archived]),
-      threadReadArchived: vi.fn<() => Promise<TimelineItem[]>>()
+      threadReadArchived: vi.fn<RelayIpc["threadReadArchived"]>()
         .mockRejectedValueOnce(new Error("Read failed"))
-        .mockResolvedValueOnce([]),
+        .mockResolvedValueOnce({ items: [], turns: [] }),
     });
     useThreadStore.getState().upsertSnapshot(makeSnapshot());
     useAppStore.setState({ activeProjectId: 1 });
@@ -402,7 +402,12 @@ describe("Workspace", () => {
         }),
       ),
     });
-    useThreadStore.getState().upsertSnapshot(makeSnapshot({ threadId: "thread-1" }));
+    useThreadStore.getState().upsertSnapshot(makeSnapshot({ threadId: "thread-1", items: [{
+      id: "task", turnId: "t", createdAt: 1,
+      kind: { type: "subAgentActivity", childThreadId: "child-1", tool: "spawnAgent", prompt: "Inspect tests",
+        model: null, reasoningEffort: null, status: "completed",
+        agents: [{ threadId: "child-1", name: "Tester", message: "Nothing to fix", status: "completed" }] },
+    }] }));
     useAppStore.setState({
       activeProjectId: 1,
       activeThreadId: "thread-1",
@@ -412,6 +417,9 @@ describe("Workspace", () => {
 
     expect(await screen.findByText("Subagent result")).toBeInTheDocument();
     expect(screen.getByText("Read-only subagent")).toBeInTheDocument();
+    expect(screen.getByText("Tester · completed")).toBeVisible();
+    expect(screen.getByText(/Inspect tests/)).toBeVisible();
+    expect(screen.getByText("Nothing to fix")).toBeVisible();
     expect(screen.queryByRole("textbox", { name: "Message Codex…" })).not.toBeInTheDocument();
     expect(ipc.subagentOpen).toHaveBeenCalledWith("thread-1", "child-1");
   });

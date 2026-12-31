@@ -38,7 +38,7 @@ use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::{
     AppNotification, CoreEvent, CoreEventSink, NotificationKind, ThreadEvent,
 };
-use crate::core::history::temporary_plan_id;
+use crate::core::history::{ResolvedRequest, temporary_plan_id};
 use crate::core::model::{
     ApprovalPreset, Attachment, CodexDefaults, ConversationTarget, DeliveryIntent, Draft,
     DraftInput, ModelInfo, PendingRequest, PendingRequestKind, PendingResponse, Project,
@@ -1156,7 +1156,7 @@ impl RuntimeService {
             ));
         }
 
-        let runtime_state = state_from_thread(
+        let mut runtime_state = state_from_thread(
             &thread,
             options,
             thread.model.clone(),
@@ -1165,6 +1165,7 @@ impl RuntimeService {
             Vec::new(),
             false,
         );
+        runtime_state.title = thread.agent_nickname.or(thread.name).or(thread.agent_role);
         open.register(transport, runtime_state, &location).await
     }
 
@@ -1568,6 +1569,7 @@ impl ThreadRuntime {
             codex_approval_preset: state.codex_approval_preset,
             goal: state.goal.clone(),
             items: state.items.clone(),
+            turns: state.history.turns.clone(),
             pending_requests: state.pending.clone(),
             queue: state.queue.clone(),
             active_turn_id: state.active_turn_id.clone(),
@@ -1675,7 +1677,13 @@ impl ThreadRuntime {
             } else if existing.created_at != 0 && existing.created_at != turn_start {
                 item.created_at = existing.created_at;
             }
-            if existing.kind == item.kind && existing.created_at == item.created_at {
+            if item.phase.is_none() {
+                item.phase.clone_from(&existing.phase);
+            }
+            if existing.kind == item.kind
+                && existing.created_at == item.created_at
+                && existing.phase == item.phase
+            {
                 return false;
             }
             if item.turn_id.is_none() {
@@ -1928,6 +1936,7 @@ impl ThreadRuntime {
                             ReasoningPart::Content => content.push_str(&delta),
                         }
                         let item = TimelineItem {
+                            phase: None,
                             id: item_id,
                             turn_id: Some(turn_id),
                             created_at: mapping::now_ms(),
@@ -1954,6 +1963,7 @@ impl ThreadRuntime {
                     .map(|item| item.created_at)
                     .unwrap_or_else(mapping::now_ms);
                 let item = TimelineItem {
+                    phase: None,
                     id: item_id,
                     turn_id: Some(turn_id),
                     created_at,
@@ -1963,6 +1973,22 @@ impl ThreadRuntime {
                     },
                 };
                 self.upsert_item(&mut state, item);
+            }
+            MappedThreadEvent::TurnDiff { turn_id, diff } => {
+                let mut state = self.state.lock().await;
+                if let Some(turn) = state
+                    .history
+                    .turns
+                    .iter_mut()
+                    .rev()
+                    .find(|t| t.id == turn_id)
+                {
+                    turn.diff = Some(diff);
+                    if turn.status != "inProgress" {
+                        let turn = turn.clone();
+                        self.emit_state_event(&mut state, ThreadEvent::TurnUpdated { turn });
+                    }
+                }
             }
             MappedThreadEvent::TurnStarted(turn) => {
                 self.record_turn_start_locked(&turn, None).await;
@@ -1982,6 +2008,7 @@ impl ThreadRuntime {
                     return;
                 }
                 let item = TimelineItem {
+                    phase: None,
                     id,
                     created_at: state.history.turn_start(&turn_id),
                     turn_id: Some(turn_id),
@@ -2095,6 +2122,7 @@ impl ThreadRuntime {
                             .unwrap_or_else(|| mapping::now_ms().to_string())
                     );
                     let item = TimelineItem {
+                        phase: None,
                         id,
                         turn_id,
                         created_at: mapping::now_ms(),
@@ -2141,6 +2169,9 @@ impl ThreadRuntime {
                 return;
             }
             state.history.record(&turn);
+            if let Some(turn) = state.history.turns.last().cloned() {
+                self.emit_state_event(&mut state, ThreadEvent::TurnUpdated { turn });
+            }
             let mut order = HashMap::new();
             for (rank, item) in final_items.into_iter().enumerate() {
                 order.insert(item.id.clone(), rank);
@@ -2333,17 +2364,46 @@ impl ThreadRuntime {
     async fn remove_pending_locked(&self, request_id: &str) {
         self.pending_raw.lock().remove(request_id);
         let mut state = self.state.lock().await;
-        let before = state.pending.len();
-        state
+        self.resolve_request(&mut state, request_id);
+    }
+
+    fn resolve_request(&self, state: &mut RuntimeState, request_id: &str) {
+        if let Some(index) = state
             .pending
-            .retain(|pending| pending.request_id != request_id);
-        if state.pending.len() != before {
+            .iter()
+            .position(|p| p.request_id == request_id)
+        {
+            let request = state.pending.remove(index);
+            let (id, category) = match request.kind {
+                PendingRequestKind::UserInput { turn_id, .. } => {
+                    (Some(turn_id), ResolvedRequest::UserInput)
+                }
+                PendingRequestKind::McpElicitation { .. } => {
+                    (state.active_turn_id.clone(), ResolvedRequest::Elicitation)
+                }
+                PendingRequestKind::CommandApproval { turn_id, .. }
+                | PendingRequestKind::FileChangeApproval { turn_id, .. }
+                | PendingRequestKind::PermissionsApproval { turn_id, .. } => {
+                    (Some(turn_id), ResolvedRequest::Approval)
+                }
+            };
+            if let Some(turn) = state
+                .history
+                .turns
+                .iter_mut()
+                .rev()
+                .find(|t| Some(&t.id) == id.as_ref())
+            {
+                turn.resolved.push(category);
+                let turn = turn.clone();
+                self.emit_state_event(state, ThreadEvent::TurnUpdated { turn });
+            }
             let pending_requests = state.pending.clone();
             self.emit_state_event(
-                &mut state,
+                state,
                 ThreadEvent::PendingRequestsChanged { pending_requests },
             );
-            self.recompute_pending_status(&mut state);
+            self.recompute_pending_status(state);
         }
     }
 
@@ -2591,6 +2651,7 @@ impl ThreadRuntime {
         state.items = mapping::map_history(&read.thread);
         let mut history = history::HistoryState::from_thread(&read.thread);
         history.gap |= state.history.gap && state.busy();
+        history.retain_live_details(&mut state.history);
         state.history = history;
         if read.thread.name.is_some() {
             state.title = read.thread.name.clone();
@@ -2670,18 +2731,7 @@ impl ThreadRuntime {
         self.pending_raw.lock().remove(request_id);
 
         let mut state = self.state.lock().await;
-        let before = state.pending.len();
-        state
-            .pending
-            .retain(|pending| pending.request_id != request_id);
-        if state.pending.len() != before {
-            let pending_requests = state.pending.clone();
-            self.emit_state_event(
-                &mut state,
-                ThreadEvent::PendingRequestsChanged { pending_requests },
-            );
-            self.recompute_pending_status(&mut state);
-        }
+        self.resolve_request(&mut state, request_id);
         Ok(())
     }
 

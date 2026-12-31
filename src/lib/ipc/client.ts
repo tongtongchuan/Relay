@@ -39,7 +39,7 @@ import type {
   ThreadOptions,
   ThreadOptionsUpdate,
   ThreadSnapshot,
-  TimelineItem,
+  TimelineHistory,
   UpdateCheckResult,
 } from "./types";
 
@@ -72,11 +72,11 @@ export interface RelayIpc {
   referenceMessages(threadId: string): Promise<ReferenceSnapshot[]>;
   referencePreview(input: DraftInput): Promise<string>;
   referenceLinks(threadId: string, clientId: string, text: string): Promise<ReferenceSnapshot[]>;
-  threadHistory(threadId: string): Promise<TimelineItem[]>;
-  threadFind(threadId: string, query: string, offset: number): Promise<FindPage>;
+  threadHistory(threadId: string): Promise<TimelineHistory>;
+  threadFind(threadId: string, query: string, offset: number, includeTools: boolean): Promise<FindPage>;
   searchConversations(request: SearchRequest): Promise<SearchPage>;
   searchIndex(action: SearchAction): Promise<void>;
-  threadReadArchived(threadId: string): Promise<TimelineItem[]>;
+  threadReadArchived(threadId: string): Promise<TimelineHistory>;
   threadExport(threadId: string, options: ExportOptions): Promise<boolean>;
   threadStart(target: ConversationTarget, input: DraftInput, revision: number): Promise<ThreadSnapshot>;
   threadResync(threadId: string): Promise<ThreadSnapshot>;
@@ -165,7 +165,7 @@ export const tauriIpc: RelayIpc = {
   referencePreview: (input) => commands.referencePreview(input),
   referenceLinks: (threadId, clientId, text) => commands.referenceLinks(threadId, clientId, text),
   threadHistory: (threadId) => commands.threadHistory(threadId),
-  threadFind: (threadId, query, offset) => commands.threadFind(threadId, query, offset),
+  threadFind: (threadId, query, offset, includeTools) => commands.threadFind(threadId, query, offset, includeTools),
   searchConversations: (request) => commands.searchConversations(request),
   searchIndex: (action) => voidCommand(commands.searchIndex(action)),
   threadReadArchived: (threadId) => commands.threadReadArchived(threadId),

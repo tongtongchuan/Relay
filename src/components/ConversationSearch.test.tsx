@@ -63,7 +63,7 @@ it("forks through a highlighted reply loaded from earlier history", async () => 
   const recent = { ...item("a", "Later reply"), turnId: "next" };
   const ipc = createMockIpc({
     threadOpen: async () => makeSnapshot({ items: [recent] }),
-    threadHistory: async () => [item("earlier", "会议"), recent],
+    threadHistory: async () => ({ items: [item("earlier", "会议"), recent], turns: [] }),
     threadFind: async () => ({ total: 1, hits: [hit("earlier")] }),
   });
   await openFind(ipc);
@@ -80,7 +80,7 @@ it("forks through a highlighted reply loaded from earlier history", async () => 
 it("loads shortened bodies once, preserving unrelated and subsequent live edits", async () => {
   const ipc = createMockIpc({
     threadOpen: async () => makeSnapshot({ items: [item("a", "short"), item("b", "…"), item("c", "live")] }),
-    threadHistory: vi.fn(async () => [item("a", "short 会议"), item("b", "会**议**"), item("c", "older text")]),
+    threadHistory: vi.fn(async () => ({ items: [item("a", "short 会议"), item("b", "会**议**"), item("c", "older text")], turns: [] })),
     threadFind: async () => ({ total: 2, hits: [hit("a", 5), hit("b")] }),
   });
   await openFind(ipc);
@@ -103,7 +103,7 @@ it("keeps edits that arrived while a global jump was reading full history", asyn
     threadOpen: async () => makeSnapshot({ items: [item("a", "short")] }),
     threadHistory: vi.fn(async () => {
       await blocked.wait;
-      return [item("prefix", "earlier"), item("a", "short 会议 old reply")];
+      return { items: [item("prefix", "earlier"), item("a", "short 会议 old reply")], turns: [] };
     }),
     searchConversations: async () => page({ groups: [{ ...group, first: hit("a", 5) }] }),
   });
@@ -146,7 +146,7 @@ it("batches streamed changes and follows a temporary Plan through replacement an
     subscribe: async (listener) => { emit = listener; return () => undefined; },
     threadOpen: async () => makeSnapshot({ items: [reply], status: "running", activeTurnId: "t" }),
     threadFind: vi.fn(async () => ({ total: hits.length, hits })),
-    threadHistory: async () => [item("a", "short 会议"), plan("plan-t")],
+    threadHistory: async () => ({ items: [item("a", "short 会议"), plan("plan-t")], turns: [] }),
   });
   const container = await openFind(ipc);
   await screen.findByText("No matches");
@@ -222,7 +222,7 @@ it("previews grouped hits without opening, then jumps to an archived table cell 
   const ipc = createMockIpc({
     sessionsList: async (scope) => scope.kind === "project" ? [makeSessionSummary({ session })] : [],
     sessionsGet: vi.fn(async () => session),
-    threadReadArchived: vi.fn(async () => items),
+    threadReadArchived: vi.fn(async () => ({ items, turns: [] })),
     searchConversations: async () => page({ groups: [{ ...group, archived: true }] }),
     threadFind: vi.fn(async () => ({ total: 2, hits: matches.slice(0, 2) })),
   });
@@ -234,6 +234,7 @@ it("previews grouped hits without opening, then jumps to an archived table cell 
   fireEvent.change(dialog.getByRole("textbox"), { target: { value: "会议" } });
   fireEvent.click(await dialog.findByRole("button", { name: "Matches" }));
   await waitFor(() => expect(dialog.getAllByText("会议")).toHaveLength(2));
+  expect(ipc.threadFind).toHaveBeenCalledWith("thread-1", "会议", 0, false);
   expect(ipc.sessionsGet).not.toHaveBeenCalled();
   expect(ipc.threadOpen).not.toHaveBeenCalled();
   expect(ipc.readingSave).not.toHaveBeenCalled();
@@ -255,7 +256,7 @@ it("previews grouped hits without opening, then jumps to an archived table cell 
 it("finds across Markdown, code, collapsed plans and chips, fetching the missing prefix only once", async () => {
   const ipc = createMockIpc({
     threadOpen: async () => makeSnapshot({ items: items.slice(1) }),
-    threadHistory: vi.fn(async () => items),
+    threadHistory: vi.fn(async () => ({ items, turns: [] })),
     threadFind: vi.fn(async () => ({ total: matches.length, hits: matches })),
   });
   const { container } = renderWithProviders(<App />, { ipc });

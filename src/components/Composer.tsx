@@ -73,6 +73,7 @@ function EffortIcon({ level, count }: { level: number; count: number }) {
 
 export interface ComposerHandle {
   addReference: (row: ReferenceSnapshot) => void;
+  appendMessage: (message: DraftInput) => void;
 }
 
 export interface ComposerProps {
@@ -228,7 +229,23 @@ export function Composer({
     setPicker(false);
     textareaRef.current?.focus({ preventScroll: true });
   }
-  useImperativeHandle(ref, () => ({ addReference: (row) => addReferences([row]) }));
+  useImperativeHandle(ref, () => ({
+    addReference: (row) => addReferences([row]),
+    appendMessage(message) {
+      if (referenceDisabled || fetchingDraft) {
+        input.showError(t("reference.draftBusy"));
+        return;
+      }
+      input.dismissError();
+      input.edit((value) => ({
+        text: [value.text, message.text].filter(Boolean).join("\n\n"),
+        attachments: [...value.attachments, ...message.attachments],
+        references: [...(value.references ?? []), ...(message.references ?? [])],
+        selection: undefined,
+      }));
+      textareaRef.current?.focus({ preventScroll: true });
+    },
+  }));
   // Codex would drop images for a text-only model without a word.
   const modelPending = !knownModels || (!options?.model && defaultsPending);
   const textOnly = !modelPending && supportsImages === false;

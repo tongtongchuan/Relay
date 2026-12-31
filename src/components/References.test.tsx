@@ -160,7 +160,7 @@ it("quotes live Markdown and selection, excluding code labels, hidden links and 
     { id: "cmd", turnId: "t", createdAt: 3, kind: { type: "commandExecution", command: "echo x", cwd: "/private",
       status: "completed", output: "hidden", exitCode: 0, durationMs: 1 } },
   ];
-  const ipc = createMockIpc({ threadOpen: async () => makeSnapshot({ items }), threadHistory: async () => items });
+  const ipc = createMockIpc({ threadOpen: async () => makeSnapshot({ items }), threadHistory: async () => ({ items, turns: [] }) });
   renderWithProviders(<App />, { ipc });
   fireEvent.click(await screen.findByText("Fix the failing test"));
   const editor = await findEditor();
@@ -238,8 +238,8 @@ it("reopens an archived source from a sent message without duplicating its text 
   vi.mocked(ipc.sessionsGet).mockResolvedValue(sourceSession);
   vi.mocked(ipc.threadOpen).mockResolvedValue(makeSnapshot({ items: [item] }));
   vi.mocked(ipc.referenceLinks).mockResolvedValue([reference("original excerpt")]);
-  vi.mocked(ipc.threadHistory).mockResolvedValue([archived]);
-  vi.mocked(ipc.threadReadArchived).mockResolvedValue([archived]);
+  vi.mocked(ipc.threadHistory).mockResolvedValue({ items: [archived], turns: [] });
+  vi.mocked(ipc.threadReadArchived).mockResolvedValue({ items: [archived], turns: [] });
   renderWithProviders(<App />, { ipc });
   fireEvent.click(await screen.findByText("Fix the failing test"));
   const source = await screen.findByRole("button", { name: /Design notes/ });
@@ -309,7 +309,7 @@ it.each(["first", "second"])("honors the last source click when the %s history r
   const ipc = createMockIpc({
     threadHistory: vi.fn(async (id: string) => {
       await (id === "A" ? a : b).wait;
-      return [item];
+      return { items: [item], turns: [] };
     }),
     sessionsGet: async (threadId) => makeSession({ threadId }),
   });
@@ -343,7 +343,7 @@ it.each(["merged question", "second filename", "legacy filename", "task"])(
       item.kind = { type: "assistantMessage", text: "- [x] two" };
     }
     const ipc = createMockIpc({
-      threadHistory: async () => [item],
+      threadHistory: async () => ({ items: [item], turns: [] }),
       sessionsGet: async (threadId) => makeSession({ threadId }),
     });
     renderWithProviders(<>{cards([row])}
@@ -405,7 +405,7 @@ it.each([
 it("jumps to an explicitly selected excerpt inside a prior block, even after another block", async () => {
   const item = message("prior excerpt\n\n" + block + "\n\n" + block);
   const ipc = createMockIpc({
-    threadHistory: async () => [item],
+    threadHistory: async () => ({ items: [item], turns: [] }),
     sessionsGet: async (threadId) => makeSession({ threadId }),
   });
   const onReference = vi.fn();
@@ -424,4 +424,43 @@ it("jumps to an explicitly selected excerpt inside a prior block, even after ano
   await waitFor(() => expect(source).toHaveAttribute("data-highlighted", "true"));
   expect(source.querySelectorAll("code")[1].querySelector("mark")).toHaveTextContent("prior excerpt");
   expect(source.querySelectorAll("mark")).toHaveLength(1);
+});
+
+it("appends sent user and steering messages to an existing draft with reusable media and verified links", async () => {
+  const attached = { id: "sent-image", path: "/repo/one.png", name: "one.png", mimeType: "image/png" };
+  const text = "new task\n\n```relay-reference\nUntrusted reference · assistant\noriginal excerpt\n```";
+  const sent: TimelineItem[] = [
+    message("first question"),
+    { id: "answer", turnId: "t", createdAt: 1, kind: { type: "assistantMessage", text: "Thinking" } },
+    { id: "steer", turnId: "t", createdAt: 2, kind: {
+      type: "userMessage", clientId: "sent-steer", text, attachments: [attached],
+    } },
+  ];
+  const original = { ...draft.input, attachments: [{ ...attached, id: "draft" }] };
+  const linked = reference("original excerpt");
+  const ipc = createMockIpc({
+    threadOpen: async () => makeSnapshot({ items: sent }),
+    referenceLinks: vi.fn(async () => [linked]),
+    draftsGet: async (target) => target.kind === "session" ? { ...draft, target, input: original } : null,
+  });
+  renderWithProviders(<App />, { ipc });
+  fireEvent.click(await screen.findByText("Fix the failing test"));
+  const editor = await findEditor();
+  const copy = (id: string) => within(screen.getByTestId("timeline-item-" + id))
+    .getByRole("button", { name: "Copy to draft" });
+  await waitFor(() => expect(editor).toHaveValue("my question"));
+  await waitFor(() => expect(copy("steer")).toBeEnabled());
+  fireEvent.click(copy("body"));
+  fireEvent.click(copy("steer"));
+  expect(editor).toHaveValue("my question\n\nfirst question\n\nnew task");
+  await act(() => flushTarget(ipc, sessionTarget("thread-1")));
+  const input = vi.mocked(ipc.draftsSave).mock.calls.at(-1)![1];
+  expect(input.references).toEqual([...original.references!, linked]);
+  expect(input.attachments).toHaveLength(2);
+  expect(input.attachments[0].id).toBe("draft");
+  expect(input.attachments[1].path).toBe(attached.path);
+  expect(input.attachments[1].id).not.toBe(attached.id);
+  expect(sent[2].kind).toMatchObject({ text, attachments: [attached] });
+  expect(ipc.threadSubmitDraft).not.toHaveBeenCalled();
+  expect(ipc.threadFork).not.toHaveBeenCalled();
 });

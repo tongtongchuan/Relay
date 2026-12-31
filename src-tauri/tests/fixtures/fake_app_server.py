@@ -362,6 +362,30 @@ def handle_turn_start(request_id, params):
         notify("thread/tokenUsage/updated", {"threadId": thread["id"], "turnId": turn_id,
                "tokenUsage": {"last": {"totalTokens": 240}, "modelContextWindow": 10000}})
 
+    if SCENARIO == "timeline_outputs":
+        ref = {"threadId": thread["id"], "turnId": turn_id}
+        notify("turn/diff/updated", {**ref, "diff": "+intermediate"})
+        notify("turn/diff/updated", {**ref, "diff": "+latest"})
+        turn["durationMs"] = 154000
+        turn["items"].extend([
+            {"type": "agentMessage", "id": "progress", "phase": "commentary", "text": "Checking"},
+            {"type": "commandExecution", "id": "cmd", "command": "echo", "status": "completed",
+             "aggregatedOutput": "🔧E340"},
+            {"type": "mcpToolCall", "id": "mcp", "tool": "check", "server": "relay", "status": "completed",
+             "arguments": {"body": "forbidden-input"}, "result": {"content": [{"text": "E340"}]}},
+            {"type": "mcpToolCall", "id": "error", "tool": "check", "server": "relay", "status": "failed",
+             "error": {"message": "E340"}},
+            {"type": "dynamicToolCall", "id": "dyn", "tool": "check", "status": "completed",
+             "contentItems": [{"text": "E340"}]},
+            {"type": "functionCallOutput", "id": "out", "name": "check",
+             "output": [{"type": "input_text", "text": "E340"}, {"type": "encrypted_content", "text": "forbidden-output"}]},
+            {"type": "collabAgentToolCall", "id": "wait", "tool": "wait", "status": "completed",
+             "receiverThreadIds": ["z", "a", "z"], "agentsStates": {"a": {"status": "completed", "message": "OK"}}},
+            {"type": "agentMessage", "id": "final", "phase": "final_answer", "text": "Done"},
+        ])
+        complete_turn(thread, turn)
+        return
+
     if SCENARIO == "history_stream" or (SCENARIO == "history_reopen" and turn_number == 2):
         ref = {"threadId": thread["id"], "turnId": turn_id}
         notify("turn/plan/updated", {**ref, "plan": [{"step": "temporary", "status": "pending"}]})

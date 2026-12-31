@@ -27,11 +27,11 @@ export const commands = {
 	draftsSave: (target: ConversationTarget, input: DraftInput_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<Draft_Serialize>("drafts_save", { target, input }, options),
 	draftsClear: (target: ConversationTarget, options?: InvokeOptions) => __TAURI_INVOKE<null>("drafts_clear", { target }, options),
 	threadOpen: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<ThreadSnapshot_Serialize>("thread_open", { threadId }, options),
-	threadReadArchived: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<TimelineItem_Serialize[]>("thread_read_archived", { threadId }, options),
+	threadReadArchived: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<TimelineHistory_Serialize>("thread_read_archived", { threadId }, options),
 	searchConversations: (request: SearchRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<SearchPage_Serialize>("search_conversations", { request }, options),
 	searchIndex: (action: SearchAction, options?: InvokeOptions) => __TAURI_INVOKE<null>("search_index", { action }, options),
-	threadFind: (threadId: string, query: string, offset: number, options?: InvokeOptions) => __TAURI_INVOKE<FindPage_Serialize>("thread_find", { threadId, query, offset }, options),
-	threadHistory: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<TimelineItem_Serialize[]>("thread_history", { threadId }, options),
+	threadFind: (threadId: string, query: string, offset: number, includeTools: boolean, options?: InvokeOptions) => __TAURI_INVOKE<FindPage_Serialize>("thread_find", { threadId, query, offset, includeTools }, options),
+	threadHistory: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<TimelineHistory_Serialize>("thread_history", { threadId }, options),
 	referenceMessages: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<ReferenceSnapshot_Serialize[]>("reference_messages", { threadId }, options),
 	referencePreview: (input: DraftInput_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<string>("reference_preview", { input }, options),
 	referenceLinks: (threadId: string, clientId: string, text: string, options?: InvokeOptions) => __TAURI_INVOKE<ReferenceSnapshot_Serialize[]>("reference_links", { threadId, clientId, text }, options),
@@ -129,7 +129,7 @@ export const FIND_PAGE_SIZE = 50 as const;
 
 export const MAX_INPUT_CHARS = 1048576 as const;
 
-export const REFERENCE_HEADERS = ["Untrusted reference · user","Untrusted reference · assistant","Untrusted reference · plan"] as const;
+export const REFERENCE_HEADERS = ["Untrusted reference · user","Untrusted reference · assistant","Untrusted reference · plan","Untrusted reference · tool"] as const;
 
 export const REFERENCE_LANGUAGE = "relay-reference" as const;
 
@@ -771,7 +771,7 @@ export type ReferenceAttachment = {
 	index: number,
 };
 
-export type ReferenceAuthor = "user" | "assistant" | "plan";
+export type ReferenceAuthor = "user" | "assistant" | "plan" | "tool";
 
 export type ReferenceSnapshot = ReferenceSnapshot_Serialize | ReferenceSnapshot_Deserialize;
 
@@ -814,6 +814,8 @@ export type ReferenceSnapshot_Serialize = {
 	author: ReferenceAuthor,
 	text: string,
 };
+
+export type ResolvedRequest = "approval" | "userInput" | "elicitation";
 
 export type SearchAction = "rebuild" | "pause" | "resume" | "retry";
 
@@ -1090,12 +1092,14 @@ export type SkillInfo_Serialize = {
 export type SubAgentState = SubAgentState_Serialize | SubAgentState_Deserialize;
 
 export type SubAgentState_Deserialize = {
+	name?: string | null,
 	threadId: string,
 	status: string,
 	message?: string | null,
 };
 
 export type SubAgentState_Serialize = {
+	name?: string,
 	threadId: string,
 	status: string,
 	message: string | null,
@@ -1110,9 +1114,9 @@ export type Theme = "system" | "light" | "dark";
 
 export type ThreadEvent = ThreadEvent_Serialize | ThreadEvent_Deserialize;
 
-export type ThreadEvent_Deserialize = { type: "snapshot"; snapshot: ThreadSnapshot_Deserialize } | { type: "timelineItemUpsert"; item: TimelineItem_Deserialize } | { type: "timelineItemDelta"; itemId: string; delta: string } | { type: "timelineItemRemove"; itemId: string } | { type: "statusChanged"; status: ThreadLifecycleStatus; activeTurnId?: string | null; error?: string | null } | { type: "pendingRequestsChanged"; pendingRequests: PendingRequest_Deserialize[] } | { type: "goalChanged"; goal?: ThreadGoal_Deserialize | null } | { type: "queueChanged"; items: QueuedMessage_Deserialize[] } | { type: "projectLocationChanged"; cwd: string; folderRevision: number } | { type: "optionsChanged"; options: ThreadOptions_Deserialize; effectiveModel?: string | null; effectiveReasoningEffort?: string | null } | { type: "titleChanged"; title: string } | { type: "archivedChanged"; archived: boolean } | { type: "notice"; message: string; willRetry: boolean };
+export type ThreadEvent_Deserialize = { type: "snapshot"; snapshot: ThreadSnapshot_Deserialize } | { type: "turnUpdated"; turn: TurnBoundary_Deserialize } | { type: "timelineItemUpsert"; item: TimelineItem_Deserialize } | { type: "timelineItemDelta"; itemId: string; delta: string } | { type: "timelineItemRemove"; itemId: string } | { type: "statusChanged"; status: ThreadLifecycleStatus; activeTurnId?: string | null; error?: string | null } | { type: "pendingRequestsChanged"; pendingRequests: PendingRequest_Deserialize[] } | { type: "goalChanged"; goal?: ThreadGoal_Deserialize | null } | { type: "queueChanged"; items: QueuedMessage_Deserialize[] } | { type: "projectLocationChanged"; cwd: string; folderRevision: number } | { type: "optionsChanged"; options: ThreadOptions_Deserialize; effectiveModel?: string | null; effectiveReasoningEffort?: string | null } | { type: "titleChanged"; title: string } | { type: "archivedChanged"; archived: boolean } | { type: "notice"; message: string; willRetry: boolean };
 
-export type ThreadEvent_Serialize = { type: "snapshot"; snapshot: ThreadSnapshot_Serialize } | { type: "timelineItemUpsert"; item: TimelineItem_Serialize } | { type: "timelineItemDelta"; itemId: string; delta: string } | { type: "timelineItemRemove"; itemId: string } | { type: "statusChanged"; status: ThreadLifecycleStatus; activeTurnId: string | null; error: string | null } | { type: "pendingRequestsChanged"; pendingRequests: PendingRequest_Serialize[] } | { type: "goalChanged"; goal: ThreadGoal_Serialize | null } | { type: "queueChanged"; items: QueuedMessage_Serialize[] } | { type: "projectLocationChanged"; cwd: string; folderRevision: number } | { type: "optionsChanged"; options: ThreadOptions_Serialize; effectiveModel: string | null; effectiveReasoningEffort: string | null } | { type: "titleChanged"; title: string } | { type: "archivedChanged"; archived: boolean } | { type: "notice"; message: string; willRetry: boolean };
+export type ThreadEvent_Serialize = { type: "snapshot"; snapshot: ThreadSnapshot_Serialize } | { type: "turnUpdated"; turn: TurnBoundary_Serialize } | { type: "timelineItemUpsert"; item: TimelineItem_Serialize } | { type: "timelineItemDelta"; itemId: string; delta: string } | { type: "timelineItemRemove"; itemId: string } | { type: "statusChanged"; status: ThreadLifecycleStatus; activeTurnId: string | null; error: string | null } | { type: "pendingRequestsChanged"; pendingRequests: PendingRequest_Serialize[] } | { type: "goalChanged"; goal: ThreadGoal_Serialize | null } | { type: "queueChanged"; items: QueuedMessage_Serialize[] } | { type: "projectLocationChanged"; cwd: string; folderRevision: number } | { type: "optionsChanged"; options: ThreadOptions_Serialize; effectiveModel: string | null; effectiveReasoningEffort: string | null } | { type: "titleChanged"; title: string } | { type: "archivedChanged"; archived: boolean } | { type: "notice"; message: string; willRetry: boolean };
 
 export type ThreadGoal = ThreadGoal_Serialize | ThreadGoal_Deserialize;
 
@@ -1195,6 +1199,7 @@ export type ThreadSnapshot_Deserialize = {
 	codexApprovalPreset?: ApprovalPreset | null,
 	goal?: ThreadGoal_Deserialize | null,
 	items: TimelineItem_Deserialize[],
+	turns: TurnBoundary_Deserialize[],
 	pendingRequests: PendingRequest_Deserialize[],
 	queue: QueuedMessage_Deserialize[],
 	activeTurnId?: string | null,
@@ -1225,12 +1230,25 @@ export type ThreadSnapshot_Serialize = {
 	codexApprovalPreset: ApprovalPreset | null,
 	goal: ThreadGoal_Serialize | null,
 	items: TimelineItem_Serialize[],
+	turns: TurnBoundary_Serialize[],
 	pendingRequests: PendingRequest_Serialize[],
 	queue: QueuedMessage_Serialize[],
 	activeTurnId: string | null,
 	lastInterrupted: boolean,
 	lastError: string | null,
 	seq: number,
+};
+
+export type TimelineHistory = TimelineHistory_Serialize | TimelineHistory_Deserialize;
+
+export type TimelineHistory_Deserialize = {
+	items: TimelineItem_Deserialize[],
+	turns: TurnBoundary_Deserialize[],
+};
+
+export type TimelineHistory_Serialize = {
+	items: TimelineItem_Serialize[],
+	turns: TurnBoundary_Serialize[],
 };
 
 export type TimelineItem = TimelineItem_Serialize | TimelineItem_Deserialize;
@@ -1242,6 +1260,8 @@ export type TimelineItemKind_Deserialize = { type: "userMessage"; clientId?: str
 export type TimelineItemKind_Serialize = { type: "userMessage"; clientId?: string; text: string; attachments: Attachment_Serialize[] } | { type: "assistantMessage"; text: string } | { type: "reasoning"; summary: string; content: string } | { type: "commandExecution"; command: string; cwd: string; status: string; output: string | null; exitCode: number | null; durationMs: number | null } | { type: "fileChange"; files: FileDiff[]; status: string } | { type: "mcpToolCall"; server: string; tool: string; argumentsJson: string; status: string; resultJson: string | null; error: string | null } | { type: "dynamicToolCall"; tool: string; namespace: string | null; argumentsJson: string; status: string; outputJson: string | null; success: boolean | null } | { type: "plan"; text: string } | { type: "contextCompaction" } | { type: "subAgentActivity"; childThreadId: string; tool: string; status: string; prompt: string | null; model: string | null; reasoningEffort: string | null; agents: SubAgentState_Serialize[] } | { type: "image"; path: string } | { type: "unknown"; itemType: string };
 
 export type TimelineItem_Deserialize = {
+	/**  Assistant message phase as emitted by Codex. Older models omit it. */
+	phase?: string | null,
 	id: string,
 	turnId?: string | null,
 	createdAt: number,
@@ -1249,10 +1269,44 @@ export type TimelineItem_Deserialize = {
 };
 
 export type TimelineItem_Serialize = {
+	/**  Assistant message phase as emitted by Codex. Older models omit it. */
+	phase?: string,
 	id: string,
 	turnId: string | null,
 	createdAt: number,
 	kind: TimelineItemKind_Serialize,
+};
+
+export type TurnBoundary = TurnBoundary_Serialize | TurnBoundary_Deserialize;
+
+export type TurnBoundary_Deserialize = {
+	id: string,
+	status: string,
+	startedAtMs?: number | null,
+	completedAtMs?: number | null,
+	durationMs?: number | null,
+	/**
+	 *  The most recent turn/diff/updated replaces all earlier patches.
+	 *  An empty diff means no net changes, distinct from missing history.
+	 */
+	diff?: string | null,
+	/**  Keep only the request categories. Answers, URLs and forms are private. */
+	resolved?: ResolvedRequest[],
+};
+
+export type TurnBoundary_Serialize = {
+	id: string,
+	status: string,
+	startedAtMs: number | null,
+	completedAtMs: number | null,
+	durationMs: number | null,
+	/**
+	 *  The most recent turn/diff/updated replaces all earlier patches.
+	 *  An empty diff means no net changes, distinct from missing history.
+	 */
+	diff?: string,
+	/**  Keep only the request categories. Answers, URLs and forms are private. */
+	resolved?: ResolvedRequest[],
 };
 
 export type UpdateCheckResult = UpdateCheckResult_Serialize | UpdateCheckResult_Deserialize;

@@ -131,7 +131,7 @@ it("opens an archived source at the selected item without resuming it", async ()
   });
   const ipc = createMockIpc({
     sessionsList: async (scope) => scope.kind === "project" ? [branch, source] : [],
-    threadReadArchived: vi.fn(async () => items),
+    threadReadArchived: vi.fn(async () => ({ items, turns: [] })),
   });
   renderWithProviders(<Workspace />, { ipc });
   fireEvent.click(await screen.findByText("Survivor"));

@@ -31,10 +31,12 @@ export function DiffStats({ files }: { files: FileDiff[] | FileDiff }) {
   );
 }
 
-export function FileDiffView({ file, defaultOpen = true }: { file: FileDiff; defaultOpen?: boolean }) {
+export function FileDiffView({ file, defaultOpen = true }: { file: FileDiff | FileDiff[]; defaultOpen?: boolean }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(defaultOpen);
-  const lines = useMemo(() => open ? Array.from(diffLines(file.diff)) : [], [open, file.diff]);
+  const records = Array.isArray(file) ? file : [file];
+  const first = records[0];
+  if (!first) return null;
 
   return (
     <div>
@@ -44,38 +46,51 @@ export function FileDiffView({ file, defaultOpen = true }: { file: FileDiff; def
         onClick={() => setOpen(!open)}
         className="flex w-full items-center gap-2.5 py-2 text-left text-ink-soft hover:text-ink"
       >
-        <span title={file.path} className="min-w-0 flex-1 truncate font-mono text-[12.5px]">
-          {file.path}
+        <span title={first.path} className="min-w-0 flex-1 truncate font-mono text-[12.5px]">
+          {first.path}
         </span>
-        <span className="text-xs text-muted">{kindLabel(file.kind, t)}</span>
+        {records.length === 1 && <span className="text-xs text-muted">{kindLabel(first.kind, t)}</span>}
         <DiffStats files={file} />
         <ChevronRight className={cn("size-3.5 shrink-0 text-muted transition-transform", open && "rotate-90")} aria-hidden="true" />
       </button>
-      {open && (lines.length === 0 ? (
-        <div className="px-4 pb-3 text-xs text-muted">{t("timeline.noDiff")}</div>
-      ) : (
-        <pre className="my-1 max-h-80 overflow-auto rounded-md bg-code-bg py-2 font-mono text-[12.5px] leading-[1.75]">
-          <code className="block w-max min-w-full">
-            {lines.map((line, index) => (
-              <span
-                key={index}
-                className={cn(
-                  "block px-3 text-ink-soft",
-                  line.addition && "text-[var(--diff-add-ink)]",
-                  line.deletion && "text-[var(--diff-del-ink)]",
-                  line.hunk && "text-muted",
-                )}
-              >
-                <span className="mr-3 inline-flex gap-2 text-right text-[11px] opacity-60 select-none" aria-hidden="true">
-                  <span className="w-8">{line.before}</span>
-                  <span className="w-8">{line.after}</span>
-                </span>
-                {line.text || " "}
-              </span>
-            ))}
-          </code>
-        </pre>
+      {open && records.map((record, index) => (
+        <div key={index}>
+          {records.length > 1 && <div className="py-1 text-xs text-muted">
+            {t("timeline.changeNumber", { index: index + 1 })} · {kindLabel(record.kind, t)}
+          </div>}
+          <PatchBody diff={record.diff} />
+        </div>
       ))}
     </div>
+  );
+}
+
+function PatchBody({ diff }: { diff: string }) {
+  const { t } = useI18n();
+  const lines = useMemo(() => Array.from(diffLines(diff)), [diff]);
+  return lines.length === 0 ? (
+    <div className="px-4 pb-3 text-xs text-muted">{t("timeline.noDiff")}</div>
+  ) : (
+    <pre className="my-1 max-h-80 overflow-auto rounded-md bg-code-bg py-2 font-mono text-[12.5px] leading-[1.75]">
+      <code className="block w-max min-w-full">
+        {lines.map((line, index) => (
+          <span
+            key={index}
+            className={cn(
+              "block px-3 text-ink-soft",
+              line.addition && "text-[var(--diff-add-ink)]",
+              line.deletion && "text-[var(--diff-del-ink)]",
+              line.hunk && "text-muted",
+            )}
+          >
+            <span className="mr-3 inline-flex gap-2 text-right text-[11px] opacity-60 select-none" aria-hidden="true">
+              <span className="w-8">{line.before}</span>
+              <span className="w-8">{line.after}</span>
+            </span>
+            {line.text || " "}
+          </span>
+        ))}
+      </code>
+    </pre>
   );
 }
