@@ -30,6 +30,7 @@ export const commands = {
 	threadReadArchived: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<TimelineHistory_Serialize>("thread_read_archived", { threadId }, options),
 	searchConversations: (request: SearchRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<SearchPage_Serialize>("search_conversations", { request }, options),
 	searchIndex: (action: SearchAction, options?: InvokeOptions) => __TAURI_INVOKE<null>("search_index", { action }, options),
+	localMessages: (threadId: string, offset: number, options?: InvokeOptions) => __TAURI_INVOKE<string[]>("local_messages", { threadId, offset }, options),
 	threadFind: (threadId: string, query: string, offset: number, includeTools: boolean, options?: InvokeOptions) => __TAURI_INVOKE<FindPage_Serialize>("thread_find", { threadId, query, offset, includeTools }, options),
 	threadHistory: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<TimelineHistory_Serialize>("thread_history", { threadId }, options),
 	referenceMessages: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<ReferenceSnapshot_Serialize[]>("reference_messages", { threadId }, options),
@@ -73,12 +74,15 @@ export const commands = {
 	settingsUpdate: (update: SettingsUpdate_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<AppSettings_Serialize>("settings_update", { update }, options),
 	attachmentSave: (fileName: string, bytesBase64: string, options?: InvokeOptions) => __TAURI_INVOKE<Attachment_Serialize>("attachment_save", { fileName, bytesBase64 }, options),
 	dialogPickDirectory: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("dialog_pick_directory", undefined, options),
-	dialogPickImage: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("dialog_pick_image", undefined, options),
+	attachmentAdd: (source: AttachmentSource, allowImages: boolean, options?: InvokeOptions) => __TAURI_INVOKE<AttachmentBatch_Serialize>("attachment_add", { source, allowImages }, options),
+	imagePreview: (target: ConversationTarget, path: string, confirmedPath: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ImagePreview>("image_preview", { target, path, confirmedPath }, options),
+	shellOpenFile: (target: ConversationTarget, path: string, line: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("shell_open_file", { target, path, line }, options),
 	shellOpenPath: (target: ConversationTarget, options?: InvokeOptions) => __TAURI_INVOKE<null>("shell_open_path", { target }, options),
 	shellOpenUrl: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("shell_open_url", { url }, options),
 	updaterCheck: (options?: InvokeOptions) => __TAURI_INVOKE<UpdateCheckResult_Serialize>("updater_check", undefined, options),
 	updaterInstall: (confirmRunning: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("updater_install", { confirmRunning }, options),
 	appHasQueue: (options?: InvokeOptions) => __TAURI_INVOKE<boolean>("app_has_queue", undefined, options),
+	appRestart: (confirmed: boolean, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("app_restart", { confirmed }, options),
 	appConfirmQuit: (confirmed: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("app_confirm_quit", { confirmed }, options),
 	appSetActiveThread: (threadId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<void>("app_set_active_thread", { threadId }, options),
 };
@@ -164,6 +168,8 @@ export type AppNotification_Serialize = {
 export type AppSettings = AppSettings_Serialize | AppSettings_Deserialize;
 
 export type AppSettings_Deserialize = {
+	notifications: NotificationSettings_Deserialize,
+	mutedProjectIds: number[],
 	/**  Saved override for the next launch. The current process stays pinned. */
 	codexHome?: string | null,
 	activeCodexHome?: CodexHome | null,
@@ -171,6 +177,7 @@ export type AppSettings_Deserialize = {
 	independentRoot?: string | null,
 	lastIndependentDraft: boolean,
 	theme: Theme,
+	sourceEditor: SourceEditor,
 	language: Language,
 	defaultApprovalPreset: ApprovalPreset,
 	codexPath?: string | null,
@@ -181,6 +188,8 @@ export type AppSettings_Deserialize = {
 };
 
 export type AppSettings_Serialize = {
+	notifications: NotificationSettings_Serialize,
+	mutedProjectIds: number[],
 	/**  Saved override for the next launch. The current process stays pinned. */
 	codexHome: string | null,
 	activeCodexHome: CodexHome | null,
@@ -188,6 +197,7 @@ export type AppSettings_Serialize = {
 	independentRoot: string | null,
 	lastIndependentDraft: boolean,
 	theme: Theme,
+	sourceEditor: SourceEditor,
 	language: Language,
 	defaultApprovalPreset: ApprovalPreset,
 	codexPath: string | null,
@@ -226,6 +236,20 @@ export type ApprovalChoice_Serialize = {
 export type ApprovalPreset = "codexDefault" | "readOnly" | "workspaceWrite" | "autoReview" | "fullAccess";
 
 export type Attachment = Attachment_Serialize | Attachment_Deserialize;
+
+export type AttachmentBatch = AttachmentBatch_Serialize | AttachmentBatch_Deserialize;
+
+export type AttachmentBatch_Deserialize = {
+	attachments: Attachment_Deserialize[],
+	error?: CoreError_Deserialize | null,
+};
+
+export type AttachmentBatch_Serialize = {
+	attachments: Attachment_Serialize[],
+	error: CoreError_Serialize | null,
+};
+
+export type AttachmentSource = { kind: "images" } | { kind: "files" } | { kind: "folders" } | { kind: "drop"; paths: string[] };
 
 export type Attachment_Deserialize = {
 	id: string,
@@ -397,6 +421,8 @@ export type DraftInput = DraftInput_Serialize | DraftInput_Deserialize;
 export type DraftInput_Deserialize = {
 	/**  Stable across retries and restarts, independent of the editor revision. */
 	submissionId?: string | null,
+	/**  The first message doubles as the requested Goal after acknowledgement. */
+	startGoal?: boolean,
 	text: string,
 	attachments: Attachment_Deserialize[],
 	options?: DraftOptions_Deserialize,
@@ -408,6 +434,8 @@ export type DraftInput_Deserialize = {
 export type DraftInput_Serialize = {
 	/**  Stable across retries and restarts, independent of the editor revision. */
 	submissionId?: string,
+	/**  The first message doubles as the requested Goal after acknowledgement. */
+	startGoal?: boolean,
 	text: string,
 	attachments: Attachment_Serialize[],
 	options?: DraftOptions_Serialize,
@@ -433,6 +461,8 @@ export type DraftOptions_Serialize = {
 
 export type Draft_Deserialize = {
 	recovery?: FirstRecovery_Deserialize | null,
+	/**  Held drafts with an unresolved delivery are read-only until it is settled. */
+	heldReceiptId?: string | null,
 	target: ConversationTarget,
 	revision: number,
 	input: DraftInput_Deserialize,
@@ -441,6 +471,8 @@ export type Draft_Deserialize = {
 
 export type Draft_Serialize = {
 	recovery?: FirstRecovery_Serialize,
+	/**  Held drafts with an unresolved delivery are read-only until it is settled. */
+	heldReceiptId?: string,
 	target: ConversationTarget,
 	revision: number,
 	input: DraftInput_Serialize,
@@ -454,8 +486,18 @@ export type ExportOptions = {
 	fileChanges: boolean,
 };
 
-export type FileDiff = {
+export type FileDiff = FileDiff_Serialize | FileDiff_Deserialize;
+
+export type FileDiff_Deserialize = {
 	path: string,
+	movePath?: string | null,
+	kind: string,
+	diff: string,
+};
+
+export type FileDiff_Serialize = {
+	path: string,
+	movePath?: string,
 	kind: string,
 	diff: string,
 };
@@ -527,6 +569,8 @@ export type ForkPoint = {
 	boundary: ForkBoundary,
 };
 
+export type ImagePreview = { kind: "ready"; src: string } | { kind: "outside"; path: string };
+
 export type Inspection = "skills" | "mcp" | "status";
 
 export type InspectionResult = InspectionResult_Serialize | InspectionResult_Deserialize;
@@ -554,7 +598,29 @@ export type ModelInfo = {
 	supportsImages: boolean,
 };
 
-export type NotificationKind = "approval" | "userInput" | "turnCompleted" | "turnFailed";
+export type NotificationKind = "approval" | "userInput" | "turnCompleted" | "queueCompleted" | "goalCompleted" | "turnFailed";
+
+export type NotificationSettings = NotificationSettings_Serialize | NotificationSettings_Deserialize;
+
+export type NotificationSettings_Deserialize = {
+	approval?: boolean,
+	userInput?: boolean,
+	turnCompleted?: boolean,
+	queueCompleted?: boolean,
+	goalCompleted?: boolean,
+	turnFailed?: boolean,
+	hideContent?: boolean,
+};
+
+export type NotificationSettings_Serialize = {
+	approval: boolean,
+	userInput: boolean,
+	turnCompleted: boolean,
+	queueCompleted: boolean,
+	goalCompleted: boolean,
+	turnFailed: boolean,
+	hideContent: boolean,
+};
 
 export type PendingRequest = PendingRequest_Serialize | PendingRequest_Deserialize;
 
@@ -699,8 +765,6 @@ export type QueuedMessage_Deserialize = {
 	orderIndex: number,
 	references?: ReferenceSnapshot_Deserialize[],
 	deliveryUncertain?: boolean,
-	/**  The model that would get this message cannot read its images. */
-	heldForImages?: boolean,
 };
 
 export type QueuedMessage_Serialize = {
@@ -713,8 +777,6 @@ export type QueuedMessage_Serialize = {
 	orderIndex: number,
 	references?: ReferenceSnapshot_Serialize[],
 	deliveryUncertain: boolean,
-	/**  The model that would get this message cannot read its images. */
-	heldForImages: boolean,
 };
 
 export type QuotaWindow = QuotaWindow_Serialize | QuotaWindow_Deserialize;
@@ -762,7 +824,7 @@ export type ReasoningEffortOption = {
 
 export type ReceiptAction = "check" | "retry" | "cancel";
 
-export type ReceiptOutcome = "unknown" | "delivered" | "retried" | "cancelled";
+export type ReceiptOutcome = "unknown" | "goalFailed" | "delivered" | "retried" | "cancelled";
 
 export type ReferenceAttachment = {
 	/**  UTF-16 offsets in the picker's joined body, before selecting an excerpt. */
@@ -1029,11 +1091,14 @@ export type Session_Serialize = {
 export type SettingsUpdate = SettingsUpdate_Serialize | SettingsUpdate_Deserialize;
 
 export type SettingsUpdate_Deserialize = {
+	notifications?: NotificationSettings_Deserialize | null,
+	mutedProjectIds?: number[] | null,
 	codexHome?: string | null,
 	clearCodexHome?: boolean,
 	independentRoot?: string | null,
 	clearIndependentRoot?: boolean,
 	theme?: Theme | null,
+	sourceEditor?: SourceEditor | null,
 	language?: Language | null,
 	defaultApprovalPreset?: ApprovalPreset | null,
 	codexPath?: string | null,
@@ -1047,11 +1112,14 @@ export type SettingsUpdate_Deserialize = {
 };
 
 export type SettingsUpdate_Serialize = {
+	notifications: NotificationSettings_Serialize | null,
+	mutedProjectIds: number[] | null,
 	codexHome: string | null,
 	clearCodexHome: boolean,
 	independentRoot: string | null,
 	clearIndependentRoot: boolean,
 	theme: Theme | null,
+	sourceEditor: SourceEditor | null,
 	language: Language | null,
 	defaultApprovalPreset: ApprovalPreset | null,
 	codexPath: string | null,
@@ -1088,6 +1156,8 @@ export type SkillInfo_Serialize = {
 	name: string,
 	description: string,
 };
+
+export type SourceEditor = "system" | "vsCode" | "cursor" | "zed";
 
 export type SubAgentState = SubAgentState_Serialize | SubAgentState_Deserialize;
 
@@ -1198,6 +1268,8 @@ export type ThreadSnapshot_Deserialize = {
 	 */
 	codexApprovalPreset?: ApprovalPreset | null,
 	goal?: ThreadGoal_Deserialize | null,
+	/**  A fork can inherit an active Goal while Codex waits for the first input. */
+	goalContinuationDeferred?: boolean,
 	items: TimelineItem_Deserialize[],
 	turns: TurnBoundary_Deserialize[],
 	pendingRequests: PendingRequest_Deserialize[],
@@ -1229,6 +1301,8 @@ export type ThreadSnapshot_Serialize = {
 	 */
 	codexApprovalPreset: ApprovalPreset | null,
 	goal: ThreadGoal_Serialize | null,
+	/**  A fork can inherit an active Goal while Codex waits for the first input. */
+	goalContinuationDeferred?: boolean,
 	items: TimelineItem_Serialize[],
 	turns: TurnBoundary_Serialize[],
 	pendingRequests: PendingRequest_Serialize[],
@@ -1255,9 +1329,9 @@ export type TimelineItem = TimelineItem_Serialize | TimelineItem_Deserialize;
 
 export type TimelineItemKind = TimelineItemKind_Serialize | TimelineItemKind_Deserialize;
 
-export type TimelineItemKind_Deserialize = { type: "userMessage"; clientId?: string | null; text: string; attachments: Attachment_Deserialize[] } | { type: "assistantMessage"; text: string } | { type: "reasoning"; summary: string; content: string } | { type: "commandExecution"; command: string; cwd: string; status: string; output?: string | null; exitCode?: number | null; durationMs?: number | null } | { type: "fileChange"; files: FileDiff[]; status: string } | { type: "mcpToolCall"; server: string; tool: string; argumentsJson: string; status: string; resultJson?: string | null; error?: string | null } | { type: "dynamicToolCall"; tool: string; namespace?: string | null; argumentsJson: string; status: string; outputJson?: string | null; success?: boolean | null } | { type: "plan"; text: string } | { type: "contextCompaction" } | { type: "subAgentActivity"; childThreadId: string; tool: string; status: string; prompt?: string | null; model?: string | null; reasoningEffort?: string | null; agents: SubAgentState_Deserialize[] } | { type: "image"; path: string } | { type: "unknown"; itemType: string };
+export type TimelineItemKind_Deserialize = { type: "userMessage"; clientId?: string | null; text: string; attachments: Attachment_Deserialize[] } | { type: "assistantMessage"; text: string } | { type: "reasoning"; summary: string; content: string } | { type: "commandExecution"; command: string; cwd: string; status: string; output?: string | null; exitCode?: number | null; durationMs?: number | null } | { type: "fileChange"; files: FileDiff_Deserialize[]; status: string } | { type: "mcpToolCall"; server: string; tool: string; argumentsJson: string; status: string; resultJson?: string | null; error?: string | null } | { type: "dynamicToolCall"; tool: string; namespace?: string | null; argumentsJson: string; status: string; outputJson?: string | null; success?: boolean | null } | { type: "plan"; text: string } | { type: "contextCompaction" } | { type: "subAgentActivity"; childThreadId: string; tool: string; status: string; prompt?: string | null; model?: string | null; reasoningEffort?: string | null; agents: SubAgentState_Deserialize[] } | { type: "image"; path: string } | { type: "unknown"; itemType: string };
 
-export type TimelineItemKind_Serialize = { type: "userMessage"; clientId?: string; text: string; attachments: Attachment_Serialize[] } | { type: "assistantMessage"; text: string } | { type: "reasoning"; summary: string; content: string } | { type: "commandExecution"; command: string; cwd: string; status: string; output: string | null; exitCode: number | null; durationMs: number | null } | { type: "fileChange"; files: FileDiff[]; status: string } | { type: "mcpToolCall"; server: string; tool: string; argumentsJson: string; status: string; resultJson: string | null; error: string | null } | { type: "dynamicToolCall"; tool: string; namespace: string | null; argumentsJson: string; status: string; outputJson: string | null; success: boolean | null } | { type: "plan"; text: string } | { type: "contextCompaction" } | { type: "subAgentActivity"; childThreadId: string; tool: string; status: string; prompt: string | null; model: string | null; reasoningEffort: string | null; agents: SubAgentState_Serialize[] } | { type: "image"; path: string } | { type: "unknown"; itemType: string };
+export type TimelineItemKind_Serialize = { type: "userMessage"; clientId?: string; text: string; attachments: Attachment_Serialize[] } | { type: "assistantMessage"; text: string } | { type: "reasoning"; summary: string; content: string } | { type: "commandExecution"; command: string; cwd: string; status: string; output: string | null; exitCode: number | null; durationMs: number | null } | { type: "fileChange"; files: FileDiff_Serialize[]; status: string } | { type: "mcpToolCall"; server: string; tool: string; argumentsJson: string; status: string; resultJson: string | null; error: string | null } | { type: "dynamicToolCall"; tool: string; namespace: string | null; argumentsJson: string; status: string; outputJson: string | null; success: boolean | null } | { type: "plan"; text: string } | { type: "contextCompaction" } | { type: "subAgentActivity"; childThreadId: string; tool: string; status: string; prompt: string | null; model: string | null; reasoningEffort: string | null; agents: SubAgentState_Serialize[] } | { type: "image"; path: string } | { type: "unknown"; itemType: string };
 
 export type TimelineItem_Deserialize = {
 	/**  Assistant message phase as emitted by Codex. Older models omit it. */

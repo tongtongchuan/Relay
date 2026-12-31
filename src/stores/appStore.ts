@@ -16,7 +16,7 @@ export interface ActiveSubagentRef {
   childThreadId: string;
 }
 
-export type QuitPromptAction = "quit" | "update";
+export type QuitPromptAction = "quit" | "update" | "restart";
 
 interface AppStoreState {
   settings: AppSettings | null;

@@ -98,6 +98,10 @@ impl RelayCore {
         Ok(())
     }
 
+    pub fn local_messages(&self, thread_id: &str, offset: u32) -> CoreResult<Vec<String>> {
+        self.store.local_messages(thread_id, offset)
+    }
+
     pub fn search_conversations(&self, request: &SearchRequest) -> CoreResult<SearchPage> {
         self.store.search(request)
     }

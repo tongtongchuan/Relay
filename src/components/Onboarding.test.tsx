@@ -78,3 +78,33 @@ describe("Onboarding", () => {
     await waitFor(() => expect(ipc.codexProbe).toHaveBeenCalled());
   });
 });
+
+it("lets users copy drafts and inspect indexed text offline without opening a Codex thread", async () => {
+  useAppStore.getState().setSettings({ ...sampleSettings, language: "en" });
+  const copy = vi.fn(async () => undefined);
+  Object.defineProperty(navigator, "clipboard", { value: { writeText: copy }, configurable: true });
+  const ipc = createMockIpc({
+    draftsListTargets: async () => [{ kind: "newIndependent" }],
+    draftsGet: async (target) => ({ target, revision: 7, updatedAt: 100, input: { text: "offline note", attachments: [] } }),
+    searchConversations: vi.fn(async () => ({
+      pending: 0, failed: 0, paused: false, hasMore: false, groups: [
+        { threadId: "one", projectId: null, title: "Cached thread", archived: false, titleMatch: null, first: null, moreHits: false },
+      ],
+    })),
+    localMessages: vi.fn(async () => ["Saved message"]),
+  });
+  renderWithProviders(<Onboarding probe={{ ...sampleProbe, status: "missing", appServerReady: false }} />, { ipc });
+  fireEvent.click(screen.getByRole("button", { name: "Read-only workspace" }));
+  fireEvent.click(await screen.findByRole("button", { name: /Independent/ }));
+  expect(await screen.findByText("offline note")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Copy draft" }));
+  await waitFor(() => expect(copy).toHaveBeenCalledWith("offline note"));
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value: "Saved" } });
+  await waitFor(() => expect(ipc.searchConversations).toHaveBeenCalledWith(expect.objectContaining({ query: "Saved" })));
+  fireEvent.click(await screen.findByText("Cached thread"));
+  expect(await screen.findByText("Saved message")).toBeVisible();
+  expect(ipc.threadOpen).not.toHaveBeenCalled();
+  expect(ipc.threadHistory).not.toHaveBeenCalled();
+  expect(ipc.codexProbe).not.toHaveBeenCalled();
+  expect(ipc.draftsSave).not.toHaveBeenCalled();
+});

@@ -19,7 +19,6 @@ fn queue_from_row(row: &Row<'_>) -> rusqlite::Result<(QueuedMessage, String)> {
             order_index: row.get(5)?,
             delivery_uncertain: row.get(6)?,
             references: json_column(row, 7)?,
-            held_for_images: pause == Some(QueuePause::Images),
             pause,
         },
         attachments_json,
@@ -109,7 +108,6 @@ impl Store {
         for row in rows {
             let (mut item, json) = row?;
             item.attachments = decode_attachments(&json)?;
-            item.held_for_images &= !item.attachments.is_empty();
             queue.push(item);
         }
         Ok(queue)
@@ -179,7 +177,6 @@ impl Store {
             order_index: next_order,
             delivery_uncertain: false,
             references: references.to_vec(),
-            held_for_images: !attachments.is_empty() && pause == Some(QueuePause::Images),
             pause,
         })
     }

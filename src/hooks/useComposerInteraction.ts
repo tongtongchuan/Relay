@@ -2,8 +2,7 @@ import { useState } from "react";
 
 import { useI18n } from "../i18n";
 import { errorMessage } from "../lib/errors";
-import { basename } from "../lib/format";
-import type { Attachment, ConversationTarget, Draft, DraftOptions, ThreadOptions, ThreadSnapshot } from "../lib/ipc";
+import type { AttachmentSource, ConversationTarget, Draft, DraftOptions, ThreadOptions, ThreadSnapshot } from "../lib/ipc";
 import { useAppStore } from "../stores/appStore";
 import { isActiveTurnStatus } from "../stores/threadStore";
 import { useComposerInput } from "./useComposerInput";
@@ -91,10 +90,10 @@ export function useComposerInteraction(
     setInlineError(null);
     if (!snapshot) {
       const { navigationRevision } = useAppStore.getState();
-      return input.submit({ ...input.value, text: target.kind === "newIndependent" ? text : trimmed, options },
+      return input.submit({ ...input.value, text: target.kind === "newIndependent" ? text : trimmed, options, ...(command?.goal && { startGoal: true }) },
         async (message, revision) => {
           const started = await actions.startThread(target, message, revision, navigationRevision);
-          if (command?.goal) {
+          if (message.startGoal) {
             // The objective has already been delivered. Never retry the first turn
             // just because setting persistent Goal failed.
             try { await actions.setGoal(started.threadId, text); }
@@ -122,26 +121,21 @@ export function useComposerInteraction(
     input.dismissInputError();
   }
 
-  function attach(files: Promise<Attachment | null>[]) {
-    setInlineError(null);
-    input.attach(files);
-  }
-
   function pasteImages(files: File[]) {
     if (archived || !files.length) return;
-    attach(files.map(async (file) =>
+    setInlineError(null);
+    input.attach(Promise.allSettled(files.map(async (file) =>
       ipc.attachmentSave(file.name || "pasted-image.png", await fileToBase64(file)),
-    ));
+    )).then((results) => ({
+      attachments: results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []),
+      error: results.find((result) => result.status === "rejected")?.reason,
+    })));
   }
 
-  function pickImage() {
-    if (archived || busyAction) return;
-    return attach([ipc.dialogPickImage().then((path) => path ? {
-      id: `picked-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      path,
-      name: basename(path),
-      mimeType: null,
-    } : null)]);
+  function addFiles(source: AttachmentSource, allowImages: boolean) {
+    if (archived || (busyAction && busyAction !== "attach" && busyAction !== "load")) return;
+    setInlineError(null);
+    input.attach(ipc.attachmentAdd(source, allowImages));
   }
 
   async function removeQueueItem(itemId: number) {
@@ -176,7 +170,7 @@ export function useComposerInteraction(
     showError: setInlineError,
     dismissError,
     submit,
-    pickImage,
+    addFiles,
     pasteImages,
     removeAttachment: (id: string) => {
       dismissError();

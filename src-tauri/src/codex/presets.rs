@@ -160,21 +160,10 @@ pub fn build_user_input(text: &str, attachments: &[Attachment]) -> Vec<UserInput
 }
 
 pub(crate) fn is_image_attachment(attachment: &Attachment) -> bool {
-    attachment
-        .mime_type
-        .as_deref()
-        .map(|mime| mime.starts_with("image/"))
-        .unwrap_or(false)
-        || Path::new(&attachment.path)
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .map(|ext| {
-                matches!(
-                    ext.to_ascii_lowercase().as_str(),
-                    "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
-                )
-            })
-            .unwrap_or(false)
+    match attachment.mime_type.as_deref() {
+        Some(mime) => mime.starts_with("image/"),
+        None => crate::core::attachments::image_mime(Path::new(&attachment.path)).is_some(),
+    }
 }
 
 #[cfg(test)]

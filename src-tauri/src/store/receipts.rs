@@ -4,6 +4,14 @@ use super::{Store, json_column};
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{ConversationTarget, DeliveryReceipt, DraftInput, SubmissionId};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeliveryResolution {
+    Delivered,
+    Cancelled,
+    /// Release the claim without consuming the draft or queue item.
+    Released,
+}
+
 fn row(r: &Row<'_>) -> rusqlite::Result<DeliveryReceipt> {
     Ok(DeliveryReceipt {
         client_id: r.get(0)?,
@@ -50,9 +58,11 @@ impl Store {
     }
 
     pub(crate) fn check_unsent(&self, revision: i64) -> CoreResult<()> {
-        if self
-            .conn
-            .lock()
+        Self::check_unsent_in(&self.conn.lock(), revision)
+    }
+
+    pub(super) fn check_unsent_in(conn: &rusqlite::Connection, revision: i64) -> CoreResult<()> {
+        if conn
             .prepare("SELECT 1 FROM delivery_receipts WHERE revision=?1")?
             .exists([revision])?
         {
@@ -71,6 +81,7 @@ impl Store {
         receipt: &DeliveryReceipt,
         first: Option<SubmissionId>,
         retry: Option<&str>,
+        attempted_at: i64,
     ) -> CoreResult<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
@@ -100,8 +111,17 @@ impl Store {
         {
             return Err(CoreError::invalid_request("First submission changed"));
         }
-        tx.execute("INSERT INTO delivery_receipts(client_id,thread_id,revision,queue_id) VALUES (?1,?2,?3,?4)",
-            params![receipt.client_id, receipt.thread_id, receipt.revision, receipt.queue_id])?;
+        tx.execute(
+            "INSERT INTO delivery_receipts(client_id,thread_id,revision,queue_id,attempted_at)
+             VALUES (?1,?2,?3,?4,?5)",
+            params![
+                receipt.client_id,
+                receipt.thread_id,
+                receipt.revision,
+                receipt.queue_id,
+                attempted_at
+            ],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -111,26 +131,31 @@ impl Store {
     pub(crate) fn finish_delivery(
         &self,
         receipt: &DeliveryReceipt,
-        consume: bool,
-        delivered: bool,
+        resolution: DeliveryResolution,
     ) -> CoreResult<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        if tx.execute(
-            "DELETE FROM delivery_receipts WHERE client_id=?1",
-            [&receipt.client_id],
-        )? != 1
-        {
-            return Err(CoreError::invalid_request("Delivery already resolved"));
-        }
+        let attempted_at = tx
+            .query_row(
+                "DELETE FROM delivery_receipts WHERE client_id=?1 RETURNING attempted_at",
+                [&receipt.client_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| CoreError::invalid_request("Delivery already resolved"))?;
+        let consume = resolution != DeliveryResolution::Released;
         if receipt.queue_id.is_some() {
             tx.execute(
                 "UPDATE queue_items SET accepted=?2, claim_id=NULL WHERE claim_id=?1",
                 params![receipt.client_id, consume],
             )?;
+        } else if resolution == DeliveryResolution::Delivered {
+            // Queues record their send time on enqueue. All other deliveries
+            // use the attempt time, even if acknowledged by history much later.
+            Self::record_send(&tx, &receipt.thread_id, attempted_at)?;
         }
         if let Some(revision) = receipt.revision {
-            let changed = tx.execute(
+            tx.execute(
                 "UPDATE independent_starts SET phase=?3 WHERE thread_id=?1 AND phase='uncertain'
                  AND (submission_id=?4 OR submission_id IN (
                      SELECT json_extract(input_json,'$.submissionId') FROM drafts WHERE revision=?2
@@ -138,14 +163,57 @@ impl Store {
                  ))",
                  params![receipt.thread_id, revision, if consume { "accepted" } else { "created" }, receipt.client_id],
             )?;
-            if changed > 0 && delivered {
-                Self::record_send(&tx, &receipt.thread_id, super::now_ms())?;
-            }
             if consume {
                 Self::consume_revision(&tx, revision)?;
             }
         }
         tx.commit()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_confirmations_preserve_send_order_with_and_without_a_draft() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .conn
+            .lock()
+            .execute_batch(
+                "INSERT INTO directories(id,path,source) VALUES (1,'sample','user');
+             INSERT INTO sessions(thread_id,directory_id,created_at) VALUES ('thread',1,1);",
+            )
+            .unwrap();
+        let target = ConversationTarget::session("thread");
+        let input = DraftInput {
+            text: "first".into(),
+            ..Default::default()
+        };
+        let draft = store.save_draft(&target, input, 2).unwrap();
+        let begin = |at, revision| {
+            let receipt = DeliveryReceipt {
+                thread_id: "thread".into(),
+                client_id: uuid::Uuid::new_v4().to_string(),
+                revision,
+                queue_id: None,
+            };
+            store.begin_delivery(&receipt, None, None, at).unwrap();
+            receipt
+        };
+        let sent = || store.visible_session("thread").unwrap().last_sent_at;
+        let turn = begin(10, Some(draft.revision));
+        let earlier = begin(20, None);
+        let steer = begin(30, None);
+        assert_eq!(sent(), None);
+        for (receipt, expected) in [(turn, 10), (steer, 30), (earlier, 30)] {
+            store
+                .finish_delivery(&receipt, DeliveryResolution::Delivered)
+                .unwrap();
+            assert_eq!(sent(), Some(expected));
+        }
+        assert!(store.get_draft(&target).unwrap().is_none());
     }
 }

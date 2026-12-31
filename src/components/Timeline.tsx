@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useContext, useMemo, useState, type ReactNode } from "react";
 import {
   ArrowDown,
   ArrowUpRight,
@@ -44,6 +44,9 @@ import type {
 import { DiffStats, FileDiffView } from "./FileDiffView";
 import { ForkDialog, type ForkSelection } from "./ForkDialog";
 import { MarkdownText } from "./MarkdownText";
+import { LocalImage } from "./LocalImage";
+import { sessionTarget } from "../lib/conversations";
+import { FileTarget, isImageAttachment, isLocalPath } from "../lib/localFiles";
 import { PendingRequestCard } from "./PendingRequestCard";
 import { messageText, useMessageSelection } from "../hooks/useMessageSelection";
 import { TurnWork, TurnDiffView } from "./TurnDetails";
@@ -56,7 +59,8 @@ export interface TimelineProps {
   visit?: TimelineVisit;
   onCopyToDraft?: (message: DraftInput) => void;
   onReference?: (row: Omit<ReferenceSnapshot, "title" | "projectName" | "threadId">) => void;
-  snapshot: Pick<ThreadSnapshot, "items" | "turns" | "pendingRequests" | "activeTurnId" | "goal">;
+  snapshot: Pick<ThreadSnapshot, "items" | "turns" | "pendingRequests" | "activeTurnId" | "goal"> &
+    Partial<Pick<ThreadSnapshot, "parentThreadId" | "threadId">>;
   onFork?: (point: ForkPoint) => Promise<ThreadSnapshot>;
   onRefreshHistory?: () => Promise<ThreadSnapshot>;
   forkBusy?: boolean;
@@ -158,6 +162,7 @@ function attachmentName(attachment: Attachment) {
 }
 
 function AttachmentChips({ attachments, hit }: { attachments: Attachment[]; hit?: SearchHit }) {
+  const target = useContext(FileTarget);
   if (attachments.length === 0) return null;
   return (
     <div className="flex flex-wrap gap-1.5">
@@ -169,7 +174,9 @@ function AttachmentChips({ attachments, hit }: { attachments: Attachment[]; hit?
             className="inline-flex min-w-0 items-center gap-1 text-xs text-muted"
             title={attachment.path}
           >
-            <Paperclip className="size-3.5 shrink-0" aria-hidden="true" />
+            {target && isImageAttachment(attachment) && isLocalPath(attachment.path)
+              ? <LocalImage thumbnail target={target} path={attachment.path} label={name} />
+              : <Paperclip className="size-3.5 shrink-0" aria-hidden="true" />}
             <span className="break-all">{hit?.attachmentIndex === index
               ? <>{name.slice(0, hit.start)}<mark>{name.slice(hit.start, hit.end)}</mark>{name.slice(hit.end)}</>
               : name}</span>
@@ -205,6 +212,7 @@ function TimelineItemView({
 } & Pick<TimelineProps, "onOpenSubagent" | "onOpenUrl">) {
   const { t } = useI18n();
   const { kind } = item;
+  const target = useContext(FileTarget);
 
   switch (kind.type) {
     case "userMessage":
@@ -492,6 +500,9 @@ function TimelineItemView({
       );
     }
     case "image":
+      if (target && isLocalPath(kind.path)) {
+        return <LocalImage target={target} path={kind.path} />;
+      }
       return (
         <CollapsibleCard reveal={reveal} icon={ImageIcon} title={t("timeline.image")} subtitle={kind.path}>
           <div className="break-all font-mono text-[11px] text-muted">{kind.path}</div>
@@ -535,6 +546,8 @@ export function Timeline({
   const { t } = useI18n();
   const [selection, setSelection] = useState<ForkSelection | null>(null);
   const find = useFind(visit?.threadId);
+  const fileThread = visit?.threadId ?? snapshot.parentThreadId ?? snapshot.threadId;
+  const fileTarget = useMemo(() => fileThread ? sessionTarget(fileThread) : null, [fileThread]);
   const { scrollerRef, showLatest, scrollToLatest, highlight, divider, automatic, history, layout, toggle, reveal, hit } =
     useTimelinePosition(visit, snapshot.items, snapshot.turns, snapshot.activeTurnId, find.hit);
   const agents = useMemo(() => agentDetails(history.items), [history.items]);
@@ -721,7 +734,7 @@ export function Timeline({
       {find.request ? <FindBar find={find} /> : null}
       {history.waiting && <div className="text-center text-sm text-muted" role="status">{t("common.loading")}</div>}
       {history.failed && <button type="button" onClick={() => void history.retry()}>{t("thread.refreshHistory")}</button>}
-      {timeline}
+      <FileTarget value={fileTarget}>{timeline}</FileTarget>
     </>
   );
 }

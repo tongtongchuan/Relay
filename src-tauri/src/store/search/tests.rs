@@ -67,6 +67,7 @@ fn sample(id: &str, text: &str) -> HistorySnapshot {
         FileChange {
             files: vec![crate::core::model::FileDiff {
                 path: "excluded".into(),
+                move_path: None,
                 kind: "update".into(),
                 diff: "会议纪要".into(),
             }],
@@ -92,6 +93,26 @@ fn sample(id: &str, text: &str) -> HistorySnapshot {
         turns: vec![],
         items,
     }
+}
+
+#[test]
+fn local_read_exposes_only_current_visible_index_fragments() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(&root.path().join("relay.db")).unwrap();
+    setup(&store, root.path().to_str().unwrap(), "a");
+    assert!(store.local_messages("a", 0).unwrap().is_empty());
+    store
+        .index_history(
+            &store.next_search_job().unwrap().unwrap(),
+            &sample("a", "saved note"),
+        )
+        .unwrap();
+    let items = store.local_messages("a", 0).unwrap();
+    assert_eq!(items[0], "saved note");
+    assert!(!items.join("").contains("excluded"));
+    assert_eq!(store.local_messages("a", 1).unwrap(), items[1..]);
+    store.set_session_missing("a", true).unwrap();
+    assert!(store.local_messages("a", 0).unwrap().is_empty());
 }
 
 #[test]

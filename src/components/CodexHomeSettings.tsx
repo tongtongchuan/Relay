@@ -1,6 +1,9 @@
 import { useState } from "react";
 import { FolderOpen } from "lucide-react";
 
+import { useQueryClient } from "@tanstack/react-query";
+import { flushWorkspace } from "../hooks/useComposerInput";
+import { useAppStore } from "../stores/appStore";
 import { useI18n } from "../i18n";
 import { errorMessage } from "../lib/errors";
 import type { AppSettings } from "../lib/ipc";
@@ -15,7 +18,9 @@ export function CodexHomeSettings({ settings }: { settings: AppSettings }) {
   const [input, setInput] = useState(settings.codexHome ?? "");
   const [error, setError] = useState<string | null>(null);
   const [choosing, setChoosing] = useState(false);
-  const busy = update.isPending || choosing;
+  const [restarting, setRestarting] = useState(false);
+  const queryClient = useQueryClient();
+  const busy = update.isPending || choosing || restarting;
   const current = settings.activeCodexHome;
   const next = settings.nextCodexHome;
   const pending = next && (current?.path !== next.path || current.source !== next.source);
@@ -35,14 +40,26 @@ export function CodexHomeSettings({ settings }: { settings: AppSettings }) {
     }
   };
 
-  const save = async (path: string) => {
+  const save = async (path: string, restart = false) => {
     if (busy) return;
     setError(null);
     try {
-      const result = await update.mutateAsync(path ? { codexHome: path } : { clearCodexHome: true });
-      setInput(result.codexHome ?? "");
+      if (dirty || !restart) {
+        const result = await update.mutateAsync(path ? { codexHome: path } : { clearCodexHome: true });
+        setInput(result.codexHome ?? "");
+      }
+      if (!restart) return;
+      setRestarting(true);
+      await flushWorkspace(ipc, queryClient);
+      if (!await ipc.appRestart(false)) {
+        const app = useAppStore.getState();
+        app.setQuitPromptAction("restart");
+        app.setQuitPromptOpen(true);
+      }
     } catch (cause) {
       setError(errorMessage(cause, t));
+    } finally {
+      setRestarting(false);
     }
   };
 
@@ -96,6 +113,11 @@ export function CodexHomeSettings({ settings }: { settings: AppSettings }) {
           {t("directory.reset")}
         </Button>
       </form>
+      {(dirty || pending) && (
+        <Button size="sm" variant="secondary" onClick={() => void save(path, true)} disabled={busy}>
+          {t(dirty ? "settings.home.saveRestart" : "settings.home.restartNow")}
+        </Button>
+      )}
       {error && <p role="alert" className="text-xs text-danger">{error}</p>}
       {pending && <p role="status" className="text-xs leading-relaxed text-muted">{t("settings.home.restart")}</p>}
     </section>

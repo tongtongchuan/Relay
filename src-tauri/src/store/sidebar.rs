@@ -1,6 +1,6 @@
 use rusqlite::{Connection, params};
 
-use super::{Store, now_ms};
+use super::Store;
 use crate::core::errors::{CoreError, CoreResult};
 use crate::core::model::{SessionScope, SidebarChange};
 
@@ -20,18 +20,15 @@ fn move_to<T: PartialEq>(ids: &mut Vec<T>, from: &T, to: &T) -> CoreResult<()> {
 
 impl Store {
     pub(super) fn record_send(conn: &Connection, id: &str, at: i64) -> CoreResult<()> {
+        // A lost acknowledgement can be confirmed after a newer message.
         if conn.execute(
-            "UPDATE sessions SET last_sent_at=?2 WHERE thread_id=?1",
+            "UPDATE sessions SET last_sent_at=MAX(COALESCE(last_sent_at,?2),?2) WHERE thread_id=?1",
             params![id, at],
         )? != 1
         {
             return Err(CoreError::not_found("Thread", id));
         }
         Ok(())
-    }
-
-    pub(crate) fn touch_session_sent(&self, id: &str) -> CoreResult<()> {
-        Self::record_send(&self.conn.lock(), id, now_ms())
     }
 
     pub(crate) fn change_sidebar(&self, change: &SidebarChange) -> CoreResult<Vec<SessionScope>> {

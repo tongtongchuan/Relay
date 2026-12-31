@@ -8,10 +8,11 @@ use tokio::sync::broadcast::{Receiver, error::RecvError};
 
 use crate::core::RelayCore;
 
-use crate::core::events::{AppNotification, CatalogKind, CoreEvent, ThreadEvent};
+use crate::core::events::{AppNotification, CatalogKind, CoreEvent, NotificationKind, ThreadEvent};
+use crate::core::model::AppSettings;
 
 use super::{
-    i18n::{self, ShellLanguage},
+    i18n,
     lifecycle::{active_thread, show_main_window},
     state::AppState,
     tray::{set_tray_language, update_tray_badge},
@@ -163,7 +164,7 @@ impl EventBridge {
                             self.recovered_through.insert(thread_id.clone(), *seq);
                             self.track_pending(thread_id, event);
                             for request in &snapshot.pending_requests {
-                                self.replay.push_back(AppNotification::for_pending(
+                                self.replay.extend(AppNotification::for_pending(
                                     thread_id,
                                     snapshot.title.as_deref(),
                                     request,
@@ -211,13 +212,20 @@ pub fn spawn_event_bridge(app: AppHandle) {
                             update_tray_badge(&app, total);
                         }
                         CoreEvent::Notification { notification } => {
-                            let language = state
-                                .core
-                                .get_settings()
-                                .await
-                                .map(|settings| i18n::resolve(settings.language))
-                                .unwrap_or_else(|_| *state.language.read());
-                            maybe_show_notification(&app, &state, notification, language);
+                            // On a settings or catalog read error, keep the in-app
+                            // event but never send potentially private content to the OS.
+                            if let Ok(settings) = state.core.get_settings().await
+                                && let Ok(session) =
+                                    state.core.visible_session(&notification.thread_id)
+                            {
+                                maybe_show_notification(
+                                    &app,
+                                    &state,
+                                    notification,
+                                    &settings,
+                                    session.project_id,
+                                );
+                            }
                         }
                         CoreEvent::CatalogChanged {
                             catalog: CatalogKind::Settings,
@@ -253,8 +261,9 @@ pub fn spawn_event_bridge(app: AppHandle) {
 fn maybe_show_notification(
     app: &AppHandle,
     state: &AppState,
-    notification: &crate::core::events::AppNotification,
-    language: ShellLanguage,
+    notification: &AppNotification,
+    settings: &AppSettings,
+    project_id: Option<i64>,
 ) {
     let focused = app
         .get_webview_window(super::lifecycle::MAIN_WINDOW)
@@ -263,19 +272,93 @@ fn maybe_show_notification(
     let viewing_same_thread =
         focused && active_thread(state).as_deref() == Some(notification.thread_id.as_str());
 
-    if viewing_same_thread {
+    let Some((title, body)) =
+        system_notification(notification, settings, project_id, viewing_same_thread)
+    else {
         return;
+    };
+    let mut builder = app.notification().builder().title(&title);
+    if let Some(body) = body {
+        builder = builder.body(&body);
     }
-
-    let (title, body) = i18n::notification_copy(language, notification);
-    let result = app
-        .notification()
-        .builder()
-        .title(&title)
-        .body(&body)
+    let result = builder
         .extra("threadId", notification.thread_id.clone())
         .show();
     if let Err(error) = result {
         log::warn!("Could not show OS notification: {error}");
+    }
+}
+
+fn system_notification(
+    notification: &AppNotification,
+    settings: &AppSettings,
+    project_id: Option<i64>,
+    viewing_same_thread: bool,
+) -> Option<(String, Option<String>)> {
+    if viewing_same_thread || project_id.is_some_and(|id| settings.muted_project_ids.contains(&id))
+    {
+        return None;
+    }
+    let prefs = &settings.notifications;
+    let enabled = match notification.kind {
+        NotificationKind::Approval => prefs.approval,
+        NotificationKind::UserInput => prefs.user_input,
+        NotificationKind::TurnCompleted => prefs.turn_completed,
+        NotificationKind::QueueCompleted => prefs.queue_completed,
+        NotificationKind::GoalCompleted => prefs.goal_completed,
+        NotificationKind::TurnFailed => prefs.turn_failed,
+    };
+    if !enabled {
+        return None;
+    }
+    let language = i18n::resolve(settings.language);
+    // Session titles can contain the user's first prompt.
+    if prefs.hide_content {
+        return Some((
+            i18n::notification_status(language, notification.kind).into(),
+            None,
+        ));
+    }
+    let (title, body) = i18n::notification_copy(language, notification);
+    Some((title, Some(body)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::model::Language;
+
+    #[test]
+    fn system_notification_respects_focus_categories_project_and_private_content() {
+        let mut settings = AppSettings {
+            language: Language::ZhCn,
+            muted_project_ids: vec![7],
+            ..Default::default()
+        };
+        let mut notification = AppNotification {
+            kind: NotificationKind::Approval,
+            thread_id: "t".into(),
+            title: "private title".into(),
+            body: "private command".into(),
+            request_id: Some("req".into()),
+        };
+        assert!(system_notification(&notification, &settings, Some(7), false).is_none());
+        assert!(system_notification(&notification, &settings, Some(8), true).is_none());
+        assert_eq!(
+            system_notification(&notification, &settings, None, false),
+            Some(("private title".into(), Some("private command".into())))
+        );
+        settings.notifications.hide_content = true;
+        assert_eq!(
+            system_notification(&notification, &settings, Some(8), false),
+            Some(("需要审批".into(), None))
+        );
+        settings.notifications.approval = false;
+        assert!(system_notification(&notification, &settings, None, false).is_none());
+        notification.kind = NotificationKind::TurnFailed;
+        assert_eq!(
+            system_notification(&notification, &settings, None, false),
+            Some(("回合失败".into(), None))
+        );
     }
 }
