@@ -1268,6 +1268,8 @@ export type ThreadSnapshot_Deserialize = {
 	 */
 	codexApprovalPreset?: ApprovalPreset | null,
 	goal?: ThreadGoal_Deserialize | null,
+	/**  A fork can inherit an active Goal while Codex waits for the first input. */
+	goalContinuationDeferred?: boolean,
 	items: TimelineItem_Deserialize[],
 	turns: TurnBoundary_Deserialize[],
 	pendingRequests: PendingRequest_Deserialize[],
@@ -1299,6 +1301,8 @@ export type ThreadSnapshot_Serialize = {
 	 */
 	codexApprovalPreset: ApprovalPreset | null,
 	goal: ThreadGoal_Serialize | null,
+	/**  A fork can inherit an active Goal while Codex waits for the first input. */
+	goalContinuationDeferred?: boolean,
 	items: TimelineItem_Serialize[],
 	turns: TurnBoundary_Serialize[],
 	pendingRequests: PendingRequest_Serialize[],
