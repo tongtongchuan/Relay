@@ -3,7 +3,7 @@ use rusqlite::{Connection, TransactionBehavior};
 use crate::core::errors::{CoreError, CoreResult};
 
 const VERSION: i64 = 5;
-// Only links survive application exit. Queue IDs are monotonic even after the
+// Only links and attempt times survive exit. Queue IDs are monotonic after the
 // queue is discarded. They cannot accidentally identify a subsequent item.
 const DELIVERY: &str = "
     ALTER TABLE queue_items ADD COLUMN context_json TEXT;
@@ -11,6 +11,7 @@ const DELIVERY: &str = "
     CREATE TABLE delivery_receipts (
         client_id TEXT PRIMARY KEY,
         thread_id TEXT NOT NULL REFERENCES sessions(thread_id) ON DELETE CASCADE,
+        attempted_at INTEGER NOT NULL,
         revision INTEGER UNIQUE,
         queue_id INTEGER UNIQUE,
         CHECK (revision IS NULL OR queue_id IS NULL)
@@ -56,6 +57,16 @@ pub(super) fn initialize(conn: &mut Connection, in_memory: bool) -> CoreResult<(
     Ok(())
 }
 
+// Use the workspace schema from main for both creation and structural
+// checks. The delivery tables are the only addition to that catalog.
+fn workspace_schema(conn: &Connection, schema: &str) -> CoreResult<()> {
+    conn.execute_batch(schema)?;
+    conn.execute_batch(HELD_DRAFTS)?;
+    conn.execute_batch(SEARCH)?;
+    conn.execute_batch(REFERENCE_LINKS)?;
+    Ok(())
+}
+
 fn initialize_schema(conn: &mut Connection, schema: &str) -> CoreResult<()> {
     // Serialize the empty check with creation, including across app instances.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -63,29 +74,17 @@ fn initialize_schema(conn: &mut Connection, schema: &str) -> CoreResult<()> {
     let app_id: i64 = tx.pragma_query_one(None, "application_id")?;
     match (app_id, version) {
         (0, 0) if !tx.prepare("SELECT 1 FROM sqlite_schema")?.exists([])? => {
-            tx.execute_batch(schema)?;
-            tx.execute_batch(HELD_DRAFTS)?;
-            tx.execute_batch(SEARCH)?;
-            tx.execute_batch(REFERENCE_LINKS)?;
+            workspace_schema(&tx, schema)?;
             tx.execute_batch(DELIVERY)?;
             tx.pragma_update(None, "application_id", APPLICATION_ID)?;
             tx.pragma_update(None, "user_version", VERSION)?;
         }
-        (APPLICATION_ID, 1..=VERSION) => {
+        (APPLICATION_ID, 4 | VERSION) => {
             // SQLite's integrity checks do not detect a missing column, index
             // or constraint. Let SQLite parse the DDL, without touching user data.
             let reference = Connection::open_in_memory()?;
-            reference.execute_batch(INITIAL_SCHEMA)?;
-            if version >= 2 {
-                reference.execute_batch(HELD_DRAFTS)?;
-            }
-            if version >= 3 {
-                reference.execute_batch(SEARCH)?;
-            }
-            if version >= 4 {
-                reference.execute_batch(REFERENCE_LINKS)?;
-            }
-            if version >= 5 {
+            workspace_schema(&reference, INITIAL_SCHEMA)?;
+            if version == VERSION {
                 reference.execute_batch(DELIVERY)?;
             }
             if definitions(&tx)? != definitions(&reference)? {
@@ -96,16 +95,7 @@ fn initialize_schema(conn: &mut Connection, schema: &str) -> CoreResult<()> {
             {
                 return Err(CoreError::internal("Relay database integrity check failed"));
             }
-            if version == 1 {
-                tx.execute_batch(HELD_DRAFTS)?;
-            }
-            if version < 3 {
-                tx.execute_batch(SEARCH)?;
-            }
-            if version < 4 {
-                tx.execute_batch(REFERENCE_LINKS)?;
-            }
-            if version < 5 {
+            if version == 4 {
                 tx.execute_batch(DELIVERY)?;
                 tx.pragma_update(None, "user_version", VERSION)?;
             }
@@ -124,7 +114,7 @@ fn initialize_schema(conn: &mut Connection, schema: &str) -> CoreResult<()> {
          ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value",
         [],
     )? != 0
-        && version >= 3
+        && version != 0
     {
         tx.execute(
             "UPDATE search_threads SET state='pending', ticket=randomblob(16)
@@ -162,14 +152,12 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn v3_upgrades_without_replacing_drafts_or_the_search_index() {
+    fn adding_receipts_preserves_workspace_drafts_and_search() {
         let mut conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(INITIAL_SCHEMA).unwrap();
-        conn.execute_batch(HELD_DRAFTS).unwrap();
-        conn.execute_batch(SEARCH).unwrap();
+        workspace_schema(&conn, INITIAL_SCHEMA).unwrap();
         conn.pragma_update(None, "application_id", APPLICATION_ID)
             .unwrap();
-        conn.pragma_update(None, "user_version", 3).unwrap();
+        conn.pragma_update(None, "user_version", 4).unwrap();
         conn.execute(
             "INSERT INTO drafts(input_json,updated_at) VALUES ('{}',1)",
             [],
@@ -196,50 +184,16 @@ mod tests {
     }
 
     #[test]
-    fn v2_sessions_are_queued_without_importing_missing_threads() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(INITIAL_SCHEMA).unwrap();
-        conn.execute_batch(HELD_DRAFTS).unwrap();
-        conn.pragma_update(None, "application_id", APPLICATION_ID)
-            .unwrap();
-        conn.pragma_update(None, "user_version", 2).unwrap();
-        conn.execute_batch(
-            "INSERT INTO directories(id,path,source) VALUES (1,'sample','user');
-             INSERT INTO sessions(thread_id,directory_id,created_at,missing)
-                VALUES ('a',1,1,0),('b',1,2,1);",
-        )
-        .unwrap();
-        initialize(&mut conn, true).unwrap();
-        initialize(&mut conn, true).unwrap();
-        assert_eq!(
-            conn.query_row(
-                "SELECT group_concat(thread_id) FROM search_threads WHERE state='pending'",
-                [],
-                |row| row.get::<_, String>(0)
-            )
-            .unwrap(),
-            "a"
-        );
-    }
-
-    #[test]
-    fn opening_v1_keeps_the_editor_and_adds_recovery_without_queueing() {
+    fn held_drafts_survive_a_reopen_without_queueing() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join(DATABASE_FILENAME);
-        let old = Connection::open(&path).unwrap();
-        old.execute_batch(INITIAL_SCHEMA).unwrap();
-        old.pragma_update(None, "application_id", APPLICATION_ID)
-            .unwrap();
-        old.pragma_update(None, "user_version", 1).unwrap();
+        let old = Store::open(&path).unwrap();
         let original = DraftInput {
             text: "first".into(),
             ..Default::default()
         };
-        old.execute(
-            "INSERT INTO drafts(input_json, updated_at) VALUES (?1, 1)",
-            [serde_json::to_string(&original).unwrap()],
-        )
-        .unwrap();
+        old.save_draft(&ConversationTarget::NewIndependent, original.clone(), 1)
+            .unwrap();
         drop(old);
 
         let target = ConversationTarget::NewIndependent;
@@ -527,7 +481,7 @@ mod tests {
             revision: None,
             queue_id: Some(first.id),
         };
-        store.begin_delivery(&receipt, None, None).unwrap();
+        store.begin_delivery(&receipt, None, None, 10).unwrap();
         assert!(store.list_queue("thread").unwrap()[0].delivery_uncertain);
         drop(store);
 
@@ -538,7 +492,14 @@ mod tests {
             reopened
                 .receipts(&ConversationTarget::session("thread"))
                 .unwrap(),
-            vec![receipt]
+            std::slice::from_ref(&receipt)
+        );
+        reopened
+            .finish_delivery(&receipt, crate::store::DeliveryResolution::Delivered)
+            .unwrap();
+        assert_eq!(
+            reopened.visible_session("thread").unwrap().last_sent_at,
+            Some(1)
         );
     }
 }

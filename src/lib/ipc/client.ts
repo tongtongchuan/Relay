@@ -1,4 +1,5 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWebview, type DragDropEvent } from "@tauri-apps/api/webview";
 
 import { commands, events } from "./bindings";
 
@@ -7,6 +8,7 @@ import type {
   AppInfo,
   AppSettings,
   Attachment,
+  AttachmentBatch, AttachmentSource, ImagePreview,
   CodexDefaults,
   CodexProbe,
   CollaborationModeInfo,
@@ -114,7 +116,10 @@ export interface RelayIpc {
 
   attachmentSave(fileName: string, bytesBase64: string): Promise<Attachment>;
   dialogPickDirectory(): Promise<string | null>;
-  dialogPickImage(): Promise<string | null>;
+  attachmentAdd(source: AttachmentSource, allowImages: boolean): Promise<AttachmentBatch>;
+  subscribeFileDrop(handler: (event: DragDropEvent) => void): Promise<UnlistenFn>;
+  imagePreview(target: ConversationTarget, path: string, confirmedPath: string | null): Promise<ImagePreview>;
+  shellOpenFile(target: ConversationTarget, path: string, line: number | null): Promise<void>;
   shellOpenPath(target: ConversationTarget): Promise<void>;
   shellOpenUrl(url: string): Promise<void>;
   updaterCheck(): Promise<UpdateCheckResult>;
@@ -213,7 +218,10 @@ export const tauriIpc: RelayIpc = {
   attachmentSave: (fileName, bytesBase64) =>
     commands.attachmentSave(fileName, bytesBase64),
   dialogPickDirectory: () => commands.dialogPickDirectory(),
-  dialogPickImage: () => commands.dialogPickImage(),
+  attachmentAdd: (source, allowImages) => commands.attachmentAdd(source, allowImages),
+  subscribeFileDrop: async (handler) => getCurrentWebview().onDragDropEvent(({ payload }) => handler(payload)),
+  imagePreview: (target, path, confirmedPath) => commands.imagePreview(target, path, confirmedPath),
+  shellOpenFile: (target, path, line) => voidCommand(commands.shellOpenFile(target, path, line)),
   shellOpenPath: (target) => voidCommand(commands.shellOpenPath(target)),
   shellOpenUrl: (url) => voidCommand(commands.shellOpenUrl(url)),
   updaterCheck: () => commands.updaterCheck(),

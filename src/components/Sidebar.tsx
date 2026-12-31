@@ -45,7 +45,7 @@ import { OrderHandle, SidebarResize } from "./SidebarControls";
 import { useI18n } from "../i18n";
 import { useThreadExport } from "../hooks/useThreadExport";
 import type { ThreadReplica } from "../stores/threadStore";
-import { idleBlocker, isActiveTurnStatus, isWaiting, isWaitingStatus, projectBusy } from "../stores/threadStore";
+import { idleBlocker, isActiveTurnStatus, isWaiting, isWaitingStatus, projectBusy, waitingCount } from "../stores/threadStore";
 import { Button } from "./ui/Button";
 import { DropdownMenu, MenuItems, type MenuAction } from "./ui/Menu";
 import { RelayMark } from "./ui/Logo";
@@ -386,7 +386,7 @@ export function Sidebar({
     const replica = threadStates[session.threadId];
     const status = replica?.snapshot.status ?? "idle";
     const unread = unreadThreads[session.threadId] ?? isUnread(session.readingState);
-    const waiting = replica?.snapshot.pendingRequests.length ?? 0;
+    const waiting = waitingCount(replica);
     const time = formatRelativeTime(sentAt(summary), locale);
     const title = summary.title || t("sidebar.untitled");
     const reorder = (target: number) => {

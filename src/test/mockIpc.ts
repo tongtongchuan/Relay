@@ -31,9 +31,15 @@ export function makeProject(id: number, displayName: string, path = "/home/dev/d
 export const sampleProject = makeProject(1, "Demo Project");
 
 export const sampleSettings: AppSettings = {
+  notifications: {
+    approval: true, userInput: true, turnCompleted: true, queueCompleted: true,
+    goalCompleted: true, turnFailed: true, hideContent: false,
+  },
+  mutedProjectIds: [],
   independentRoot: null,
   lastIndependentDraft: false,
   theme: "light",
+  sourceEditor: "system",
   language: "en",
   defaultApprovalPreset: "readOnly",
   codexPath: null,
@@ -232,7 +238,7 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
       if (intent.type === "steer") return { type: "steered" };
       if (intent.type === "queue") return { type: "queued", item: {
         id: revision, threadId, text: "Queued message", attachments: [], createdAt: Date.now(),
-        orderIndex: 0, deliveryUncertain: false, heldForImages: false,
+        orderIndex: 0, deliveryUncertain: false,
       } };
       return { type: "turnStarted", turnId: "turn-1" };
     }),
@@ -275,7 +281,10 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
       mimeType: "image/png",
     })),
     dialogPickDirectory: vi.fn(async () => null),
-    dialogPickImage: vi.fn(async () => null),
+    attachmentAdd: vi.fn(async () => ({ attachments: [], error: null })),
+    subscribeFileDrop: vi.fn(async () => () => undefined),
+    imagePreview: vi.fn<RelayIpc["imagePreview"]>(async () => ({ kind: "ready", src: "data:image/png;base64,AAAA" })),
+    shellOpenFile: vi.fn(async () => undefined),
     shellOpenPath: vi.fn(async () => undefined),
     shellOpenUrl: vi.fn(async () => undefined),
     updaterCheck: vi.fn(async () => ({

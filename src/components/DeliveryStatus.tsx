@@ -74,6 +74,7 @@ export function DeliveryRecovery({ target, queue, busy, archived, onSettled }: R
       void client.invalidateQueries({ queryKey: ["draft"] });
       void client.invalidateQueries({ queryKey: queryKeys.draftTargets });
       void client.invalidateQueries({ queryKey: ["delivery-receipts"] });
+      if (result === "goalFailed") useAppStore.getState().showToast(t("command.goalFailed"), "error");
       if (result === "delivered") useAppStore.getState().showToast(t("receipt.delivered"));
     },
     onError: () => { void client.invalidateQueries({ queryKey: ["delivery-receipts"] }); },

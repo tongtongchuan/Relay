@@ -102,7 +102,7 @@ function applyToSnapshot(snapshot: ThreadSnapshot, event: ThreadEvent, seq: numb
     case "pendingRequestsChanged":
       return { ...snapshot, pendingRequests: event.pendingRequests, seq };
     case "goalChanged":
-      return { ...snapshot, goal: event.goal, seq };
+      return { ...snapshot, goal: event.goal, goalContinuationDeferred: false, seq };
     case "queueChanged":
       return { ...snapshot, queue: event.items, seq };
     case "projectLocationChanged":
@@ -314,14 +314,18 @@ export function isWaitingStatus(status: ThreadLifecycleStatus): boolean {
   return status === "waitingApproval" || status === "waitingInput";
 }
 
+export function waitingCount(replica?: ThreadReplica): number {
+  return replica?.snapshot.pendingRequests.filter(({ kind }) => kind.type !== "userInput" || kind.isBlocking).length ?? 0;
+}
+
 export function isWaiting(replica?: ThreadReplica) {
-  return !!replica && (replica.snapshot.pendingRequests.length > 0 || isWaitingStatus(replica.snapshot.status));
+  return !!replica && (waitingCount(replica) > 0 || isWaitingStatus(replica.snapshot.status));
 }
 
 export function isThreadBusy(snapshot: ThreadSnapshot) {
   return isActiveTurnStatus(snapshot.status) || !!snapshot.activeTurnId || snapshot.pendingRequests.length > 0 ||
     (snapshot.status === "idle" && snapshot.goal?.status === "active" &&
-      !snapshot.lastInterrupted && !snapshot.options.planMode);
+      !snapshot.goalContinuationDeferred && !snapshot.lastInterrupted && !snapshot.options.planMode);
 }
 
 export function projectBusy(

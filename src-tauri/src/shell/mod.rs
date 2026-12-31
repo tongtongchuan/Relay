@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod events;
 pub mod export;
+pub mod files;
 pub mod i18n;
 pub mod lifecycle;
 pub(crate) mod startup;

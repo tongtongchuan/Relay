@@ -12,9 +12,20 @@ Open **Settings → Codex**. Under **CODEX_HOME**, choose an existing folder or 
 
 The saved folder takes priority over the `CODEX_HOME` environment variable Relay inherits at startup. **Restore default** clears the saved choice. Without an override or environment variable, Relay uses `~/.codex`. Relay only sets the variable for its Codex child processes.
 
-Each home has its own `relay/relay-independent.sqlite3` database for projects, conversations, drafts, queued messages, search and workspace preferences. A new home starts with an empty sidebar. Switch back to see the original records. Relay leaves existing Codex files, work folders and earlier development databases in place. Theme, language and CLI path are shared. Relay keeps these preferences, the home selection, attachments and logs in its application data directory.
+Each home has its own `relay/relay-independent.sqlite3` database for projects, conversations, drafts, search and workspace preferences. A new home starts with an empty sidebar. Switch back to see the original records. Relay leaves existing Codex files, work folders and earlier development databases in place. Theme, language and CLI path are shared. Relay keeps these preferences, the home selection, attachments and logs in its application data directory.
 
 If a selected home or database is unavailable, Relay asks you to choose another folder, restore the default or quit before it starts Codex. Only the implicit default home is created automatically. Relay also checks the home reported by Codex before syncing conversations. If a custom CLI wrapper overrides `CODEX_HOME`, configure it to use Relay’s selected folder.
+
+## Working in the composer
+
+Type `/` to see commands, `@` to find a path or `$` to select an available skill. Use the arrow keys and Enter or Tab to choose, or Escape to dismiss. Unrecognized slash commands are sent as text.
+
+- `/plan` toggles Plan mode. `/plan <task>` enables it and starts a turn. While a task is running, you can change the reasoning effort for the next turn. Model, permissions and Plan mode stay locked.
+- `/goal <objective>` starts or updates a goal. Use `/goal` to view it and `/goal pause`, `/goal resume`, `/goal edit` or `/goal clear` to manage it. Pausing lets the current turn finish.
+- `/model` and `/permissions` use the same settings as the composer. `/status`, `/skills` and `/mcp` open temporary panels. Usage can be unavailable until Codex reports it.
+- `/new` selects the draft in the current scope. `/fork` copies the conversation history and settings. `/compact` compacts an idle conversation.
+
+During a turn, press Ctrl/Cmd+Enter to steer. Queued messages run one per turn, before automatic goal continuation. Interruptions and failures pause delivery. Review any changed access or working folder before resuming. Closing to the tray keeps the queue. Quitting or restarting discards it, including after a crash. If delivery was uncertain, Relay keeps a receipt for checking the conversation. Check it before sending again to avoid duplicates.
 
 ## When Codex is unavailable
 

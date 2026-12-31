@@ -161,7 +161,7 @@ it.each([
   expect(message).toEqual("Wait for the current turn to finish before running /compact.");
 });
 
-it.each([true, false])("waits for a replacement paste before resetting options (success %s)", async (success) => {
+it.each([true, false])("waits for a replacement paste before clearing the draft and keeps Plan active (success %s)", async (success) => {
   const saving = gate();
   const options = { ...makeSnapshot().options, planMode: true };
   const image = { id: "new", name: "new.png", path: "/tmp/new.png", mimeType: "image/png" };
@@ -181,12 +181,11 @@ it.each([true, false])("waits for a replacement paste before resetting options (
   fireEvent.change(input, { target: { value: "" } });
   await act(async () => saving.release());
   fireEvent.blur(window);
+  expect(screen.getByText("Plan mode")).toBeVisible();
   if (success) {
-    expect(screen.queryByText("Plan mode")).toBeVisible();
     await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(projectTarget(1), { text: "", attachments: [image], options }));
     expect(ipc.draftsClear).not.toHaveBeenCalled();
   } else {
-    expect(screen.queryByText("Plan mode")).toBeNull();
     await waitFor(() => expect(ipc.draftsClear).toHaveBeenCalledWith(projectTarget(1)));
   }
 });

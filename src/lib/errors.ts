@@ -85,6 +85,8 @@ const CODE_TO_KEY: Record<string, string> = {
   "question.invalid_response": "error.invalidResponse",
   "attachment.too_large": "error.attachmentTooLarge",
   "attachment.invalid": "error.attachmentInvalid",
+  "file.unavailable": "file.unavailable",
+  "file.unsafe": "file.unsafe",
   "attachment.images_unsupported": "composer.noImages",
   "attachment.images_unsupported_by_turn": "error.turnImagesUnsupported",
   "updater.unavailable": "error.updaterUnavailable",

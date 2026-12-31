@@ -305,6 +305,25 @@ describe("Sidebar", () => {
     expect(props.onSelectThread).not.toHaveBeenCalled();
   });
 
+  it("keeps optional questions running without a waiting shortcut", () => {
+    const props = makeProps({
+      threadStates: {
+        "thread-1": createThreadReplica(makeSnapshot({
+          status: "running",
+          activeTurnId: "turn-1",
+          pendingRequests: [{
+            requestId: "optional",
+            createdAt: 1,
+            kind: { type: "userInput", itemId: "q", turnId: "turn-1", isBlocking: false, questions: [] },
+          }],
+        })),
+      },
+    });
+    renderWithProviders(<Sidebar {...props} />);
+    expect(screen.getByRole("img", { name: "Running" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "1 waiting" })).toBeNull();
+  });
+
   it("includes a status-only wait in the collapsed count and the header shortcut", () => {
     const props = makeProps({
       layout: { ...sampleSettings.sidebarLayout, projectsCollapsed: true },

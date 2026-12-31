@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex as SyncMutex;
@@ -100,15 +99,14 @@ impl LiveSummary {
 
 #[derive(Default)]
 pub(super) struct ArchiveSync {
-    write: AsyncMutex<()>,
-    corrected: AtomicBool,
+    // A successful retry can overtake an event queued on a live transport.
+    // Read this under the same lock as the retry and pending flag update.
+    verify_next_event: AsyncMutex<bool>,
 }
 
 impl ArchiveSync {
-    // Only a correction during this runtime's lifetime can have overtaken a
-    // live notification. Ordinary events require no extra catalog read.
-    pub(super) fn take_correction(&self) -> bool {
-        self.corrected.swap(false, Ordering::SeqCst)
+    pub(super) async fn take_verification(&self) -> bool {
+        std::mem::take(&mut *self.verify_next_event.lock().await)
     }
 }
 
@@ -134,7 +132,7 @@ impl CatalogService {
         }
     }
 
-    // Startup corrections run outside runtime open gates. Serialize the local
+    // Startup retries run outside runtime open gates. Serialize the local
     // decision, Codex write and pending flag together for each affected thread.
     pub(super) fn archive_sync(&self, thread_id: &str) -> Arc<ArchiveSync> {
         let mut locks = self.archive_locks.lock();
@@ -283,7 +281,7 @@ impl CatalogService {
 
     pub async fn thread_archive(&self, thread_id: &str) -> CoreResult<Session> {
         let sync = self.archive_sync(thread_id);
-        let _guard = sync.write.lock().await;
+        let _guard = sync.verify_next_event.lock().await;
         let session = self.store.visible_session(thread_id)?;
         if session.archived_at.is_none() {
             self.store.set_session_archived(thread_id, Some(now_ms()))?;
@@ -303,7 +301,7 @@ impl CatalogService {
 
     pub async fn thread_unarchive(&self, thread_id: &str) -> CoreResult<Session> {
         let sync = self.archive_sync(thread_id);
-        let _guard = sync.write.lock().await;
+        let _guard = sync.verify_next_event.lock().await;
         let session = self.store.visible_session(thread_id)?;
         if !session.is_archived() && !session.codex_archive_pending {
             return Ok(session);
@@ -393,14 +391,13 @@ impl CatalogService {
             return Ok(());
         };
         let archived = session.is_archived();
-        let needs_write = metadata
-            .archived
-            .map_or(session.codex_archive_pending, |actual| actual != archived);
-        if !needs_write && !session.codex_archive_pending {
+        if !session.codex_archive_pending
+            && metadata.archived.is_none_or(|actual| actual == archived)
+        {
             return Ok(());
         }
         let sync = self.archive_sync(id);
-        let _guard = sync.write.lock().await;
+        let mut verify_next_event = sync.verify_next_event.lock().await;
         // A startup lookup may have begun before a local change or a live
         // archive notification. Never act on its obsolete target.
         let current = self.store.visible_session(id)?;
@@ -409,29 +406,31 @@ impl CatalogService {
         {
             return Ok(());
         }
-        let pending = if needs_write {
+        if !current.codex_archive_pending {
+            if let Some(actual) = metadata.archived
+                && self.store.apply_external_archive(id, actual)?
+            {
+                self.events.sessions_changed(session.scope());
+            }
+            return Ok(());
+        }
+
+        // Only an explicit local edit can create pending work. A matching index
+        // already confirms it, including when the original reply was lost.
+        if metadata.archived != Some(archived) {
             let result = if archived {
                 self.codex.archive_thread(id).await
             } else {
                 self.codex.unarchive_thread(id).await
             };
-            sync.corrected.store(true, Ordering::SeqCst);
             if let Err(error) = result {
-                log::warn!("Archive convergence failed for {id}, keeping pending retry: {error}");
-                true
-            } else {
-                false
+                log::warn!("Archive retry failed for {id}: {error}");
+                return Ok(());
             }
-        } else {
-            false
-        };
-        // The live transport can publish a newer archive decision while the
-        // correction RPC is in flight. Preserve it and retry the new target.
-        let pending = pending || self.store.visible_session(id)?.is_archived() != archived;
-        if session.codex_archive_pending != pending {
-            self.store.set_archive_pending(id, pending)?;
-            self.events.sessions_changed(session.scope());
+            *verify_next_event = true;
         }
+        self.store.set_archive_pending(id, false)?;
+        self.events.sessions_changed(session.scope());
         Ok(())
     }
 

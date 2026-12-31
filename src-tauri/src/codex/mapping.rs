@@ -327,7 +327,9 @@ fn map_item_kind(item: &ThreadItem) -> TimelineItemKind {
                     id: format!("file-{id}-{}", files.len()),
                     path,
                     name: Some(display_name(name).unwrap_or_else(|| "file".into())),
-                    mime_type: None,
+                    // An explicit path marker is never a localImage, even for
+                    // a directory with an image-like name.
+                    mime_type: Some("application/octet-stream".into()),
                 });
                 text.truncate(start);
             }
@@ -490,15 +492,28 @@ fn map_item_kind(item: &ThreadItem) -> TimelineItemKind {
                 message: None,
             }],
         },
-        ThreadItem::WebSearch { query, results, .. } => TimelineItemKind::McpToolCall {
+        ThreadItem::WebSearch {
+            query,
+            results,
+            status,
+            error,
+            ..
+        } => TimelineItemKind::McpToolCall {
             server: "webSearch".to_string(),
             tool: "search".to_string(),
             arguments_json: json!({ "query": query }).to_string(),
-            status: "completed".to_string(),
+            status: if error.is_some() {
+                "failed".into()
+            } else {
+                status.clone().unwrap_or_else(|| "completed".into())
+            },
             result_json: results
                 .as_ref()
                 .and_then(|value| serde_json::to_string_pretty(value).ok()),
-            error: None,
+            error: error
+                .as_ref()
+                .and_then(|e| e["message"].as_str().or_else(|| e.as_str()))
+                .map(str::to_owned),
         },
         ThreadItem::ImageView { path, .. } => TimelineItemKind::Image { path: path.clone() },
         ThreadItem::ImageGeneration {
@@ -519,20 +534,30 @@ fn map_item_kind(item: &ThreadItem) -> TimelineItemKind {
 }
 
 pub fn map_changes(changes: &[FileUpdateChange]) -> Vec<FileDiff> {
+    use protocol::PatchChangeKind;
+
     changes
         .iter()
-        .map(|change| FileDiff {
-            path: change.path.clone(),
-            kind: match &change.kind {
-                protocol::PatchChangeKind::Add => "add".to_string(),
-                protocol::PatchChangeKind::Delete => "delete".to_string(),
-                protocol::PatchChangeKind::Update { move_path } => move_path
-                    .as_ref()
-                    .map(|_| "move".to_string())
-                    .unwrap_or_else(|| "update".to_string()),
-                protocol::PatchChangeKind::Unknown => "unknown".to_string(),
-            },
-            diff: change.diff.clone(),
+        .map(|change| {
+            let (kind, move_path) = match &change.kind {
+                PatchChangeKind::Add => ("add", None),
+                PatchChangeKind::Delete => ("delete", None),
+                PatchChangeKind::Update { move_path } => {
+                    let kind = if move_path.is_some() {
+                        "move"
+                    } else {
+                        "update"
+                    };
+                    (kind, move_path.clone())
+                }
+                PatchChangeKind::Unknown => ("unknown", None),
+            };
+            FileDiff {
+                path: change.path.clone(),
+                move_path,
+                kind: kind.into(),
+                diff: change.diff.clone(),
+            }
         })
         .collect()
 }
@@ -566,7 +591,18 @@ pub(crate) fn history_update(method: &str) -> Option<HistoryUpdate> {
 fn map_history_update(update: HistoryUpdate, params: &Value) -> CoreResult<MappedThreadEvent> {
     Ok(match update {
         HistoryUpdate::ItemStarted | HistoryUpdate::ItemCompleted => {
-            let notification: ItemNotification = serde_json::from_value(params.clone())?;
+            let mut notification: ItemNotification = serde_json::from_value(params.clone())?;
+            // Codex can send the same status-less webSearch item at both edges.
+            // The event determines progress, while explicit failures win.
+            if let ThreadItem::WebSearch { status, .. } = &mut notification.item.body
+                && status.as_deref() != Some("failed")
+            {
+                *status = Some(if matches!(update, HistoryUpdate::ItemStarted) {
+                    "inProgress".into()
+                } else {
+                    "completed".into()
+                });
+            }
             if !notification.item.body.has_body() {
                 return Err(crate::core::history::incomplete(
                     "Missing notified item body",
@@ -1061,6 +1097,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn file_changes_keep_rename_targets_without_a_patch_and_read_legacy_records() {
+        let changes: Vec<FileUpdateChange> = serde_json::from_value(json!([{
+            "path": "old.rs",
+            "kind": { "type": "update", "move_path": "src/new.rs" },
+            "diff": ""
+        }]))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(map_changes(&changes)).unwrap(),
+            json!([{ "path": "old.rs", "movePath": "src/new.rs", "kind": "move", "diff": "" }])
+        );
+
+        let old = json!({ "path": "old.rs", "kind": "move", "diff": "" });
+        let record: FileDiff = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(serde_json::to_value(record).unwrap(), old);
+    }
+
+    #[test]
     fn a_model_reads_images_unless_codex_says_otherwise() {
         for (modalities, expected) in [
             (Some(vec!["text", "image"]), true),
@@ -1126,6 +1180,29 @@ mod tests {
             "item/newControlMethod",
         ] {
             assert!(history_update(method).is_none(), "{method}");
+        }
+    }
+
+    #[test]
+    fn web_search_reports_progress_completion_and_failures() {
+        for (method, status, error, expected) in [
+            ("item/started", None, None, "inProgress"),
+            ("item/completed", None, None, "completed"),
+            ("item/completed", Some("failed"), None, "failed"),
+            ("item/completed", None, Some("timeout"), "failed"),
+        ] {
+            let params = json!({
+                "threadId": "t", "turnId": "turn",
+                "item": {"id":"w", "type":"webSearch", "query":"q", "status":status, "error":error}
+            });
+            let MappedThreadEvent::ItemUpsert { item, .. } =
+                map_notification(method, &params).unwrap()
+            else {
+                panic!("missing item");
+            };
+            assert!(matches!(item.kind, TimelineItemKind::McpToolCall {
+                status, error: message, ..
+            } if status == expected && message.as_deref() == error));
         }
     }
 
