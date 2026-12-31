@@ -136,7 +136,7 @@ it.each([
   { shortcut: "Enter", ctrlKey: false, metaKey: false },
   { shortcut: "Ctrl+Enter", ctrlKey: true, metaKey: false },
   { shortcut: "Cmd+Enter", ctrlKey: false, metaKey: true },
-])("explains a running /compact rejection on $shortcut while Plan is pending", async ({ ctrlKey, metaKey }) => {
+])("explains a running /compact rejection on $shortcut while Plan is locked", async ({ ctrlKey, metaKey }) => {
   const saving = gate();
   const ipc = createMockIpc({
     threadSetOptions: vi.fn<RelayIpc["threadSetOptions"]>(async (_, options) => {
@@ -148,9 +148,8 @@ it.each([
   openFirst();
   renderWithProviders(<Workspace />, { ipc });
   const plan = await screen.findByRole("button", { name: "Plan mode" });
-  await waitFor(() => expect(plan).toBeEnabled());
-  fireEvent.click(plan);
-  await waitFor(() => expect(ipc.threadSetOptions).toHaveBeenCalledOnce());
+  expect(plan).toBeDisabled();
+  expect(ipc.threadSetOptions).not.toHaveBeenCalled();
   const input = await findEditor();
   fireEvent.change(input, { target: { value: "/compact" } });
   fireEvent.keyDown(input, { key: "Enter", ctrlKey, metaKey });

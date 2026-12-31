@@ -5059,8 +5059,7 @@ async fn project_changes_wait_for_the_active_and_queued_turns() {
     assert_eq!(steer["params"]["expectedTurnId"], "turn-1");
     assert!(steer["params"].get("runtimeWorkspaceRoots").is_none());
 
-    // A changed workspace requires confirmation before delivery.
-    confirm_changed_queue(core, &thread_id).await;
+    // The busy guard rejected the root change. No confirmation is needed.
     let turns = wait_for_turn_requests(&h, &thread_id, 2).await;
     let queued = &turns[1]["params"];
     assert_eq!(queued["cwd"], primary);
