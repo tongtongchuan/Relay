@@ -20,7 +20,7 @@ struct Page {
     items_revision: Option<String>,
 }
 
-// The UI representation is lossy (e.g. functionCallOutput becomes Unknown).
+// The UI representation is lossy (e.g. non-text function outputs are omitted).
 // Keep the complete JSON for fork verification only, outside the UI snapshot,
 // logs and exports. Object keys are unordered, item order is significant.
 #[derive(PartialEq)]

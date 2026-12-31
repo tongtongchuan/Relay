@@ -113,20 +113,20 @@ export function Modal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[1px] relay-fade-in"
+      ref={dialogRef}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby={title ? titleId : undefined}
+      aria-describedby={description ? descriptionId : undefined}
+      tabIndex={-1}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 outline-none backdrop-blur-[1px] relay-fade-in"
       onMouseDown={(event) => {
         if (closeOnBackdrop && event.target === event.currentTarget) onClose?.();
       }}
     >
       <div
-        ref={dialogRef}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={title ? titleId : undefined}
-        aria-describedby={description ? descriptionId : undefined}
-        tabIndex={-1}
         className={cn(
-          "flex max-h-[88vh] w-full flex-col overflow-hidden rounded-2xl bg-panel text-ink shadow-[var(--shadow)] outline-none",
+          "flex max-h-[88vh] w-full flex-col overflow-hidden rounded-2xl bg-panel text-ink shadow-[var(--shadow)]",
           sizes[size],
           className,
         )}

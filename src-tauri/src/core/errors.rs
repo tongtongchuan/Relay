@@ -48,6 +48,8 @@ pub mod codes {
     pub const STORE_ERROR: &str = "store.error";
     pub const IO_ERROR: &str = "io.error";
     pub const ATTACHMENT_INVALID: &str = "attachment.invalid";
+    pub const FILE_UNAVAILABLE: &str = "file.unavailable";
+    pub const FILE_UNSAFE: &str = "file.unsafe";
     pub const ATTACHMENT_TOO_LARGE: &str = "attachment.too_large";
     pub const IMAGES_UNSUPPORTED: &str = "attachment.images_unsupported";
     pub const TURN_IMAGES_UNSUPPORTED: &str = "attachment.images_unsupported_by_turn";

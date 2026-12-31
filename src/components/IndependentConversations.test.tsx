@@ -1,3 +1,4 @@
+import { togglePlan } from "../test/commands";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 
@@ -45,8 +46,8 @@ it("flushes a zero-project draft before idle exit and reuses one submission acro
   const input = await findEditor();
   expect(screen.getByRole("button", { name: "Add project" })).toBeEnabled();
   fireEvent.change(input, { target: { value: "Quarterly report" } });
-  await waitFor(() => expect(screen.getByRole("button", { name: "Plan mode" })).toBeEnabled());
-  fireEvent.click(screen.getByRole("button", { name: "Plan mode" }));
+  await waitFor(() => expect(ipc.collaborationModesList).toHaveBeenCalled());
+  togglePlan();
   act(() => quit(false));
   await waitFor(() => expect(ipc.appConfirmQuit).toHaveBeenCalledOnce());
   expect(ipc.draftsSave).toHaveBeenLastCalledWith(independentTarget, expect.objectContaining({

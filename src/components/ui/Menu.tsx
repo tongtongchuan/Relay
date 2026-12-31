@@ -134,14 +134,16 @@ export function DropdownMenu({
   menuClassName?: string;
   selectedId?: string;
 }) {
-  const [open, setOpen] = useState(false);
+  const [portal, setPortal] = useState<HTMLElement | null>(null);
+  const open = portal !== null;
   const disabled = trigger.props.disabled || trigger.props["aria-disabled"] === true;
   const containerRef = useRef<HTMLDivElement>(null);
   const popupRef = useRef<HTMLDivElement>(null);
 
-  const openMenu = () => {
+  const openMenu = (anchor: HTMLElement) => {
     if (disabled || open) return;
-    setOpen(true);
+    // Stay in the owning dialog's stacking context and focus scope, outside its scroll area.
+    setPortal(anchor.closest<HTMLElement>('[role="dialog"]') ?? document.body);
     onOpen?.();
   };
 
@@ -166,17 +168,19 @@ export function DropdownMenu({
 
     const dismissOutside = (event: Event) => {
       if (event.target instanceof Node && (container.contains(event.target) || popup.contains(event.target))) return;
-      setOpen(false);
+      setPortal(null);
     };
     const onScroll = (event: Event) => {
       if (!(event.target instanceof Node) || !event.target.contains(container)) return;
       const next = container.getBoundingClientRect();
-      if (next.x !== anchor.x || next.y !== anchor.y) setOpen(false);
+      if (next.x !== anchor.x || next.y !== anchor.y) setPortal(null);
     };
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
       if (event.key === "Escape" || event.key === "Tab") {
-        event.preventDefault();
-        setOpen(false);
+        // Tab continues from the trigger so the dialog can wrap focus at its edges.
+        if (event.key === "Escape") event.preventDefault();
+        setPortal(null);
         container.querySelector("button")?.focus({ preventScroll: true });
       }
     };
@@ -203,28 +207,28 @@ export function DropdownMenu({
         onKeyDown: (event) => {
           if (event.key === "ArrowDown" || event.key === "ArrowUp") {
             event.preventDefault();
-            openMenu();
+            openMenu(event.currentTarget);
           }
         },
         onClick: (event) => {
           event.stopPropagation();
-          if (open) setOpen(false);
-          else openMenu();
+          if (open) setPortal(null);
+          else openMenu(event.currentTarget);
         },
       })}
-      {open && createPortal(
+      {portal && createPortal(
         <div ref={popupRef} className={cn("fixed z-40", menuClassName)}>
           <MenuItems
             label={label}
             items={items}
             selectedId={selectedId}
             onSelect={() => {
-              setOpen(false);
+              setPortal(null);
               containerRef.current?.querySelector("button")?.focus({ preventScroll: true });
             }}
           />
         </div>,
-        document.body,
+        portal,
       )}
     </div>
   );

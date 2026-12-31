@@ -10,13 +10,14 @@ use uuid::Uuid;
 
 use crate::core::attachments::{MAX_ATTACHMENT_BYTES, check_size};
 use crate::core::errors::{CoreError, CoreResult, codes};
+use crate::core::history::TimelineHistory;
 use crate::core::model::{
     AppInfo, AppSettings, Attachment, CodexDefaults, CodexProbe, CollaborationModeInfo,
     ConversationTarget, DeliveryIntent, Draft, DraftInput, FileSearchResult, ForkPoint, ModelInfo,
     PendingResponse, Project, ProjectAddResult, ProjectSettingsUpdate, QueuedMessage, ReadingState,
     ReferenceSnapshot, SendOutcome, Session, SessionLocation, SessionScope, SessionSummary,
     SettingsUpdate, SidebarChange, SubmissionId, ThreadGoal, ThreadOptions, ThreadOptionsUpdate,
-    ThreadSnapshot, TimelineItem, UpdateCheckResult,
+    ThreadSnapshot, UpdateCheckResult,
 };
 use crate::core::model::{DeliveryReceipt, QueueContext, ReceiptAction, ReceiptOutcome};
 use crate::core::search::{FindPage, SearchAction, SearchPage, SearchRequest};
@@ -210,13 +211,29 @@ pub async fn search_index(state: State<'_, AppState>, action: SearchAction) -> C
 }
 
 #[tauri::command]
+pub async fn local_messages(
+    state: State<'_, AppState>,
+    thread_id: String,
+    offset: u32,
+) -> CoreResult<Vec<String>> {
+    let core = state.core.clone();
+    tokio::task::spawn_blocking(move || core.local_messages(&thread_id, offset))
+        .await
+        .map_err(|_| CoreError::internal("Local read interrupted"))?
+}
+
+#[tauri::command]
 pub async fn thread_find(
     state: State<'_, AppState>,
     thread_id: String,
     query: String,
     offset: u32,
+    include_tools: bool,
 ) -> CoreResult<FindPage> {
-    state.core.find_in_thread(&thread_id, &query, offset).await
+    state
+        .core
+        .find_matches(&thread_id, &query, offset, include_tools)
+        .await
 }
 
 #[tauri::command]
@@ -250,15 +267,15 @@ pub fn reference_links(
 pub async fn thread_history(
     state: State<'_, AppState>,
     thread_id: String,
-) -> CoreResult<Vec<TimelineItem>> {
-    Ok(state.core.read_history(&thread_id).await?.items)
+) -> CoreResult<TimelineHistory> {
+    Ok(state.core.read_history(&thread_id).await?.into())
 }
 
 #[tauri::command]
 pub async fn thread_read_archived(
     state: State<'_, AppState>,
     thread_id: String,
-) -> CoreResult<Vec<TimelineItem>> {
+) -> CoreResult<TimelineHistory> {
     state.core.read_archived_thread(&thread_id).await
 }
 
@@ -499,6 +516,15 @@ pub async fn collaboration_modes_list(
 }
 
 #[tauri::command]
+pub async fn composer_inspect(
+    state: State<'_, AppState>,
+    target: ConversationTarget,
+    query: crate::codex::inspection::Inspection,
+) -> CoreResult<crate::codex::inspection::InspectionResult> {
+    state.core.inspect(&target, query).await
+}
+
+#[tauri::command]
 pub async fn files_search(
     state: State<'_, AppState>,
     target: ConversationTarget,
@@ -550,11 +576,6 @@ pub(super) async fn store_attachment_bytes(
     check_size(bytes.len() as u64)?;
     let id = Uuid::new_v4().to_string();
     let safe_name = sanitize_file_name(file_name);
-    let extension = Path::new(&safe_name)
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or("bin")
-        .to_string();
     let directory = app_data_dir.join("attachments").join(&id);
     tokio::fs::create_dir_all(&directory).await?;
     let path = directory.join(&safe_name);
@@ -564,7 +585,7 @@ pub(super) async fn store_attachment_bytes(
         id,
         path: path.to_string_lossy().into_owned(),
         name: Some(safe_name),
-        mime_type: guess_mime_type(&extension).map(str::to_string),
+        mime_type: crate::core::attachments::image_mime(&path).map(str::to_string),
     })
 }
 
@@ -586,19 +607,6 @@ fn sanitize_file_name(file_name: &str) -> String {
     }
 }
 
-fn guess_mime_type(extension: &str) -> Option<&'static str> {
-    match extension.to_ascii_lowercase().as_str() {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "webp" => Some("image/webp"),
-        "gif" => Some("image/gif"),
-        "bmp" => Some("image/bmp"),
-        "pdf" => Some("application/pdf"),
-        "txt" | "md" => Some("text/plain"),
-        _ => None,
-    }
-}
-
 #[tauri::command]
 pub async fn dialog_pick_directory(app: AppHandle) -> CoreResult<Option<String>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -611,36 +619,6 @@ pub async fn dialog_pick_directory(app: AppHandle) -> CoreResult<Option<String>>
     Ok(picked
         .and_then(|file_path| file_path.into_path().ok())
         .map(path_to_string))
-}
-
-#[tauri::command]
-pub async fn dialog_pick_image(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> CoreResult<Option<String>> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    app.dialog()
-        .file()
-        .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
-        .pick_file(move |path| {
-            let _ = tx.send(path);
-        });
-    let picked = rx
-        .await
-        .map_err(|_| CoreError::internal("Image picker closed unexpectedly"))?;
-    let Some(source) = picked.and_then(|file_path| file_path.into_path().ok()) else {
-        return Ok(None);
-    };
-    let metadata = tokio::fs::metadata(&source).await?;
-    check_size(metadata.len())?;
-    let bytes = tokio::fs::read(&source).await?;
-    let file_name = source
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or("image")
-        .to_string();
-    let cached = store_attachment_bytes(&state.app_data_dir, &file_name, bytes).await?;
-    Ok(Some(cached.path))
 }
 
 fn path_to_string(path: PathBuf) -> String {
@@ -791,6 +769,25 @@ pub async fn updater_install(
 #[tauri::command]
 pub fn app_has_queue(state: State<'_, AppState>) -> bool {
     state.core.has_queued_messages()
+}
+
+#[tauri::command]
+pub async fn app_restart(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    confirmed: bool,
+) -> CoreResult<bool> {
+    if !confirmed && state.core.needs_quit_confirmation().await {
+        return Ok(false);
+    }
+    if state.quitting.swap(true, Ordering::SeqCst) {
+        return Err(CoreError::invalid_request("Relay is already shutting down"));
+    }
+    if let Err(error) = state.core.shutdown().await {
+        state.quitting.store(false, Ordering::SeqCst);
+        return Err(error);
+    }
+    app.restart()
 }
 
 #[tauri::command]

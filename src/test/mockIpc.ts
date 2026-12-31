@@ -31,9 +31,15 @@ export function makeProject(id: number, displayName: string, path = "/home/dev/d
 export const sampleProject = makeProject(1, "Demo Project");
 
 export const sampleSettings: AppSettings = {
+  notifications: {
+    approval: true, userInput: true, turnCompleted: true, queueCompleted: true,
+    goalCompleted: true, turnFailed: true, hideContent: false,
+  },
+  mutedProjectIds: [],
   independentRoot: null,
   lastIndependentDraft: false,
   theme: "light",
+  sourceEditor: "system",
   language: "en",
   defaultApprovalPreset: "readOnly",
   codexPath: null,
@@ -145,6 +151,7 @@ export function makeSnapshot(overrides: Partial<ThreadSnapshot> = {}): ThreadSna
     codexApprovalPreset: null,
     goal: null,
     items: [],
+    turns: [],
     pendingRequests: [],
     queue: [],
     activeTurnId: null,
@@ -210,7 +217,7 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
     })),
     draftsClear: vi.fn(async () => undefined),
     threadOpen: vi.fn(async () => makeSnapshot()),
-    threadHistory: vi.fn(async () => []),
+    threadHistory: vi.fn(async () => ({ items: [], turns: [] })),
     referenceMessages: vi.fn(async () => []),
     referenceLinks: vi.fn(async () => []),
     referencePreview: vi.fn<RelayIpc["referencePreview"]>(async ({ text, references = [] }) =>
@@ -218,7 +225,7 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
     threadFind: vi.fn(async () => ({ total: 0, hits: [] })),
     searchConversations: vi.fn(async () => ({ groups: [], pending: 0, failed: 0, paused: false, hasMore: false })),
     searchIndex: vi.fn(async () => undefined),
-    threadReadArchived: vi.fn(async () => []),
+    threadReadArchived: vi.fn(async () => ({ items: [], turns: [] })),
     threadExport: vi.fn(async () => true),
     threadStart: vi.fn<RelayIpc["threadStart"]>(async (target) => {
       if (target.kind === "newIndependent") return makeSnapshot({ projectId: null, directoryId: 1 });
@@ -231,7 +238,7 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
       if (intent.type === "steer") return { type: "steered" };
       if (intent.type === "queue") return { type: "queued", item: {
         id: revision, threadId, text: "Queued message", attachments: [], createdAt: Date.now(),
-        orderIndex: 0, deliveryUncertain: false, heldForImages: false,
+        orderIndex: 0, deliveryUncertain: false,
       } };
       return { type: "turnStarted", turnId: "turn-1" };
     }),
@@ -258,6 +265,9 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
     pendingRespond: vi.fn(async () => undefined),
     modelsList: vi.fn(async () => sampleModels),
     collaborationModesList: vi.fn(async () => sampleModes),
+    composerInspect: vi.fn<RelayIpc["composerInspect"]>(async (_, kind) =>
+      kind === "status" ? { kind, context: null, windows: [], error: null }
+        : kind === "mcp" ? { kind, servers: [] } : { kind, skills: [] }),
     filesSearch: vi.fn(async () => []),
     settingsGet: vi.fn(async () => sampleSettings),
     settingsUpdate: vi.fn(async (update: Partial<AppSettings>) => ({
@@ -271,7 +281,10 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
       mimeType: "image/png",
     })),
     dialogPickDirectory: vi.fn(async () => null),
-    dialogPickImage: vi.fn(async () => null),
+    attachmentAdd: vi.fn(async () => ({ attachments: [], error: null })),
+    subscribeFileDrop: vi.fn(async () => () => undefined),
+    imagePreview: vi.fn<RelayIpc["imagePreview"]>(async () => ({ kind: "ready", src: "data:image/png;base64,AAAA" })),
+    shellOpenFile: vi.fn(async () => undefined),
     shellOpenPath: vi.fn(async () => undefined),
     shellOpenUrl: vi.fn(async () => undefined),
     updaterCheck: vi.fn(async () => ({
@@ -285,6 +298,8 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
     updaterInstall: vi.fn(async (_confirmRunning: boolean) => undefined),
     appSetActiveThread: vi.fn(async () => undefined),
     appHasQueue: vi.fn(async () => false),
+    appRestart: vi.fn(async () => true),
+    localMessages: vi.fn(async () => []),
     appConfirmQuit: vi.fn(async () => undefined),
     subscribe: vi.fn(async () => () => undefined),
     subscribeHiding: vi.fn(async () => () => undefined),

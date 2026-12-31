@@ -98,7 +98,7 @@ pub fn normalize_directory(path: &str) -> CoreResult<String> {
 /// Converts Windows verbatim canonical paths back into the ordinary drive or UNC form
 /// expected by Codex and by path comparisons elsewhere in Relay.
 #[cfg(any(windows, test))]
-fn strip_windows_verbatim_prefix(path: &str) -> String {
+pub(crate) fn strip_windows_verbatim_prefix(path: &str) -> String {
     if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
         return format!(r"\\{rest}");
     }

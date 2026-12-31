@@ -3,6 +3,9 @@
 pub(crate) mod fragments;
 pub use fragments::{Fragment, FragmentKind, Role, TextSpan};
 
+use serde::{Deserialize, Serialize};
+use specta::Type;
+
 use super::catalog::fallback_title;
 use super::errors::{CoreError, CoreResult, codes};
 use super::model::{TimelineItem, TimelineItemKind};
@@ -23,12 +26,29 @@ pub(crate) fn incomplete(reason: &str) -> CoreError {
     .with_detail(reason)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
 pub struct TurnBoundary {
     pub id: String,
     pub status: String,
     pub started_at_ms: Option<i64>,
     pub completed_at_ms: Option<i64>,
+    pub duration_ms: Option<i64>,
+    /// The most recent turn/diff/updated replaces all earlier patches.
+    /// An empty diff means no net changes, distinct from missing history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
+    /// Keep only the request categories. Answers, URLs and forms are private.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved: Vec<ResolvedRequest>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum ResolvedRequest {
+    Approval,
+    UserInput,
+    Elicitation,
 }
 
 impl From<&protocol::Turn> for TurnBoundary {
@@ -38,6 +58,25 @@ impl From<&protocol::Turn> for TurnBoundary {
             status: turn.status.clone(),
             started_at_ms: turn.started_at.and_then(|s| s.checked_mul(1000)),
             completed_at_ms: turn.completed_at.and_then(|s| s.checked_mul(1000)),
+            duration_ms: turn.duration_ms,
+            diff: None,
+            resolved: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineHistory {
+    pub items: Vec<TimelineItem>,
+    pub turns: Vec<TurnBoundary>,
+}
+
+impl From<HistorySnapshot> for TimelineHistory {
+    fn from(history: HistorySnapshot) -> Self {
+        Self {
+            items: history.items,
+            turns: history.turns,
         }
     }
 }

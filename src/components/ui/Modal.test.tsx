@@ -1,7 +1,9 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 
+import { DropdownMenu } from "./Menu";
 import { Modal } from "./Modal";
 
 describe("Modal", () => {
@@ -33,6 +35,32 @@ describe("Modal", () => {
     expect(input).toHaveFocus();
     fireEvent.keyDown(window, { key: "Escape" });
     expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("closes a menu on Tab and continues from its trigger inside the dialog", async () => {
+    const user = userEvent.setup();
+    render(<>
+      <button>Outside</button>
+      <Modal open title="Options">
+        <button>First</button>
+        <button>Previous</button>
+        <DropdownMenu
+          trigger={<button>Choose</button>}
+          selectedId="one"
+          items={[{ id: "one", label: "One", onSelect: vi.fn() }]}
+        />
+      </Modal>
+      <button>Outside</button>
+    </>);
+    const trigger = screen.getByRole("button", { name: "Choose" });
+    await user.click(trigger);
+    await user.tab();
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(screen.getByRole("button", { name: "First" })).toHaveFocus();
+    await user.click(trigger);
+    await user.tab({ shift: true });
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(screen.getByRole("button", { name: "Previous" })).toHaveFocus();
   });
 
   it("traps Tab focus inside the dialog", async () => {
