@@ -653,8 +653,36 @@ pub enum SourceEditor {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NotificationSettings {
+    pub approval: bool,
+    pub user_input: bool,
+    pub turn_completed: bool,
+    pub queue_completed: bool,
+    pub goal_completed: bool,
+    pub turn_failed: bool,
+    pub hide_content: bool,
+}
+
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        Self {
+            approval: true,
+            user_input: true,
+            turn_completed: true,
+            queue_completed: true,
+            goal_completed: true,
+            turn_failed: true,
+            hide_content: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    pub notifications: NotificationSettings,
+    pub muted_project_ids: Vec<i64>,
     /// Saved override for the next launch. The current process stays pinned.
     pub codex_home: Option<String>,
     pub active_codex_home: Option<CodexHome>,
@@ -675,6 +703,8 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            notifications: NotificationSettings::default(),
+            muted_project_ids: Vec::new(),
             codex_home: None,
             active_codex_home: None,
             next_codex_home: None,
@@ -696,6 +726,8 @@ impl Default for AppSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SettingsUpdate {
+    pub notifications: Option<NotificationSettings>,
+    pub muted_project_ids: Option<Vec<i64>>,
     pub codex_home: Option<String>,
     pub clear_codex_home: bool,
     pub independent_root: Option<String>,
@@ -1016,6 +1048,18 @@ pub struct PendingRequest {
     pub request_id: String,
     pub created_at: i64,
     pub kind: PendingRequestKind,
+}
+
+impl PendingRequest {
+    pub(crate) fn waiting_status(&self) -> Option<ThreadLifecycleStatus> {
+        match self.kind {
+            PendingRequestKind::UserInput {
+                is_blocking: false, ..
+            } => None,
+            PendingRequestKind::UserInput { .. } => Some(ThreadLifecycleStatus::WaitingInput),
+            _ => Some(ThreadLifecycleStatus::WaitingApproval),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]

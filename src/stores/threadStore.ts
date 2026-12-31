@@ -314,8 +314,12 @@ export function isWaitingStatus(status: ThreadLifecycleStatus): boolean {
   return status === "waitingApproval" || status === "waitingInput";
 }
 
+export function waitingCount(replica?: ThreadReplica): number {
+  return replica?.snapshot.pendingRequests.filter(({ kind }) => kind.type !== "userInput" || kind.isBlocking).length ?? 0;
+}
+
 export function isWaiting(replica?: ThreadReplica) {
-  return !!replica && (replica.snapshot.pendingRequests.length > 0 || isWaitingStatus(replica.snapshot.status));
+  return !!replica && (waitingCount(replica) > 0 || isWaitingStatus(replica.snapshot.status));
 }
 
 export function isThreadBusy(snapshot: ThreadSnapshot) {

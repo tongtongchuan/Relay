@@ -622,11 +622,10 @@ async fn archived_history_reads_all_turns_without_resuming_or_enabling_writes() 
 }
 
 #[tokio::test]
-async fn startup_correction_must_account_for_a_queued_archive_notification() {
+async fn startup_sync_adopts_an_archive_before_the_live_event_arrives() {
     let (h, _, id) = closed_thread("archive_events").await;
     let core = &h.core;
     core.open_thread(&id).await.unwrap();
-    let mut events = core.subscribe_events();
     let state = h._dir.path().join("state");
     std::fs::write(state.join("hold-rename"), "").unwrap();
     let remote = || {
@@ -645,27 +644,19 @@ async fn startup_correction_must_account_for_a_queued_archive_notification() {
     .unwrap();
     assert_eq!(remote()["archived"], true);
     core.bootstrap().await;
+    let local = core.visible_session(&id).unwrap();
+    assert!(local.is_archived() && !local.codex_archive_pending);
     std::fs::write(state.join("release-rename"), "").unwrap();
     rename.await.unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            if let CoreEvent::Thread { event, .. } = events.recv().await.unwrap()
-                && matches!(*event, ThreadEvent::ArchivedChanged { archived: true })
-            {
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap();
-    let local = core.visible_session(&id).unwrap();
-    assert!(local.is_archived());
-    assert!(local.codex_archive_pending);
-    assert_eq!(remote()["archived"], false);
     core.shutdown().await.unwrap();
     core.bootstrap().await;
+    assert!(h.request_messages("thread/unarchive").is_empty());
+    assert!(h.request_messages("thread/archive").is_empty());
     assert_eq!(remote()["archived"], true);
-    assert!(!core.visible_session(&id).unwrap().codex_archive_pending);
+    assert_eq!(
+        core.visible_session(&id).unwrap().archived_at,
+        local.archived_at
+    );
 }
 
 #[tokio::test]
@@ -4455,6 +4446,13 @@ async fn project_resume_rechecks_roots_after_initialization_and_unarchive() {
             .unwrap()
             .thread_id;
         wait_for_idle_and_empty_queue(&h.core, &id).await;
+        if pause == "thread/unarchive" {
+            h.core.archive_thread(&id).await.unwrap();
+            relay_lib::store::Store::open(&h._dir.path().join("relay.sqlite"))
+                .unwrap()
+                .set_session_archived(&id, None)
+                .unwrap();
+        }
         h.restart("paused_cwd").await;
         let state = h._dir.path().join("state");
         std::fs::write(state.join("pause"), pause).unwrap();
@@ -4476,7 +4474,7 @@ async fn project_resume_rechecks_roots_after_initialization_and_unarchive() {
             let retry = h.core.open_thread(&id).await.unwrap();
             assert_eq!(retry.project_cwd.as_ref(), Some(&project.folders[1].path));
         } else {
-            assert_eq!(resumes.len(), if pause == "initialize" { 1 } else { 2 });
+            assert_eq!(resumes.len(), 1);
             assert_eq!(
                 resumes.last().unwrap()["params"]["runtimeWorkspaceRoots"],
                 serde_json::json!([project.folders[0].path])
@@ -5406,7 +5404,7 @@ async fn only_accepted_user_submissions_change_send_time() {
 }
 
 #[tokio::test]
-async fn startup_sync_does_not_silently_undo_a_live_archive_notification() {
+async fn pending_local_restore_survives_a_delayed_live_archive_notification() {
     let (h, _, id) = closed_thread("archive_events").await;
     let core = &h.core;
     core.open_thread(&id).await.unwrap();
@@ -5414,7 +5412,11 @@ async fn startup_sync_does_not_silently_undo_a_live_archive_notification() {
     let file = state.join(format!("{id}.json"));
     let read =
         || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&file).unwrap()).unwrap();
-    // An external write reaches the index before its live notification.
+    // The archive event predates an explicit local restore still awaiting a reply.
+    relay_lib::store::Store::open(&h._dir.path().join("relay.sqlite"))
+        .unwrap()
+        .set_session_archived(&id, None)
+        .unwrap();
     let mut thread = read();
     thread["archived"] = true.into();
     std::fs::write(&file, thread.to_string()).unwrap();
@@ -5428,30 +5430,38 @@ async fn startup_sync_does_not_silently_undo_a_live_archive_notification() {
     })
     .await
     .unwrap();
-    let mut events = core.subscribe_events();
-    // The fixture sends thread/archived from the independent live transport.
-    core.rename_thread(&id, "archive").await.unwrap();
-    tokio::time::timeout(Duration::from_secs(4), async {
-        loop {
-            if let CoreEvent::Thread { event, .. } = events.recv().await.unwrap()
-                && matches!(*event, ThreadEvent::ArchivedChanged { archived: true })
-            {
-                break;
-            }
+    // Keep the earlier archive event behind the rename reply until the
+    // startup retry has restored the thread in the authoritative index.
+    std::fs::write(state.join("hold-rename"), "").unwrap();
+    let other = core.clone();
+    let thread = id.clone();
+    let rename = tokio::spawn(async move { other.rename_thread(&thread, "archive").await });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !state.join("archive-sent").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
     .unwrap();
+    assert!(core.visible_session(&id).unwrap().codex_archive_pending);
     std::fs::write(state.join("release-restore"), "").unwrap();
     boot.await.unwrap();
+    let reads = h.request_messages("thread/list").len();
+    std::fs::write(state.join("release-rename"), "").unwrap();
+    rename.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while h.request_messages("thread/list").len() == reads {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    core.resync_thread(&id).await.unwrap();
     let local = core.visible_session(&id).unwrap();
-    assert!(local.is_archived());
-    assert!(local.codex_archive_pending);
+    assert!(!local.is_archived() && !local.codex_archive_pending);
     assert_eq!(read()["archived"], false);
-    core.shutdown().await.unwrap();
-    core.bootstrap().await;
-    assert_eq!(read()["archived"], true);
-    assert!(!core.visible_session(&id).unwrap().codex_archive_pending);
+    assert!(h.request_messages("thread/archive").is_empty());
+    assert_eq!(h.request_messages("thread/unarchive").len(), 1);
     core.delete_thread_if_idle(&id).await.unwrap();
     assert!(core.visible_session(&id).is_err());
 }

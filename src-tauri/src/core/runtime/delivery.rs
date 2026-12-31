@@ -16,7 +16,7 @@ use crate::codex::protocol::{
 use crate::codex::transport::RequestFailure;
 use crate::codex::{CodexCatalog, engine, mapping, presets};
 use crate::core::errors::{CoreError, CoreResult, codes};
-use crate::core::events::ThreadEvent;
+use crate::core::events::{NotificationKind, ThreadEvent};
 use crate::core::model::{
     ApprovalPreset, Attachment, CodexDefaults, ConversationTarget, DeliveryIntent, DeliveryReceipt,
     DraftInput, QueueContext, QueuePause, QueuedMessage, ReceiptAction, ReceiptOutcome,
@@ -122,7 +122,7 @@ impl RuntimeState {
     /// With an active goal, Codex starts another turn as soon as one has ended, on the model
     /// that it keeps. It adds a message that arrives meanwhile to that turn, whichever model
     /// the message names. After a stop and in Plan mode it waits for the user.
-    fn goes_on_by_itself(&self) -> bool {
+    pub(super) fn goes_on_by_itself(&self) -> bool {
         let goal_active = self
             .goal
             .as_ref()
@@ -940,6 +940,8 @@ impl ThreadRuntime {
                 log::warn!("Could not pause the queue: {storage}");
             }
             self.mark_error(&error).await;
+            let state = self.state.lock().await;
+            self.emit_notification(&state, NotificationKind::TurnFailed, error.to_string());
         }
     }
 

@@ -24,6 +24,30 @@ describe("SettingsModal", () => {
     expect(screen.getByRole("heading", { level: 4, name: "Language" })).toBeVisible();
   });
 
+  it("saves alerts independently and mutes projects by ID", async () => {
+    const ipc = createMockIpc();
+    renderWithProviders(<SettingsModal />, { ipc });
+    fireEvent.click(screen.getByRole("tab", { name: "Notifications" }));
+    const completed = screen.getByRole("checkbox", { name: "Task completed" });
+    expect(completed).toBeChecked();
+    fireEvent.click(completed);
+    await waitFor(() => expect(completed).not.toBeChecked());
+    expect(screen.getByRole("checkbox", { name: "Goal completed" })).toBeChecked();
+    const privacy = screen.getByRole("checkbox", { name: /Show status only/ });
+    fireEvent.click(privacy);
+    await waitFor(() => expect(privacy).toBeChecked());
+    expect(ipc.settingsUpdate).toHaveBeenLastCalledWith({
+      notifications: { ...sampleSettings.notifications, turnCompleted: false, hideContent: true },
+    });
+    const mute = await screen.findByRole("checkbox", { name: /Demo Project/ });
+    fireEvent.click(mute);
+    await waitFor(() => expect(mute).toBeChecked());
+    expect(ipc.settingsUpdate).toHaveBeenLastCalledWith({ mutedProjectIds: [1] });
+    fireEvent.click(mute);
+    await waitFor(() => expect(mute).not.toBeChecked());
+    expect(ipc.settingsUpdate).toHaveBeenLastCalledWith({ mutedProjectIds: [] });
+  });
+
   it("refreshes Codex model and collaboration-mode caches after redetection", async () => {
     const ipc = createMockIpc();
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });

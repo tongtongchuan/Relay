@@ -694,6 +694,10 @@ pub enum ThreadItem {
         query: String,
         #[serde(default)]
         results: Option<Value>,
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        error: Option<Value>,
     },
     #[serde(rename = "imageView")]
     ImageView { id: String, path: String },

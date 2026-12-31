@@ -500,7 +500,7 @@ def handle_turn_start(request_id, params):
             sys.exit(7)
         return
 
-    if SCENARIO == "question":
+    if SCENARIO in ("question", "optional_question"):
         send(
             {
                 "jsonrpc": "2.0",
@@ -510,7 +510,7 @@ def handle_turn_start(request_id, params):
                     "threadId": thread["id"],
                     "turnId": turn_id,
                     "itemId": f"question-{turn_id}",
-                    "isBlocking": True,
+                    "isBlocking": SCENARIO == "question",
                     "questions": [
                         {
                             "id": "target",
@@ -527,7 +527,25 @@ def handle_turn_start(request_id, params):
                 },
             }
         )
+        if SCENARIO == "optional_question":
+            thread["status"]["activeFlags"] = ["waitingOnUserInput"]
+            save_thread(thread)
+            notify("thread/status/changed", {"threadId": thread["id"], "status": thread["status"]})
+            notify("thread/name/updated", {"threadId": thread["id"], "threadName": "question sent"})
         return
+
+    if SCENARIO == "notification_turns":
+        text = first_user_text(turn)
+        if text in ("empty", "failed"):
+            complete_turn(thread, turn, status="failed" if text == "failed" else "completed")
+            notify("turn/completed", {"threadId": thread["id"], "turn": turn})
+            notify("thread/name/updated", {"threadId": thread["id"], "threadName": text})
+            return
+        if text == "finish goal":
+            thread["goal"]["status"] = "complete"
+            notify("thread/goal/updated", {
+                "threadId": thread["id"], "turnId": turn_id, "goal": thread["goal"],
+            })
 
     if SCENARIO == "file_patch":
         item_id = f"file-{turn_id}"
@@ -726,14 +744,13 @@ def handle_request(request_id, method, params):
         deadline = time.monotonic() + 8
         while not (STATE_DIR / "release").exists() and time.monotonic() < deadline:
             time.sleep(0.01)
-    if SCENARIO == "paused_cwd" and pathlib.Path.cwd() == (STATE_DIR.parent / "project").resolve():
-        # Ignore short-lived catalog processes. Only pause the live runtime.
+    if SCENARIO == "paused_cwd" and (
+        pathlib.Path.cwd() == (STATE_DIR.parent / "project").resolve() or method == "thread/unarchive"
+    ):
+        # A pending restore runs in a catalog process before the live resume.
         pause = STATE_DIR / "pause"
         if pause.exists():
             target = pause.read_text()
-            if target == "thread/unarchive" and method == "thread/resume" and not (STATE_DIR / "release").exists():
-                respond_error(request_id, -32009, "thread is archived")
-                return
             if target == method:
                 (STATE_DIR / "paused").touch()
                 deadline = time.monotonic() + 8
@@ -822,6 +839,9 @@ def handle_request(request_id, method, params):
         if thread is None:
             respond_error(request_id, -32004, "thread not found")
             return
+        if SCENARIO == "archive_on_resume":
+            thread["archived"] = True
+            save_thread(thread)
         if thread.get("archived"):
             respond_error(request_id, -32009, "thread is archived")
             return

@@ -31,6 +31,11 @@ export function makeProject(id: number, displayName: string, path = "/home/dev/d
 export const sampleProject = makeProject(1, "Demo Project");
 
 export const sampleSettings: AppSettings = {
+  notifications: {
+    approval: true, userInput: true, turnCompleted: true, queueCompleted: true,
+    goalCompleted: true, turnFailed: true, hideContent: false,
+  },
+  mutedProjectIds: [],
   independentRoot: null,
   lastIndependentDraft: false,
   theme: "light",

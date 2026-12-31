@@ -120,25 +120,25 @@ pub fn tray_tooltip(language: ShellLanguage, pending: usize) -> String {
 /// How Codex begins its message when the connection breaks during an answer.
 const CONNECTION_LOST: &str = "stream disconnected before completion: ";
 
+pub fn notification_status(language: ShellLanguage, kind: NotificationKind) -> &'static str {
+    match (language, kind) {
+        (ShellLanguage::ZhCn, NotificationKind::Approval) => "需要审批",
+        (ShellLanguage::ZhCn, NotificationKind::UserInput) => "需要你的输入",
+        (ShellLanguage::ZhCn, NotificationKind::TurnCompleted) => "回合已完成",
+        (ShellLanguage::ZhCn, NotificationKind::QueueCompleted) => "队列已完成",
+        (ShellLanguage::ZhCn, NotificationKind::GoalCompleted) => "目标已完成",
+        (ShellLanguage::ZhCn, NotificationKind::TurnFailed) => "回合失败",
+        (ShellLanguage::En, _) => kind.label(),
+    }
+}
+
 pub fn notification_copy(
     language: ShellLanguage,
     notification: &AppNotification,
 ) -> (String, String) {
-    let fallback_title = match notification.kind {
-        NotificationKind::Approval => "Approval requested",
-        NotificationKind::UserInput => "Input requested",
-        NotificationKind::TurnCompleted => "Turn completed",
-        NotificationKind::TurnFailed => "Turn failed",
-    };
+    let fallback_title = notification.kind.label();
     let title = if notification.title == fallback_title {
-        let localized = match (language, notification.kind) {
-            (ShellLanguage::ZhCn, NotificationKind::Approval) => "需要审批",
-            (ShellLanguage::ZhCn, NotificationKind::UserInput) => "需要你的输入",
-            (ShellLanguage::ZhCn, NotificationKind::TurnCompleted) => "回合已完成",
-            (ShellLanguage::ZhCn, NotificationKind::TurnFailed) => "回合失败",
-            (ShellLanguage::En, _) => fallback_title,
-        };
-        localized.to_string()
+        notification_status(language, notification.kind).to_owned()
     } else {
         notification.title.clone()
     };
@@ -157,6 +157,11 @@ pub fn notification_copy(
     }
 
     let body = match (language, notification.body.as_str()) {
+        (ShellLanguage::ZhCn, "The turn failed.") => "回合失败。".to_string(),
+        (ShellLanguage::ZhCn, "The goal was completed.") => "目标已完成。".to_string(),
+        (ShellLanguage::ZhCn, "All queued messages finished.") => {
+            "队列中的消息已全部处理。".to_string()
+        }
         (ShellLanguage::ZhCn, "The turn finished.") => "回合已结束。".to_string(),
         (ShellLanguage::ZhCn, "Command approval requested") => "请求审批命令".to_string(),
         (ShellLanguage::ZhCn, "File change approval requested") => "请求审批文件改动".to_string(),

@@ -4,6 +4,7 @@ mod goal;
 mod history;
 mod independent;
 mod location;
+mod notifications;
 mod open;
 
 use location::{ensure_response_roots, validate_location};
@@ -256,6 +257,8 @@ struct RuntimeState {
     status: ThreadLifecycleStatus,
     active_turn_id: Option<String>,
     conversation_turn: Option<String>,
+    // A goal update can precede its final turn/completed event.
+    goal_completion_turn: Option<String>,
     last_interrupted: bool,
     last_error: Option<String>,
     plan_mode_active: bool,
@@ -266,6 +269,25 @@ struct RuntimeState {
     queued_turn: bool,
     resume_goal: Option<goal::DeferredGoal>,
     seq: u64,
+}
+
+impl RuntimeState {
+    // A known optional question can coexist with a blocking approval. It
+    // does not make an active turn wait, even if Codex reports a generic flag.
+    fn pending_status(&self) -> Option<ThreadLifecycleStatus> {
+        use ThreadLifecycleStatus::*;
+        let mut status = None;
+        for request in &self.pending {
+            match request.waiting_status() {
+                Some(WaitingInput) => return Some(WaitingInput),
+                Some(_) => status = Some(WaitingApproval),
+                None => {
+                    status.get_or_insert(Running);
+                }
+            }
+        }
+        status
+    }
 }
 
 struct PendingEntry {
@@ -421,7 +443,7 @@ impl RuntimeService {
                 return Ok(self.opened_snapshot(thread_id, &runtime).await);
             }
 
-            // A catalog read can issue an archive correction. It belongs to
+            // A catalog read can retry a pending archive edit. It belongs to
             // the same cancellable operation as resume and registration.
             let session = self.catalog.reconcile_archive(&session.thread_id).await?;
             self.open_thread_inner(&session, &open)
@@ -472,8 +494,7 @@ impl RuntimeService {
             .spawn_initialized(Some(PathBuf::from(location.checked_cwd()?)))
             .await?;
 
-        // Initialization and archive reconciliation both yield. Validate the
-        // directory again for each request, including the retry after unarchive.
+        // Initialization and archive reconciliation both yield. Recheck the directory.
         let resume_thread = async || {
             let location = open.current_location()?;
             let params = ThreadResumeParams {
@@ -492,31 +513,20 @@ impl RuntimeService {
 
         let (resume, location) = match resume_thread().await {
             Ok(response) => response,
-            Err(error) if is_archived_error(&error) && !session.is_archived() => {
-                // Relay is authoritative for archive state. A stale Codex archive flag is
-                // converged before resuming the thread.
-                let converged = async {
-                    transport
-                        .request_value(
-                            "thread/unarchive",
-                            json!({ "threadId": thread_id }),
-                            Some(GOAL_TIMEOUT),
-                        )
-                        .await?;
-                    let _ = self.inner.store.set_archive_pending(thread_id, false);
-                    resume_thread().await
-                }
-                .await;
-                match converged {
-                    Ok(response) => response,
-                    Err(error) => {
-                        let _ = transport.close().await;
-                        return Err(error);
-                    }
-                }
-            }
             Err(error) => {
                 let _ = transport.close().await;
+                if is_archived_error(&error) {
+                    // A different client may have archived it since thread/list.
+                    // Do not undo that decision or discard an unsynced local edit.
+                    if self.inner.store.apply_external_archive(thread_id, true)? {
+                        self.inner.event_sink.sessions_changed(session.scope());
+                    }
+                    return Err(CoreError::new(
+                        codes::THREAD_NOT_READY,
+                        "Unarchive this thread before opening it",
+                    )
+                    .with_detail(error.to_string()));
+                }
                 if is_missing_error(&error) {
                     self.inner.event_sink.sessions_changed(session.scope());
                     return Err(CoreError::new(
@@ -1594,18 +1604,6 @@ impl ThreadRuntime {
         seq
     }
 
-    fn emit_notification(&self, state: &RuntimeState, kind: NotificationKind, body: String) {
-        self.event_sink.emit(CoreEvent::Notification {
-            notification: AppNotification::new(
-                &self.thread_id,
-                state.title.as_deref(),
-                kind,
-                body,
-                None,
-            ),
-        });
-    }
-
     fn set_status(
         &self,
         state: &mut RuntimeState,
@@ -1698,14 +1696,8 @@ impl ThreadRuntime {
     }
 
     fn recompute_pending_status(&self, state: &mut RuntimeState) {
-        let next = if state
-            .pending
-            .iter()
-            .any(|pending| matches!(pending.kind, PendingRequestKind::UserInput { .. }))
-        {
-            ThreadLifecycleStatus::WaitingInput
-        } else if !state.pending.is_empty() {
-            ThreadLifecycleStatus::WaitingApproval
+        let next = if let Some(status) = state.pending_status() {
+            status
         } else if state.active_turn_id.is_some() {
             ThreadLifecycleStatus::Running
         } else if matches!(
@@ -1801,25 +1793,6 @@ impl ThreadRuntime {
         }
     }
 
-    // A startup correction may have finished while this event waited for op.
-    // Verify after applying it so either this read or the correction's
-    // post-write check sees the race. Use the existing live transport.
-    async fn verify_archive_event(&self, archived: bool) {
-        let confirmed = indexed_threads(
-            &self.transport,
-            std::slice::from_ref(&self.thread_id),
-            archived,
-            Duration::from_secs(2),
-        )
-        .await
-        .is_ok_and(|list| list.data.iter().any(|item| item.id == self.thread_id));
-        if !confirmed
-            && let Err(error) = self.store.mark_archive_mismatch(&self.thread_id, archived)
-        {
-            log::warn!("Could not mark external archive for retry: {error}");
-        }
-    }
-
     async fn handle_notification_locked(&self, method: &str, params: Value) {
         if self.closing.load(Ordering::SeqCst) {
             return;
@@ -1851,11 +1824,23 @@ impl ThreadRuntime {
                 {
                     return;
                 }
+                // A queued event can be older than a successful startup retry.
+                // Drop it only if Codex now lists the opposite state. A failed
+                // lookup must never turn an external event into a pending edit.
+                if self.archive_sync.take_verification().await
+                    && indexed_threads(
+                        &self.transport,
+                        std::slice::from_ref(&self.thread_id),
+                        !archived,
+                        Duration::from_secs(2),
+                    )
+                    .await
+                    .is_ok_and(|list| list.data.iter().any(|t| t.id == self.thread_id))
+                {
+                    return;
+                }
                 match self.store.apply_external_archive(&self.thread_id, archived) {
                     Ok(true) => {
-                        if self.archive_sync.take_correction() {
-                            self.verify_archive_event(archived).await;
-                        }
                         let mut state = self.state.lock().await;
                         self.emit_state_event(
                             &mut state,
@@ -2037,23 +2022,10 @@ impl ThreadRuntime {
                     protocol::ThreadStatus::NotLoaded | protocol::ThreadStatus::Unknown => None,
                 };
                 if let Some(next) = next {
-                    let pending_status =
-                        if state.pending.iter().any(|pending| {
-                            matches!(pending.kind, PendingRequestKind::UserInput { .. })
-                        }) {
-                            Some(ThreadLifecycleStatus::WaitingInput)
-                        } else if !state.pending.is_empty() {
-                            Some(ThreadLifecycleStatus::WaitingApproval)
-                        } else {
-                            None
-                        };
-                    let next = if matches!(
-                        next,
-                        ThreadLifecycleStatus::Running | ThreadLifecycleStatus::Idle
-                    ) {
-                        pending_status.unwrap_or(next)
-                    } else {
+                    let next = if next == ThreadLifecycleStatus::Error {
                         next
+                    } else {
+                        state.pending_status().unwrap_or(next)
                     };
                     let active_turn_id = if next == ThreadLifecycleStatus::Error {
                         None
@@ -2095,7 +2067,11 @@ impl ThreadRuntime {
                 }
                 let defer = goal.as_ref().is_some_and(|g| g.status == "active")
                     && (!state.queue.is_empty() || state.queued_turn);
-                state.goal = goal.clone();
+                self.observe_goal(
+                    &mut state,
+                    goal.clone(),
+                    params.get("turnId").and_then(Value::as_str),
+                );
                 self.emit_state_event(&mut state, ThreadEvent::GoalChanged { goal });
                 drop(state);
                 if defer && let Err(error) = self.defer_goal_locked().await {
@@ -2214,27 +2190,8 @@ impl ThreadRuntime {
                 );
             }
 
-            let last_assistant_text = state.items.iter().rev().find_map(|item| match &item.kind {
-                TimelineItemKind::AssistantMessage { text } if !text.trim().is_empty() => {
-                    Some(text.clone())
-                }
-                _ => None,
-            });
-            let body = if let Some(message) = error_message.clone() {
-                message
-            } else if let Some(text) = last_assistant_text {
-                text.chars().take(280).collect::<String>()
-            } else {
-                "The turn finished.".to_string()
-            };
-            let kind = if new_status == ThreadLifecycleStatus::Error {
-                NotificationKind::TurnFailed
-            } else {
-                NotificationKind::TurnCompleted
-            };
-            let should_notify = !self.read_only && !self.closing.load(Ordering::SeqCst);
-            if should_notify {
-                self.emit_notification(&state, kind, body);
+            if release_queue {
+                self.notify_finished(&mut state, &turn);
             }
             release_queue
         };
@@ -2300,13 +2257,12 @@ impl ThreadRuntime {
             ThreadEvent::PendingRequestsChanged { pending_requests },
         );
         self.recompute_pending_status(&mut state);
-        self.event_sink.emit(CoreEvent::Notification {
-            notification: AppNotification::for_pending(
-                &self.thread_id,
-                state.title.as_deref(),
-                &pending,
-            ),
-        });
+        if let Some(notification) =
+            AppNotification::for_pending(&self.thread_id, state.title.as_deref(), &pending)
+        {
+            self.event_sink
+                .emit(CoreEvent::Notification { notification });
+        }
     }
 
     async fn handle_exit_locked(
@@ -2663,23 +2619,15 @@ impl ThreadRuntime {
             state.thread_reasoning_effort = read.thread.reasoning_effort.clone();
         }
         if !self.read_only {
-            state.goal = goal;
+            self.observe_goal(&mut state, goal, None);
         }
         let had_active_turn = state.busy();
         let lifecycle = live_lifecycle(&read.thread, state.active_turn_id.as_deref());
-        if lifecycle.active_turn_id.is_some() && !state.pending.is_empty() {
-            state.status = if state
-                .pending
-                .iter()
-                .any(|pending| matches!(pending.kind, PendingRequestKind::UserInput { .. }))
-            {
-                ThreadLifecycleStatus::WaitingInput
-            } else {
-                ThreadLifecycleStatus::WaitingApproval
-            };
+        state.status = if lifecycle.active_turn_id.is_some() {
+            state.pending_status().unwrap_or(lifecycle.status)
         } else {
-            state.status = lifecycle.status;
-        }
+            lifecycle.status
+        };
         state.active_turn_id = lifecycle.active_turn_id.clone();
         state.last_interrupted = lifecycle.last_interrupted;
         state.last_error = lifecycle.last_error;
@@ -2697,6 +2645,9 @@ impl ThreadRuntime {
         state.seq = seq;
         let snapshot = self.build_snapshot(&state);
         self.emit_thread(seq, ThreadEvent::snapshot(snapshot.clone()));
+        if let Some(turn) = finished {
+            self.notify_finished(&mut state, turn);
+        }
         drop(state);
         if let Some(turn) = finished {
             self.finish_delivery_locked(&turn.status).await;
@@ -2928,6 +2879,7 @@ fn state_from_thread(
         status: lifecycle.status,
         active_turn_id: None,
         conversation_turn: None,
+        goal_completion_turn: None,
         last_interrupted: lifecycle.last_interrupted,
         last_error: lifecycle.last_error,
         plan_mode_active,
@@ -3041,7 +2993,7 @@ fn is_archived_error(error: &CoreError) -> bool {
         error.detail.clone().unwrap_or_default()
     )
     .to_lowercase();
-    text.contains("archived")
+    error.code == codes::CODEX_PROTOCOL_ERROR && text.contains("thread is archived")
 }
 
 fn is_missing_error(error: &CoreError) -> bool {

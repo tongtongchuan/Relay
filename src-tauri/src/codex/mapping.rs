@@ -492,15 +492,28 @@ fn map_item_kind(item: &ThreadItem) -> TimelineItemKind {
                 message: None,
             }],
         },
-        ThreadItem::WebSearch { query, results, .. } => TimelineItemKind::McpToolCall {
+        ThreadItem::WebSearch {
+            query,
+            results,
+            status,
+            error,
+            ..
+        } => TimelineItemKind::McpToolCall {
             server: "webSearch".to_string(),
             tool: "search".to_string(),
             arguments_json: json!({ "query": query }).to_string(),
-            status: "completed".to_string(),
+            status: if error.is_some() {
+                "failed".into()
+            } else {
+                status.clone().unwrap_or_else(|| "completed".into())
+            },
             result_json: results
                 .as_ref()
                 .and_then(|value| serde_json::to_string_pretty(value).ok()),
-            error: None,
+            error: error
+                .as_ref()
+                .and_then(|e| e["message"].as_str().or_else(|| e.as_str()))
+                .map(str::to_owned),
         },
         ThreadItem::ImageView { path, .. } => TimelineItemKind::Image { path: path.clone() },
         ThreadItem::ImageGeneration {
@@ -568,7 +581,18 @@ pub(crate) fn history_update(method: &str) -> Option<HistoryUpdate> {
 fn map_history_update(update: HistoryUpdate, params: &Value) -> CoreResult<MappedThreadEvent> {
     Ok(match update {
         HistoryUpdate::ItemStarted | HistoryUpdate::ItemCompleted => {
-            let notification: ItemNotification = serde_json::from_value(params.clone())?;
+            let mut notification: ItemNotification = serde_json::from_value(params.clone())?;
+            // Codex can send the same status-less webSearch item at both edges.
+            // The event determines progress, while explicit failures win.
+            if let ThreadItem::WebSearch { status, .. } = &mut notification.item.body
+                && status.as_deref() != Some("failed")
+            {
+                *status = Some(if matches!(update, HistoryUpdate::ItemStarted) {
+                    "inProgress".into()
+                } else {
+                    "completed".into()
+                });
+            }
             if !notification.item.body.has_body() {
                 return Err(crate::core::history::incomplete(
                     "Missing notified item body",
@@ -1128,6 +1152,29 @@ mod tests {
             "item/newControlMethod",
         ] {
             assert!(history_update(method).is_none(), "{method}");
+        }
+    }
+
+    #[test]
+    fn web_search_reports_progress_completion_and_failures() {
+        for (method, status, error, expected) in [
+            ("item/started", None, None, "inProgress"),
+            ("item/completed", None, None, "completed"),
+            ("item/completed", Some("failed"), None, "failed"),
+            ("item/completed", None, Some("timeout"), "failed"),
+        ] {
+            let params = json!({
+                "threadId": "t", "turnId": "turn",
+                "item": {"id":"w", "type":"webSearch", "query":"q", "status":status, "error":error}
+            });
+            let MappedThreadEvent::ItemUpsert { item, .. } =
+                map_notification(method, &params).unwrap()
+            else {
+                panic!("missing item");
+            };
+            assert!(matches!(item.kind, TimelineItemKind::McpToolCall {
+                status, error: message, ..
+            } if status == expected && message.as_deref() == error));
         }
     }
 

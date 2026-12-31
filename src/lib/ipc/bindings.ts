@@ -168,6 +168,8 @@ export type AppNotification_Serialize = {
 export type AppSettings = AppSettings_Serialize | AppSettings_Deserialize;
 
 export type AppSettings_Deserialize = {
+	notifications: NotificationSettings_Deserialize,
+	mutedProjectIds: number[],
 	/**  Saved override for the next launch. The current process stays pinned. */
 	codexHome?: string | null,
 	activeCodexHome?: CodexHome | null,
@@ -186,6 +188,8 @@ export type AppSettings_Deserialize = {
 };
 
 export type AppSettings_Serialize = {
+	notifications: NotificationSettings_Serialize,
+	mutedProjectIds: number[],
 	/**  Saved override for the next launch. The current process stays pinned. */
 	codexHome: string | null,
 	activeCodexHome: CodexHome | null,
@@ -576,7 +580,29 @@ export type ModelInfo = {
 	supportsImages: boolean,
 };
 
-export type NotificationKind = "approval" | "userInput" | "turnCompleted" | "turnFailed";
+export type NotificationKind = "approval" | "userInput" | "turnCompleted" | "queueCompleted" | "goalCompleted" | "turnFailed";
+
+export type NotificationSettings = NotificationSettings_Serialize | NotificationSettings_Deserialize;
+
+export type NotificationSettings_Deserialize = {
+	approval?: boolean,
+	userInput?: boolean,
+	turnCompleted?: boolean,
+	queueCompleted?: boolean,
+	goalCompleted?: boolean,
+	turnFailed?: boolean,
+	hideContent?: boolean,
+};
+
+export type NotificationSettings_Serialize = {
+	approval: boolean,
+	userInput: boolean,
+	turnCompleted: boolean,
+	queueCompleted: boolean,
+	goalCompleted: boolean,
+	turnFailed: boolean,
+	hideContent: boolean,
+};
 
 export type PendingRequest = PendingRequest_Serialize | PendingRequest_Deserialize;
 
@@ -1051,6 +1077,8 @@ export type Session_Serialize = {
 export type SettingsUpdate = SettingsUpdate_Serialize | SettingsUpdate_Deserialize;
 
 export type SettingsUpdate_Deserialize = {
+	notifications?: NotificationSettings_Deserialize | null,
+	mutedProjectIds?: number[] | null,
 	codexHome?: string | null,
 	clearCodexHome?: boolean,
 	independentRoot?: string | null,
@@ -1070,6 +1098,8 @@ export type SettingsUpdate_Deserialize = {
 };
 
 export type SettingsUpdate_Serialize = {
+	notifications: NotificationSettings_Serialize | null,
+	mutedProjectIds: number[] | null,
 	codexHome: string | null,
 	clearCodexHome: boolean,
 	independentRoot: string | null,
