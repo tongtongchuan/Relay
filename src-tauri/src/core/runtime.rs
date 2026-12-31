@@ -1569,7 +1569,8 @@ impl ThreadRuntime {
 
     fn build_snapshot(&self, state: &RuntimeState) -> ThreadSnapshot {
         let location = self.location_snapshot();
-        let (effective_model, effective_reasoning_effort) = state.effective_model_settings();
+        let (effective_model, effective_reasoning_effort) =
+            state.effective_model_settings(&state.options);
         ThreadSnapshot {
             thread_id: self.thread_id.clone(),
             project_id: location.scope.project_id(),
@@ -2504,6 +2505,18 @@ impl ThreadRuntime {
             )?;
         }
         state.check_permissions(options.approval_preset)?;
+        // Codex starts automatic turns without another Relay turn/start.
+        // Include a Goal due to resume after the final queued turn.
+        if state.options.thinking != options.thinking
+            && (state.goes_on_by_itself() || (state.queued_turn && state.resume_goal.is_some()))
+            && !self.transport.is_closed()
+        {
+            let (model, effort) = state.effective_model_settings(&options);
+            drop(state);
+            self.update_goal_effort(model, effort).await?;
+            state = self.state.lock().await;
+            self.check_active()?;
+        }
         let session = self
             .store
             .apply_session_options(&self.thread_id, &options, draft)?;
@@ -2516,7 +2529,8 @@ impl ThreadRuntime {
     }
 
     fn emit_options_changed(&self, state: &mut RuntimeState) -> u64 {
-        let (effective_model, effective_reasoning_effort) = state.effective_model_settings();
+        let (effective_model, effective_reasoning_effort) =
+            state.effective_model_settings(&state.options);
         let options_for_event = state.options.clone();
         self.emit_state_event(
             state,

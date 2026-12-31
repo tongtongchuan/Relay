@@ -140,10 +140,10 @@ export function DropdownMenu({
   const containerRef = useRef<HTMLDivElement>(null);
   const popupRef = useRef<HTMLDivElement>(null);
 
-  const openMenu = () => {
+  const openMenu = (anchor: HTMLElement) => {
     if (disabled || open) return;
     // Stay in the owning dialog's stacking context and focus scope, outside its scroll area.
-    setPortal(containerRef.current?.closest<HTMLElement>('[role="dialog"]') ?? document.body);
+    setPortal(anchor.closest<HTMLElement>('[role="dialog"]') ?? document.body);
     onOpen?.();
   };
 
@@ -207,13 +207,13 @@ export function DropdownMenu({
         onKeyDown: (event) => {
           if (event.key === "ArrowDown" || event.key === "ArrowUp") {
             event.preventDefault();
-            openMenu();
+            openMenu(event.currentTarget);
           }
         },
         onClick: (event) => {
           event.stopPropagation();
           if (open) setPortal(null);
-          else openMenu();
+          else openMenu(event.currentTarget);
         },
       })}
       {portal && createPortal(

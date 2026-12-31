@@ -2732,3 +2732,32 @@ async fn late_turn_ack_keeps_the_newer_session_draft_and_missing_images_are_reco
     assert_eq!(h.store.get_draft(&target).unwrap(), Some(newer));
     h.runtime.close_all().await.unwrap();
 }
+
+#[tokio::test]
+async fn pausing_an_automatic_goal_keeps_its_last_intermediate_reply_quiet() {
+    let h = harness("automatic_goal_pause").await;
+    let rt = &h.runtime;
+    let id = rt
+        .start_thread(&ConversationTarget::project(h.project_id), message("seed"))
+        .await
+        .unwrap()
+        .thread_id;
+    wait_snapshot(rt, &id, "seed", |s| s.status == ThreadLifecycleStatus::Idle).await;
+    rt.set_goal(&id, "Proceed").await.unwrap();
+    wait_snapshot(rt, &id, "goal turn", |s| {
+        s.active_turn_id.as_deref() == Some("auto")
+    })
+    .await;
+    rt.set_goal_paused(&id, true).await.unwrap();
+    wait_snapshot(rt, &id, "goal paused", |s| {
+        s.status == ThreadLifecycleStatus::Idle
+    })
+    .await;
+    assert_eq!(h.sink.app_notifications().len(), 1);
+    rt.send(&id, "ordinary turn", &[]).await.unwrap();
+    wait_snapshot(rt, &id, "user turn", |s| {
+        s.status == ThreadLifecycleStatus::Idle
+    })
+    .await;
+    assert_eq!(h.sink.app_notifications().len(), 2);
+}

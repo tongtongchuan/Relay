@@ -18,14 +18,43 @@ impl DeferredGoal {
 }
 
 impl ThreadRuntime {
+    pub(super) async fn update_goal_effort(
+        &self,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> CoreResult<()> {
+        // Omitting effort keeps the previous override. Resolve a reset even
+        // when the thread did not echo its inherited effort on resume.
+        let effort = match effort {
+            Some(effort) => effort,
+            None => {
+                let cwd = self.location_snapshot().cwd;
+                let defaults =
+                    ProcessCodexEngine::read_defaults_from(&self.transport, &cwd).await?;
+                let mut options = ThreadOptions {
+                    model,
+                    ..Default::default()
+                };
+                self.apply_primary_defaults(defaults, &mut options).await?;
+                options.thinking.ok_or_else(|| {
+                    CoreError::new(codes::CODEX_UNAVAILABLE, "Unknown default reasoning effort")
+                })?
+            }
+        };
+        self.transport
+            .request_value(
+                "thread/settings/update",
+                json!({ "threadId": self.thread_id, "effort": effort }),
+                Some(COMMAND_TIMEOUT),
+            )
+            .await?;
+        Ok(())
+    }
+
     pub(super) fn emit_goal_changed(&self, state: &mut RuntimeState) {
         state.goal_continuation_deferred = false;
-        self.emit_state_event(
-            state,
-            ThreadEvent::GoalChanged {
-                goal: state.goal.clone(),
-            },
-        );
+        let goal = state.goal.clone();
+        self.emit_state_event(state, ThreadEvent::GoalChanged { goal });
     }
 
     async fn write_goal_locked(&self, params: ThreadGoalSetParams) -> CoreResult<ThreadGoal> {

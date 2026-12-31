@@ -85,7 +85,7 @@ An internal server error or project removal during the request can hide a succes
 
 ### Protocol coverage
 
-P04 uses the existing Codex app-server calls. The local 0.179.0 schemas require `threadId` and `input` for `turn/start`, plus `expectedTurnId` for `turn/steer`. Draft revisions, selections, navigation and reading positions stay in Relay. Scripted app-server tests cover delayed acknowledgements, stale turns, queue ordering, exit cleanup and uncertain delivery. SQLite tests verify that opening a version 1 database adds draft recovery in place, that accepted revisions disappear, and that queue insertion rolls back if draft removal fails. The frontend tests model viewport geometry. Native layout, IMEs, tray events and mouse buttons still require the desktop checks above.
+P04 uses the existing Codex app-server calls. The local 0.179.0 schemas require `threadId` and `input` for `turn/start`, plus `expectedTurnId` for `turn/steer`. Draft revisions, selections, navigation and reading positions stay in Relay. Scripted app-server tests cover delayed acknowledgements, stale turns, queue ordering, exit cleanup and uncertain delivery. SQLite tests verify that held drafts and the search index survive a restart, that accepted revisions disappear, and that queue insertion rolls back if draft removal fails. The frontend tests model viewport geometry. Native layout, IMEs, tray events and mouse buttons still require the desktop checks above.
 
 ## Projects and threads
 

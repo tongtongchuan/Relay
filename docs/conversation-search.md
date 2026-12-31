@@ -6,7 +6,7 @@ Use Ctrl/Cmd + F inside an open conversation, including a read-only archive. Fin
 
 ## Storage and recovery
 
-Schema 3 adds a per-thread work queue, display fragments and an external-content FTS5 trigram index to the Relay database. Upgrading from schema 1 or 2 queues available Relay conversations, including archives. The worker takes one thread at a time. Session registration, completed turns, history snapshots and changed catalog timestamps schedule work. It parses the P06 snapshot outside the database lock. Only changed fragment rows update FTS. A ticket check, stale row removal and publication of the new cut share a transaction.
+The Relay database stores a per-thread work queue, display fragments and an external-content FTS5 trigram index. The worker takes one thread at a time. Session registration, completed turns, history snapshots and changed catalog timestamps schedule work. It parses the P06 snapshot outside the database lock. Only changed fragment rows update FTS. A ticket check, stale row removal and publication of the new cut share a transaction.
 
 Queries use a separate read transaction against the WAL database. The catalog defines visibility, archive state and ownership on every query. Project removal, missing rollouts and session deletion invalidate the ticket and cascade to the fragments. Restoring a project requests a fresh read. Titles and projects precede body-only matches. Within each tier, keyword results use the last send time or the creation time if there are no sends. Only the empty query uses visit order. Group pages contain up to 20 results. Expanded groups and Find request 50 occurrences at a time.
 

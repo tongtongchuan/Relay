@@ -77,15 +77,18 @@ struct PreparedTurn {
 }
 
 impl RuntimeState {
-    pub(super) fn effective_model_settings(&self) -> (Option<String>, Option<String>) {
+    pub(super) fn effective_model_settings(
+        &self,
+        options: &ThreadOptions,
+    ) -> (Option<String>, Option<String>) {
         let (model, thinking) = match &self.resumed_defaults {
             ResumeDefaults::Pending(defaults) => (&defaults.model, &defaults.thinking),
             ResumeDefaults::Unchanged => (&self.thread_model, &self.thread_reasoning_effort),
             ResumeDefaults::Retry => (&None, &None),
         };
         (
-            self.options.model.clone().or_else(|| model.clone()),
-            self.options.thinking.clone().or_else(|| thinking.clone()),
+            options.model.clone().or_else(|| model.clone()),
+            options.thinking.clone().or_else(|| thinking.clone()),
         )
     }
 
@@ -121,7 +124,9 @@ impl RuntimeState {
     }
 
     pub(super) fn goal_is_active(&self) -> bool {
-        self.goal.as_ref().is_some_and(|goal| goal.status == "active")
+        self.goal
+            .as_ref()
+            .is_some_and(|goal| goal.status == "active")
     }
 
     /// With an active goal, Codex starts another turn as soon as one has ended, on the model
@@ -545,7 +550,7 @@ impl ThreadRuntime {
 
     // Codex retains the last turn's model and effort if they are omitted.
     // Only fill a delivery copy so the session continues to inherit future changes.
-    async fn apply_primary_defaults(
+    pub(super) async fn apply_primary_defaults(
         &self,
         defaults: CodexDefaults,
         options: &mut ThreadOptions,

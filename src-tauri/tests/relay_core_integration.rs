@@ -908,6 +908,44 @@ async fn late_open_does_not_overwrite_newer_draft_selection() {
 }
 
 #[tokio::test]
+async fn active_goal_sends_only_effort_to_codex_before_saving_the_edit() {
+    let (h, path) = harness("hold_first").await;
+    let project = add_project(&h.core, &path).await;
+    let thread = h
+        .core
+        .start_thread(&ConversationTarget::project(project.id), message("first"))
+        .await
+        .unwrap();
+    let id = &thread.thread_id;
+    h.core.set_goal(id, "Keep going").await.unwrap();
+    let high = ThreadOptions {
+        thinking: Some("high".into()),
+        ..thread.options.clone()
+    };
+    h.core.set_thread_options(id, high.clone()).await.unwrap();
+    h.core.set_thread_options(id, high.clone()).await.unwrap();
+    let invalid = ThreadOptions {
+        thinking: Some("unsupported".into()),
+        ..thread.options.clone()
+    };
+    assert!(h.core.set_thread_options(id, invalid).await.is_err());
+    assert_eq!(h.core.visible_session(id).unwrap().options, high);
+    assert_eq!(h.core.open_thread(id).await.unwrap().options, high);
+    h.core.set_thread_options(id, thread.options).await.unwrap();
+    let updates = h.requests_for_thread("thread/settings/update", id);
+    assert_eq!(updates.len(), 3);
+    for (request, effort) in updates.iter().zip(["high", "unsupported", "medium"]) {
+        assert_eq!(
+            request["params"],
+            serde_json::json!({ "threadId": id, "effort": effort })
+        );
+    }
+    assert_eq!(h.count_rpc("turn/start"), 1);
+    assert_eq!(h.count_rpc("turn/steer"), 0);
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn live_session_edits_and_queue_removal_use_the_same_interface_as_the_shell() {
     use relay_lib::core::model::Attachment;
     let (harness, project_dir) = harness("hold_first").await;
@@ -6307,6 +6345,53 @@ mod forks {
             .thread_id;
         wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
         (h, id)
+    }
+
+    #[tokio::test]
+    async fn inherited_goal_waits_through_reopen_until_input_or_an_explicit_edit() {
+        let (mut h, source) = project_thread("complete").await;
+        h.core.set_goal(&source, "Finish later").await.unwrap();
+        let fork = h.core.fork_thread(&source).await.unwrap();
+        assert!(fork.goal_continuation_deferred);
+        let id = &fork.thread_id;
+        h.restart("complete").await;
+        let reopened = h.core.open_thread(id).await.unwrap();
+        assert!(reopened.goal_continuation_deferred);
+        let synced = h.core.resync_thread(id).await.unwrap();
+        assert!(synced.goal_continuation_deferred);
+        let options = ThreadOptions {
+            model: Some("gpt-5-mini".into()),
+            thinking: Some("low".into()),
+            ..fork.options.clone()
+        };
+        h.core.set_thread_options(id, options).await.unwrap();
+        assert!(
+            h.requests_for_thread("thread/settings/update", id)
+                .is_empty()
+        );
+        let mut events = h.core.subscribe_events();
+        h.core.send_message(id, "Continue now", &[]).await.unwrap();
+        wait_for_status(&mut events, id, ThreadLifecycleStatus::Idle).await;
+        let started = h.core.open_thread(id).await.unwrap();
+        assert!(!started.goal_continuation_deferred);
+        let error = h
+            .core
+            .set_thread_options(id, fork.options)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, codes::OPTIONS_BUSY);
+
+        let editable = h.core.fork_thread(&source).await.unwrap();
+        let id = &editable.thread_id;
+        h.core.set_goal(id, "Updated goal").await.unwrap();
+        let updated = h.core.open_thread(id).await.unwrap();
+        assert!(!updated.goal_continuation_deferred);
+        let edit = h.core.set_thread_options(id, started.options).await;
+        assert_eq!(edit.unwrap_err().code, codes::OPTIONS_BUSY);
+
+        let unused = h.core.fork_thread(&source).await.unwrap();
+        h.core.delete_thread(&unused.thread_id).await.unwrap();
+        h.core.shutdown().await.unwrap();
     }
 
     #[tokio::test]

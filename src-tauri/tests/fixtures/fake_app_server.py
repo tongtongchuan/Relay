@@ -1118,6 +1118,19 @@ def handle_request(request_id, method, params):
         )
         return
 
+    if method == "thread/settings/update":
+        thread = load_thread(params.get("threadId"))
+        if thread is None:
+            respond_error(request_id, -32004, "thread not found")
+            return
+        if params.get("effort") == "unsupported":
+            respond_error(request_id, -32602, "unsupported reasoning effort")
+            return
+        thread["reasoningEffort"] = params["effort"]
+        save_thread(thread)
+        respond(request_id, {})
+        return
+
     if method == "thread/goal/get":
         thread = load_thread(params.get("threadId"))
         if thread is None:
@@ -1150,6 +1163,15 @@ def handle_request(request_id, method, params):
             "thread/goal/updated",
             {"threadId": thread["id"], "turnId": None, "goal": goal},
         )
+        if SCENARIO == "automatic_goal_pause":
+            if goal["status"] == "active":
+                turn = {"id": "auto", "items": [], "status": "inProgress", "startedAt": now_s()}
+                thread["turns"].append(turn)
+                thread["status"] = {"type": "active", "activeFlags": []}
+                save_thread(thread)
+                notify("turn/started", {"threadId": thread["id"], "turn": turn})
+            elif goal["status"] == "paused":
+                complete_turn(thread, thread["turns"][-1], assistant_text="intermediate")
         return
 
     if method == "thread/goal/clear":
