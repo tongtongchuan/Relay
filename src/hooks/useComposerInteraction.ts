@@ -90,10 +90,10 @@ export function useComposerInteraction(
     setInlineError(null);
     if (!snapshot) {
       const { navigationRevision } = useAppStore.getState();
-      return input.submit({ ...input.value, text: target.kind === "newIndependent" ? text : trimmed, options },
+      return input.submit({ ...input.value, text: target.kind === "newIndependent" ? text : trimmed, options, ...(command?.goal && { startGoal: true }) },
         async (message, revision) => {
           const started = await actions.startThread(target, message, revision, navigationRevision);
-          if (command?.goal) {
+          if (message.startGoal) {
             // The objective has already been delivered. Never retry the first turn
             // just because setting persistent Goal failed.
             try { await actions.setGoal(started.threadId, text); }

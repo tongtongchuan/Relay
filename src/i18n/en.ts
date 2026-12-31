@@ -393,6 +393,7 @@ export const en = {
   "timeline.kind.add": "added",
   "timeline.kind.delete": "deleted",
   "timeline.kind.update": "modified",
+  "timeline.kind.move": "moved",
   "timeline.status.unknown": "Unknown",
   "timeline.noDiff": "No diff content",
 

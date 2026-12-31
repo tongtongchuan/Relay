@@ -249,6 +249,7 @@ struct RuntimeState {
     // Codex retains thread/turn overrides for the lifetime of this process.
     permissions_overridden: bool,
     goal: Option<ThreadGoal>,
+    goal_continuation_deferred: bool,
     title: Option<String>,
     history: history::HistoryState,
     items: Vec<TimelineItem>,
@@ -257,6 +258,7 @@ struct RuntimeState {
     status: ThreadLifecycleStatus,
     active_turn_id: Option<String>,
     conversation_turn: Option<String>,
+    automatic_goal_turn: bool,
     // A goal update can precede its final turn/completed event.
     goal_completion_turn: Option<String>,
     last_interrupted: bool,
@@ -633,6 +635,11 @@ impl RuntimeService {
             plan_mode_active,
         );
         runtime_state.codex_approval_preset = mapping::thread_approval_hint(&resume.permissions);
+        // deferGoalContinuation survives resume. The inherited history can
+        // contain many turns, so only count messages sent in this fork.
+        runtime_state.goal_continuation_deferred = latest.forked_from.is_some()
+            && latest.last_sent_at.is_none()
+            && runtime_state.goal_is_active();
         runtime_state.runtime_roots_acknowledged = !resume.runtime_workspace_roots.is_empty();
         runtime_state.resumed_defaults = resumed_defaults;
 
@@ -1578,6 +1585,7 @@ impl ThreadRuntime {
             effective_reasoning_effort,
             codex_approval_preset: state.codex_approval_preset,
             goal: state.goal.clone(),
+            goal_continuation_deferred: state.goal_continuation_deferred,
             items: state.items.clone(),
             turns: state.history.turns.clone(),
             pending_requests: state.pending.clone(),
@@ -2069,10 +2077,10 @@ impl ThreadRuntime {
                     && (!state.queue.is_empty() || state.queued_turn);
                 self.observe_goal(
                     &mut state,
-                    goal.clone(),
+                    goal,
                     params.get("turnId").and_then(Value::as_str),
                 );
-                self.emit_state_event(&mut state, ThreadEvent::GoalChanged { goal });
+                self.emit_goal_changed(&mut state);
                 drop(state);
                 if defer && let Err(error) = self.defer_goal_locked().await {
                     let _ = self
@@ -2580,7 +2588,7 @@ impl ThreadRuntime {
         let mut state = self.state.lock().await;
         state.goal = None;
         state.resume_goal = None;
-        self.emit_state_event(&mut state, ThreadEvent::GoalChanged { goal: None });
+        self.emit_goal_changed(&mut state);
         Ok(())
     }
 
@@ -2619,6 +2627,9 @@ impl ThreadRuntime {
             state.thread_reasoning_effort = read.thread.reasoning_effort.clone();
         }
         if !self.read_only {
+            if state.goal != goal {
+                state.goal_continuation_deferred = false;
+            }
             self.observe_goal(&mut state, goal, None);
         }
         let had_active_turn = state.busy();
@@ -2871,6 +2882,7 @@ fn state_from_thread(
         codex_approval_preset: None,
         permissions_overridden,
         goal,
+        goal_continuation_deferred: false,
         title: thread.name.clone(),
         history: history::HistoryState::from_thread(thread),
         items: mapping::map_history(thread),
@@ -2879,6 +2891,7 @@ fn state_from_thread(
         status: lifecycle.status,
         active_turn_id: None,
         conversation_turn: None,
+        automatic_goal_turn: false,
         goal_completion_turn: None,
         last_interrupted: lifecycle.last_interrupted,
         last_error: lifecycle.last_error,

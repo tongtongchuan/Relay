@@ -20,10 +20,11 @@ use crate::core::events::{NotificationKind, ThreadEvent};
 use crate::core::model::{
     ApprovalPreset, Attachment, CodexDefaults, ConversationTarget, DeliveryIntent, DeliveryReceipt,
     DraftInput, QueueContext, QueuePause, QueuedMessage, ReceiptAction, ReceiptOutcome,
-    ReferenceSnapshot, SendOutcome, SubmissionId, ThreadLifecycleStatus, ThreadOptions,
-    TimelineItemKind,
+    ReferenceSnapshot, SendOutcome, SessionLocation, SubmissionId, ThreadLifecycleStatus,
+    ThreadOptions, TimelineItemKind,
 };
 use crate::core::references;
+use crate::store::DeliveryResolution;
 
 pub(super) fn delivery_error(failure: RequestFailure) -> CoreError {
     match failure {
@@ -119,15 +120,18 @@ impl RuntimeState {
             || (self.status == ThreadLifecycleStatus::Idle && self.goes_on_by_itself())
     }
 
+    pub(super) fn goal_is_active(&self) -> bool {
+        self.goal.as_ref().is_some_and(|goal| goal.status == "active")
+    }
+
     /// With an active goal, Codex starts another turn as soon as one has ended, on the model
     /// that it keeps. It adds a message that arrives meanwhile to that turn, whichever model
     /// the message names. After a stop and in Plan mode it waits for the user.
     pub(super) fn goes_on_by_itself(&self) -> bool {
-        let goal_active = self
-            .goal
-            .as_ref()
-            .is_some_and(|goal| goal.status == "active");
-        goal_active && !self.last_interrupted && !self.plan_mode_active
+        self.goal_is_active()
+            && !self.goal_continuation_deferred
+            && !self.last_interrupted
+            && !self.plan_mode_active
     }
 
     // Only the current conversation or goal turn arms delivery. A live
@@ -175,13 +179,20 @@ impl ThreadRuntime {
             revision: source.revision,
         };
         self.store
-            .begin_delivery(&receipt, source.first, source.retry.as_deref())
+            .begin_delivery(
+                &receipt,
+                source.first,
+                source.retry.as_deref(),
+                mapping::now_ms(),
+            )
             .map_err(RequestFailure::Rejected)?;
         if !references.is_empty() {
             self.store
                 .record_references(&self.thread_id, &receipt.client_id, references)
                 .inspect_err(|_| {
-                    let _ = self.store.finish_delivery(&receipt, false, false);
+                    let _ = self
+                        .store
+                        .finish_delivery(&receipt, DeliveryResolution::Released);
                 })
                 .map_err(RequestFailure::Rejected)?;
         }
@@ -203,11 +214,11 @@ impl ThreadRuntime {
         match &outcome {
             Ok(_) => self
                 .store
-                .finish_delivery(&receipt, true, true)
+                .finish_delivery(&receipt, DeliveryResolution::Delivered)
                 .map_err(RequestFailure::Uncertain)?,
             Err(RequestFailure::Rejected(_)) => self
                 .store
-                .finish_delivery(&receipt, false, false)
+                .finish_delivery(&receipt, DeliveryResolution::Released)
                 .map_err(RequestFailure::Uncertain)?,
             Err(RequestFailure::Uncertain(_)) => {}
         }
@@ -425,13 +436,6 @@ impl ThreadRuntime {
                 state.history.gap = true;
             }
         }
-        self.record_send()
-    }
-
-    fn record_send(&self) -> CoreResult<()> {
-        self.store
-            .touch_session_sent(&self.thread_id)
-            .map_err(receipt_error)?;
         self.event_sink.sessions_changed(self.scope());
         Ok(())
     }
@@ -689,18 +693,42 @@ impl ThreadRuntime {
             .map_err(RequestFailure::Rejected)?;
         // Queue drains call submit_turn_locked directly. Their send time was
         // committed with the queue entry, even if delivery takes much longer.
+        let (input, location) = self
+            .turn_input(&prepared.cwd, text, attachments)
+            .await
+            .map_err(RequestFailure::Rejected)?;
         let id = self
-            .submit_turn_locked(prepared, text, attachments, references, source)
+            .submit_turn_locked(prepared, input, location, references, source)
             .await?;
-        self.record_send().map_err(RequestFailure::Uncertain)?;
+        self.event_sink.sessions_changed(self.scope());
         Ok(id)
+    }
+
+    // Lookups may yield while a workspace folder goes offline or returns.
+    // Confirm and submit the same set of roots after completing those lookups.
+    async fn turn_input(
+        &self,
+        cwd: &str,
+        text: &str,
+        attachments: &[Attachment],
+    ) -> CoreResult<(Vec<protocol::UserInput>, SessionLocation)> {
+        let mut input = presets::build_user_input(text, attachments);
+        crate::codex::inspection::append_skills(&mut input, &self.transport, cwd, text).await;
+        let location = refresh_location(
+            &self.store,
+            &self.thread_id,
+            &self.location_snapshot(),
+            self.state.lock().await.runtime_roots_acknowledged,
+        )?;
+        validate_location(&location)?;
+        Ok((input, location))
     }
 
     async fn submit_turn_locked(
         &self,
         prepared: PreparedTurn,
-        text: &str,
-        attachments: &[Attachment],
+        input: Vec<protocol::UserInput>,
+        location: SessionLocation,
         references: &[ReferenceSnapshot],
         source: Source,
     ) -> Result<String, RequestFailure> {
@@ -712,20 +740,8 @@ impl ThreadRuntime {
             models,
         } = prepared;
         let client_user_message_id = source.first.unwrap_or_else(uuid::Uuid::new_v4);
-        let mut input = presets::build_user_input(text, attachments);
-        crate::codex::inspection::append_skills(&mut input, &self.transport, &cwd, text).await;
-        // Plan, model and queue checks can all yield to a settings save. Resolve
-        // both root lists together at delivery, after the last lock acquisition.
-        let (location, params) = {
+        let params = {
             let mut state = self.state.lock().await;
-            let location = refresh_location(
-                &self.store,
-                &self.thread_id,
-                &self.location_snapshot(),
-                state.runtime_roots_acknowledged,
-            )
-            .map_err(RequestFailure::Rejected)?;
-            validate_location(&location).map_err(RequestFailure::Rejected)?;
             if location.cwd != cwd {
                 // The model and image checks were for another primary. A
                 // definite rejection leaves the message in the queue.
@@ -749,11 +765,7 @@ impl ThreadRuntime {
                 runtime_workspace_roots: Some(location.available_roots.clone()),
             };
             state.permissions_overridden |= params.approval.is_some();
-            (
-                location,
-                serde_json::to_value(params)
-                    .map_err(|error| RequestFailure::Rejected(error.into()))?,
-            )
+            serde_json::to_value(params).map_err(|error| RequestFailure::Rejected(error.into()))?
         };
         if self.closing.load(Ordering::SeqCst) {
             return Err(RequestFailure::Rejected(shutting_down_error()));
@@ -813,6 +825,12 @@ impl ThreadRuntime {
         }
         let id = (!turn.id.is_empty()).then(|| turn.id.clone());
         if let Some(plan_mode) = submitted_plan_mode {
+            // Only an acknowledged input releases the inherited Goal. A
+            // compaction can also produce turn/started without user input.
+            if state.goal_continuation_deferred {
+                self.emit_goal_changed(&mut state);
+            }
+            state.automatic_goal_turn = false;
             state.plan_mode_active = plan_mode;
             state.conversation_turn = id.clone();
             self.gate
@@ -828,6 +846,7 @@ impl ThreadRuntime {
             && state.goes_on_by_itself()
             && state.conversation_turn.is_none()
         {
+            state.automatic_goal_turn = true;
             state.conversation_turn = id.clone();
             state.turn_models = vec![state.thread_model.clone()];
         }
@@ -976,15 +995,12 @@ impl ThreadRuntime {
         };
         super::independent::validate_input(&input)?;
         let body = references::compose(&input.text, &input.references)?;
-        let location = refresh_location(
-            &self.store,
-            &self.thread_id,
-            &self.location_snapshot(),
-            self.state.lock().await.runtime_roots_acknowledged,
-        )?;
+        let (parts, location) = self
+            .turn_input(&prepared.cwd, &body, &input.attachments)
+            .await?;
         let context = QueueContext {
-            cwd: location.cwd,
-            roots: location.available_roots,
+            cwd: location.cwd.clone(),
+            roots: location.available_roots.clone(),
             approval_preset: prepared.options.approval_preset,
         };
         if self
@@ -1000,15 +1016,9 @@ impl ThreadRuntime {
             queue_id: Some(head.id),
             ..Default::default()
         };
-        self.submit_turn_locked(
-            prepared,
-            &body,
-            &input.attachments,
-            &input.references,
-            source,
-        )
-        .await
-        .map_err(delivery_error)?;
+        self.submit_turn_locked(prepared, parts, location, &input.references, source)
+            .await
+            .map_err(delivery_error)?;
         self.state.lock().await.queued_turn = true;
         self.refresh_queue_locked().await
     }
@@ -1053,15 +1063,12 @@ impl ThreadRuntime {
             first: Some(id),
             ..Default::default()
         };
-        self.submit_turn_locked(
-            prepared,
-            &message,
-            &input.attachments,
-            &input.references,
-            source,
-        )
-        .await
-        .map_err(delivery_error)?;
+        let (parts, location) = self
+            .turn_input(&prepared.cwd, &message, &input.attachments)
+            .await?;
+        self.submit_turn_locked(prepared, parts, location, &input.references, source)
+            .await
+            .map_err(delivery_error)?;
         Ok(())
     }
 }
@@ -1106,10 +1113,21 @@ impl super::RuntimeService {
                  history.items.iter().any(|item| matches!(&item.kind,
                     TimelineItemKind::UserMessage {client_id: Some(found), ..} if found == client_id)))
             {
-                store.finish_delivery(&receipt, true, true)?;
+                let objective = receipt.revision.and_then(|revision| store.receipt_draft(revision).ok())
+                    .filter(|input| input.start_goal).map(|input| input.text);
+                store.finish_delivery(&receipt, DeliveryResolution::Delivered)?;
+                if receipt.queue_id.is_none()
+                    && let Ok(session) = store.visible_session(id)
+                {
+                    self.inner.event_sink.sessions_changed(session.scope());
+                }
                 if let Some(rt) = self.registered_runtime(id).await {
                     let _queue = rt.queue.lock().await;
                     rt.refresh_queue_locked().await?;
+                }
+                // Delivery is final even when setting the persistent goal fails.
+                if let Some(objective) = objective && self.set_goal(id, &objective).await.is_err() {
+                    return Ok(ReceiptOutcome::GoalFailed);
                 }
                 return Ok(ReceiptOutcome::Delivered);
             }
@@ -1118,7 +1136,7 @@ impl super::RuntimeService {
             }
         }
         if action == ReceiptAction::Cancel {
-            store.finish_delivery(&receipt, true, false)?;
+            store.finish_delivery(&receipt, DeliveryResolution::Cancelled)?;
             if let Some(rt) = self.registered_runtime(id).await {
                 let _queue = rt.queue.lock().await;
                 rt.refresh_queue_locked().await?;
@@ -1148,7 +1166,7 @@ impl super::RuntimeService {
             drop(state);
             {
                 let _queue = rt.queue.lock().await;
-                store.finish_delivery(&receipt, false, false)?;
+                store.finish_delivery(&receipt, DeliveryResolution::Released)?;
                 rt.refresh_queue_locked().await?;
             }
             drop(_op);
@@ -1175,6 +1193,10 @@ impl super::RuntimeService {
             )
             .await
             .map_err(delivery_error)?;
+            drop(_op);
+            if input.start_goal && self.set_goal(id, &input.text).await.is_err() {
+                return Ok(ReceiptOutcome::GoalFailed);
+            }
         }
         Ok(ReceiptOutcome::Retried)
     }

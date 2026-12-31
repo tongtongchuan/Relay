@@ -386,6 +386,7 @@ export const zh: Record<TranslationKey, string> = {
   "timeline.kind.add": "新增",
   "timeline.kind.delete": "删除",
   "timeline.kind.update": "修改",
+  "timeline.kind.move": "移动",
   "timeline.status.unknown": "未知",
   "timeline.noDiff": "没有 diff 内容",
 

@@ -692,6 +692,9 @@ def handle_thread_list(request_id, params):
 
 def handle_request(request_id, method, params):
     if method == "skills/list":
+        # Simulate an unavailable workspace mount returning during preflight.
+        if SCENARIO == "slow_plan" and (STATE_DIR.parent / "unmounted").is_dir():
+            (STATE_DIR.parent / "unmounted").rename(STATE_DIR.parent / "extra")
         respond(request_id, {"data": [{"skills": [
             {"name": "write-docs", "enabled": True, "description": "Write docs", "path": "/skills/docs/SKILL.md"},
             {"name": "disabled", "enabled": False, "description": "Unavailable", "path": "/skills/hide/SKILL.md"}

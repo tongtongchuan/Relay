@@ -102,7 +102,7 @@ function applyToSnapshot(snapshot: ThreadSnapshot, event: ThreadEvent, seq: numb
     case "pendingRequestsChanged":
       return { ...snapshot, pendingRequests: event.pendingRequests, seq };
     case "goalChanged":
-      return { ...snapshot, goal: event.goal, seq };
+      return { ...snapshot, goal: event.goal, goalContinuationDeferred: false, seq };
     case "queueChanged":
       return { ...snapshot, queue: event.items, seq };
     case "projectLocationChanged":
@@ -325,7 +325,7 @@ export function isWaiting(replica?: ThreadReplica) {
 export function isThreadBusy(snapshot: ThreadSnapshot) {
   return isActiveTurnStatus(snapshot.status) || !!snapshot.activeTurnId || snapshot.pendingRequests.length > 0 ||
     (snapshot.status === "idle" && snapshot.goal?.status === "active" &&
-      !snapshot.lastInterrupted && !snapshot.options.planMode);
+      !snapshot.goalContinuationDeferred && !snapshot.lastInterrupted && !snapshot.options.planMode);
 }
 
 export function projectBusy(

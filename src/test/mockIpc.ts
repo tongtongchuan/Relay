@@ -238,7 +238,7 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
       if (intent.type === "steer") return { type: "steered" };
       if (intent.type === "queue") return { type: "queued", item: {
         id: revision, threadId, text: "Queued message", attachments: [], createdAt: Date.now(),
-        orderIndex: 0, deliveryUncertain: false, heldForImages: false,
+        orderIndex: 0, deliveryUncertain: false,
       } };
       return { type: "turnStarted", turnId: "turn-1" };
     }),

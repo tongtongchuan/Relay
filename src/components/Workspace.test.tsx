@@ -654,7 +654,7 @@ describe("Workspace", () => {
         input: { text: "my draft", attachments: [] },
       }], [{
         id: 1, orderIndex: 1, threadId: "missing", text: "my queue", createdAt: 2,
-        deliveryUncertain: false, heldForImages: false,
+        deliveryUncertain: false,
         attachments: [{ id: "i", path: "/repo/picture.png", name: "picture.png", mimeType: null }],
       }]],
     });

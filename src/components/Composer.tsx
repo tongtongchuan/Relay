@@ -261,10 +261,9 @@ export function Composer({
   const dropping = useFileDrop(dropRef, !archived && (!busyAction || busyAction === "attach" || busyAction === "load"),
     (paths) => addFiles({ kind: "drop", paths }, canAddImages));
   const queueNote = (item: QueuedMessage) => {
-    if (textOnly && item.attachments.some(isImageAttachment) && !item.deliveryUncertain) return "composer.queueNeedsImages";
-    if (!item.heldForImages) return null;
-    if (!supportsImages) return "composer.queueNeedsImages";
-    return running ? null : "composer.queueNeedsImages";
+    if (item.deliveryUncertain || !item.attachments.some(isImageAttachment)) return null;
+    const paused = item.pause?.type === "images" && (!supportsImages || !running);
+    return textOnly || paused ? "composer.queueNeedsImages" : null;
   };
   const queueHint = (item: QueuedMessage) => {
     const note = queueNote(item);
@@ -470,16 +469,20 @@ export function Composer({
                 </Button>}
                 {row.input.attachments.map((file) => <div key={file.id} className="text-muted">{file.name}</div>)}
               </div>
-              <Button size="xs" variant="ghost"
-                disabled={!canRestore}
-                title={hasContent ? t("composer.restoreEmpty") : undefined}
-                onClick={() => void input.restoreHeld(row)}>
-                {t("composer.restoreHeld")}
-              </Button>
-              <Button size="xs" variant="ghost" disabled={controlsDisabled}
-                onClick={() => void input.discardHeld(row.revision)}>
-                {t("composer.discardHeld")}
-              </Button>
+              {row.heldReceiptId ? (
+                <span className="text-warning">{t("receipt.unknown")} · {row.heldReceiptId.slice(0, 8)}</span>
+              ) : <>
+                <Button size="xs" variant="ghost"
+                  disabled={!canRestore}
+                  title={hasContent ? t("composer.restoreEmpty") : undefined}
+                  onClick={() => void input.restoreHeld(row)}>
+                  {t("composer.restoreHeld")}
+                </Button>
+                <Button size="xs" variant="ghost" disabled={controlsDisabled}
+                  onClick={() => void input.discardHeld(row.revision)}>
+                  {t("composer.discardHeld")}
+                </Button>
+              </>}
             </div>
           ))}
         </div>

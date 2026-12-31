@@ -3,7 +3,7 @@ use rusqlite::{Connection, TransactionBehavior};
 use crate::core::errors::{CoreError, CoreResult};
 
 const VERSION: i64 = 5;
-// Only links survive application exit. Queue IDs are monotonic even after the
+// Only links and attempt times survive exit. Queue IDs are monotonic after the
 // queue is discarded. They cannot accidentally identify a subsequent item.
 const DELIVERY: &str = "
     ALTER TABLE queue_items ADD COLUMN context_json TEXT;
@@ -11,6 +11,7 @@ const DELIVERY: &str = "
     CREATE TABLE delivery_receipts (
         client_id TEXT PRIMARY KEY,
         thread_id TEXT NOT NULL REFERENCES sessions(thread_id) ON DELETE CASCADE,
+        attempted_at INTEGER NOT NULL,
         revision INTEGER UNIQUE,
         queue_id INTEGER UNIQUE,
         CHECK (revision IS NULL OR queue_id IS NULL)
@@ -527,7 +528,7 @@ mod tests {
             revision: None,
             queue_id: Some(first.id),
         };
-        store.begin_delivery(&receipt, None, None).unwrap();
+        store.begin_delivery(&receipt, None, None, 10).unwrap();
         assert!(store.list_queue("thread").unwrap()[0].delivery_uncertain);
         drop(store);
 
@@ -538,7 +539,14 @@ mod tests {
             reopened
                 .receipts(&ConversationTarget::session("thread"))
                 .unwrap(),
-            vec![receipt]
+            std::slice::from_ref(&receipt)
+        );
+        reopened
+            .finish_delivery(&receipt, crate::store::DeliveryResolution::Delivered)
+            .unwrap();
+        assert_eq!(
+            reopened.visible_session("thread").unwrap().last_sent_at,
+            Some(1)
         );
     }
 }

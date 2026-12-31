@@ -276,6 +276,7 @@ class ComposerInput {
     if (previous === this.submitting && !("text" in change || "attachments" in change || "references" in change)) return;
     const { options, ...fields } = change;
     const next = { ...previous, ...fields };
+    if (previous.startGoal && !sameMessage(previous, next) && !fields.startGoal) delete next.startGoal;
     if (options) {
       // Only independent submissions have an ID. A reset there is a
       // one-time instruction, distinct from inheriting the session preset.
@@ -321,6 +322,8 @@ class ComposerInput {
         }
         input = {
           text: input.text, attachments: input.attachments, selection: input.selection,
+          ...(previous !== this.submitting && input.options?.planMode
+            ? { options: { ...draftDefaults, planMode: true } } : {}),
           // An edit during delivery starts another message. Only explicit
           // reference changes belong to that new draft.
           references: previous === this.submitting && input.references === previous?.references
@@ -619,7 +622,9 @@ export function useComposerInput(
       useAppStore.getState().showToast(errorMessage(error, t), "error");
       return false;
     } finally {
-      if (displaced.length) refreshHeld();
+      if (displaced.length || queryClient.getQueriesData<unknown[]>({
+        queryKey: ["delivery-receipts", target],
+      }).some(([, receipts]) => receipts?.length)) refreshHeld();
     }
   };
 
@@ -648,9 +653,10 @@ export function useComposerInput(
 
   // A delayed slash command must not consume the user's next edit. Consume
   // just the command while retaining selected options, references and files.
-  function replaceCommand(text: string, options?: Partial<DraftOptions>) {
+  function replaceCommand(text: string, options?: Partial<DraftOptions>, startGoal?: boolean) {
+    loadInitialDraft();
     if (editor.snapshot().value !== value) return false;
-    edit({ text, selection: undefined, options });
+    edit({ text, selection: undefined, options, ...(startGoal && { startGoal }) });
     const preserved = { ...value.options, ...options };
     if (!text && Object.keys(preserved).length) edit({ options: preserved });
     return true;
@@ -661,7 +667,7 @@ export function useComposerInput(
     const independent = target.kind === "newIndependent";
     let submittedValue = value;
     if (command) {
-      if (!replaceCommand(payload.text, payload.options)) return false;
+      if (!replaceCommand(payload.text, payload.options, payload.startGoal)) return false;
       submittedValue = editor.snapshot().value!;
     }
     const cleared = await editor.submit(

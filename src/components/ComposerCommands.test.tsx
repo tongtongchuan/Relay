@@ -81,7 +81,7 @@ it("starts a new thread with only the objective, then sets the goal once", async
   const { ipc, send } = setup(null);
   send("/goal Run checks");
   await waitFor(() => expect(ipc.threadSetGoal).toHaveBeenCalledWith(expect.any(String), "Run checks"));
-  expect(ipc.threadStart).toHaveBeenCalledExactlyOnceWith(projectTarget(1), expect.objectContaining({ text: "Run checks" }), expect.any(Number));
+  expect(ipc.threadStart).toHaveBeenCalledExactlyOnceWith(projectTarget(1), expect.objectContaining({ text: "Run checks", startGoal: true }), expect.any(Number));
 });
 
 it("keeps only goal text visible and supports goal commands during a turn", async () => {
@@ -98,4 +98,33 @@ it("keeps only goal text visible and supports goal commands during a turn", asyn
   send("/goal clear");
   await waitFor(() => expect(ipc.threadClearGoal).toHaveBeenCalledWith("thread-1"));
   expect(ipc.threadSubmitDraft).not.toHaveBeenCalled();
+});
+
+it("consumes a restored /plan draft even before the first keystroke", async () => {
+  const target = projectTarget(1);
+  const draft = { target, revision: 42, updatedAt: 1, input: { text: "/plan", attachments: [] } };
+  const { ipc } = renderWithProviders(<Composer target={target} draft={draft} snapshot={null}
+    models={sampleModels} collaborationModes={sampleModes} />, { ipc: createMockIpc() });
+  const editor = screen.getByRole("textbox");
+  expect(editor).toHaveValue("/plan");
+  fireEvent.keyDown(editor, { key: "Enter" });
+  await waitFor(() => expect(editor).toHaveValue(""));
+  expect(ipc.threadStart).not.toHaveBeenCalled();
+});
+
+it("keeps Plan after deleting a draft and turns it off only on command", async () => {
+  const { editor, ipc, send } = setup(null);
+  send("/plan");
+  fireEvent.change(editor, { target: { value: "discard" } });
+  fireEvent.change(editor, { target: { value: "" } });
+  expect(screen.getByText("Plan mode")).toBeVisible();
+  send("/plan");
+  expect(screen.queryByText("Plan mode")).toBeNull();
+  send("/plan");
+  fireEvent.change(editor, { target: { value: "discard" } });
+  fireEvent.change(editor, { target: { value: "" } });
+  send("actual task");
+  await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(projectTarget(1),
+    expect.objectContaining({ text: "actual task", options: expect.objectContaining({ planMode: true }) }),
+    expect.any(Number)));
 });

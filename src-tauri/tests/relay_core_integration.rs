@@ -1241,8 +1241,42 @@ async fn unknown_project_receipt_waits_for_explicit_retry_or_cancel_on_the_origi
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         history["turns"][0]["items"][0]["clientId"] = uuid::Uuid::new_v4().to_string().into();
         std::fs::write(&path, history.to_string()).unwrap();
+        let saved = h
+            .core
+            .save_draft(&target, draft.input.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            h.core
+                .start_draft(&target, saved.input, saved.revision)
+                .await
+                .unwrap_err()
+                .code,
+            codes::DELIVERY_UNCERTAIN
+        );
+        let retry = action == ReceiptAction::Retry;
+        let replacement = if retry {
+            h.core.clear_draft(&target).await.unwrap();
+            None
+        } else {
+            Some(
+                h.core
+                    .save_draft(&target, message("new work"))
+                    .await
+                    .unwrap(),
+            )
+        };
         h.restart("complete").await;
         let core = &h.core;
+        assert_eq!(
+            core.delivery_receipts(&target).unwrap(),
+            std::slice::from_ref(&receipt)
+        );
+        let held = core.held_drafts(&target).unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].revision, draft.revision);
+        assert_eq!(held[0].input, draft.input);
+        assert_eq!(held[0].held_receipt_id.as_ref(), Some(&receipt.client_id));
         assert_eq!(
             core.resolve_delivery(&receipt.client_id, ReceiptAction::Check)
                 .await
@@ -1250,10 +1284,8 @@ async fn unknown_project_receipt_waits_for_explicit_retry_or_cancel_on_the_origi
             ReceiptOutcome::Unknown
         );
         assert_eq!(h.count_rpc("turn/start"), 1);
-        let saved = core.save_draft(&target, draft.input).await.unwrap();
         assert_eq!(
-            core.start_draft(&target, saved.input, saved.revision)
-                .await
+            core.discard_held_draft(&target, draft.revision)
                 .unwrap_err()
                 .code,
             codes::DELIVERY_UNCERTAIN
@@ -1262,7 +1294,6 @@ async fn unknown_project_receipt_waits_for_explicit_retry_or_cancel_on_the_origi
             .resolve_delivery(&receipt.client_id, action)
             .await
             .unwrap();
-        let retry = action == ReceiptAction::Retry;
         assert_eq!(
             outcome,
             if retry {
@@ -1278,7 +1309,15 @@ async fn unknown_project_receipt_waits_for_explicit_retry_or_cancel_on_the_origi
             if retry { 2 } else { 1 }
         );
         assert!(core.delivery_receipts(&target).unwrap().is_empty());
-        assert!(core.get_draft(&target).await.unwrap().is_none());
+        assert!(core.held_drafts(&target).unwrap().is_empty());
+        assert_eq!(core.get_draft(&target).await.unwrap(), replacement);
+        assert_eq!(
+            core.visible_session(&receipt.thread_id)
+                .unwrap()
+                .last_sent_at
+                .is_some(),
+            retry
+        );
         core.shutdown().await.unwrap();
     }
 }
@@ -7332,4 +7371,101 @@ async fn timeline_keeps_latest_diff_phase_and_private_outputs_across_resync() {
             .all(|part| !part.text.contains("E340"))
     );
     h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_queue_checks_the_roots_used_after_skill_lookup() {
+    let (h, path) = harness("slow_plan").await;
+    let single = add_project(&h.core, &path).await;
+    let project = add_extra_folder(&h, &single, false).await;
+    let mut input = message("first");
+    input.options.approval_preset = Some(DraftApproval::Preset(ApprovalPreset::WorkspaceWrite));
+    let result = h
+        .core
+        .start_thread(&ConversationTarget::project(project.id), input)
+        .await
+        .unwrap();
+    let id = &result.thread_id;
+    std::fs::rename(&project.folders[1].path, h._dir.path().join("unmounted")).unwrap();
+    h.core
+        .queue_message(id, "Use $write-docs", &[], "turn-1")
+        .await
+        .unwrap();
+    std::fs::write(h._dir.path().join("state/release-turn"), "").unwrap();
+    wait_for_rpc(&h, "skills/list").await;
+    assert_eq!(h.count_rpc("turn/start"), 1);
+    confirm_changed_queue(&h.core, id).await;
+    let turns = wait_for_turn_requests(&h, id, 2).await;
+    let params = &turns[1]["params"];
+    assert_eq!(params["runtimeWorkspaceRoots"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        params["sandboxPolicy"]["writableRoots"],
+        params["runtimeWorkspaceRoots"]
+    );
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_lost_first_goal_is_set_only_when_confirmed_or_explicitly_retried() {
+    for action in [
+        ReceiptAction::Check,
+        ReceiptAction::Retry,
+        ReceiptAction::Cancel,
+    ] {
+        let (mut h, path) = harness("lost_first_reply").await;
+        let target = ConversationTarget::project(add_project(&h.core, &path).await.id);
+        let draft = h
+            .core
+            .save_draft(
+                &target,
+                DraftInput {
+                    start_goal: true,
+                    ..message("find bugs")
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            h.core
+                .start_draft(&target, draft.input, draft.revision)
+                .await
+                .unwrap_err()
+                .code,
+            codes::DELIVERY_UNCERTAIN
+        );
+        let receipt = h.core.delivery_receipts(&target).unwrap().pop().unwrap();
+        if action == ReceiptAction::Retry {
+            let path = h
+                ._dir
+                .path()
+                .join(format!("state/{}.json", receipt.thread_id));
+            let mut history: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            history["turns"][0]["items"][0]["clientId"] = uuid::Uuid::new_v4().to_string().into();
+            std::fs::write(&path, history.to_string()).unwrap();
+        }
+        h.restart("complete").await;
+        let result = h
+            .core
+            .resolve_delivery(&receipt.client_id, action)
+            .await
+            .unwrap();
+        let sets = h.requests_for_thread("thread/goal/set", &receipt.thread_id);
+        assert_eq!(
+            h.count_rpc("turn/start"),
+            if action == ReceiptAction::Retry { 2 } else { 1 }
+        );
+        if action == ReceiptAction::Cancel {
+            assert_eq!(result, ReceiptOutcome::Cancelled);
+            assert!(sets.is_empty());
+        } else {
+            assert!(matches!(
+                result,
+                ReceiptOutcome::Delivered | ReceiptOutcome::Retried
+            ));
+            assert_eq!(sets.len(), 1);
+            assert_eq!(sets[0]["params"]["objective"], "find bugs");
+        }
+        h.core.shutdown().await.unwrap();
+    }
 }

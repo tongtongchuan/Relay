@@ -18,6 +18,16 @@ impl DeferredGoal {
 }
 
 impl ThreadRuntime {
+    pub(super) fn emit_goal_changed(&self, state: &mut RuntimeState) {
+        state.goal_continuation_deferred = false;
+        self.emit_state_event(
+            state,
+            ThreadEvent::GoalChanged {
+                goal: state.goal.clone(),
+            },
+        );
+    }
+
     async fn write_goal_locked(&self, params: ThreadGoalSetParams) -> CoreResult<ThreadGoal> {
         self.check_active()?;
         if self.read_only {
@@ -37,12 +47,7 @@ impl ThreadRuntime {
         let goal = mapping::map_goal(response.goal);
         let mut state = self.state.lock().await;
         state.goal = Some(goal.clone());
-        self.emit_state_event(
-            &mut state,
-            ThreadEvent::GoalChanged {
-                goal: Some(goal.clone()),
-            },
-        );
+        self.emit_goal_changed(&mut state);
         Ok(goal)
     }
 

@@ -61,7 +61,7 @@ function setup(overrides: Partial<RelayIpc> = {}) {
     readingSave: vi.fn<RelayIpc["readingSave"]>(async (id, reading) => { readings.set(id, reading); }),
     ...overrides,
   });
-  return { ipc, drafts, readings, hide: () => hide(), quit: () => quit(false),
+  return { ipc, drafts, readings, publish: (event: CoreEvent) => publish(event), hide: () => hide(), quit: () => quit(false),
     complete: () => publish({ type: "notification", notification: {
       kind: "turnCompleted", threadId: "project", title: "Done", body: "Done", requestId: null,
     } }),
@@ -982,10 +982,17 @@ it("places the divider at the first unread reply when two turns finish before th
   const first = [question, { ...items[0], turnId: "1", id: "a1" }];
   const both = [...first, { ...question, id: "q2", turnId: "2" }, { ...items[1], turnId: "2", id: "a2" }];
   const { upsertSnapshot } = useThreadStore.getState();
-  act(() => upsertSnapshot(makeSnapshot({ threadId: "project", seq: 2, items: first })));
-  act(app.complete);
-  act(() => upsertSnapshot(makeSnapshot({ threadId: "project", seq: 3, items: both })));
-  act(app.complete);
+  const seq = useThreadStore.getState().threads.project.snapshot.seq;
+  act(() => {
+    app.publish({ type: "thread", threadId: "project", seq: seq + 1,
+      event: { type: "timelineItemUpsert", item: first[1] } });
+    app.publish({ type: "thread", threadId: "project", seq: seq + 2,
+      event: { type: "statusChanged", status: "idle", activeTurnId: null, error: null } });
+  });
+  act(() => upsertSnapshot(makeSnapshot({ threadId: "project", seq: seq + 3, items: both })));
+  act(() => app.publish({ type: "notification", notification: {
+    kind: "queueCompleted", threadId: "project", title: "Done", body: "Done", requestId: null,
+  } }));
   fireEvent.click(screen.getByText("Budget"));
   expect(await screen.findByTestId("timeline-item-a1")).toHaveTextContent("Unread messages");
   act(app.quit);
@@ -1105,7 +1112,7 @@ it("leaves the saved draft intact when queue recovery is clicked before it loads
     threadOpen: async (threadId) => makeSnapshot({ threadId, items, queue: [{
       id: 7, threadId, text: "Queued message", createdAt: 1, orderIndex: 1,
       attachments: [{ id: "old", name: "old.png", path: "/tmp/old.png", mimeType: null }],
-      deliveryUncertain: true, heldForImages: false,
+      deliveryUncertain: true,
     }] }),
   });
   renderWithProviders(<App />, { ipc: app.ipc });

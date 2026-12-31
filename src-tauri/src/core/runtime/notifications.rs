@@ -72,6 +72,7 @@ impl ThreadRuntime {
     // Both resync and the live stream pass here only after consuming the
     // conversation ID. Determine the outcome before advancing the queue.
     pub(super) fn notify_finished(&self, state: &mut RuntimeState, turn: &protocol::Turn) {
+        let automatic_goal_turn = std::mem::take(&mut state.automatic_goal_turn);
         let goal_completed = state.goal_completion_turn.take().as_deref() == Some(&turn.id);
         match turn.status.as_str() {
             "failed" => {
@@ -105,7 +106,7 @@ impl ThreadRuntime {
                 NotificationKind::QueueCompleted,
                 "All queued messages finished.",
             )
-        } else if state.goes_on_by_itself() {
+        } else if automatic_goal_turn || state.goes_on_by_itself() {
             return;
         } else {
             (NotificationKind::TurnCompleted, "The turn finished.")

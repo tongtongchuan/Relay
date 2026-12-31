@@ -468,6 +468,9 @@ pub struct DraftInput {
     /// Stable across retries and restarts, independent of the editor revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submission_id: Option<SubmissionId>,
+    /// The first message doubles as the requested Goal after acknowledgement.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start_goal: bool,
     pub text: String,
     pub attachments: Vec<Attachment>,
     #[serde(default, skip_serializing_if = "DraftOptions::is_default")]
@@ -510,6 +513,9 @@ pub struct FirstRecovery {
 pub struct Draft {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<FirstRecovery>,
+    /// Held drafts with an unresolved delivery are read-only until it is settled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_receipt_id: Option<String>,
     pub target: ConversationTarget,
     pub revision: i64,
     pub input: DraftInput,
@@ -557,6 +563,7 @@ pub enum ReceiptAction {
 #[serde(rename_all = "camelCase")]
 pub enum ReceiptOutcome {
     Unknown,
+    GoalFailed,
     Delivered,
     Retried,
     Cancelled,
@@ -577,9 +584,6 @@ pub struct QueuedMessage {
     pub references: Vec<ReferenceSnapshot>,
     #[serde(default)]
     pub delivery_uncertain: bool,
-    /// The model that would get this message cannot read its images.
-    #[serde(default)]
-    pub held_for_images: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -879,6 +883,8 @@ pub struct ThreadGoal {
 #[serde(rename_all = "camelCase")]
 pub struct FileDiff {
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_path: Option<String>,
     pub kind: String,
     pub diff: String,
 }
@@ -1124,6 +1130,9 @@ pub struct ThreadSnapshot {
     /// A presentation hint only, never an override for a subsequent turn.
     pub codex_approval_preset: Option<ApprovalPreset>,
     pub goal: Option<ThreadGoal>,
+    /// A fork can inherit an active Goal while Codex waits for the first input.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub goal_continuation_deferred: bool,
     pub items: Vec<TimelineItem>,
     pub turns: Vec<super::history::TurnBoundary>,
     pub pending_requests: Vec<PendingRequest>,

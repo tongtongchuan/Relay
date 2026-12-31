@@ -12,6 +12,8 @@ mod sidebar;
 mod staging;
 mod trash;
 
+pub(crate) use receipts::DeliveryResolution;
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};

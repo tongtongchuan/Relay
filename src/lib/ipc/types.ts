@@ -42,7 +42,7 @@ export type {
   DraftInput_Serialize as DraftInput,
   DraftOptions_Serialize as DraftOptions,
   ExportOptions,
-  FileDiff,
+  FileDiff_Serialize as FileDiff,
   FindPage_Serialize as FindPage,
   SearchAction,
   SearchCategory,

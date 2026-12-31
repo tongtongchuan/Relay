@@ -236,7 +236,8 @@ mod tests {
         assert_eq!(batch.attachments[0].path, folder.to_str().unwrap());
         assert_eq!(batch.attachments[2].path, document.to_str().unwrap());
         let cached = &batch.attachments[1].path;
-        assert!(within(Path::new(cached), &cache, "attachments"));
+        let resolved = canonical(Path::new(cached)).unwrap();
+        assert!(within(Path::new(&resolved), &cache, "attachments"));
         assert_eq!(fs::read(cached).unwrap(), fs::read(&image).unwrap());
         assert_eq!(fs::read_dir(cache.join("attachments")).unwrap().count(), 1);
         let content = build_user_input("", &batch.attachments);

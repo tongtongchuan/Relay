@@ -421,6 +421,8 @@ export type DraftInput = DraftInput_Serialize | DraftInput_Deserialize;
 export type DraftInput_Deserialize = {
 	/**  Stable across retries and restarts, independent of the editor revision. */
 	submissionId?: string | null,
+	/**  The first message doubles as the requested Goal after acknowledgement. */
+	startGoal?: boolean,
 	text: string,
 	attachments: Attachment_Deserialize[],
 	options?: DraftOptions_Deserialize,
@@ -432,6 +434,8 @@ export type DraftInput_Deserialize = {
 export type DraftInput_Serialize = {
 	/**  Stable across retries and restarts, independent of the editor revision. */
 	submissionId?: string,
+	/**  The first message doubles as the requested Goal after acknowledgement. */
+	startGoal?: boolean,
 	text: string,
 	attachments: Attachment_Serialize[],
 	options?: DraftOptions_Serialize,
@@ -457,6 +461,8 @@ export type DraftOptions_Serialize = {
 
 export type Draft_Deserialize = {
 	recovery?: FirstRecovery_Deserialize | null,
+	/**  Held drafts with an unresolved delivery are read-only until it is settled. */
+	heldReceiptId?: string | null,
 	target: ConversationTarget,
 	revision: number,
 	input: DraftInput_Deserialize,
@@ -465,6 +471,8 @@ export type Draft_Deserialize = {
 
 export type Draft_Serialize = {
 	recovery?: FirstRecovery_Serialize,
+	/**  Held drafts with an unresolved delivery are read-only until it is settled. */
+	heldReceiptId?: string,
 	target: ConversationTarget,
 	revision: number,
 	input: DraftInput_Serialize,
@@ -478,8 +486,18 @@ export type ExportOptions = {
 	fileChanges: boolean,
 };
 
-export type FileDiff = {
+export type FileDiff = FileDiff_Serialize | FileDiff_Deserialize;
+
+export type FileDiff_Deserialize = {
 	path: string,
+	movePath?: string | null,
+	kind: string,
+	diff: string,
+};
+
+export type FileDiff_Serialize = {
+	path: string,
+	movePath?: string,
 	kind: string,
 	diff: string,
 };
@@ -747,8 +765,6 @@ export type QueuedMessage_Deserialize = {
 	orderIndex: number,
 	references?: ReferenceSnapshot_Deserialize[],
 	deliveryUncertain?: boolean,
-	/**  The model that would get this message cannot read its images. */
-	heldForImages?: boolean,
 };
 
 export type QueuedMessage_Serialize = {
@@ -761,8 +777,6 @@ export type QueuedMessage_Serialize = {
 	orderIndex: number,
 	references?: ReferenceSnapshot_Serialize[],
 	deliveryUncertain: boolean,
-	/**  The model that would get this message cannot read its images. */
-	heldForImages: boolean,
 };
 
 export type QuotaWindow = QuotaWindow_Serialize | QuotaWindow_Deserialize;
@@ -810,7 +824,7 @@ export type ReasoningEffortOption = {
 
 export type ReceiptAction = "check" | "retry" | "cancel";
 
-export type ReceiptOutcome = "unknown" | "delivered" | "retried" | "cancelled";
+export type ReceiptOutcome = "unknown" | "goalFailed" | "delivered" | "retried" | "cancelled";
 
 export type ReferenceAttachment = {
 	/**  UTF-16 offsets in the picker's joined body, before selecting an excerpt. */
@@ -1311,9 +1325,9 @@ export type TimelineItem = TimelineItem_Serialize | TimelineItem_Deserialize;
 
 export type TimelineItemKind = TimelineItemKind_Serialize | TimelineItemKind_Deserialize;
 
-export type TimelineItemKind_Deserialize = { type: "userMessage"; clientId?: string | null; text: string; attachments: Attachment_Deserialize[] } | { type: "assistantMessage"; text: string } | { type: "reasoning"; summary: string; content: string } | { type: "commandExecution"; command: string; cwd: string; status: string; output?: string | null; exitCode?: number | null; durationMs?: number | null } | { type: "fileChange"; files: FileDiff[]; status: string } | { type: "mcpToolCall"; server: string; tool: string; argumentsJson: string; status: string; resultJson?: string | null; error?: string | null } | { type: "dynamicToolCall"; tool: string; namespace?: string | null; argumentsJson: string; status: string; outputJson?: string | null; success?: boolean | null } | { type: "plan"; text: string } | { type: "contextCompaction" } | { type: "subAgentActivity"; childThreadId: string; tool: string; status: string; prompt?: string | null; model?: string | null; reasoningEffort?: string | null; agents: SubAgentState_Deserialize[] } | { type: "image"; path: string } | { type: "unknown"; itemType: string };
+export type TimelineItemKind_Deserialize = { type: "userMessage"; clientId?: string | null; text: string; attachments: Attachment_Deserialize[] } | { type: "assistantMessage"; text: string } | { type: "reasoning"; summary: string; content: string } | { type: "commandExecution"; command: string; cwd: string; status: string; output?: string | null; exitCode?: number | null; durationMs?: number | null } | { type: "fileChange"; files: FileDiff_Deserialize[]; status: string } | { type: "mcpToolCall"; server: string; tool: string; argumentsJson: string; status: string; resultJson?: string | null; error?: string | null } | { type: "dynamicToolCall"; tool: string; namespace?: string | null; argumentsJson: string; status: string; outputJson?: string | null; success?: boolean | null } | { type: "plan"; text: string } | { type: "contextCompaction" } | { type: "subAgentActivity"; childThreadId: string; tool: string; status: string; prompt?: string | null; model?: string | null; reasoningEffort?: string | null; agents: SubAgentState_Deserialize[] } | { type: "image"; path: string } | { type: "unknown"; itemType: string };
 
-export type TimelineItemKind_Serialize = { type: "userMessage"; clientId?: string; text: string; attachments: Attachment_Serialize[] } | { type: "assistantMessage"; text: string } | { type: "reasoning"; summary: string; content: string } | { type: "commandExecution"; command: string; cwd: string; status: string; output: string | null; exitCode: number | null; durationMs: number | null } | { type: "fileChange"; files: FileDiff[]; status: string } | { type: "mcpToolCall"; server: string; tool: string; argumentsJson: string; status: string; resultJson: string | null; error: string | null } | { type: "dynamicToolCall"; tool: string; namespace: string | null; argumentsJson: string; status: string; outputJson: string | null; success: boolean | null } | { type: "plan"; text: string } | { type: "contextCompaction" } | { type: "subAgentActivity"; childThreadId: string; tool: string; status: string; prompt: string | null; model: string | null; reasoningEffort: string | null; agents: SubAgentState_Serialize[] } | { type: "image"; path: string } | { type: "unknown"; itemType: string };
+export type TimelineItemKind_Serialize = { type: "userMessage"; clientId?: string; text: string; attachments: Attachment_Serialize[] } | { type: "assistantMessage"; text: string } | { type: "reasoning"; summary: string; content: string } | { type: "commandExecution"; command: string; cwd: string; status: string; output: string | null; exitCode: number | null; durationMs: number | null } | { type: "fileChange"; files: FileDiff_Serialize[]; status: string } | { type: "mcpToolCall"; server: string; tool: string; argumentsJson: string; status: string; resultJson: string | null; error: string | null } | { type: "dynamicToolCall"; tool: string; namespace: string | null; argumentsJson: string; status: string; outputJson: string | null; success: boolean | null } | { type: "plan"; text: string } | { type: "contextCompaction" } | { type: "subAgentActivity"; childThreadId: string; tool: string; status: string; prompt: string | null; model: string | null; reasoningEffort: string | null; agents: SubAgentState_Serialize[] } | { type: "image"; path: string } | { type: "unknown"; itemType: string };
 
 export type TimelineItem_Deserialize = {
 	/**  Assistant message phase as emitted by Codex. Older models omit it. */

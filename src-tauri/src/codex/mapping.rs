@@ -534,20 +534,30 @@ fn map_item_kind(item: &ThreadItem) -> TimelineItemKind {
 }
 
 pub fn map_changes(changes: &[FileUpdateChange]) -> Vec<FileDiff> {
+    use protocol::PatchChangeKind;
+
     changes
         .iter()
-        .map(|change| FileDiff {
-            path: change.path.clone(),
-            kind: match &change.kind {
-                protocol::PatchChangeKind::Add => "add".to_string(),
-                protocol::PatchChangeKind::Delete => "delete".to_string(),
-                protocol::PatchChangeKind::Update { move_path } => move_path
-                    .as_ref()
-                    .map(|_| "move".to_string())
-                    .unwrap_or_else(|| "update".to_string()),
-                protocol::PatchChangeKind::Unknown => "unknown".to_string(),
-            },
-            diff: change.diff.clone(),
+        .map(|change| {
+            let (kind, move_path) = match &change.kind {
+                PatchChangeKind::Add => ("add", None),
+                PatchChangeKind::Delete => ("delete", None),
+                PatchChangeKind::Update { move_path } => {
+                    let kind = if move_path.is_some() {
+                        "move"
+                    } else {
+                        "update"
+                    };
+                    (kind, move_path.clone())
+                }
+                PatchChangeKind::Unknown => ("unknown", None),
+            };
+            FileDiff {
+                path: change.path.clone(),
+                move_path,
+                kind: kind.into(),
+                diff: change.diff.clone(),
+            }
         })
         .collect()
 }
@@ -1085,6 +1095,24 @@ fn command_choice(index: usize, value: &Value) -> CoreResult<ApprovalChoice> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_changes_keep_rename_targets_without_a_patch_and_read_legacy_records() {
+        let changes: Vec<FileUpdateChange> = serde_json::from_value(json!([{
+            "path": "old.rs",
+            "kind": { "type": "update", "move_path": "src/new.rs" },
+            "diff": ""
+        }]))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(map_changes(&changes)).unwrap(),
+            json!([{ "path": "old.rs", "movePath": "src/new.rs", "kind": "move", "diff": "" }])
+        );
+
+        let old = json!({ "path": "old.rs", "kind": "move", "diff": "" });
+        let record: FileDiff = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(serde_json::to_value(record).unwrap(), old);
+    }
 
     #[test]
     fn a_model_reads_images_unless_codex_says_otherwise() {
