@@ -26,7 +26,7 @@ Run this checklist on macOS, Windows, and Linux before promoting a release.
 
 ## Independent conversations
 
-- Start with no projects. Type a first message, attach an image, choose Plan and read-only access, then quit from the tray immediately. Restart and verify the draft and settings. Check that the working directory has not been created yet and that @ offers no files.
+- Start with no projects. Type a first message, attach an image, enable Plan with `/plan` and choose read-only access, then quit from the tray immediately. Restart and verify the draft and settings. Check that the working directory has not been created yet and that @ offers no files.
 - Double-click Send. Check for one dated subfolder inside the system Documents folder under Relay, one thread and one first turn. Repeat the title in a second conversation and verify a distinct folder. Check file search against a file present only in the other conversation.
 - Try setting the independent root to a conversation’s folder, a subfolder and an alias of either. Verify that Relay rejects each change. Check that locating a different conversation inside or above the first folder also fails. Repeat across two Codex homes. Verify both homes can use the same parent for separate conversation folders.
 - Change the independent root in General. Rename a thread, reopen it, then open its folder from both the title bar and sidebar menu. Check the old path and verify a new thread uses the new root.
@@ -43,6 +43,13 @@ Run this checklist on macOS, Windows, and Linux before promoting a release.
 Linux only offers recycling with an existing private, writable FreeDesktop home trash on the same filesystem. macOS requires a file reference URL and a system trash location on the volume. Windows keeps the folder because this build has no verified recycle-only operation. Other unavailable or unverified configurations also keep the folder.
 
 The Linux 0.179.0 protocol probe used a temporary Codex profile, a read-only sandbox and a local offline model endpoint. It confirmed a turn acknowledgement and history item, single-root file search, whole-thread fork with the same cwd and parent ID, archive and unarchive. A separate oversized rejection left no rollout after restart. Relay reused the folder and the replacement turn recorded read-only access. The probes did not exercise a model response or a system trash service.
+
+## Local files and images
+
+- In **Settings → General**, choose an installed source editor. Open Markdown links to `src/main.rs#L12`, an absolute path with spaces and `file:///…/src/main.rs:12`. Verify line 12 opens. Select an unavailable editor and check that Relay falls back to the system app. Check a PDF and a folder with the editor preference still set.
+- Link to a file outside the working folder, then link to it through a symlink inside the folder. Both prompts should show the full resolved path. Cancel once and verify nothing opens. Confirm and verify the intended file opens.
+- Select multiple images with identical names, then drop a mix of images, files and folders onto the composer. Check that dropping elsewhere adds nothing. Check the thumbnails, open an image at its original size, and press Esc. Verify that the draft survives. Send and verify that only the image files are copied into Relay and the other items retain their original paths.
+- Check image thumbnails in history and open a generated picture at full size. Verify an outside Markdown image asks for confirmation and a remote image makes no network request.
 
 ## Forking at a message (P09)
 
@@ -78,7 +85,7 @@ An internal server error or project removal during the request can hide a succes
 
 ### Protocol coverage
 
-P04 uses the existing Codex app-server calls. The local 0.179.0 schemas require `threadId` and `input` for `turn/start`, plus `expectedTurnId` for `turn/steer`. Draft revisions, selections, navigation and reading positions stay in Relay. Scripted app-server tests cover delayed acknowledgements, stale turns, queue persistence and uncertain delivery. SQLite tests verify that opening a version 1 database adds draft recovery in place, that accepted revisions disappear, and that queue insertion rolls back if draft removal fails. The frontend tests model viewport geometry. Native layout, IMEs, tray events and mouse buttons still require the desktop checks above.
+P04 uses the existing Codex app-server calls. The local 0.179.0 schemas require `threadId` and `input` for `turn/start`, plus `expectedTurnId` for `turn/steer`. Draft revisions, selections, navigation and reading positions stay in Relay. Scripted app-server tests cover delayed acknowledgements, stale turns, queue ordering, exit cleanup and uncertain delivery. SQLite tests verify that held drafts and the search index survive a restart, that accepted revisions disappear, and that queue insertion rolls back if draft removal fails. The frontend tests model viewport geometry. Native layout, IMEs, tray events and mouse buttons still require the desktop checks above.
 
 ## Projects and threads
 
@@ -99,7 +106,7 @@ P04 uses the existing Codex app-server calls. The local 0.179.0 schemas require 
 Use three disposable sibling folders A, B and C and a scripted app-server that logs requests. Put different text in `same.md` in A and B. Choose Workspace write.
 
 - Start with A alone. Insert `@same.md` from search, then add B and C in Project Settings. Confirm the draft still points to A's absolute path. Search again, select B's result and check that the outgoing text identifies both files correctly.
-- Hold a turn with A primary and queue a follow-up. Make B primary before releasing the turn. Confirm the running turn keeps its original scope. On the queued `turn/start`, check that `cwd` is B and both `runtimeWorkspaceRoots` and `sandboxPolicy.writableRoots` contain exactly A, B and C.
+- Hold a turn with A primary, queue a follow-up and pause the queue. Finish the turn, make B primary, resume and check the warning before confirming delivery. On the queued `turn/start`, check that `cwd` is B and both `runtimeWorkspaceRoots` and `sandboxPolicy.writableRoots` contain exactly A, B and C.
 - Keep Relay visible beside a file manager. Move C offline. Refocus Relay and confirm it marks C unavailable and offers Locate in Project Settings. Search should omit C. Send again and verify B remains the working directory and both root lists contain only A and B. Restore C and confirm the next turn includes it again.
 - Remove A from Project Settings. Verify A and its original `same.md` are intact on disk. Check that the next turn uses B and lists only B and C in both root lists. No turn should grant access to their shared parent.
 - Start another project with A and B under Codex Default. Configure A for workspace write and B for read only. Switch from A to B and send. Confirm Relay keeps the draft and requests a retry. Check that retry resumes in B under read only before sending. Repeat with a queued message and confirm it waits for a new runtime without being marked as uncertain.
@@ -107,15 +114,19 @@ Use three disposable sibling folders A, B and C and a scripted app-server that l
 
 ## Timeline and controls
 
-- Exercise assistant streaming, collapsible reasoning, command output, inline file diff, MCP/dynamic tools, plan updates, compaction markers, and a subagent read-only view.
+- Exercise assistant streaming, reasoning, command output, file changes, MCP and dynamic tools, Plan updates and compaction markers. After success check that **Worked** hides progress while user messages, Steers, the final Plan and the answer stay visible. Check elapsed and local completion times. Repeat with failure and interruption and verify that work stays visible.
+- Edit the same file twice. Verify that the **Diff** below the answer opens independently and shows the last aggregate. Reopen from history and inspect the available changes by file. Verify that a turn with no changes has no **Diff**.
+- Open two different children from a single wait card. Check each name, assignment, status, available summary and read-only timeline.
+- Copy a sent Steer and a turn-opening message into a draft containing text and an attachment. Check the draft, attachments, reference preview, history and absence of new sends.
 - Open a reply with a wide Markdown table, task list, code block, and web link. Confirm horizontal scrolling stays inside the table and code block, copying the reply preserves Markdown, copying code omits the fence, and the link opens in the system browser.
 - Change model, reasoning effort, approval preset, and plan mode; confirm changes persist and apply on the next turn.
-- While running, queue a message, steer another, remove a queued chip, interrupt, and confirm queued messages merge into one turn after completion.
-- With one model that reads images and one that reads text only: attach an image, switch to the text-only model and confirm that the message is held with a reason, also right after a restart. Steer a text-only turn with an image and confirm that it is refused. Queue an image, switch to the text-only model and confirm that the image waits in the queue with a note, then goes out after you switch back.
-- Restart with queued messages present and confirm they are retained but not auto-sent.
+- While running, queue three messages, steer another and remove the middle queued message. Interrupt. Send a new task manually and confirm the queue stays paused. Resume and check that each remaining message occupies its own turn in the original order. Repeat with a failed turn.
+- With one model that reads images and one that reads text only: attach an image, switch to the text-only model and confirm that the message is held with a reason, also right after a restart. Steer a text-only turn with an image and confirm that it is refused. Queue an image followed by text. Pause the queue, finish the active turn, switch to a text-only model and resume. Both messages should wait. Switch back to a compatible model and explicitly resume.
+- Hide Relay to the tray and reopen. The queue should remain. Quit with queued messages present, verify the prompt warns of discarding them without showing a count, then restart and check that the queue is empty. Repeat after a crash. Drafts should survive both cases.
 - Archive and restore a thread with queued messages. Run `/compact` while idle and check that it leaves those messages queued.
 - During a turn, try `/compact` with Enter, Ctrl/Cmd+Enter and both delivery menu actions. Confirm each leaves the command in the editor and explains why it is rejected.
-- If a queued message shows **Delivery unknown**, check the timeline before resending. Confirm that Relay leaves it alone after restart and that clicking the label copies it into an empty editor for review.
+- Drop a turn acknowledgement for a project draft and a queued message. Confirm a fresh Codex history read finds the original client ID. Remove that ID in the fixture and check that the same text still leaves delivery unknown. Review the original conversation, explicitly retry or discard the attempt. Verify a restart keeps the receipt only for the attempted queued message and discards queued payloads.
+- Queue work during an active Goal. Verify the current turn can finish, the queue runs in order and the goal resumes only after the final success. Check that explicit pause, clear, completion and failure each prevent automatic resumption. Explicit resume during queue processing should wait for the last successful turn.
 
 ## Conversation export
 
@@ -125,10 +136,21 @@ Use three disposable sibling folders A, B and C and a scripted app-server that l
 - Check each optional field independently. Export during streaming and check for one cutoff time and one copy of the partial reply. Verify queued work and drafts are absent.
 - Cancel the native picker, decline replacement, and try a read-only destination. Check for an intact original after each attempt. Then confirm replacement and open the UTF-8 file.
 
+## Composer commands and recovery
+
+- Open `/`, `@` and `$` suggestions. Check arrow navigation, Tab, Enter and Escape. Press Enter while results are loading and verify no message is sent. Send an unknown slash command and compare the original text.
+- Try `/plan <task>`, then use `/model`, `/permissions` and `/plan` while it runs. Each blocked command should keep the input. Change reasoning effort and verify it on the next queued turn.
+- Use `/goal <objective>` in a new draft. Check pause, edit, resume and clear during execution. No action should interrupt the current turn. Open `/status`, `/mcp` and `/skills`, then close with Escape and inspect history.
+- Use `/new` with an existing project draft and check that its contents survive. Use `/fork` on a conversation with a paused queue and check that only history and settings carry over.
+- Point Relay at an unavailable CLI. Open the read-only workspace, find an indexed message and copy a draft. Restore the CLI. Save a different Codex home and restart with a pending queue. Cancel once, then confirm. Check the new home and verify the queue stays empty after switching back.
+
 ## Approvals, questions, archive, and layout
 
 - Trigger command, file, permissions, user-input, and MCP elicitation requests. Confirm choices come from Codex and responses unblock the turn.
-- With another thread selected or the app backgrounded, confirm OS notifications and sidebar unread/badge states appear.
+- With another thread selected or the app backgrounded, check one notification after a single task, a full queue or a completed Goal. Interrupt a turn and expect silence. Fail a turn without a reply and check that no previous answer appears. Return to a focused conversation and verify it stays quiet.
+- In **Settings → Notifications**, leave only approvals enabled, mute one project and hide content. Check that another project's approval shows only its status and opens the right conversation. Check that muted requests remain actionable in Relay. Restart and verify the preferences persist.
+- Compare blocking and optional questions. Only blocking questions should trigger an alert or count as waiting. Check that a web search shows progress before it completes or fails.
+- With Relay closed, archive and restore two registered conversations from another client. Restart and check that Relay follows both changes. Verify that other clients’ unregistered conversations stay out of the list.
 - Pin a project conversation and an independent conversation. Verify the project entry and its pin share selection, unread, draft, interrupt and pending state. The independent conversation appears once. Check Ctrl/Cmd + 1–9 and the waiting counter count each thread once. Open a notification with the owning group collapsed.
 - Drag pins and projects into a new order. Repeat with the Move up and Move down actions and the grip arrow keys. Cancel a drag with Escape. Resize the rail by pointer and keyboard, expand a project with more than five conversations, collapse other groups, hide the rail and restart. Check each saved setting and the fixed actions above and below the shared scroll area.
 - Alternate replies, approvals, renames, reading and draft edits in two conversations. Order changes only on an accepted first message, send, Steer or durable enqueue. A later queue drain leaves the same order. Select an older conversation and collapse Show more. The selected entry remains visible.
@@ -156,15 +178,15 @@ The scripted app-server tests exercise `thread/archive`, `thread/unarchive`, `th
 
 ## Conversation search (P07, A08–A10)
 
-- Create independent, project and archived conversations with a repeated word in user text, replies, a Plan and an attachment basename. Include the same word in a command output, a diff, reasoning and an attachment directory. Verify only the four allowed fields contribute message hits. Try 纪, 会议, 会议纪要, a filename with a hyphen and underscore, quoted text, Chinese punctuation and both Unicode forms of café.
+- Create independent, project and archived conversations with a repeated word in user text, replies, a Plan and an attachment basename. Include the same word in a command output, a diff, reasoning and an attachment directory. Verify that only the four message fields contribute global hits. Use Ctrl/Cmd + F to find the command output as well. Check highlighting in an automatically expanded turn. Try 纪, 会议, 会议纪要, a filename with a hyphen and underscore, quoted text, Chinese punctuation and both Unicode forms of café.
 - Open Search conversations with the sidebar visible and with it hidden. Check recent visits, titles before messages, distinct groups for pinned conversations, project and independent scopes, categories and explicit archive inclusion. Expand results while editing a draft. Check selection, unread badges and the current conversation before opening a hit.
 - Navigate with arrow keys and Enter. Choose the second occurrence inside a table, a long fenced code block and a collapsed Plan. Check the highlight and viewport through streaming updates, Back and Forward. In a read-only archive and a long active thread use Ctrl/Cmd + F, Enter, Shift + Enter and Escape. Check wraparound beyond 50 hits, preserved reading position and IME handling.
 - Rebuild, pause mid-read, restart, resume and retry a damaged page after restoring the fixture. While indexing, send, archive, delete, remove a project and add it back. Check that partial results have a status, missing threads vanish and restored conversations appear once. Confirm no external CLI thread appears. See [protocol and performance checks](conversation-search.md).
 
 ## Conversation references (P08, A07, A11, A14)
 
-- In a long reply, select text across bold words, a link and inline code. Try Copy selection and Quote selection, then copy a whole user message and check the Markdown. Quote an attachment-only message and verify only its name appears. Check that tool and reasoning rows have no quote action.
+- In a long reply, select text across bold words, a link and inline code. Try Copy selection and Quote selection, then copy a whole user message and check the Markdown. Quote an attachment-only message and verify only its name appears. Select part of a tool result and quote it into the draft. Check that tool arguments and reasoning have no quote action.
 - Start a project draft with an existing selection and attachment. Open **Reference another conversation** and find an independent thread and an archive. Check explicit archive inclusion. Choose messages in reverse order, mix a partial selection with a Plan, then add an entire conversation. Check the source order, source and destination labels, preview, individual removal, and unchanged source unread and archive state.
 - Switch drafts and restart. Follow **Go to source** and Back. Verify the selection, text and cards survive. Delete a disposable source and check the unavailable label and retained preview. Try a message over the limit and a failed send, then shorten and retry.
-- Send a first message, follow-up and Steer with different excerpts. Include the literal text `/compact` and nested backticks. Queue several questions with distinct references, remove the middle one, and verify the ordering of the merged input. Check an interrupted delivery after restarting. No entry should automatically resend. The next plain input should have no attached reference.
+- Send a first message, follow-up and Steer with different excerpts. Include the literal text `/compact` and nested backticks. Queue several questions with distinct references, remove the middle one, and verify the ordering of the separate turns. Check an interrupted delivery after restarting. No entry should automatically resend. The next plain input should have no attached reference.
 - Rebuild search, reopen the destination, find a sent excerpt and export the archived conversation. Check the source label, exact excerpt and role order. For an unnamed source with a private link in its first message, quote only a later reply and verify the link is absent from the destination export. Confirm directory permissions and attachment access stay with the destination. See [delivery and CLI checks](conversation-references.md).

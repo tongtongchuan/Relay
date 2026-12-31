@@ -1,14 +1,16 @@
 mod delivery;
 mod fork;
+mod goal;
 mod history;
 mod independent;
 mod location;
+mod notifications;
 mod open;
 
 use location::{ensure_response_roots, validate_location};
 use open::OpenOperation;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -37,12 +39,13 @@ use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::{
     AppNotification, CoreEvent, CoreEventSink, NotificationKind, ThreadEvent,
 };
-use crate::core::history::temporary_plan_id;
+use crate::core::history::{ResolvedRequest, temporary_plan_id};
 use crate::core::model::{
     ApprovalPreset, Attachment, CodexDefaults, ConversationTarget, DeliveryIntent, Draft,
-    DraftInput, ModelInfo, PendingRequest, PendingRequestKind, PendingResponse, QueuedMessage,
-    SendOutcome, Session, SessionLocation, SessionScope, ThreadGoal, ThreadLifecycleStatus,
-    ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem, TimelineItemKind,
+    DraftInput, ModelInfo, PendingRequest, PendingRequestKind, PendingResponse, Project,
+    ProjectSettingsUpdate, QueuedMessage, SendOutcome, Session, SessionLocation, SessionScope,
+    ThreadGoal, ThreadLifecycleStatus, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot,
+    TimelineItem, TimelineItemKind,
 };
 use crate::core::references;
 use crate::store::Store;
@@ -65,7 +68,7 @@ struct RuntimeInner {
     projects: SyncMutex<ProjectRegistrations>,
     open_gates: SyncMutex<HashMap<String, Arc<OpenGate>>>,
     independent: AsyncMutex<()>,
-    starting_drafts: SyncMutex<HashSet<i64>>,
+    starting_drafts: SyncMutex<Vec<(i64, Option<i64>)>>,
     shutdown_lock: AsyncMutex<()>,
     shutdown_in_progress: AtomicBool,
     shutdown_epoch: AtomicU64,
@@ -75,13 +78,16 @@ struct RuntimeInner {
 // Project first sends have no thread operation lock yet. SQLite revisions
 // are unique across draft targets. Release the guard on cancellation too.
 struct StartingDraft<'a> {
-    pending: &'a SyncMutex<HashSet<i64>>,
-    revision: i64,
+    pending: &'a SyncMutex<Vec<(i64, Option<i64>)>>,
+    key: (i64, Option<i64>),
 }
 
 impl Drop for StartingDraft<'_> {
     fn drop(&mut self) {
-        self.pending.lock().remove(&self.revision);
+        let mut pending = self.pending.lock();
+        if let Some(index) = pending.iter().position(|key| *key == self.key) {
+            pending.swap_remove(index);
+        }
     }
 }
 
@@ -204,6 +210,20 @@ fn open_cancelled_error(thread_id: &str, reason: &str) -> CoreError {
     )
 }
 
+fn check_options_edit(current: &ThreadOptions, next: &ThreadOptions, busy: bool) -> CoreResult<()> {
+    if busy
+        && (current.model != next.model
+            || current.plan_mode != next.plan_mode
+            || current.approval_preset != next.approval_preset)
+    {
+        return Err(CoreError::new(
+            codes::OPTIONS_BUSY,
+            "Only reasoning effort can change during a turn",
+        ));
+    }
+    Ok(())
+}
+
 fn shutting_down_error() -> CoreError {
     CoreError::new(codes::THREAD_NOT_READY, "Relay is shutting down")
 }
@@ -229,6 +249,7 @@ struct RuntimeState {
     // Codex retains thread/turn overrides for the lifetime of this process.
     permissions_overridden: bool,
     goal: Option<ThreadGoal>,
+    goal_continuation_deferred: bool,
     title: Option<String>,
     history: history::HistoryState,
     items: Vec<TimelineItem>,
@@ -237,14 +258,38 @@ struct RuntimeState {
     status: ThreadLifecycleStatus,
     active_turn_id: Option<String>,
     conversation_turn: Option<String>,
+    automatic_goal_turn: bool,
+    // A goal update can precede its final turn/completed event.
+    goal_completion_turn: Option<String>,
     last_interrupted: bool,
     last_error: Option<String>,
     plan_mode_active: bool,
     /// The models that may be at work on the turn that Relay started last.
     turn_models: Vec<Option<String>>,
-    /// Queued messages that wait for a model that reads images.
-    held_images: Vec<i64>,
+    // The final queue entry leaves the list when Codex accepts it. Goal
+    // continuation must still wait for that turn to finish successfully.
+    queued_turn: bool,
+    resume_goal: Option<goal::DeferredGoal>,
     seq: u64,
+}
+
+impl RuntimeState {
+    // A known optional question can coexist with a blocking approval. It
+    // does not make an active turn wait, even if Codex reports a generic flag.
+    fn pending_status(&self) -> Option<ThreadLifecycleStatus> {
+        use ThreadLifecycleStatus::*;
+        let mut status = None;
+        for request in &self.pending {
+            match request.waiting_status() {
+                Some(WaitingInput) => return Some(WaitingInput),
+                Some(_) => status = Some(WaitingApproval),
+                None => {
+                    status.get_or_insert(Running);
+                }
+            }
+        }
+        status
+    }
 }
 
 struct PendingEntry {
@@ -254,6 +299,7 @@ struct PendingEntry {
 }
 
 struct ThreadRuntime {
+    context_usage: SyncMutex<Option<crate::codex::inspection::ContextUsage>>,
     thread_id: String,
     archive_sync: Arc<ArchiveSync>,
     location: SyncRwLock<SessionLocation>,
@@ -316,13 +362,69 @@ impl RuntimeService {
         Ok(LocationLifetime { location, cancel })
     }
 
+    // Hold registration, pending starts and turn preparation through the
+    // synchronous catalog write. Never wait on a turn that could finish
+    // while the user still thinks they are changing an idle project.
+    fn edit_idle_project<T>(
+        &self,
+        project_id: i64,
+        runtimes: &HashMap<String, Arc<ThreadRuntime>>,
+        edit: impl FnOnce() -> CoreResult<T>,
+    ) -> CoreResult<T> {
+        let busy = || CoreError::new(codes::PROJECT_BUSY, "Wait for project tasks to finish");
+        let starts = self.inner.starting_drafts.lock();
+        if starts.iter().any(|(id, _)| *id == project_id) {
+            return Err(busy());
+        }
+        let mut guards = Vec::new();
+        for rt in runtimes.values().filter(|rt| {
+            !rt.read_only
+                && rt.scope().project_id() == Some(project_id)
+                && !rt.transport.is_closed()
+                && !rt.closing.load(Ordering::SeqCst)
+        }) {
+            let options = rt.gate.options.try_lock().map_err(|_| busy())?;
+            let state = rt.state.try_lock().map_err(|_| busy())?;
+            if state.busy_for_edits() {
+                return Err(busy());
+            }
+            guards.push((options, state));
+        }
+        edit()
+    }
+
+    pub(super) async fn update_project_settings(
+        &self,
+        update: &ProjectSettingsUpdate,
+    ) -> CoreResult<Project> {
+        let runtimes = self.inner.runtimes.lock().await;
+        let current = self.inner.store.get_project(update.project_id)?;
+        let name_only = current.folders.len() == update.folders.len()
+            && current
+                .folders
+                .iter()
+                .zip(&update.folders)
+                .all(|(folder, edit)| {
+                    edit.id.as_ref() == Some(&folder.id)
+                        && edit.path == folder.path
+                        && edit.primary == (folder.id == current.primary_folder_id)
+                });
+        let save = || self.catalog.projects_update_settings(update);
+        if name_only {
+            return save();
+        }
+        self.edit_idle_project(update.project_id, &runtimes, save)
+    }
+
     pub(super) async fn remove_project(&self, project_id: i64) -> CoreResult<()> {
         // Registration checks its lifetime under this same lock. Either we cancel
         // an unfinished open/start or we take ownership of its registered runtime.
         let removed = {
             let mut runtimes = self.inner.runtimes.lock().await;
             let mut projects = self.inner.projects.lock();
-            self.catalog.projects_remove(project_id)?;
+            self.edit_idle_project(project_id, &runtimes, || {
+                self.catalog.projects_remove(project_id)
+            })?;
             projects.remove(project_id);
             runtimes
                 .extract_if(|_, runtime| runtime.scope().project_id() == Some(project_id))
@@ -343,7 +445,7 @@ impl RuntimeService {
                 return Ok(self.opened_snapshot(thread_id, &runtime).await);
             }
 
-            // A catalog read can issue an archive correction. It belongs to
+            // A catalog read can retry a pending archive edit. It belongs to
             // the same cancellable operation as resume and registration.
             let session = self.catalog.reconcile_archive(&session.thread_id).await?;
             self.open_thread_inner(&session, &open)
@@ -394,8 +496,7 @@ impl RuntimeService {
             .spawn_initialized(Some(PathBuf::from(location.checked_cwd()?)))
             .await?;
 
-        // Initialization and archive reconciliation both yield. Validate the
-        // directory again for each request, including the retry after unarchive.
+        // Initialization and archive reconciliation both yield. Recheck the directory.
         let resume_thread = async || {
             let location = open.current_location()?;
             let params = ThreadResumeParams {
@@ -414,31 +515,20 @@ impl RuntimeService {
 
         let (resume, location) = match resume_thread().await {
             Ok(response) => response,
-            Err(error) if is_archived_error(&error) && !session.is_archived() => {
-                // Relay is authoritative for archive state. A stale Codex archive flag is
-                // converged before resuming the thread.
-                let converged = async {
-                    transport
-                        .request_value(
-                            "thread/unarchive",
-                            json!({ "threadId": thread_id }),
-                            Some(GOAL_TIMEOUT),
-                        )
-                        .await?;
-                    let _ = self.inner.store.set_archive_pending(thread_id, false);
-                    resume_thread().await
-                }
-                .await;
-                match converged {
-                    Ok(response) => response,
-                    Err(error) => {
-                        let _ = transport.close().await;
-                        return Err(error);
-                    }
-                }
-            }
             Err(error) => {
                 let _ = transport.close().await;
+                if is_archived_error(&error) {
+                    // A different client may have archived it since thread/list.
+                    // Do not undo that decision or discard an unsynced local edit.
+                    if self.inner.store.apply_external_archive(thread_id, true)? {
+                        self.inner.event_sink.sessions_changed(session.scope());
+                    }
+                    return Err(CoreError::new(
+                        codes::THREAD_NOT_READY,
+                        "Unarchive this thread before opening it",
+                    )
+                    .with_detail(error.to_string()));
+                }
                 if is_missing_error(&error) {
                     self.inner.event_sink.sessions_changed(session.scope());
                     return Err(CoreError::new(
@@ -526,7 +616,15 @@ impl RuntimeService {
         };
         let _publication = open.gate.publication.lock().await;
         let latest = self.inner.store.visible_session(thread_id)?;
-        let queue = self.inner.store.list_queue(thread_id)?;
+        let mut queue = self.inner.store.list_queue(thread_id)?;
+        if queue.first().is_some_and(|head| head.pause.is_none()) {
+            // A replacement process has no matching completion for a prior
+            // runtime's turn. A new manual task must not release its queue.
+            self.inner
+                .store
+                .pause_queue(thread_id, &crate::core::model::QueuePause::Stopped)?;
+            queue = self.inner.store.list_queue(thread_id)?;
+        }
         let mut runtime_state = state_from_thread(
             &thread,
             latest.options,
@@ -537,6 +635,11 @@ impl RuntimeService {
             plan_mode_active,
         );
         runtime_state.codex_approval_preset = mapping::thread_approval_hint(&resume.permissions);
+        // deferGoalContinuation survives resume. The inherited history can
+        // contain many turns, so only count messages sent in this fork.
+        runtime_state.goal_continuation_deferred = latest.forked_from.is_some()
+            && latest.last_sent_at.is_none()
+            && runtime_state.goal_is_active();
         runtime_state.runtime_roots_acknowledged = !resume.runtime_workspace_roots.is_empty();
         runtime_state.resumed_defaults = resumed_defaults;
 
@@ -588,17 +691,21 @@ impl RuntimeService {
                 .start_independent(input, shutdown_epoch, revision)
                 .await;
         }
-        let _starting = if let Some(revision) = revision {
+        let ConversationTarget::NewProject { project_id } = target else {
+            unreachable!()
+        };
+        let _starting = {
             let pending = &self.inner.starting_drafts;
-            if !pending.lock().insert(revision) {
+            let key = (*project_id, revision);
+            let mut starts = pending.lock();
+            if revision.is_some() && starts.contains(&key) {
                 return Err(CoreError::new(
                     codes::THREAD_NOT_READY,
                     "Draft submission already in progress",
                 ));
             }
-            Some(StartingDraft { pending, revision })
-        } else {
-            None
+            starts.push(key);
+            StartingDraft { pending, key }
         };
         let lifetime = self.target_lifetime(target)?;
         let location = &lifetime.location;
@@ -609,6 +716,9 @@ impl RuntimeService {
                 && draft.input.references == input.references
                 && revision.is_none_or(|rev| rev == draft.revision)
         });
+        if let Some(draft) = &submitted_draft {
+            self.inner.store.check_unsent(draft.revision)?;
+        }
         if revision.is_some() {
             if submitted_draft.is_none() {
                 return Err(CoreError::invalid_request(
@@ -714,18 +824,16 @@ impl RuntimeService {
         runtime.spawn_event_loop();
 
         match runtime
-            .start_turn_locked(&message, attachments, &input.references, plan_support)
+            .start_turn_locked(
+                &message,
+                attachments,
+                &input.references,
+                plan_support,
+                delivery::Source::draft(submitted_draft.as_ref().map(|d| d.revision)),
+            )
             .await
         {
-            Ok(_) => {
-                if let Some(draft) = submitted_draft {
-                    self.inner
-                        .store
-                        .clear_submitted_draft(&draft)
-                        .map_err(delivery::receipt_error)?;
-                }
-                Ok(runtime.snapshot().await)
-            }
+            Ok(_) => Ok(runtime.snapshot().await),
             Err(RequestFailure::Rejected(error)) => {
                 runtime.mark_error(&error).await;
                 runtime.closing.store(true, Ordering::SeqCst);
@@ -841,7 +949,21 @@ impl RuntimeService {
         // Validation is part of the edit. A later preset must not commit first
         // and then be replaced by an older request that was waiting on Codex.
         let _options = gate.options.lock().await;
-        if options.plan_mode {
+        // Reject locked changes before a slow Plan lookup and recheck at
+        // commit. During a turn only effort can change, with no new mode
+        // negotiation. Idle edits still validate the complete Plan choice.
+        let busy = if let Some(runtime) = self.registered_runtime(thread_id).await {
+            let state = runtime.state.lock().await;
+            let busy = state.busy_for_edits() || gate.first_delivery.is_pending();
+            check_options_edit(&state.options, &options, busy)?;
+            busy
+        } else {
+            let current = self.inner.store.visible_session(thread_id)?.options;
+            let busy = gate.first_delivery.is_pending();
+            check_options_edit(&current, &options, busy)?;
+            busy
+        };
+        if options.plan_mode && !busy {
             ensure_plan_mode_available(&self.inner.engine).await?;
         }
         let _publication = gate.publication.lock().await;
@@ -850,11 +972,11 @@ impl RuntimeService {
             if runtime.transport.is_closed() {
                 self.inner.event_sink.sessions_changed(runtime.scope());
             }
-            // Delivery takes the lock of this edit, so it can only follow later.
-            if !runtime.state.lock().await.held_images.is_empty() {
-                tokio::spawn(async move { runtime.release_held_images().await });
-            }
             return Ok(update);
+        }
+        if gate.first_delivery.is_pending() {
+            let current = self.inner.store.visible_session(thread_id)?.options;
+            check_options_edit(&current, &options, true)?;
         }
         let session = self
             .inner
@@ -922,6 +1044,13 @@ impl RuntimeService {
         }
         let runtime = self.ensure_runtime(thread_id).await?;
         runtime.set_goal(objective).await
+    }
+
+    pub async fn set_goal_paused(&self, thread_id: &str, paused: bool) -> CoreResult<()> {
+        self.ensure_runtime(thread_id)
+            .await?
+            .set_goal_paused(paused)
+            .await
     }
 
     pub async fn clear_goal(&self, thread_id: &str) -> CoreResult<()> {
@@ -1044,7 +1173,7 @@ impl RuntimeService {
             ));
         }
 
-        let runtime_state = state_from_thread(
+        let mut runtime_state = state_from_thread(
             &thread,
             options,
             thread.model.clone(),
@@ -1053,6 +1182,7 @@ impl RuntimeService {
             Vec::new(),
             false,
         );
+        runtime_state.title = thread.agent_nickname.or(thread.name).or(thread.agent_role);
         open.register(transport, runtime_state, &location).await
     }
 
@@ -1061,7 +1191,7 @@ impl RuntimeService {
             .await
     }
 
-    // Archive and bulk delete may close an idle runtime, but may never cancel
+    // Archive and all forms of deletion may close an idle runtime, but may never cancel
     // an open, first delivery, queue drain or in-flight turn/start.
     pub(super) async fn with_idle_thread<T>(
         &self,
@@ -1100,7 +1230,7 @@ impl RuntimeService {
                 if state.status == ThreadLifecycleStatus::Starting {
                     return Err(starting());
                 }
-                if state.busy() {
+                if state.busy_for_edits() {
                     return Err(CoreError::new(
                         codes::ARCHIVE_RUNNING,
                         "Wait for the turn to finish first",
@@ -1293,7 +1423,7 @@ impl RuntimeService {
         let mut running = Vec::new();
         for runtime in candidates {
             let state = runtime.state.lock().await;
-            if state.busy() || runtime.gate.first_delivery.is_pending() {
+            if state.busy_for_edits() || runtime.gate.first_delivery.is_pending() {
                 running.push(runtime.thread_id.clone());
             }
         }
@@ -1340,6 +1470,33 @@ impl RuntimeService {
             .cloned()
     }
 
+    pub(crate) async fn inspect(
+        &self,
+        target: &ConversationTarget,
+        query: crate::codex::inspection::Inspection,
+    ) -> CoreResult<crate::codex::inspection::InspectionResult> {
+        use crate::codex::inspection::inspect;
+        let location = self.inner.store.resolve_target(target)?;
+        let cwd = location
+            .as_ref()
+            .map(SessionLocation::checked_cwd)
+            .transpose()?;
+        if let ConversationTarget::Session { thread_id } = target
+            && let Some(runtime) = self.live_runtime(thread_id).await
+        {
+            let context = *runtime.context_usage.lock();
+            return inspect(&runtime.transport, query, Some(thread_id), cwd, context).await;
+        }
+        let transport = self
+            .inner
+            .engine
+            .spawn_initialized(cwd.map(PathBuf::from))
+            .await?;
+        let result = inspect(&transport, query, None, cwd, None).await;
+        transport.close().await;
+        result
+    }
+
     async fn live_runtime(&self, thread_id: &str) -> Option<Arc<ThreadRuntime>> {
         self.registered_runtime(thread_id)
             .await
@@ -1374,6 +1531,7 @@ impl ThreadRuntime {
         let inner = &service.inner;
         state.seq = gate.seq.fetch_add(1, Ordering::SeqCst) + 1;
         Self {
+            context_usage: SyncMutex::new(None),
             archive_sync: service.catalog.archive_sync(&thread_id),
             thread_id,
             location: SyncRwLock::new(location.clone()),
@@ -1411,7 +1569,8 @@ impl ThreadRuntime {
 
     fn build_snapshot(&self, state: &RuntimeState) -> ThreadSnapshot {
         let location = self.location_snapshot();
-        let (effective_model, effective_reasoning_effort) = state.effective_model_settings();
+        let (effective_model, effective_reasoning_effort) =
+            state.effective_model_settings(&state.options);
         ThreadSnapshot {
             thread_id: self.thread_id.clone(),
             project_id: location.scope.project_id(),
@@ -1427,7 +1586,9 @@ impl ThreadRuntime {
             effective_reasoning_effort,
             codex_approval_preset: state.codex_approval_preset,
             goal: state.goal.clone(),
+            goal_continuation_deferred: state.goal_continuation_deferred,
             items: state.items.clone(),
+            turns: state.history.turns.clone(),
             pending_requests: state.pending.clone(),
             queue: state.queue.clone(),
             active_turn_id: state.active_turn_id.clone(),
@@ -1450,18 +1611,6 @@ impl ThreadRuntime {
         state.seq = seq;
         self.emit_thread(seq, event);
         seq
-    }
-
-    fn emit_notification(&self, state: &RuntimeState, kind: NotificationKind, body: String) {
-        self.event_sink.emit(CoreEvent::Notification {
-            notification: AppNotification::new(
-                &self.thread_id,
-                state.title.as_deref(),
-                kind,
-                body,
-                None,
-            ),
-        });
     }
 
     fn set_status(
@@ -1535,7 +1684,13 @@ impl ThreadRuntime {
             } else if existing.created_at != 0 && existing.created_at != turn_start {
                 item.created_at = existing.created_at;
             }
-            if existing.kind == item.kind && existing.created_at == item.created_at {
+            if item.phase.is_none() {
+                item.phase.clone_from(&existing.phase);
+            }
+            if existing.kind == item.kind
+                && existing.created_at == item.created_at
+                && existing.phase == item.phase
+            {
                 return false;
             }
             if item.turn_id.is_none() {
@@ -1550,14 +1705,8 @@ impl ThreadRuntime {
     }
 
     fn recompute_pending_status(&self, state: &mut RuntimeState) {
-        let next = if state
-            .pending
-            .iter()
-            .any(|pending| matches!(pending.kind, PendingRequestKind::UserInput { .. }))
-        {
-            ThreadLifecycleStatus::WaitingInput
-        } else if !state.pending.is_empty() {
-            ThreadLifecycleStatus::WaitingApproval
+        let next = if let Some(status) = state.pending_status() {
+            status
         } else if state.active_turn_id.is_some() {
             ThreadLifecycleStatus::Running
         } else if matches!(
@@ -1653,25 +1802,6 @@ impl ThreadRuntime {
         }
     }
 
-    // A startup correction may have finished while this event waited for op.
-    // Verify after applying it so either this read or the correction's
-    // post-write check sees the race. Use the existing live transport.
-    async fn verify_archive_event(&self, archived: bool) {
-        let confirmed = indexed_threads(
-            &self.transport,
-            std::slice::from_ref(&self.thread_id),
-            archived,
-            Duration::from_secs(2),
-        )
-        .await
-        .is_ok_and(|list| list.data.iter().any(|item| item.id == self.thread_id));
-        if !confirmed
-            && let Err(error) = self.store.mark_archive_mismatch(&self.thread_id, archived)
-        {
-            log::warn!("Could not mark external archive for retry: {error}");
-        }
-    }
-
     async fn handle_notification_locked(&self, method: &str, params: Value) {
         if self.closing.load(Ordering::SeqCst) {
             return;
@@ -1679,6 +1809,11 @@ impl ThreadRuntime {
         if let Some(thread_id) = params.get("threadId").and_then(Value::as_str)
             && thread_id != self.thread_id
         {
+            return;
+        }
+        if method == "thread/tokenUsage/updated" {
+            *self.context_usage.lock() =
+                crate::codex::inspection::ContextUsage::from_notification(&params);
             return;
         }
         let mapped = match mapping::map_notification(method, &params) {
@@ -1698,11 +1833,23 @@ impl ThreadRuntime {
                 {
                     return;
                 }
+                // A queued event can be older than a successful startup retry.
+                // Drop it only if Codex now lists the opposite state. A failed
+                // lookup must never turn an external event into a pending edit.
+                if self.archive_sync.take_verification().await
+                    && indexed_threads(
+                        &self.transport,
+                        std::slice::from_ref(&self.thread_id),
+                        !archived,
+                        Duration::from_secs(2),
+                    )
+                    .await
+                    .is_ok_and(|list| list.data.iter().any(|t| t.id == self.thread_id))
+                {
+                    return;
+                }
                 match self.store.apply_external_archive(&self.thread_id, archived) {
                     Ok(true) => {
-                        if self.archive_sync.take_correction() {
-                            self.verify_archive_event(archived).await;
-                        }
                         let mut state = self.state.lock().await;
                         self.emit_state_event(
                             &mut state,
@@ -1783,6 +1930,7 @@ impl ThreadRuntime {
                             ReasoningPart::Content => content.push_str(&delta),
                         }
                         let item = TimelineItem {
+                            phase: None,
                             id: item_id,
                             turn_id: Some(turn_id),
                             created_at: mapping::now_ms(),
@@ -1809,6 +1957,7 @@ impl ThreadRuntime {
                     .map(|item| item.created_at)
                     .unwrap_or_else(mapping::now_ms);
                 let item = TimelineItem {
+                    phase: None,
                     id: item_id,
                     turn_id: Some(turn_id),
                     created_at,
@@ -1818,6 +1967,22 @@ impl ThreadRuntime {
                     },
                 };
                 self.upsert_item(&mut state, item);
+            }
+            MappedThreadEvent::TurnDiff { turn_id, diff } => {
+                let mut state = self.state.lock().await;
+                if let Some(turn) = state
+                    .history
+                    .turns
+                    .iter_mut()
+                    .rev()
+                    .find(|t| t.id == turn_id)
+                {
+                    turn.diff = Some(diff);
+                    if turn.status != "inProgress" {
+                        let turn = turn.clone();
+                        self.emit_state_event(&mut state, ThreadEvent::TurnUpdated { turn });
+                    }
+                }
             }
             MappedThreadEvent::TurnStarted(turn) => {
                 self.record_turn_start_locked(&turn, None).await;
@@ -1837,6 +2002,7 @@ impl ThreadRuntime {
                     return;
                 }
                 let item = TimelineItem {
+                    phase: None,
                     id,
                     created_at: state.history.turn_start(&turn_id),
                     turn_id: Some(turn_id),
@@ -1865,23 +2031,10 @@ impl ThreadRuntime {
                     protocol::ThreadStatus::NotLoaded | protocol::ThreadStatus::Unknown => None,
                 };
                 if let Some(next) = next {
-                    let pending_status =
-                        if state.pending.iter().any(|pending| {
-                            matches!(pending.kind, PendingRequestKind::UserInput { .. })
-                        }) {
-                            Some(ThreadLifecycleStatus::WaitingInput)
-                        } else if !state.pending.is_empty() {
-                            Some(ThreadLifecycleStatus::WaitingApproval)
-                        } else {
-                            None
-                        };
-                    let next = if matches!(
-                        next,
-                        ThreadLifecycleStatus::Running | ThreadLifecycleStatus::Idle
-                    ) {
-                        pending_status.unwrap_or(next)
-                    } else {
+                    let next = if next == ThreadLifecycleStatus::Error {
                         next
+                    } else {
+                        state.pending_status().unwrap_or(next)
                     };
                     let active_turn_id = if next == ThreadLifecycleStatus::Error {
                         None
@@ -1890,6 +2043,15 @@ impl ThreadRuntime {
                     };
                     if next != state.status || active_turn_id != state.active_turn_id {
                         self.set_status(&mut state, next, active_turn_id, None);
+                    }
+                    if next == ThreadLifecycleStatus::Error {
+                        drop(state);
+                        if let Err(error) = self
+                            .pause_queue(crate::core::model::QueuePause::Failed)
+                            .await
+                        {
+                            log::warn!("Could not pause queue after a Codex error: {error}");
+                        }
                     }
                 }
             }
@@ -1906,10 +2068,27 @@ impl ThreadRuntime {
                 if state.goal == goal {
                     return;
                 }
-                state.goal = goal.clone();
-                self.emit_state_event(&mut state, ThreadEvent::GoalChanged { goal });
+                if !goal
+                    .as_ref()
+                    .is_some_and(|g| matches!(g.status.as_str(), "paused" | "active"))
+                {
+                    state.resume_goal = None;
+                }
+                let defer = goal.as_ref().is_some_and(|g| g.status == "active")
+                    && (!state.queue.is_empty() || state.queued_turn);
+                self.observe_goal(
+                    &mut state,
+                    goal,
+                    params.get("turnId").and_then(Value::as_str),
+                );
+                self.emit_goal_changed(&mut state);
                 drop(state);
-                self.release_held_images_locked().await;
+                if defer && let Err(error) = self.defer_goal_locked().await {
+                    let _ = self
+                        .pause_queue(crate::core::model::QueuePause::Blocked)
+                        .await;
+                    self.mark_error(&error).await;
+                }
             }
             MappedThreadEvent::PendingResolved(request_id) => {
                 self.remove_pending_locked(&request_id).await;
@@ -1928,6 +2107,7 @@ impl ThreadRuntime {
                             .unwrap_or_else(|| mapping::now_ms().to_string())
                     );
                     let item = TimelineItem {
+                        phase: None,
                         id,
                         turn_id,
                         created_at: mapping::now_ms(),
@@ -1974,6 +2154,9 @@ impl ThreadRuntime {
                 return;
             }
             state.history.record(&turn);
+            if let Some(turn) = state.history.turns.last().cloned() {
+                self.emit_state_event(&mut state, ThreadEvent::TurnUpdated { turn });
+            }
             let mut order = HashMap::new();
             for (rank, item) in final_items.into_iter().enumerate() {
                 order.insert(item.id.clone(), rank);
@@ -1987,8 +2170,7 @@ impl ThreadRuntime {
                 state.seq = seq;
                 self.emit_thread(seq, ThreadEvent::snapshot(self.build_snapshot(&state)));
             }
-            let release_queue =
-                state.finish_conversation(&turn, &self.gate) || !state.held_images.is_empty();
+            let release_queue = state.finish_conversation(&turn, &self.gate);
             let had_pending = !state.pending.is_empty();
             if had_pending {
                 self.pending_raw.lock().clear();
@@ -2017,32 +2199,13 @@ impl ThreadRuntime {
                 );
             }
 
-            let last_assistant_text = state.items.iter().rev().find_map(|item| match &item.kind {
-                TimelineItemKind::AssistantMessage { text } if !text.trim().is_empty() => {
-                    Some(text.clone())
-                }
-                _ => None,
-            });
-            let body = if let Some(message) = error_message.clone() {
-                message
-            } else if let Some(text) = last_assistant_text {
-                text.chars().take(280).collect::<String>()
-            } else {
-                "The turn finished.".to_string()
-            };
-            let kind = if new_status == ThreadLifecycleStatus::Error {
-                NotificationKind::TurnFailed
-            } else {
-                NotificationKind::TurnCompleted
-            };
-            let should_notify = !self.read_only && !self.closing.load(Ordering::SeqCst);
-            if should_notify {
-                self.emit_notification(&state, kind, body);
+            if release_queue {
+                self.notify_finished(&mut state, &turn);
             }
             release_queue
         };
         if release_queue {
-            self.drain_queue_locked().await;
+            self.finish_delivery_locked(&turn.status).await;
         }
         if !self.read_only && !self.closing.load(Ordering::SeqCst) {
             self.event_sink.sessions_changed(self.scope());
@@ -2103,13 +2266,12 @@ impl ThreadRuntime {
             ThreadEvent::PendingRequestsChanged { pending_requests },
         );
         self.recompute_pending_status(&mut state);
-        self.event_sink.emit(CoreEvent::Notification {
-            notification: AppNotification::for_pending(
-                &self.thread_id,
-                state.title.as_deref(),
-                &pending,
-            ),
-        });
+        if let Some(notification) =
+            AppNotification::for_pending(&self.thread_id, state.title.as_deref(), &pending)
+        {
+            self.event_sink
+                .emit(CoreEvent::Notification { notification });
+        }
     }
 
     async fn handle_exit_locked(
@@ -2129,6 +2291,12 @@ impl ThreadRuntime {
                 stderr_tail.trim()
             )
         };
+        if let Err(error) = self
+            .pause_queue(crate::core::model::QueuePause::Failed)
+            .await
+        {
+            log::warn!("Could not pause queue on process exit: {error}");
+        }
         let mut state = self.state.lock().await;
         let had_active_turn = state.active_turn_id.is_some();
         let had_pending = !state.pending.is_empty();
@@ -2161,17 +2329,46 @@ impl ThreadRuntime {
     async fn remove_pending_locked(&self, request_id: &str) {
         self.pending_raw.lock().remove(request_id);
         let mut state = self.state.lock().await;
-        let before = state.pending.len();
-        state
+        self.resolve_request(&mut state, request_id);
+    }
+
+    fn resolve_request(&self, state: &mut RuntimeState, request_id: &str) {
+        if let Some(index) = state
             .pending
-            .retain(|pending| pending.request_id != request_id);
-        if state.pending.len() != before {
+            .iter()
+            .position(|p| p.request_id == request_id)
+        {
+            let request = state.pending.remove(index);
+            let (id, category) = match request.kind {
+                PendingRequestKind::UserInput { turn_id, .. } => {
+                    (Some(turn_id), ResolvedRequest::UserInput)
+                }
+                PendingRequestKind::McpElicitation { .. } => {
+                    (state.active_turn_id.clone(), ResolvedRequest::Elicitation)
+                }
+                PendingRequestKind::CommandApproval { turn_id, .. }
+                | PendingRequestKind::FileChangeApproval { turn_id, .. }
+                | PendingRequestKind::PermissionsApproval { turn_id, .. } => {
+                    (Some(turn_id), ResolvedRequest::Approval)
+                }
+            };
+            if let Some(turn) = state
+                .history
+                .turns
+                .iter_mut()
+                .rev()
+                .find(|t| Some(&t.id) == id.as_ref())
+            {
+                turn.resolved.push(category);
+                let turn = turn.clone();
+                self.emit_state_event(state, ThreadEvent::TurnUpdated { turn });
+            }
             let pending_requests = state.pending.clone();
             self.emit_state_event(
-                &mut state,
+                state,
                 ThreadEvent::PendingRequestsChanged { pending_requests },
             );
-            self.recompute_pending_status(&mut state);
+            self.recompute_pending_status(state);
         }
     }
 
@@ -2219,6 +2416,9 @@ impl ThreadRuntime {
             .active_turn_id
             .clone()
             .ok_or_else(|| CoreError::new(codes::THREAD_NOT_ACTIVE, "There is no active turn"))?;
+        // A racing completion can still report success after the user pressed Stop.
+        self.pause_queue(crate::core::model::QueuePause::Stopped)
+            .await?;
         self.transport
             .request_value(
                 "turn/interrupt",
@@ -2297,7 +2497,26 @@ impl ThreadRuntime {
         if self.closing.load(Ordering::SeqCst) {
             return Err(CoreError::new(codes::THREAD_NOT_READY, "Thread is closing"));
         }
+        if draft.is_none() {
+            check_options_edit(
+                &state.options,
+                &options,
+                state.busy_for_edits() || self.gate.first_delivery.is_pending(),
+            )?;
+        }
         state.check_permissions(options.approval_preset)?;
+        // Codex starts automatic turns without another Relay turn/start.
+        // Include a Goal due to resume after the final queued turn.
+        if state.options.thinking != options.thinking
+            && (state.goes_on_by_itself() || (state.queued_turn && state.resume_goal.is_some()))
+            && !self.transport.is_closed()
+        {
+            let (model, effort) = state.effective_model_settings(&options);
+            drop(state);
+            self.update_goal_effort(model, effort).await?;
+            state = self.state.lock().await;
+            self.check_active()?;
+        }
         let session = self
             .store
             .apply_session_options(&self.thread_id, &options, draft)?;
@@ -2310,7 +2529,8 @@ impl ThreadRuntime {
     }
 
     fn emit_options_changed(&self, state: &mut RuntimeState) -> u64 {
-        let (effective_model, effective_reasoning_effort) = state.effective_model_settings();
+        let (effective_model, effective_reasoning_effort) =
+            state.effective_model_settings(&state.options);
         let options_for_event = state.options.clone();
         self.emit_state_event(
             state,
@@ -2362,35 +2582,6 @@ impl ThreadRuntime {
         Ok(true)
     }
 
-    async fn set_goal(&self, objective: &str) -> CoreResult<ThreadGoal> {
-        if self.read_only {
-            return Err(CoreError::new(
-                codes::THREAD_READ_ONLY,
-                "Sub-agent timelines are read-only",
-            ));
-        }
-        let _guard = self.op.lock().await;
-        self.check_active()?;
-        let response: ThreadGoalSetResponse = self
-            .transport
-            .request(
-                "thread/goal/set",
-                serde_json::to_value(goal_set_params(&self.thread_id, objective))?,
-                Some(GOAL_TIMEOUT),
-            )
-            .await?;
-        let goal = mapping::map_goal(response.goal);
-        let mut state = self.state.lock().await;
-        state.goal = Some(goal.clone());
-        self.emit_state_event(
-            &mut state,
-            ThreadEvent::GoalChanged {
-                goal: Some(goal.clone()),
-            },
-        );
-        Ok(goal)
-    }
-
     async fn clear_goal(&self) -> CoreResult<()> {
         if self.read_only {
             return Err(CoreError::new(
@@ -2410,9 +2601,8 @@ impl ThreadRuntime {
             .await?;
         let mut state = self.state.lock().await;
         state.goal = None;
-        self.emit_state_event(&mut state, ThreadEvent::GoalChanged { goal: None });
-        drop(state);
-        self.release_held_images_locked().await;
+        state.resume_goal = None;
+        self.emit_goal_changed(&mut state);
         Ok(())
     }
 
@@ -2439,6 +2629,7 @@ impl ThreadRuntime {
         state.items = mapping::map_history(&read.thread);
         let mut history = history::HistoryState::from_thread(&read.thread);
         history.gap |= state.history.gap && state.busy();
+        history.retain_live_details(&mut state.history);
         state.history = history;
         if read.thread.name.is_some() {
             state.title = read.thread.name.clone();
@@ -2450,34 +2641,27 @@ impl ThreadRuntime {
             state.thread_reasoning_effort = read.thread.reasoning_effort.clone();
         }
         if !self.read_only {
-            state.goal = goal;
+            if state.goal != goal {
+                state.goal_continuation_deferred = false;
+            }
+            self.observe_goal(&mut state, goal, None);
         }
         let had_active_turn = state.busy();
         let lifecycle = live_lifecycle(&read.thread, state.active_turn_id.as_deref());
-        if lifecycle.active_turn_id.is_some() && !state.pending.is_empty() {
-            state.status = if state
-                .pending
-                .iter()
-                .any(|pending| matches!(pending.kind, PendingRequestKind::UserInput { .. }))
-            {
-                ThreadLifecycleStatus::WaitingInput
-            } else {
-                ThreadLifecycleStatus::WaitingApproval
-            };
+        state.status = if lifecycle.active_turn_id.is_some() {
+            state.pending_status().unwrap_or(lifecycle.status)
         } else {
-            state.status = lifecycle.status;
-        }
+            lifecycle.status
+        };
         state.active_turn_id = lifecycle.active_turn_id.clone();
         state.last_interrupted = lifecycle.last_interrupted;
         state.last_error = lifecycle.last_error;
         let turn_ended = had_active_turn && state.active_turn_id.is_none();
-        let release_queue = turn_ended
-            && (read
-                .thread
-                .turns()
-                .last()
-                .is_some_and(|turn| state.finish_conversation(turn, &self.gate))
-                || !state.held_images.is_empty());
+        let finished = read
+            .thread
+            .turns()
+            .last()
+            .filter(|turn| turn_ended && state.finish_conversation(turn, &self.gate));
         if turn_ended {
             self.pending_raw.lock().clear();
             state.pending.clear();
@@ -2486,9 +2670,12 @@ impl ThreadRuntime {
         state.seq = seq;
         let snapshot = self.build_snapshot(&state);
         self.emit_thread(seq, ThreadEvent::snapshot(snapshot.clone()));
+        if let Some(turn) = finished {
+            self.notify_finished(&mut state, turn);
+        }
         drop(state);
-        if release_queue {
-            self.drain_queue_locked().await;
+        if let Some(turn) = finished {
+            self.finish_delivery_locked(&turn.status).await;
         }
         Ok(snapshot)
     }
@@ -2520,18 +2707,7 @@ impl ThreadRuntime {
         self.pending_raw.lock().remove(request_id);
 
         let mut state = self.state.lock().await;
-        let before = state.pending.len();
-        state
-            .pending
-            .retain(|pending| pending.request_id != request_id);
-        if state.pending.len() != before {
-            let pending_requests = state.pending.clone();
-            self.emit_state_event(
-                &mut state,
-                ThreadEvent::PendingRequestsChanged { pending_requests },
-            );
-            self.recompute_pending_status(&mut state);
-        }
+        self.resolve_request(&mut state, request_id);
         Ok(())
     }
 
@@ -2720,6 +2896,7 @@ fn state_from_thread(
         codex_approval_preset: None,
         permissions_overridden,
         goal,
+        goal_continuation_deferred: false,
         title: thread.name.clone(),
         history: history::HistoryState::from_thread(thread),
         items: mapping::map_history(thread),
@@ -2728,11 +2905,14 @@ fn state_from_thread(
         status: lifecycle.status,
         active_turn_id: None,
         conversation_turn: None,
+        automatic_goal_turn: false,
+        goal_completion_turn: None,
         last_interrupted: lifecycle.last_interrupted,
         last_error: lifecycle.last_error,
         plan_mode_active,
         turn_models: Vec::new(),
-        held_images: Vec::new(),
+        queued_turn: false,
+        resume_goal: None,
         seq: 0,
     }
 }
@@ -2840,7 +3020,7 @@ fn is_archived_error(error: &CoreError) -> bool {
         error.detail.clone().unwrap_or_default()
     )
     .to_lowercase();
-    text.contains("archived")
+    error.code == codes::CODEX_PROTOCOL_ERROR && text.contains("thread is archived")
 }
 
 fn is_missing_error(error: &CoreError) -> bool {

@@ -19,11 +19,12 @@ fn header(author: ReferenceAuthor) -> String {
 }
 
 // Both the picker and the Markdown renderer recognize these exact headers.
-pub fn reference_headers() -> [String; 3] {
+pub fn reference_headers() -> [String; 4] {
     [
         ReferenceAuthor::User,
         ReferenceAuthor::Assistant,
         ReferenceAuthor::Plan,
+        ReferenceAuthor::Tool,
     ]
     .map(header)
 }

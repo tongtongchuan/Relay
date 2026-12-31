@@ -1,46 +1,14 @@
-use rusqlite::{Connection, Row, params};
-use uuid::Uuid;
+use rusqlite::{Row, params};
 
-use super::{Store, decode_attachments, encode_attachments, json_column};
+use super::{Store, decode_attachments, encode_attachments, json_column, optional_json};
 use crate::core::errors::CoreResult;
-use crate::core::model::{Attachment, DraftInput, QueuedMessage, ReferenceSnapshot};
-use crate::core::references;
-
-pub(crate) struct QueueBatch {
-    claim_id: String,
-    pub input: DraftInput,
-}
-
-// Build each question with its own snapshots before joining questions.
-// The same assembly validates a prospective queue and the final claim.
-fn merged_input(conn: &Connection, thread_id: &str, claim: Option<&str>) -> CoreResult<DraftInput> {
-    let mut input = DraftInput::default();
-    let mut stmt = conn.prepare(
-        "SELECT text, attachments_json, references_json FROM queue_items
-         WHERE thread_id=?1 AND claim_id IS ?2 AND accepted=0 ORDER BY order_index, id",
-    )?;
-    let mut rows = stmt.query(params![thread_id, claim])?;
-    while let Some(row) = rows.next()? {
-        let text: String = row.get(0)?;
-        let references: Vec<ReferenceSnapshot> = json_column(row, 2)?;
-        let body = references::compose(&text, &references)?;
-        if !body.trim().is_empty() {
-            if !input.text.is_empty() {
-                input.text.push_str("\n\n");
-            }
-            input.text.push_str(&body);
-        }
-        input.references.extend(references);
-        input
-            .attachments
-            .extend(decode_attachments(&row.get::<_, String>(1)?)?);
-    }
-    references::check_length(&input.text, &input.attachments)?;
-    Ok(input)
-}
+use crate::core::model::{
+    Attachment, ConversationTarget, QueueContext, QueuePause, QueuedMessage, ReferenceSnapshot,
+};
 
 fn queue_from_row(row: &Row<'_>) -> rusqlite::Result<(QueuedMessage, String)> {
     let attachments_json: String = row.get(3)?;
+    let pause = optional_json(row, 8)?;
     Ok((
         QueuedMessage {
             id: row.get(0)?,
@@ -51,7 +19,7 @@ fn queue_from_row(row: &Row<'_>) -> rusqlite::Result<(QueuedMessage, String)> {
             order_index: row.get(5)?,
             delivery_uncertain: row.get(6)?,
             references: json_column(row, 7)?,
-            held_for_images: false,
+            pause,
         },
         attachments_json,
     ))
@@ -69,51 +37,70 @@ impl Store {
         }
     }
 
-    /// Claims everything that waits, except the messages in `held`.
-    pub(crate) fn claim_queue(
+    pub(crate) fn discard_queues(&self) -> CoreResult<()> {
+        self.conn.lock().execute("DELETE FROM queue_items", [])?;
+        Ok(())
+    }
+
+    pub(crate) fn has_queued_messages(&self) -> CoreResult<bool> {
+        Ok(self
+            .conn
+            .lock()
+            .prepare("SELECT 1 FROM queue_items WHERE accepted=0")?
+            .exists([])?)
+    }
+
+    pub(crate) fn pause_queue(&self, thread_id: &str, pause: &QueuePause) -> CoreResult<()> {
+        self.conn.lock().execute(
+            "UPDATE queue_items SET pause_json=?2 WHERE thread_id=?1 AND accepted=0",
+            params![thread_id, serde_json::to_string(pause)?],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn resume_queue(
         &self,
         thread_id: &str,
-        held: &[i64],
-    ) -> CoreResult<Option<QueueBatch>> {
-        self.cleanup_queue(thread_id);
-        let claim_id = Uuid::new_v4().to_string();
+        confirmed: Option<&QueueContext>,
+    ) -> CoreResult<()> {
+        // Confirmations are bound to the exact warning we showed. A further
+        // directory or policy change requires a fresh user decision.
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        let count = tx.execute(
-            "UPDATE queue_items SET claim_id = ?2
-             WHERE thread_id = ?1 AND claim_id IS NULL AND accepted = 0
-             AND id NOT IN (SELECT value FROM json_each(?3))",
-            params![thread_id, claim_id, serde_json::to_string(held)?],
-        )?;
-        if count == 0 {
-            return Ok(None);
+        if let Some(context) = confirmed {
+            let warning = QueuePause::Configuration {
+                context: context.clone(),
+            };
+            tx.execute(
+                "UPDATE queue_items SET context_json=?2 WHERE thread_id=?1 AND pause_json=?3",
+                params![
+                    thread_id,
+                    serde_json::to_string(context)?,
+                    serde_json::to_string(&warning)?
+                ],
+            )?;
         }
-        let input = merged_input(&tx, thread_id, Some(&claim_id))?;
+        tx.execute(
+            "UPDATE queue_items SET pause_json=NULL WHERE thread_id=?1 AND accepted=0",
+            [thread_id],
+        )?;
         tx.commit()?;
-        Ok(Some(QueueBatch { claim_id, input }))
-    }
-
-    pub(crate) fn acknowledge_queue(&self, batch: QueueBatch) -> CoreResult<()> {
-        self.conn.lock().execute(
-            "UPDATE queue_items SET accepted = 1 WHERE claim_id = ?1",
-            [batch.claim_id],
-        )?;
         Ok(())
     }
 
-    pub(crate) fn release_queue(&self, batch: QueueBatch) -> CoreResult<()> {
-        self.conn.lock().execute(
-            "UPDATE queue_items SET claim_id = NULL WHERE claim_id = ?1 AND accepted = 0",
-            [batch.claim_id],
-        )?;
-        Ok(())
+    pub(crate) fn queue_context(&self, item_id: i64) -> CoreResult<Option<QueueContext>> {
+        Ok(self.conn.lock().query_row(
+            "SELECT context_json FROM queue_items WHERE id=?1",
+            [item_id],
+            |row| optional_json(row, 0),
+        )?)
     }
 
     pub fn list_queue(&self, thread_id: &str) -> CoreResult<Vec<QueuedMessage>> {
         self.cleanup_queue(thread_id);
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, thread_id, text, attachments_json, created_at, order_index, claim_id IS NOT NULL, references_json \
+            "SELECT id, thread_id, text, attachments_json, created_at, order_index, claim_id IS NOT NULL, references_json, pause_json \
              FROM queue_items WHERE thread_id = ?1 AND accepted = 0 ORDER BY order_index ASC, id ASC",
         )?;
         let rows = stmt.query_map(params![thread_id], queue_from_row)?;
@@ -147,6 +134,14 @@ impl Store {
         revision: Option<i64>,
     ) -> CoreResult<QueuedMessage> {
         let json = encode_attachments(attachments)?;
+        let location = self.resolve_target(&ConversationTarget::session(thread_id))?;
+        let preset = self.visible_session(thread_id)?.options.approval_preset;
+        let context = location.map(|location| QueueContext {
+            cwd: location.cwd,
+            roots: location.available_roots,
+            approval_preset: preset,
+        });
+        let context = context.as_ref().map(serde_json::to_string).transpose()?;
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         let next_order: i64 = tx.query_row(
@@ -155,16 +150,17 @@ impl Store {
             |row| row.get(0),
         )?;
         tx.execute(
-            "INSERT INTO queue_items (thread_id, text, attachments_json, created_at, order_index, references_json) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![thread_id, text, json, now, next_order, serde_json::to_string(references)?],
+            "INSERT INTO queue_items (thread_id, text, attachments_json, created_at, order_index, references_json, context_json, pause_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7,
+              (SELECT pause_json FROM queue_items WHERE thread_id=?1 AND accepted=0 ORDER BY order_index,id LIMIT 1))",
+            params![thread_id, text, json, now, next_order, serde_json::to_string(references)?,context],
         )?;
         let id = tx.last_insert_rowid();
-        if next_order > 0 && revision.is_some() {
-            // Roll back an over-limit merge before consuming the draft.
-            // Uncertain claims are never part of the next automatic batch.
-            merged_input(&tx, thread_id, None)?;
-        }
+        let pause = tx.query_row(
+            "SELECT pause_json FROM queue_items WHERE id=?1",
+            [id],
+            |row| optional_json(row, 0),
+        )?;
         Self::record_send(&tx, thread_id, now)?;
         if let Some(revision) = revision {
             // The queue entry and consumption of this specific draft are indivisible.
@@ -181,16 +177,24 @@ impl Store {
             order_index: next_order,
             delivery_uncertain: false,
             references: references.to_vec(),
-            held_for_images: false,
+            pause,
         })
     }
 
     pub fn remove_queue_item(&self, thread_id: &str, id: i64) -> CoreResult<bool> {
-        let conn = self.conn.lock();
-        let changed = conn.execute(
-            "DELETE FROM queue_items WHERE thread_id = ?1 AND id = ?2",
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "DELETE FROM queue_items WHERE thread_id = ?1 AND id = ?2 AND accepted=0",
             params![thread_id, id],
         )?;
+        if changed > 0 {
+            tx.execute(
+                "DELETE FROM delivery_receipts WHERE thread_id=?1 AND queue_id=?2",
+                params![thread_id, id],
+            )?;
+        }
+        tx.commit()?;
         Ok(changed > 0)
     }
 }

@@ -260,6 +260,7 @@ describe("Sidebar", () => {
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     fireEvent.click(screen.getByRole("checkbox", { name: "Select Later" }));
     fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Delete permanently" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
     expect(await screen.findByText("2 of 2 updated")).toBeVisible();
     expect(props.onBatch).toHaveBeenCalledTimes(2);
@@ -302,6 +303,25 @@ describe("Sidebar", () => {
     fireEvent.click(screen.getByRole("button", { name: "Clean up record" }));
     expect(props.onCleanupThread).toHaveBeenCalledWith(1, missing);
     expect(props.onSelectThread).not.toHaveBeenCalled();
+  });
+
+  it("keeps optional questions running without a waiting shortcut", () => {
+    const props = makeProps({
+      threadStates: {
+        "thread-1": createThreadReplica(makeSnapshot({
+          status: "running",
+          activeTurnId: "turn-1",
+          pendingRequests: [{
+            requestId: "optional",
+            createdAt: 1,
+            kind: { type: "userInput", itemId: "q", turnId: "turn-1", isBlocking: false, questions: [] },
+          }],
+        })),
+      },
+    });
+    renderWithProviders(<Sidebar {...props} />);
+    expect(screen.getByRole("img", { name: "Running" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "1 waiting" })).toBeNull();
   });
 
   it("includes a status-only wait in the collapsed count and the header shortcut", () => {

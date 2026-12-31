@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useContext, useMemo, useState, type ReactNode } from "react";
 import {
   ArrowDown,
   ArrowUpRight,
@@ -21,16 +21,20 @@ import {
 } from "lucide-react";
 
 import { useTimelinePosition, type TimelineVisit } from "../hooks/useTimelinePosition";
+import { requestKey } from "../hooks/usePendingAnswers";
 import { useFind } from "../hooks/useSearch";
 import { FindBar } from "./FindBar";
 import { useI18n } from "../i18n";
 import { REFERENCE_LANGUAGE } from "../lib/ipc";
 import { useAppStore } from "../stores/appStore";
 import { cn } from "../lib/cn";
+import { agentDetails } from "../lib/subagents";
 import { formatDuration, prettyJson, timestampToMs } from "../lib/format";
 import type {
   Attachment,
+  DraftInput,
   ForkPoint,
+  ItemPosition,
   ReferenceSnapshot,
   PendingResponse,
   SearchHit,
@@ -40,17 +44,23 @@ import type {
 import { DiffStats, FileDiffView } from "./FileDiffView";
 import { ForkDialog, type ForkSelection } from "./ForkDialog";
 import { MarkdownText } from "./MarkdownText";
+import { LocalImage } from "./LocalImage";
+import { sessionTarget } from "../lib/conversations";
+import { FileTarget, isImageAttachment, isLocalPath } from "../lib/localFiles";
 import { PendingRequestCard } from "./PendingRequestCard";
 import { messageText, useMessageSelection } from "../hooks/useMessageSelection";
-import { SentSources } from "./References";
+import { TurnWork, TurnDiffView } from "./TurnDetails";
+import { CopyToDraft, SentSources } from "./References";
 import { Button } from "./ui/Button";
 import { CopyButton } from "./ui/CopyButton";
 import { Badge, type StatusTone } from "./ui/Status";
 
 export interface TimelineProps {
   visit?: TimelineVisit;
+  onCopyToDraft?: (message: DraftInput) => void;
   onReference?: (row: Omit<ReferenceSnapshot, "title" | "projectName" | "threadId">) => void;
-  snapshot: Pick<ThreadSnapshot, "items" | "pendingRequests" | "activeTurnId" | "goal">;
+  snapshot: Pick<ThreadSnapshot, "items" | "turns" | "pendingRequests" | "activeTurnId" | "goal"> &
+    Partial<Pick<ThreadSnapshot, "parentThreadId" | "threadId">>;
   onFork?: (point: ForkPoint) => Promise<ThreadSnapshot>;
   onRefreshHistory?: () => Promise<ThreadSnapshot>;
   forkBusy?: boolean;
@@ -102,12 +112,12 @@ function CollapsibleCard({
   actions?: ReactNode;
   defaultOpen?: boolean;
   keepMounted?: boolean;
-  reveal?: SearchHit;
+  reveal?: ItemPosition;
   children: ReactNode;
   testId?: string;
 }) {
   const [open, setOpen] = useState(defaultOpen);
-  const [revealed, setRevealed] = useState<SearchHit>();
+  const [revealed, setRevealed] = useState<ItemPosition>();
   if (reveal !== revealed) {
     setRevealed(reveal);
     if (reveal) setOpen(true);
@@ -152,6 +162,7 @@ function attachmentName(attachment: Attachment) {
 }
 
 function AttachmentChips({ attachments, hit }: { attachments: Attachment[]; hit?: SearchHit }) {
+  const target = useContext(FileTarget);
   if (attachments.length === 0) return null;
   return (
     <div className="flex flex-wrap gap-1.5">
@@ -163,7 +174,9 @@ function AttachmentChips({ attachments, hit }: { attachments: Attachment[]; hit?
             className="inline-flex min-w-0 items-center gap-1 text-xs text-muted"
             title={attachment.path}
           >
-            <Paperclip className="size-3.5 shrink-0" aria-hidden="true" />
+            {target && isImageAttachment(attachment) && isLocalPath(attachment.path)
+              ? <LocalImage thumbnail target={target} path={attachment.path} label={name} />
+              : <Paperclip className="size-3.5 shrink-0" aria-hidden="true" />}
             <span className="break-all">{hit?.attachmentIndex === index
               ? <>{name.slice(0, hit.start)}<mark>{name.slice(hit.start, hit.end)}</mark>{name.slice(hit.end)}</>
               : name}</span>
@@ -174,17 +187,32 @@ function AttachmentChips({ attachments, hit }: { attachments: Attachment[]; hit?
   );
 }
 
+function ToolOutput({ value, hit }: { value: string; hit?: SearchHit }) {
+  const match = hit && value.slice(hit.start, hit.end) === hit.excerpt.text;
+  return (
+    <pre data-tool-output data-quote-body
+      className="max-h-72 select-text overflow-auto whitespace-pre-wrap break-words rounded-lg bg-code-bg p-2.5 font-mono text-[12.5px] leading-relaxed text-ink-soft">
+      {match ? <>{value.slice(0, hit.start)}<mark>{hit.excerpt.text}</mark>{value.slice(hit.end)}</> : value}
+    </pre>
+  );
+}
+
 function TimelineItemView({
   item,
   hit,
+  reveal,
+  agents,
   onOpenSubagent,
   onOpenUrl,
 }: {
   item: TimelineItem;
   hit?: SearchHit;
+  reveal?: ItemPosition;
+  agents: ReturnType<typeof agentDetails>;
 } & Pick<TimelineProps, "onOpenSubagent" | "onOpenUrl">) {
   const { t } = useI18n();
   const { kind } = item;
+  const target = useContext(FileTarget);
 
   switch (kind.type) {
     case "userMessage":
@@ -207,6 +235,7 @@ function TimelineItemView({
     case "reasoning":
       return (
         <CollapsibleCard
+          reveal={reveal}
           icon={Brain}
           title={t("timeline.reasoning")}
           subtitle={kind.summary || undefined}
@@ -239,6 +268,7 @@ function TimelineItemView({
       const status = statusMeta(kind.status, t);
       return (
         <CollapsibleCard
+          reveal={reveal}
           icon={Terminal}
           variant="command"
           title={t("timeline.command")}
@@ -277,9 +307,7 @@ function TimelineItemView({
                 {t("timeline.commandOutput")}
               </div>
               {kind.output ? (
-                <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-code-bg p-2.5 font-mono text-[12.5px] leading-relaxed text-ink-soft">
-                  {kind.output}
-                </pre>
+                <ToolOutput value={kind.output} hit={hit} />
               ) : (
                 <div className="text-[11px] text-muted">{t("timeline.commandNoOutput")}</div>
               )}
@@ -292,6 +320,7 @@ function TimelineItemView({
       const status = statusMeta(kind.status, t);
       return (
         <CollapsibleCard
+          reveal={reveal}
           icon={FileDiff}
           variant="files"
           title={t("timeline.fileChange")}
@@ -318,22 +347,20 @@ function TimelineItemView({
       const status = statusMeta(kind.status, t);
       return (
         <CollapsibleCard
+          reveal={reveal}
           icon={Plug}
           title={`${kind.server} / ${kind.tool}`}
           meta={<Badge tone={status.tone}>{status.label}</Badge>}
           testId={`mcp-${item.id}`}
         >
           <div className="space-y-3">
-            <JsonBlock label={t("timeline.toolArguments")} value={kind.argumentsJson} />
-            {kind.resultJson ? (
-              <JsonBlock label={t("timeline.toolResult")} value={kind.resultJson} />
-            ) : null}
-            {kind.error ? (
-              <div className="rounded-lg border border-danger/20 bg-danger-soft px-3 py-2 text-xs text-danger">
-                <div className="mb-1 font-medium">{t("timeline.toolError")}</div>
-                <div className="whitespace-pre-wrap break-words">{kind.error}</div>
+            {kind.argumentsJson && <JsonBlock label={t("timeline.toolArguments")} value={kind.argumentsJson} />}
+            {(kind.resultJson || kind.error) && <div>
+              <div className={cn("mb-1 text-xs", kind.error ? "text-danger" : "text-muted")}>
+                {t(kind.error ? "timeline.toolError" : "timeline.toolResult")}
               </div>
-            ) : null}
+              <ToolOutput value={[kind.resultJson, kind.error].filter(Boolean).join("\n")} hit={hit} />
+            </div>}
           </div>
         </CollapsibleCard>
       );
@@ -342,15 +369,19 @@ function TimelineItemView({
       const status = statusMeta(kind.status, t);
       return (
         <CollapsibleCard
+          reveal={reveal}
           icon={Wrench}
           title={kind.namespace ? `${kind.namespace} / ${kind.tool}` : kind.tool}
           meta={<Badge tone={status.tone}>{status.label}</Badge>}
           testId={`dynamic-tool-${item.id}`}
         >
           <div className="space-y-3">
-            <JsonBlock label={t("timeline.toolArguments")} value={kind.argumentsJson} />
+            {kind.argumentsJson && <JsonBlock label={t("timeline.toolArguments")} value={kind.argumentsJson} />}
             {kind.outputJson ? (
-              <JsonBlock label={t("timeline.toolResult")} value={kind.outputJson} />
+              <div>
+                <div className="mb-1 text-xs text-muted">{t("timeline.toolResult")}</div>
+                <ToolOutput value={kind.outputJson} hit={hit} />
+              </div>
             ) : null}
           </div>
         </CollapsibleCard>
@@ -359,7 +390,7 @@ function TimelineItemView({
     case "plan":
       return (
         <CollapsibleCard
-          reveal={hit}
+          reveal={reveal}
           icon={ListTodo}
           title={t("timeline.plan")}
           defaultOpen
@@ -384,12 +415,13 @@ function TimelineItemView({
       const status = statusMeta(kind.status, t);
       return (
         <CollapsibleCard
+          reveal={reveal}
           icon={Bot}
           title={t("timeline.subagent")}
           subtitle={kind.tool}
           meta={<Badge tone={status.tone}>{status.label}</Badge>}
           actions={
-            kind.childThreadId && onOpenSubagent ? (
+            kind.childThreadId && kind.agents.length <= 1 && onOpenSubagent ? (
               <button
                 type="button"
                 onClick={() => onOpenSubagent(kind.childThreadId)}
@@ -440,13 +472,21 @@ function TimelineItemView({
                       key={agent.threadId}
                       className="flex items-center gap-2 rounded-lg bg-panel px-2.5 py-1.5"
                     >
-                      <span className="font-mono text-[10px] text-muted">
-                        {agent.threadId.slice(0, 8)}
-                      </span>
-                      <span className="min-w-0 flex-1 truncate text-[11px]">
-                        {agent.message || agent.status}
-                      </span>
-                      <Badge>{agent.status}</Badge>
+                      <div className="min-w-0 flex-1 space-y-1 break-words">
+                        <span className="font-medium" title={agent.threadId}>
+                          {agents.get(agent.threadId)?.name || agent.threadId}
+                        </span>
+                        {agents.get(agent.threadId)?.task && agents.get(agent.threadId)?.task !== kind.prompt &&
+                          <p className="whitespace-pre-wrap text-muted">{agents.get(agent.threadId)?.task}</p>}
+                        {agent.message && <p className="whitespace-pre-wrap">{agent.message}</p>}
+                      </div>
+                      <Badge>{agent.status || agents.get(agent.threadId)?.status || t("timeline.status.unknown")}</Badge>
+                      {onOpenSubagent && (kind.agents.length > 1 || !kind.childThreadId) &&
+                        <Button size="xs" variant="ghost"
+                          aria-label={t("timeline.subagentOpen") + " " + (agents.get(agent.threadId)?.name || agent.threadId)}
+                          onClick={() => onOpenSubagent(agent.threadId)}>
+                          {t("timeline.subagentOpen")}<ArrowUpRight className="size-3" aria-hidden />
+                        </Button>}
                     </div>
                   ))}
                 </div>
@@ -460,14 +500,18 @@ function TimelineItemView({
       );
     }
     case "image":
+      if (target && isLocalPath(kind.path)) {
+        return <LocalImage target={target} path={kind.path} />;
+      }
       return (
-        <CollapsibleCard icon={ImageIcon} title={t("timeline.image")} subtitle={kind.path}>
+        <CollapsibleCard reveal={reveal} icon={ImageIcon} title={t("timeline.image")} subtitle={kind.path}>
           <div className="break-all font-mono text-[11px] text-muted">{kind.path}</div>
         </CollapsibleCard>
       );
     case "unknown":
       return (
         <CollapsibleCard
+          reveal={reveal}
           icon={CircleHelp}
           title={t("timeline.unknownItem", { type: kind.itemType })}
         >
@@ -497,13 +541,16 @@ const messageTime = new Intl.DateTimeFormat(undefined, {
 });
 
 export function Timeline({
-  snapshot, visit, onReference, onOpenSubagent, onRespond, onOpenUrl, onFork, onRefreshHistory, forkBusy, sharedFolder,
+  snapshot, visit, onReference, onCopyToDraft, onOpenSubagent, onRespond, onOpenUrl, onFork, onRefreshHistory, forkBusy, sharedFolder,
 }: TimelineProps) {
   const { t } = useI18n();
   const [selection, setSelection] = useState<ForkSelection | null>(null);
   const find = useFind(visit?.threadId);
-  const { scrollerRef, showLatest, scrollToLatest, highlight, divider, automatic, history, hit } =
-    useTimelinePosition(visit, snapshot.items, snapshot.activeTurnId, find.hit);
+  const fileThread = visit?.threadId ?? snapshot.parentThreadId ?? snapshot.threadId;
+  const fileTarget = useMemo(() => fileThread ? sessionTarget(fileThread) : null, [fileThread]);
+  const { scrollerRef, showLatest, scrollToLatest, highlight, divider, automatic, history, layout, toggle, reveal, hit } =
+    useTimelinePosition(visit, snapshot.items, snapshot.turns, snapshot.activeTurnId, find.hit);
+  const agents = useMemo(() => agentDetails(history.items), [history.items]);
   const selected = useMessageSelection(scrollerRef);
   const latest = t(automatic ? "timeline.newMessages" : "timeline.latest");
 
@@ -536,7 +583,10 @@ export function Timeline({
             </div>
           ) : null}
 
-          {history.items.map((item, index, items) => {
+          {layout.map(({ index, hidden, work, diff }) => {
+            const items = history.items;
+            const item = items[index];
+            if (diff) return <TurnDiffView key={"diff-" + item.turnId} diff={diff} />;
             const previous = items[index - 1];
             const next = items[index + 1];
             const user = item.kind.type === "userMessage";
@@ -550,11 +600,12 @@ export function Timeline({
               (!previous || previous.kind.type === "userMessage" || previous.turnId !== item.turnId);
             const { kind } = item;
             const quotable = kind.type === "userMessage" || kind.type === "assistantMessage" || kind.type === "plan";
+            const tool = kind.type === "commandExecution" || kind.type === "mcpToolCall" || kind.type === "dynamicToolCall";
             const key = JSON.stringify([item.turnId, item.id]);
             const excerpt = selected?.id === key ? selected.excerpt : undefined;
             const names = kind.type === "userMessage" ? kind.attachments.map(attachmentName).filter(Boolean) : [];
-            const copy = quotable ? [kind.text, ...names].filter(Boolean).join("\n") : "";
-            const quote = onReference && item.turnId && quotable ? (row: Element) => {
+            const copy = tool && excerpt ? excerpt.text : quotable ? [kind.text, ...names].filter(Boolean).join("\n") : "";
+            const quote = onReference && item.turnId && (quotable || (tool && excerpt)) ? (row: Element) => {
               const text = [messageText(row), ...names].filter(Boolean).join("\n");
               if (!excerpt && !text) {
                 useAppStore.getState().showToast(t("reference.empty"), "error");
@@ -562,7 +613,7 @@ export function Timeline({
               }
               onReference({
                 position: { turnId: item.turnId!, itemId: item.id },
-                author: user ? "user" : kind.type === "plan" ? "plan" : "assistant",
+                author: tool ? "tool" : user ? "user" : kind.type === "plan" ? "plan" : "assistant",
                 ...(excerpt ?? { text, selection: null, compactStart: null }),
               });
               window.getSelection()?.removeAllRanges();
@@ -570,10 +621,10 @@ export function Timeline({
             return (
               <article
                 key={key}
-                data-quote-id={quotable ? key : undefined}
+                data-quote-id={quotable || tool ? key : undefined}
                 data-timeline-index={index}
                 data-highlighted={index === highlight || undefined}
-                data-testid={`timeline-item-${item.id}`}
+                data-testid={hidden ? undefined : `timeline-item-${item.id}`}
                 aria-label={user ? t("timeline.userMessage") : undefined}
                 title={user && item.createdAt > 0 ? messageTime.format(timestampToMs(item.createdAt)) : undefined}
                 className={cn(
@@ -588,55 +639,64 @@ export function Timeline({
                     <span className="h-px flex-1 bg-accent/40" />{t("timeline.unread")}<span className="h-px flex-1 bg-accent/40" />
                   </div>
                 )}
-                {start ? (
-                  <div className="mb-2 flex items-baseline gap-2">
-                    <span className="text-sm font-semibold">{t("timeline.assistant")}</span>
-                    {item.createdAt > 0 ? (
-                      <time className="text-[11.5px] tabular-nums text-muted">
-                        {messageTime.format(timestampToMs(item.createdAt))}
-                      </time>
-                    ) : null}
-                  </div>
-                ) : null}
-                <TimelineItemView
-                  hit={index === highlight ? hit : undefined}
-                  item={item}
-                  onOpenSubagent={onOpenSubagent}
-                  onOpenUrl={onOpenUrl}
-                />
-                {kind.type === "userMessage" && kind.clientId && kind.text.includes(REFERENCE_LANGUAGE) && visit &&
-                  <div className="flex max-h-28 flex-wrap justify-end overflow-y-auto">
-                    <SentSources threadId={visit.threadId} clientId={kind.clientId} text={kind.text} />
+                {work && <TurnWork {...work} toggle={toggle} />}
+                {!hidden && <>
+                  {start ? (
+                    <div className="mb-2 flex items-baseline gap-2">
+                      <span className="text-sm font-semibold">{t("timeline.assistant")}</span>
+                      {item.createdAt > 0 ? (
+                        <time className="text-[11.5px] tabular-nums text-muted">
+                          {messageTime.format(timestampToMs(item.createdAt))}
+                        </time>
+                      ) : null}
+                    </div>
+                  ) : null}
+                  <TimelineItemView
+                    agents={agents}
+                    reveal={index === highlight ? reveal : undefined}
+                    hit={index === highlight ? hit : undefined}
+                    item={item}
+                    onOpenSubagent={onOpenSubagent}
+                    onOpenUrl={onOpenUrl}
+                  />
+                  {kind.type === "userMessage" && kind.clientId && kind.text.includes(REFERENCE_LANGUAGE) && visit &&
+                    <div className="flex max-h-28 flex-wrap justify-end overflow-y-auto">
+                      <SentSources threadId={visit.threadId} clientId={kind.clientId} text={kind.text} />
+                    </div>}
+                  {(copy || ((onCopyToDraft || onFork) && user)) && <div className="mt-1 h-7">
+                    <div className={cn("flex w-fit items-center gap-1",
+                      excerpt ? "rounded-lg border border-line bg-panel shadow-sm" : "row-tools",
+                      excerpt && selected?.placement ? "absolute z-10" : user ? "ml-auto" : "-ml-1.5")}
+                      style={excerpt ? selected?.placement : undefined} onMouseDown={(event) => event.preventDefault()}>
+                      {copy && <CopyButton label={t(excerpt ? "reference.copySelection" : user ? "reference.copyUser" :
+                        kind.type === "plan" ? "reference.copyPlan" : "timeline.copy")} text={excerpt?.text ?? copy} />}
+                      {quote && <Button size="xs" variant="ghost" icon={Quote}
+                        onClick={(event) => quote(event.currentTarget.closest("article")!)}>
+                        {t(excerpt ? "reference.selection" : "reference.quote")}
+                      </Button>}
+                      {!excerpt && onCopyToDraft && kind.type === "userMessage" && visit &&
+                        <CopyToDraft threadId={visit.threadId} message={kind} onCopy={onCopyToDraft} />}
+                      {!excerpt && onFork && (user || reply) && (
+                        <Button
+                          variant="ghost" size="icon-sm" className="text-muted"
+                          title={forkLabel} aria-label={forkLabel} disabled={!!blocked}
+                          onClick={() => setSelection({ item, mode })}
+                        >
+                          <GitFork className="size-[15px]" aria-hidden="true" />
+                        </Button>
+                      )}
+                    </div>
                   </div>}
-                {(copy || (onFork && user)) && <div className="mt-1 h-7">
-                  <div className={cn("flex w-fit items-center gap-1",
-                    excerpt ? "rounded-lg border border-line bg-panel shadow-sm" : "row-tools",
-                    excerpt && selected?.placement ? "absolute z-10" : user ? "ml-auto" : "-ml-1.5")}
-                    style={excerpt ? selected?.placement : undefined} onMouseDown={(event) => event.preventDefault()}>
-                    {copy && <CopyButton label={t(excerpt ? "reference.copySelection" : user ? "reference.copyUser" :
-                      kind.type === "plan" ? "reference.copyPlan" : "timeline.copy")} text={excerpt?.text ?? copy} />}
-                    {quote && <Button size="xs" variant="ghost" icon={Quote}
-                      onClick={(event) => quote(event.currentTarget.closest("article")!)}>
-                      {t(excerpt ? "reference.selection" : "reference.quote")}
-                    </Button>}
-                    {!excerpt && onFork && (user || reply) && (
-                      <Button
-                        variant="ghost" size="icon-sm" className="text-muted"
-                        title={forkLabel} aria-label={forkLabel} disabled={!!blocked}
-                        onClick={() => setSelection({ item, mode })}
-                      >
-                        <GitFork className="size-[15px]" aria-hidden="true" />
-                      </Button>
-                    )}
-                  </div>
-                </div>}
+                </>}
               </article>
             );
           })}
 
           {snapshot.pendingRequests.map((request) => (
             <PendingRequestCard
-              key={request.requestId}
+              key={requestKey(visit?.threadId ?? "", request)}
+              threadId={visit?.threadId}
+              items={snapshot.items}
               request={request}
               onRespond={respond}
               onOpenUrl={onOpenUrl}
@@ -674,7 +734,7 @@ export function Timeline({
       {find.request ? <FindBar find={find} /> : null}
       {history.waiting && <div className="text-center text-sm text-muted" role="status">{t("common.loading")}</div>}
       {history.failed && <button type="button" onClick={() => void history.retry()}>{t("thread.refreshHistory")}</button>}
-      {timeline}
+      <FileTarget value={fileTarget}>{timeline}</FileTarget>
     </>
   );
 }

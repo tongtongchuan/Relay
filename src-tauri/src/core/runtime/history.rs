@@ -16,7 +16,7 @@ fn has_item_bodies(turn: &Turn) -> bool {
 // turns, so a read never has to infer completion from the last message.
 pub(super) struct HistoryState {
     pub(super) envelope_starts: HashMap<String, i64>,
-    turns: Vec<TurnBoundary>,
+    pub(super) turns: Vec<TurnBoundary>,
     complete: bool,
     pub(super) gap: bool,
 }
@@ -59,6 +59,22 @@ impl HistoryState {
         }
     }
 
+    // thread/read has no turn/diff/updated events or answered request
+    // details. Keep the known data for turns that survived a resync.
+    pub(super) fn retain_live_details(&mut self, old: &mut Self) {
+        let mut previous: HashMap<_, _> = old
+            .turns
+            .iter_mut()
+            .map(|turn| (turn.id.clone(), turn))
+            .collect();
+        for turn in &mut self.turns {
+            if let Some(prior) = previous.remove(&turn.id) {
+                turn.diff = prior.diff.take();
+                turn.resolved = std::mem::take(&mut prior.resolved);
+            }
+        }
+    }
+
     pub(super) fn record(&mut self, turn: &Turn) {
         if self.gap
             && self
@@ -80,6 +96,7 @@ impl HistoryState {
         let header = TurnBoundary::from(turn);
         if let Some(last) = self.turns.last_mut().filter(|last| last.id == turn.id) {
             last.status = header.status;
+            last.duration_ms = header.duration_ms.or(last.duration_ms);
             last.started_at_ms = header.started_at_ms.or(last.started_at_ms);
             last.completed_at_ms = header.completed_at_ms.or(last.completed_at_ms);
         } else {

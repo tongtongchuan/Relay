@@ -45,7 +45,7 @@ import { OrderHandle, SidebarResize } from "./SidebarControls";
 import { useI18n } from "../i18n";
 import { useThreadExport } from "../hooks/useThreadExport";
 import type { ThreadReplica } from "../stores/threadStore";
-import { idleBlocker, isActiveTurnStatus, isWaiting, isWaitingStatus } from "../stores/threadStore";
+import { idleBlocker, isActiveTurnStatus, isWaiting, isWaitingStatus, projectBusy, waitingCount } from "../stores/threadStore";
 import { Button } from "./ui/Button";
 import { DropdownMenu, MenuItems, type MenuAction } from "./ui/Menu";
 import { RelayMark } from "./ui/Logo";
@@ -147,6 +147,7 @@ export function Sidebar({
   onToggleTheme,
 }: SidebarProps) {
   const { t, locale } = useI18n();
+  const submitting = useAppStore((state) => state.submittingTargets);
   const draftBadge = <span className="shrink-0 text-[11px] font-medium text-accent-ink">{t("sidebar.draft")}</span>;
   const exportAction = useThreadExport();
   const modifier = isMacPlatform() ? "⌘" : "Ctrl";
@@ -217,7 +218,7 @@ export function Sidebar({
   const matches = ({ title, session }: SessionSummary) =>
     matchesSidebarFilter(title, session.projectId === null ? undefined : owners.get(session.projectId)?.displayName, normalizedFilter);
   const ownerName = (id: number | null) => id == null ? t("sidebar.independent") : owners.get(id)?.displayName ?? `#${id}`;
-  const batch = useBatch(unique.filter(matches), onBatch, ownerName);
+  const batch = useBatch(unique.filter(matches), onBatch, ownerName, threadStates);
   const pins = pinned.filter(matches);
   const solo = independent.filter(matches);
   const projectViews = groups.map(({ project, active }) => ({ project, active: active.filter(matches) }))
@@ -309,7 +310,7 @@ export function Sidebar({
     }
     const replica = threadStates[session.threadId];
     const running = replica ? isActiveTurnStatus(replica.snapshot.status) : false;
-    const blocker = idleBlocker(replica);
+    const blocker = submitting.has(targetKey(sessionTarget(session.threadId))) ? "sidebar.archiveStarting" : idleBlocker(replica);
     const blocked = blocker && t(blocker);
     const unread = unreadThreads[session.threadId] ?? isUnread(session.readingState);
     return [
@@ -366,6 +367,8 @@ export function Sidebar({
       {
         id: "delete",
         label: t("sidebar.menu.delete"),
+        disabled: !!blocked,
+        title: blocked ?? undefined,
         icon: Trash2,
         danger: true,
         separatorBefore: true,
@@ -383,7 +386,7 @@ export function Sidebar({
     const replica = threadStates[session.threadId];
     const status = replica?.snapshot.status ?? "idle";
     const unread = unreadThreads[session.threadId] ?? isUnread(session.readingState);
-    const waiting = replica?.snapshot.pendingRequests.length ?? 0;
+    const waiting = waitingCount(replica);
     const time = formatRelativeTime(sentAt(summary), locale);
     const title = summary.title || t("sidebar.untitled");
     const reorder = (target: number) => {
@@ -640,6 +643,7 @@ export function Sidebar({
               };
               const rowKey = "project:" + project.id;
               const selectedProject = activeProjectId === project.id;
+              const locked = projectBusy(project.id, threadStates, submitting);
               const projectActions: MenuAction[] = [
                 {
                   id: "new-thread",
@@ -669,6 +673,8 @@ export function Sidebar({
                 {
                   id: "remove",
                   label: t("sidebar.menu.remove"),
+                  disabled: locked,
+                  title: locked ? t("sidebar.projectBusy") : undefined,
                   icon: Trash2,
                   danger: true,
                   separatorBefore: true,

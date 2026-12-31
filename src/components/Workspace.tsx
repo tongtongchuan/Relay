@@ -2,6 +2,8 @@ import { Activity, useEffect, useLayoutEffect, useMemo, useRef, useState } from 
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { flushTarget } from "../hooks/useComposerInput";
+import { useDeletionReview, useRecoverUnsent } from "../hooks/useDeletionReview";
+import { UnsentReview } from "./UnsentReview";
 import { useThreadActions } from "../hooks/useThreadActions";
 import { useI18n } from "../i18n";
 import { independentTarget, projectTarget, sessionTarget, sessionScope, targetKey } from "../lib/conversations";
@@ -21,7 +23,7 @@ import {
 import { matchesSidebarFilter, revealThread } from "../lib/sidebar";
 import { useAppStore } from "../stores/appStore";
 import { itemPosition, updateReading } from "../stores/reading";
-import { useThreadStore } from "../stores/threadStore";
+import { projectBusy, useThreadStore } from "../stores/threadStore";
 import { ConversationSearch } from "./ConversationSearch";
 import { Sidebar } from "./Sidebar";
 import { ThreadExportProvider } from "./ThreadExportModal";
@@ -80,6 +82,7 @@ function WorkspaceContent({ dark }: { dark: boolean }) {
     ...edits,
   }), [draftKeys.data, edits]);
   const unreadThreads = useAppStore((state) => state.unreadThreads);
+  const submitting = useAppStore((state) => state.submittingTargets);
   const threads = useThreadStore((state) => state.threads);
 
   const [addingProject, setAddingProject] = useState(false);
@@ -95,6 +98,10 @@ function WorkspaceContent({ dark }: { dark: boolean }) {
   const restoredRef = useRef(false);
   const [trashPath, setTrashPath] = useState<string>();
   const deleteId = confirm?.kind === "deleteThread" ? confirm.threadId : null;
+  const cleanupId = confirm?.kind === "cleanupThread" ? confirm.threadId : undefined;
+  const review = useDeletionReview(confirm && "threadId" in confirm ? [confirm.threadId] : [], { missing: !!cleanupId });
+  const recovery = useRecoverUnsent(cleanupId);
+  const projectLocked = confirm?.kind === "removeProject" && projectBusy(confirm.project.id, threads, submitting);
   const trash = useQuery({
     queryKey: ["trash-candidate", deleteId],
     queryFn: () => ipc.trashCandidate(deleteId!),
@@ -454,6 +461,7 @@ function WorkspaceContent({ dark }: { dark: boolean }) {
         <ProjectSettingsModal
           key={settingsProject.id}
           project={settingsProject}
+          foldersLocked={projectBusy(settingsProject.id, threads, submitting)}
           onClose={() => setSettingsProjectId(null)}
         />
       ) : null}
@@ -549,8 +557,14 @@ function WorkspaceContent({ dark }: { dark: boolean }) {
         }
         cancelLabel={t("common.cancel")}
         danger
+        disabled={projectLocked || review.busy || review.pending || !!review.error || recovery.isPending}
         formatError={(error) => errorMessage(error, t)}
-        onCancel={() => { setConfirm(null); setTrashPath(undefined); }}
+        onCancel={() => {
+          if (recovery.isPending) return;
+          setConfirm(null);
+          setTrashPath(undefined);
+          recovery.reset();
+        }}
         onConfirm={async () => {
           if (!confirm) return;
           if (confirm.kind === "removeProject") await handleRemoveProject(confirm.project);
@@ -560,6 +574,11 @@ function WorkspaceContent({ dark }: { dark: boolean }) {
           });
         }}
         >
+          {projectLocked && <p className="mt-2 text-xs text-warning">{t("sidebar.projectBusy")}</p>}
+          {"threadId" in confirm && <>
+            <p className="mt-2 break-all text-sm font-medium">{confirm.title || t("sidebar.untitled")}</p>
+            <UnsentReview review={review} recovery={cleanupId ? recovery : undefined} />
+          </>}
           {deleteId && trash.data && (
             <label className="mt-4 flex items-start gap-2 text-sm">
               <input type="checkbox" className="mt-1" checked={trashPath === trash.data}

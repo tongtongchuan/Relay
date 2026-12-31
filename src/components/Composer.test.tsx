@@ -1,4 +1,5 @@
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { togglePlan } from "../test/commands";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -10,6 +11,12 @@ import { createMockIpc, makeSnapshot, sampleModes, sampleModels, sampleSettings 
 import { pasteImages } from "../test/pasteImages";
 import { renderWithProviders } from "../test/render";
 import { Composer, type ComposerProps } from "./Composer";
+
+function pickedImage(name: string) {
+  return vi.fn(async () => ({
+    attachments: [{ id: "chosen", path: "/tmp/" + name, name, mimeType: "image/png" }], error: null,
+  }));
+}
 
 function baseProps(overrides: Partial<ComposerProps> = {}): ComposerProps {
   return {
@@ -114,7 +121,7 @@ describe("Composer", () => {
   });
 
   it("does not treat /compact with attachments as the compact command", async () => {
-    const ipc = createMockIpc({ dialogPickImage: vi.fn(async () => "/tmp/picture.png") });
+    const ipc = createMockIpc({ attachmentAdd: pickedImage("picture.png") });
     renderWithProviders(<Composer {...baseProps()} />, { ipc });
     fireEvent.click(screen.getByRole("button", { name: "Add image" }));
     expect(await screen.findByText("picture.png")).toBeInTheDocument();
@@ -223,7 +230,7 @@ describe("Composer", () => {
     fireEvent.click(screen.getByRole("menuitemradio", { name: "High" }));
     fireEvent.click(screen.getByRole("button", { name: /Approval/ }));
     fireEvent.click(screen.getByRole("menuitemradio", { name: "Workspace write" }));
-    fireEvent.click(screen.getByRole("button", { name: "Plan mode" }));
+    togglePlan();
     fireEvent.blur(window);
     expect(ipc.draftsSave).not.toHaveBeenCalled();
     expect(ipc.threadSetOptions).not.toHaveBeenCalled();
@@ -234,23 +241,23 @@ describe("Composer", () => {
       model: "gpt-5.2", thinking: "high", approvalPreset: "workspaceWrite", planMode: true,
     } }, expect.any(Number)));
     await waitFor(() => expect(input).toHaveValue(""));
-    expect(screen.getByRole("button", { name: "Plan mode" })).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByText("Plan mode")).toBeNull();
     expect(screen.getByRole("button", { name: "Approval, Codex default" })).toBeEnabled();
   });
 
   it("keeps empty-editor selections local and discards them on unmount", () => {
     const props = baseProps({ snapshot: null });
     const { ipc, unmount } = renderWithProviders(<Composer {...props} />);
-    fireEvent.click(screen.getByRole("button", { name: "Plan mode" }));
-    expect(screen.getByRole("button", { name: "Plan mode" })).toHaveAttribute("aria-pressed", "true");
+    togglePlan();
+    expect(screen.queryByText("Plan mode")).toBeVisible();
     unmount();
     renderWithProviders(<Composer {...props} />, { ipc });
-    expect(screen.getByRole("button", { name: "Plan mode" })).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByText("Plan mode")).toBeNull();
     expect(ipc.draftsSave).not.toHaveBeenCalled();
     expect(ipc.draftsClear).not.toHaveBeenCalled();
   });
 
-  it("restores the options and resets them only when the last content is removed", async () => {
+  it("keeps Plan but resets access and model choices when the last content is removed", async () => {
     const options = { ...makeSnapshot().options, model: "gpt-5.2", thinking: "high", planMode: true };
     const attachments = [{ id: "1", name: "one.png", path: "/tmp/one.png", mimeType: "image/png" }];
     const props = baseProps({
@@ -266,7 +273,7 @@ describe("Composer", () => {
     fireEvent.click(screen.getByRole("button", { name: "Remove attachment" }));
     fireEvent.blur(window);
     await waitFor(() => expect(ipc.draftsClear).toHaveBeenCalledWith(projectTarget(1)));
-    expect(screen.getByRole("button", { name: "Plan mode" })).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByText("Plan mode")).toBeVisible();
     expect(screen.getByRole("button", { name: "Approval, Workspace write" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Thinking level, Medium" })).toBeEnabled();
   });
@@ -305,8 +312,8 @@ describe("Composer", () => {
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
     fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
     expect(ipc.threadStart).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Plan mode" }));
-    expect(screen.getByRole("button", { name: "Plan mode" })).toBeDisabled();
+    togglePlan();
+    expect(screen.queryByText("Plan mode")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(projectTarget(1), { text: "saved", attachments: [], options: { ...options, planMode: false } }, expect.any(Number)));
   });
@@ -346,7 +353,7 @@ describe("Composer", () => {
     renderWithProviders(<Composer {...baseProps({ snapshot: null })} />, { ipc });
     const input = screen.getByRole("textbox", { name: "Message Codex…" });
     fireEvent.change(input, { target: { value: "keep me" } });
-    fireEvent.click(screen.getByRole("button", { name: "Plan mode" }));
+    togglePlan();
     fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(projectTarget(1), { text: "keep me", attachments: [], options: {
       model: null, thinking: null, approvalPreset: null, planMode: true,
@@ -354,11 +361,28 @@ describe("Composer", () => {
     expect(input).toHaveValue("keep me");
   });
 
+  it.each(["starting", "running", "waitingInput", "waitingApproval"] as const)(
+    "locks model, permissions and Plan while %s but accepts the next thinking level", async (status) => {
+      const props = baseProps({ snapshot: makeSnapshot({ status }) });
+      const { ipc } = renderWithProviders(<Composer {...props} />);
+      expect(screen.getByRole("button", { name: /Model,/ })).toBeDisabled();
+      expect(screen.getByRole("button", { name: /Approval,/ })).toBeDisabled();
+      togglePlan();
+      expect(screen.getByRole("textbox")).toHaveValue("/plan");
+      expect(ipc.threadSetOptions).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: /Thinking level,/ }));
+      fireEvent.click(screen.getByRole("menuitemradio", { name: "High" }));
+      await waitFor(() => expect(ipc.threadSetOptions).toHaveBeenCalledWith("thread-1", {
+        ...props.snapshot!.options, thinking: "high",
+      }));
+    },
+  );
+
   it("removes queued messages and updates approval, plan mode and model options", async () => {
     const props = baseProps({
       snapshot: makeSnapshot({
         queue: [
-          { id: 7, threadId: "thread-1", text: "queued item", attachments: [], createdAt: 1, orderIndex: 1, deliveryUncertain: false, heldForImages: false },
+          { id: 7, threadId: "thread-1", text: "queued item", attachments: [], createdAt: 1, orderIndex: 1, deliveryUncertain: false },
         ],
       }),
     });
@@ -367,7 +391,7 @@ describe("Composer", () => {
     fireEvent.click(screen.getByRole("button", { name: "Remove queued message" }));
     await waitFor(() => expect(ipc.threadQueueRemove).toHaveBeenCalledWith("thread-1", 7));
 
-    fireEvent.click(screen.getByRole("button", { name: "Plan mode" }));
+    togglePlan();
     await waitFor(() =>
       expect(ipc.threadSetOptions).toHaveBeenCalledWith("thread-1", {
         model: null,
@@ -399,6 +423,34 @@ describe("Composer", () => {
         planMode: false,
       }),
     );
+  });
+
+  it.each([
+    { command: "/model", trigger: /^Model,/, option: "GPT-5.2", update: { model: "gpt-5.2" } },
+    { command: "/model", trigger: /^Thinking level,/, option: "High", update: { thinking: "high" } },
+    { command: "/permissions", trigger: /^Approval,/, option: "Workspace write", update: { approvalPreset: "workspaceWrite" } },
+  ])("keeps $option inside the $command dialog for selection and keyboard dismissal", async ({
+    command, trigger, option, update,
+  }) => {
+    const user = userEvent.setup();
+    const { ipc } = renderWithProviders(<Composer {...baseProps()} />);
+    const editor = screen.getByRole("textbox");
+    await user.type(editor, command + "{Enter}");
+    const dialog = await screen.findByRole("dialog", { name: command });
+    const choice = within(dialog).getByRole("button", { name: trigger });
+    await user.click(choice);
+    expect(within(dialog).getByRole("menuitemradio", { checked: true })).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(choice).toHaveFocus();
+    expect(ipc.threadSetOptions).not.toHaveBeenCalled();
+    await user.click(choice);
+    await user.click(within(dialog).getByRole("menuitemradio", { name: option }));
+    expect(ipc.threadSetOptions).toHaveBeenCalledExactlyOnceWith("thread-1", expect.objectContaining(update));
+    expect(choice).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(editor).toHaveFocus();
   });
 
   it("navigates levels from the current choice and restores focus after selection or dismissal", async () => {
@@ -512,12 +564,9 @@ describe("Composer", () => {
         })}
       />,
     );
-    const plan = screen.getByRole("button", { name: "Plan mode" });
-    expect(plan).toBeDisabled();
-    expect(plan).toHaveAttribute(
-      "title",
-      "Plan mode is not available in this Codex installation",
-    );
+    togglePlan();
+    expect(screen.getByRole("alert")).toHaveTextContent("Plan mode is not available in this Codex installation");
+    expect(screen.getByRole("textbox")).toHaveValue("/plan");
   });
 
   it("accepts a plan collaboration mode identified by its display name", () => {
@@ -530,7 +579,8 @@ describe("Composer", () => {
         })}
       />,
     );
-    expect(screen.getByRole("button", { name: "Plan mode" })).toBeEnabled();
+    togglePlan();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   describe("images and what the model reads", () => {
@@ -552,7 +602,7 @@ describe("Composer", () => {
     ] };
     const queued = {
       id: 7, threadId: "thread-1", text: "look", attachments, createdAt: 1, orderIndex: 0,
-      deliveryUncertain: false, heldForImages: false,
+      deliveryUncertain: false,
     };
     const onModel = (snapshot: ThreadSnapshot, model: string) =>
       ({ ...snapshot, options: { ...snapshot.options, model }, effectiveModel: model });
@@ -651,7 +701,7 @@ describe("Composer", () => {
     it("leaves it to the running turn whether it can be steered with them", async () => {
       const refused = { code: "attachment.images_unsupported_by_turn", message: "The model for this message cannot read images" };
       const ipc = createMockIpc({
-        dialogPickImage: vi.fn(async () => "/tmp/one.png"),
+        attachmentAdd: pickedImage("one.png"),
         threadSubmitDraft: vi.fn<RelayIpc["threadSubmitDraft"]>()
           .mockRejectedValueOnce(refused).mockResolvedValueOnce({ type: "steered" }),
       });
@@ -687,7 +737,8 @@ describe("Composer", () => {
     });
 
     it("explains a queued image that waits for another model", () => {
-      const plain = { ...queued, id: 8, text: "plain", attachments: [] };
+      const plain = { ...queued, id: 8, text: "plain", pause: { type: "images" as const },
+        attachments: [{ id: "dir", path: "/repo/docs", name: "docs", mimeType: null }] };
       const waiting = makeSnapshot({ queue: [queued, plain] });
       const { rerender } = renderWithProviders(<Composer {...baseProps({ snapshot: onModel(waiting, "text"), models })} />);
       const note = screen.getByText("Needs a model that reads images");
@@ -696,14 +747,14 @@ describe("Composer", () => {
       expect(screen.queryByText("Needs a model that reads images")).toBeNull();
 
       // The backend knows more than the page, for example about models that are not listed.
-      const held = makeSnapshot({ queue: [{ ...queued, heldForImages: true }, plain] });
+      const held = makeSnapshot({ queue: [{ ...queued, pause: { type: "images" } }, plain] });
       rerender(<Composer {...baseProps({ snapshot: held, models })} />);
       expect(screen.getAllByText("Needs a model that reads images")).toHaveLength(1);
     });
 
     it("says what a held image waits for once a model that reads images is chosen", () => {
       const running = makeSnapshot({
-        status: "running", activeTurnId: "turn-1", queue: [{ ...queued, heldForImages: true }],
+        status: "running", activeTurnId: "turn-1", queue: [{ ...queued, pause: { type: "images" } }],
       });
       const { rerender } = renderWithProviders(<Composer {...baseProps({ snapshot: onModel(running, "unlisted"), models })} />);
       expect(screen.getByText("Needs a model that reads images")).toBeInTheDocument();
@@ -717,13 +768,12 @@ describe("Composer", () => {
         timeUsedSeconds: 0, createdAt: 1, updatedAt: 1,
       };
       rerender(<Composer {...baseProps({ snapshot: { ...running, goal }, models })} />);
-      const note = screen.getByText("Waits for the end of the goal");
-      expect(note.parentElement).toHaveAttribute("title", expect.stringContaining("goes on with the goal"));
+      expect(screen.queryByText("Waits for the end of the goal")).toBeNull();
     });
   });
 
   it("adds picked images to attachments and sends them", async () => {
-    const ipc = createMockIpc({ dialogPickImage: vi.fn(async () => "/tmp/picture.png") });
+    const ipc = createMockIpc({ attachmentAdd: pickedImage("picture.png") });
     renderWithProviders(<Composer {...baseProps()} />, { ipc });
     fireEvent.click(screen.getByRole("button", { name: "Add image" }));
     expect(await screen.findByText("picture.png")).toBeInTheDocument();
@@ -916,7 +966,7 @@ describe("Composer", () => {
       snapshot: makeSnapshot({
         queue: [{
           id: 1, threadId: "thread-1", text: "check history first",
-          attachments: [], createdAt: 1, orderIndex: 0, deliveryUncertain: true, heldForImages: false,
+          attachments: [], createdAt: 1, orderIndex: 0, deliveryUncertain: true,
         }],
       }),
     });

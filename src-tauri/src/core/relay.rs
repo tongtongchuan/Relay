@@ -7,14 +7,15 @@ use crate::codex::ProcessCodexEngine;
 use crate::core::catalog::CatalogService;
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::{CoreEvent, CoreEventSink, ThreadEvent};
-use crate::core::history::HistorySnapshot;
+use crate::core::history::{HistorySnapshot, TimelineHistory};
 use crate::core::model::{
     AppSettings, Attachment, CodexDefaults, CodexProbe, CollaborationModeInfo, ConversationTarget,
     DeliveryIntent, Draft, DraftInput, FileSearchResult, ForkPoint, ModelInfo, PendingResponse,
     Project, ProjectAddResult, ProjectSettingsUpdate, QueuedMessage, ReadingState, SendOutcome,
     Session, SessionLocation, SessionScope, SessionSummary, SettingsUpdate, SidebarChange,
-    SubmissionId, ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem,
+    SubmissionId, ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot,
 };
+use crate::core::model::{DeliveryReceipt, QueueContext, ReceiptAction, ReceiptOutcome};
 use crate::core::runtime::RuntimeService;
 use crate::core::search::Indexer;
 use crate::store::Store;
@@ -92,6 +93,9 @@ impl RelayCore {
         engine: Arc<ProcessCodexEngine>,
         fallback_path: Option<String>,
     ) -> CoreResult<Self> {
+        // Pending queue payloads belong to a single app lifetime. This also
+        // removes leftovers from a crash before a runtime can observe them.
+        store.discard_queues()?;
         let store = Arc::new(store);
         let custom_path = store.get_settings()?.codex_path.or(fallback_path);
         if custom_path.is_some() {
@@ -160,8 +164,17 @@ impl RelayCore {
         !self.runtime.running_thread_ids().await.is_empty()
     }
 
+    pub fn has_queued_messages(&self) -> bool {
+        self.store.has_queued_messages().unwrap_or(true)
+    }
+
+    pub async fn needs_quit_confirmation(&self) -> bool {
+        self.has_running_threads().await || self.has_queued_messages()
+    }
+
     pub async fn shutdown(&self) -> CoreResult<()> {
-        self.runtime.close_all().await
+        self.runtime.close_all().await?;
+        self.store.discard_queues()
     }
 
     pub async fn list_projects(&self) -> CoreResult<Vec<Project>> {
@@ -184,7 +197,7 @@ impl RelayCore {
         &self,
         update: ProjectSettingsUpdate,
     ) -> CoreResult<Project> {
-        self.catalog.projects_update_settings(&update)
+        self.runtime.update_project_settings(&update).await
     }
 
     pub async fn remove_project(&self, project_id: i64) -> CoreResult<()> {
@@ -233,6 +246,43 @@ impl RelayCore {
         Ok(rows)
     }
 
+    /// Local recovery must work even if Codex lost the thread or its cwd.
+    /// Restrict reads to registrations in this home and visible projects.
+    pub fn thread_unsent(&self, thread_id: &str) -> CoreResult<(Vec<Draft>, Vec<QueuedMessage>)> {
+        self.store.visible_session(thread_id)?;
+        let target = ConversationTarget::session(thread_id);
+        let current = self.store.get_draft(&target)?;
+        let mut drafts = self.store.held_drafts(&target)?;
+        if let Some(draft) = current {
+            drafts.retain(|row| row.revision != draft.revision);
+            drafts.insert(0, draft);
+        }
+        Ok((drafts, self.store.list_queue(thread_id)?))
+    }
+
+    pub fn recover_unsent(&self, thread_id: &str) -> CoreResult<ConversationTarget> {
+        let session = self.store.visible_session(thread_id)?;
+        if !session.missing {
+            return Err(CoreError::invalid_request("This thread is available again"));
+        }
+        let (drafts, queue) = self.thread_unsent(thread_id)?;
+        let target = session
+            .project_id
+            .map(ConversationTarget::project)
+            .unwrap_or(ConversationTarget::NewIndependent);
+        let inputs = drafts
+            .into_iter()
+            .map(|draft| draft.input)
+            .chain(queue.into_iter().map(|message| DraftInput {
+                text: message.text,
+                attachments: message.attachments,
+                references: message.references,
+                ..DraftInput::default()
+            }));
+        self.store.recover_inputs(&target, inputs)?;
+        Ok(target)
+    }
+
     pub fn draft_targets(&self) -> CoreResult<Vec<ConversationTarget>> {
         self.store.draft_targets()
     }
@@ -279,6 +329,14 @@ impl RelayCore {
         }
     }
 
+    pub async fn inspect(
+        &self,
+        target: &ConversationTarget,
+        query: crate::codex::inspection::Inspection,
+    ) -> CoreResult<crate::codex::inspection::InspectionResult> {
+        self.runtime.inspect(target, query).await
+    }
+
     pub async fn list_models(&self) -> CoreResult<Vec<ModelInfo>> {
         self.catalog.models_list().await
     }
@@ -317,6 +375,33 @@ impl RelayCore {
         self.runtime.set_options(thread_id, options).await
     }
 
+    pub fn delivery_receipts(
+        &self,
+        target: &ConversationTarget,
+    ) -> CoreResult<Vec<DeliveryReceipt>> {
+        self.store.receipts(target)
+    }
+
+    pub async fn resolve_delivery(
+        &self,
+        id: &str,
+        action: ReceiptAction,
+    ) -> CoreResult<ReceiptOutcome> {
+        self.runtime.resolve_delivery(id, action).await
+    }
+
+    pub async fn pause_queue(&self, thread_id: &str) -> CoreResult<()> {
+        self.runtime.queue_pause(thread_id).await
+    }
+
+    pub async fn resume_queue(
+        &self,
+        thread_id: &str,
+        confirmed: Option<QueueContext>,
+    ) -> CoreResult<()> {
+        self.runtime.queue_resume(thread_id, confirmed).await
+    }
+
     pub async fn remove_queue_item(&self, thread_id: &str, item_id: i64) -> CoreResult<()> {
         self.runtime.queue_remove(thread_id, item_id).await
     }
@@ -345,7 +430,9 @@ impl RelayCore {
         if self.runtime.is_live(thread_id).await {
             return Err(CoreError::invalid_request("This thread is open"));
         }
-        self.catalog.cleanup_missing(thread_id).await
+        self.runtime
+            .with_idle_thread(thread_id, self.catalog.cleanup_missing(thread_id))
+            .await
     }
 
     pub async fn relocate_directory(
@@ -368,7 +455,7 @@ impl RelayCore {
         expected: &str,
     ) -> CoreResult<Option<String>> {
         self.runtime
-            .with_closed_thread(thread_id, async {
+            .with_idle_thread(thread_id, async {
                 let session = self.store.visible_session(thread_id)?;
                 let allowed = self.store.trash_candidate(thread_id)?.as_deref() == Some(expected);
                 self.catalog.thread_delete(thread_id).await?;
@@ -397,9 +484,7 @@ impl RelayCore {
     }
 
     pub async fn delete_thread(&self, thread_id: &str) -> CoreResult<()> {
-        self.runtime
-            .with_closed_thread(thread_id, self.catalog.thread_delete(thread_id))
-            .await
+        self.delete_thread_if_idle(thread_id).await
     }
 
     pub async fn rename_thread(&self, thread_id: &str, name: &str) -> CoreResult<()> {
@@ -434,11 +519,11 @@ impl RelayCore {
         Ok(history)
     }
 
-    pub async fn read_archived_thread(&self, thread_id: &str) -> CoreResult<Vec<TimelineItem>> {
+    pub async fn read_archived_thread(&self, thread_id: &str) -> CoreResult<TimelineHistory> {
         if !self.history_archive_state(thread_id)? {
             return Err(CoreError::invalid_request("Thread is not archived"));
         }
-        Ok(self.read_visible_history(thread_id, true).await?.items)
+        Ok(self.read_visible_history(thread_id, true).await?.into())
     }
 
     pub async fn open_thread(&self, thread_id: &str) -> CoreResult<ThreadSnapshot> {
@@ -524,6 +609,10 @@ impl RelayCore {
         objective: &str,
     ) -> CoreResult<Option<ThreadGoal>> {
         self.runtime.set_goal(thread_id, objective).await.map(Some)
+    }
+
+    pub async fn set_goal_paused(&self, thread_id: &str, paused: bool) -> CoreResult<()> {
+        self.runtime.set_goal_paused(thread_id, paused).await
     }
 
     pub async fn clear_goal(&self, thread_id: &str) -> CoreResult<()> {

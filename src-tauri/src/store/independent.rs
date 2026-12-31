@@ -423,6 +423,7 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn accept_first_turn(&self, id: SubmissionId, revision: i64) -> CoreResult<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;

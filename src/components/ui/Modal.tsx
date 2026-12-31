@@ -17,6 +17,9 @@ export interface ModalProps {
   className?: string;
 }
 
+// A later dialog may cover an editor without unmounting it.
+const dialogs: HTMLElement[] = [];
+
 const sizes = {
   sm: "max-w-md",
   md: "max-w-xl",
@@ -46,25 +49,27 @@ export function Modal({
   });
 
   useEffect(() => {
-    if (!open) return;
+    const dialog = dialogRef.current;
+    if (!open || !dialog) return;
+    dialogs.push(dialog);
+    const topmost = () => dialogs.at(-1) === dialog;
     const focusableElements = (): HTMLElement[] => {
-      const dialog = dialogRef.current;
-      if (!dialog) return [];
       return Array.from(
         dialog.querySelectorAll<HTMLElement>(
           'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
         ),
       ).filter(
         (element) =>
-          element.tabIndex >= 0 &&
+          element.tabIndex >= 0 && !element.matches(":disabled") &&
           !element.hasAttribute("hidden") &&
           element.getAttribute("aria-hidden") !== "true",
       );
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
+      if (!topmost() || event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
       if (event.key === "Escape" && onCloseRef.current) {
-        event.stopPropagation();
+        event.preventDefault();
+        event.stopImmediatePropagation();
         onCloseRef.current();
         return;
       }
@@ -90,10 +95,17 @@ export function Modal({
     };
     window.addEventListener("keydown", onKeyDown);
     const previouslyFocused = document.activeElement as HTMLElement | null;
-    queueMicrotask(() => (dialogRef.current?.querySelector<HTMLElement>("[data-autofocus]") ?? dialogRef.current)?.focus());
+    queueMicrotask(() => {
+      if (topmost()) (dialog.querySelector<HTMLElement>("[data-autofocus]") ?? dialog).focus();
+    });
     return () => {
       window.removeEventListener("keydown", onKeyDown);
-      previouslyFocused?.focus?.();
+      const restore = topmost();
+      dialogs.splice(dialogs.indexOf(dialog), 1);
+      if (restore) {
+        if (previouslyFocused?.isConnected) previouslyFocused.focus();
+        else dialogs.at(-1)?.focus();
+      }
     };
   }, [open]);
 
@@ -101,20 +113,20 @@ export function Modal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[1px] relay-fade-in"
+      ref={dialogRef}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby={title ? titleId : undefined}
+      aria-describedby={description ? descriptionId : undefined}
+      tabIndex={-1}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 outline-none backdrop-blur-[1px] relay-fade-in"
       onMouseDown={(event) => {
         if (closeOnBackdrop && event.target === event.currentTarget) onClose?.();
       }}
     >
       <div
-        ref={dialogRef}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={title ? titleId : undefined}
-        aria-describedby={description ? descriptionId : undefined}
-        tabIndex={-1}
         className={cn(
-          "flex max-h-[88vh] w-full flex-col overflow-hidden rounded-2xl bg-panel text-ink shadow-[var(--shadow)] outline-none",
+          "flex max-h-[88vh] w-full flex-col overflow-hidden rounded-2xl bg-panel text-ink shadow-[var(--shadow)]",
           sizes[size],
           className,
         )}

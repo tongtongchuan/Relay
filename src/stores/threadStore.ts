@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { projectTarget, sessionTarget, targetKey } from "../lib/conversations";
 
 import type {
   ThreadEvent,
@@ -63,6 +64,12 @@ function applyToSnapshot(snapshot: ThreadSnapshot, event: ThreadEvent, seq: numb
   switch (event.type) {
     case "snapshot":
       return { ...event.snapshot, seq };
+    case "turnUpdated": {
+      const turns = snapshot.turns.some((turn) => turn.id === event.turn.id)
+        ? snapshot.turns.map((turn) => turn.id === event.turn.id ? event.turn : turn)
+        : [...snapshot.turns, event.turn];
+      return { ...snapshot, turns, seq };
+    }
     case "timelineItemUpsert": {
       const index = snapshot.items.findIndex((item) => item.id === event.item.id);
       const items =
@@ -95,7 +102,7 @@ function applyToSnapshot(snapshot: ThreadSnapshot, event: ThreadEvent, seq: numb
     case "pendingRequestsChanged":
       return { ...snapshot, pendingRequests: event.pendingRequests, seq };
     case "goalChanged":
-      return { ...snapshot, goal: event.goal, seq };
+      return { ...snapshot, goal: event.goal, goalContinuationDeferred: false, seq };
     case "queueChanged":
       return { ...snapshot, queue: event.items, seq };
     case "projectLocationChanged":
@@ -307,16 +314,33 @@ export function isWaitingStatus(status: ThreadLifecycleStatus): boolean {
   return status === "waitingApproval" || status === "waitingInput";
 }
 
+export function waitingCount(replica?: ThreadReplica): number {
+  return replica?.snapshot.pendingRequests.filter(({ kind }) => kind.type !== "userInput" || kind.isBlocking).length ?? 0;
+}
+
 export function isWaiting(replica?: ThreadReplica) {
-  return !!replica && (replica.snapshot.pendingRequests.length > 0 || isWaitingStatus(replica.snapshot.status));
+  return !!replica && (waitingCount(replica) > 0 || isWaitingStatus(replica.snapshot.status));
+}
+
+export function isThreadBusy(snapshot: ThreadSnapshot) {
+  return isActiveTurnStatus(snapshot.status) || !!snapshot.activeTurnId || snapshot.pendingRequests.length > 0 ||
+    (snapshot.status === "idle" && snapshot.goal?.status === "active" &&
+      !snapshot.goalContinuationDeferred && !snapshot.lastInterrupted && !snapshot.options.planMode);
+}
+
+export function projectBusy(
+  projectId: number, threads: Record<string, ThreadReplica>, submitting: ReadonlySet<string>,
+) {
+  return submitting.has(targetKey(projectTarget(projectId))) || Object.values(threads).some(({ snapshot }) =>
+    !snapshot.readOnly && snapshot.projectId === projectId &&
+    (isThreadBusy(snapshot) || submitting.has(targetKey(sessionTarget(snapshot.threadId)))));
 }
 
 export function idleBlocker(replica?: ThreadReplica) {
   if (!replica) return null;
   if (isWaiting(replica)) return "sidebar.archiveWaiting";
-  const { status, activeTurnId } = replica.snapshot;
-  if (status === "starting") return "sidebar.archiveStarting";
-  return activeTurnId || isRunningStatus(status) ? "sidebar.archiveRunning" : null;
+  if (replica.snapshot.status === "starting") return "sidebar.archiveStarting";
+  return isThreadBusy(replica.snapshot) ? "sidebar.archiveRunning" : null;
 }
 
 export function isActiveTurnStatus(status: ThreadLifecycleStatus): boolean {

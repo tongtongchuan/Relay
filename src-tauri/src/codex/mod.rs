@@ -6,6 +6,7 @@ use crate::core::model::{CollaborationModeInfo, FileSearchResult, ModelInfo, Thr
 mod acknowledgement;
 pub mod engine;
 mod history;
+pub mod inspection;
 pub mod mapping;
 pub mod presets;
 pub mod process;

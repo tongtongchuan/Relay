@@ -1,4 +1,4 @@
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 
 import { flushWorkspace } from "../hooks/useComposerInput";
@@ -23,12 +23,21 @@ export function QuitConfirmModal({ runningCount }: { runningCount?: number } = {
         isActiveTurnStatus(replica.snapshot.status),
       ).length,
   );
+  // The runtime can keep queues for conversations the webview hasn't opened.
+  const queue = useQuery({
+    queryKey: ["quit-queue", action],
+    queryFn: () => ipc.appHasQueue(),
+    enabled: open,
+    gcTime: 0,
+    retry: false,
+  });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   if (!open) return null;
 
   const isUpdate = action === "update";
+  const restart = action === "restart";
   const activeCount = runningCount ?? storedRunningCount;
 
   const confirm = async () => {
@@ -38,6 +47,7 @@ export function QuitConfirmModal({ runningCount }: { runningCount?: number } = {
     try {
       await flushWorkspace(ipc, queryClient);
       if (isUpdate) await ipc.updaterInstall(true);
+      else if (restart) await ipc.appRestart(true);
       else await ipc.appConfirmQuit();
       setBusy(false);
     } catch (cause) {
@@ -50,7 +60,7 @@ export function QuitConfirmModal({ runningCount }: { runningCount?: number } = {
     <Modal
       open={open}
       onClose={busy ? undefined : () => setOpen(false)}
-      title={isUpdate ? t("quit.updateTitle") : t("quit.title")}
+      title={restart ? t("quit.restartTitle") : isUpdate ? t("quit.updateTitle") : t("quit.title")}
       size="sm"
       closeLabel={t("common.close")}
       footer={
@@ -61,7 +71,7 @@ export function QuitConfirmModal({ runningCount }: { runningCount?: number } = {
           <Button
             variant={isUpdate ? "primary" : "danger"}
             onClick={() => void confirm()}
-            disabled={busy}
+            disabled={busy || queue.isFetching}
           >
             {busy
               ? isUpdate
@@ -69,12 +79,12 @@ export function QuitConfirmModal({ runningCount }: { runningCount?: number } = {
                 : t("quit.quitting")
               : isUpdate
                 ? t("quit.updateConfirm")
-                : t("quit.confirm")}
+                : t(restart ? "settings.home.restartNow" : "quit.confirm")}
           </Button>
         </>
       }
     >
-      <p className="text-sm leading-relaxed text-ink-soft">
+      {(activeCount > 0 || !queue.data) && <p className="text-sm leading-relaxed text-ink-soft">
         {isUpdate
           ? activeCount <= 1
             ? t("quit.updateBodyOne")
@@ -82,7 +92,10 @@ export function QuitConfirmModal({ runningCount }: { runningCount?: number } = {
           : activeCount <= 1
             ? t("quit.bodyOne")
             : t("quit.body", { count: activeCount })}
-      </p>
+      </p>}
+      {(queue.data || queue.isError) && (
+        <p className="mt-2 text-sm leading-relaxed text-warning">{t("quit.queue")}</p>
+      )}
       {error ? (
         <div role="alert" className="mt-3 rounded-lg border border-danger/25 bg-danger-soft px-3 py-2 text-xs text-danger">
           {error}

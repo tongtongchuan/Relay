@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, ArrowUpRight, Quote, X } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, Pencil, Quote, X } from "lucide-react";
 
 import { useMessageSelection } from "../hooks/useMessageSelection";
 import { useThreadActions } from "../hooks/useThreadActions";
 import { useI18n } from "../i18n";
-import { MAX_INPUT_CHARS, type DraftInput, type ReferenceSnapshot, type RelayIpc, type SearchHit, type TimelineItem } from "../lib/ipc";
+import { withoutSentReferences } from "../lib/referenceBlocks";
+import { MAX_INPUT_CHARS, REFERENCE_LANGUAGE, type DraftInput, type ReferenceSnapshot, type RelayIpc, type SearchHit, type TimelineItem } from "../lib/ipc";
 import { useIpc } from "../lib/ipc/context";
 import { cacheSession, useProjectsQuery } from "../lib/queries";
 import { useAppStore } from "../stores/appStore";
@@ -82,7 +83,7 @@ function SourceButton({ row, showLabel }: { row: ReferenceSnapshot; showLabel?: 
       revision === useAppStore.getState().navigationRevision;
     setOpening(row);
     try {
-      const items = await ipc.threadHistory(row.threadId);
+      const { items } = await ipc.threadHistory(row.threadId);
       if (!valid()) return;
       const item = items[positionIndex(items, row.position)];
       if (!item) throw new Error();
@@ -109,13 +110,42 @@ function SourceButton({ row, showLabel }: { row: ReferenceSnapshot; showLabel?: 
   </Button>;
 }
 
-export function SentSources({ threadId, clientId, text }: { threadId: string; clientId: string; text: string }) {
+function useSentSources(threadId: string, clientId: string | undefined, text: string) {
   const ipc = useIpc();
-  const links = useQuery({
+  return useQuery({
     queryKey: ["reference-links", threadId, clientId, text],
-    queryFn: () => ipc.referenceLinks(threadId, clientId, text),
+    queryFn: () => ipc.referenceLinks(threadId, clientId!, text),
+    enabled: !!clientId && text.includes(REFERENCE_LANGUAGE),
     retry: false, staleTime: Infinity, gcTime: 0,
   });
+}
+
+export function CopyToDraft({ threadId, message, onCopy }: {
+  threadId: string;
+  message: Extract<TimelineItem["kind"], { type: "userMessage" }>;
+  onCopy: (input: DraftInput) => void;
+}) {
+  const { t } = useI18n();
+  const links = useSentSources(threadId, message.clientId, message.text);
+  function copy() {
+    const references = links.data ?? [];
+    const text = withoutSentReferences(message.text, references.length);
+    const attachments = message.attachments
+      .filter((file) => file.path && !/^(data:|blob:|[a-z]+:\/\/)/i.test(file.path))
+      .map((file) => ({ ...file, id: crypto.randomUUID() }));
+    if (attachments.length < message.attachments.length) {
+      useAppStore.getState().showToast(t("reference.mediaUnavailable"));
+    }
+    if (text == null) onCopy({ text: message.text, attachments });
+    else if (text || attachments.length || references.length) onCopy({ text, attachments, references });
+  }
+  return <Button size="xs" variant="ghost" icon={Pencil} disabled={links.isFetching} onClick={copy}>
+    {t("reference.toDraft")}
+  </Button>;
+}
+
+export function SentSources({ threadId, clientId, text }: { threadId: string; clientId: string; text: string }) {
+  const links = useSentSources(threadId, clientId, text);
   return links.data?.map((row, index) => <SourceButton key={index} row={row} showLabel />);
 }
 

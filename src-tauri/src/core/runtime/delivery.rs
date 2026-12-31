@@ -4,7 +4,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::history::observed_inputs;
-use super::independent::{FirstSubmission, unknown_turn};
+use super::independent::FirstSubmission;
 use super::location::{refresh_location, validate_location};
 use super::{
     COMMAND_TIMEOUT, PlanSupport, ResumeDefaults, RuntimeState, ThreadRuntime, default_model_name,
@@ -16,12 +16,15 @@ use crate::codex::protocol::{
 use crate::codex::transport::RequestFailure;
 use crate::codex::{CodexCatalog, engine, mapping, presets};
 use crate::core::errors::{CoreError, CoreResult, codes};
-use crate::core::events::ThreadEvent;
+use crate::core::events::{NotificationKind, ThreadEvent};
 use crate::core::model::{
-    ApprovalPreset, Attachment, CodexDefaults, ConversationTarget, DeliveryIntent, FirstDelivery,
-    QueuedMessage, ReferenceSnapshot, SendOutcome, ThreadLifecycleStatus, ThreadOptions,
+    ApprovalPreset, Attachment, CodexDefaults, ConversationTarget, DeliveryIntent, DeliveryReceipt,
+    DraftInput, QueueContext, QueuePause, QueuedMessage, ReceiptAction, ReceiptOutcome,
+    ReferenceSnapshot, SendOutcome, SessionLocation, SubmissionId, ThreadLifecycleStatus,
+    ThreadOptions, TimelineItemKind,
 };
 use crate::core::references;
+use crate::store::DeliveryResolution;
 
 pub(super) fn delivery_error(failure: RequestFailure) -> CoreError {
     match failure {
@@ -46,6 +49,23 @@ fn has_images(attachments: &[Attachment]) -> bool {
     attachments.iter().any(presets::is_image_attachment)
 }
 
+#[derive(Default)]
+pub(super) struct Source {
+    revision: Option<i64>,
+    first: Option<SubmissionId>,
+    queue_id: Option<i64>,
+    retry: Option<String>,
+}
+
+impl Source {
+    pub(super) fn draft(revision: Option<i64>) -> Self {
+        Self {
+            revision,
+            ..Self::default()
+        }
+    }
+}
+
 struct PreparedTurn {
     cwd: String,
     options: ThreadOptions,
@@ -57,15 +77,18 @@ struct PreparedTurn {
 }
 
 impl RuntimeState {
-    pub(super) fn effective_model_settings(&self) -> (Option<String>, Option<String>) {
+    pub(super) fn effective_model_settings(
+        &self,
+        options: &ThreadOptions,
+    ) -> (Option<String>, Option<String>) {
         let (model, thinking) = match &self.resumed_defaults {
             ResumeDefaults::Pending(defaults) => (&defaults.model, &defaults.thinking),
             ResumeDefaults::Unchanged => (&self.thread_model, &self.thread_reasoning_effort),
             ResumeDefaults::Retry => (&None, &None),
         };
         (
-            self.options.model.clone().or_else(|| model.clone()),
-            self.options.thinking.clone().or_else(|| thinking.clone()),
+            options.model.clone().or_else(|| model.clone()),
+            options.thinking.clone().or_else(|| thinking.clone()),
         )
     }
 
@@ -92,19 +115,32 @@ impl RuntimeState {
             )
     }
 
+    // Between automatic Goal turns there may be no active turn id yet.
+    // Keep delivery's narrower busy() predicate separate for queue handling.
+    pub(super) fn busy_for_edits(&self) -> bool {
+        self.busy()
+            || !self.pending.is_empty()
+            || (self.status == ThreadLifecycleStatus::Idle && self.goes_on_by_itself())
+    }
+
+    pub(super) fn goal_is_active(&self) -> bool {
+        self.goal
+            .as_ref()
+            .is_some_and(|goal| goal.status == "active")
+    }
+
     /// With an active goal, Codex starts another turn as soon as one has ended, on the model
     /// that it keeps. It adds a message that arrives meanwhile to that turn, whichever model
     /// the message names. After a stop and in Plan mode it waits for the user.
-    fn goes_on_by_itself(&self) -> bool {
-        let goal_active = self
-            .goal
-            .as_ref()
-            .is_some_and(|goal| goal.status == "active");
-        goal_active && !self.last_interrupted && !self.plan_mode_active
+    pub(super) fn goes_on_by_itself(&self) -> bool {
+        self.goal_is_active()
+            && !self.goal_continuation_deferred
+            && !self.last_interrupted
+            && !self.plan_mode_active
     }
 
-    // Only turn/start acknowledgements arm delivery. Compaction and restored
-    // history cannot arm it. Live completion and resync consume the same id.
+    // Only the current conversation or goal turn arms delivery. A live
+    // completion and a resync consume the same ID exactly once.
     pub(super) fn finish_conversation(
         &mut self,
         turn: &protocol::Turn,
@@ -135,14 +171,34 @@ impl ThreadRuntime {
         &self,
         method: &str,
         params: Value,
-        client_id: Option<uuid::Uuid>,
+        client_id: uuid::Uuid,
+        source: Source,
         references: &[ReferenceSnapshot],
     ) -> Result<T, RequestFailure> {
         // The public clientUserMessageId survives history paging and restart.
         // Persist first so lost acknowledgements still have a source link.
-        if let Some(id) = client_id {
+        let receipt = DeliveryReceipt {
+            thread_id: self.thread_id.clone(),
+            client_id: client_id.to_string(),
+            queue_id: source.queue_id,
+            revision: source.revision,
+        };
+        self.store
+            .begin_delivery(
+                &receipt,
+                source.first,
+                source.retry.as_deref(),
+                mapping::now_ms(),
+            )
+            .map_err(RequestFailure::Rejected)?;
+        if !references.is_empty() {
             self.store
-                .record_references(&self.thread_id, &id.to_string(), references)
+                .record_references(&self.thread_id, &receipt.client_id, references)
+                .inspect_err(|_| {
+                    let _ = self
+                        .store
+                        .finish_delivery(&receipt, DeliveryResolution::Released);
+                })
                 .map_err(RequestFailure::Rejected)?;
         }
         let result = self
@@ -150,14 +206,28 @@ impl ThreadRuntime {
             .request_with_outcome(method, params, Some(COMMAND_TIMEOUT))
             .await;
         if matches!(result, Err(RequestFailure::Rejected(_)))
-            && let Some(id) = client_id
+            && !references.is_empty()
             && let Err(error) = self
                 .store
-                .remove_references(&self.thread_id, &id.to_string())
+                .remove_references(&self.thread_id, &receipt.client_id)
         {
             log::warn!("Could not discard rejected reference links: {error}");
         }
-        serde_json::from_value(result?).map_err(|error| RequestFailure::Uncertain(error.into()))
+        let outcome = result.and_then(|value| {
+            serde_json::from_value(value).map_err(|error| RequestFailure::Uncertain(error.into()))
+        });
+        match &outcome {
+            Ok(_) => self
+                .store
+                .finish_delivery(&receipt, DeliveryResolution::Delivered)
+                .map_err(RequestFailure::Uncertain)?,
+            Err(RequestFailure::Rejected(_)) => self
+                .store
+                .finish_delivery(&receipt, DeliveryResolution::Released)
+                .map_err(RequestFailure::Uncertain)?,
+            Err(RequestFailure::Uncertain(_)) => {}
+        }
+        outcome
     }
 
     /// Codex drops images for a model that reads text only, without telling anybody. Its
@@ -209,6 +279,7 @@ impl ThreadRuntime {
             .get_draft(&ConversationTarget::session(&self.thread_id))?
             .filter(|draft| draft.revision == revision)
             .ok_or_else(|| CoreError::invalid_request("Draft changed before submission"))?;
+        self.store.check_unsent(revision)?;
         let text = draft.input.text.trim();
         let attachments = &draft.input.attachments;
         let references = &draft.input.references;
@@ -233,12 +304,18 @@ impl ThreadRuntime {
                     .await?,
             },
             DeliveryIntent::Steer { expected_turn_id } => {
-                self.steer_locked(text, attachments, references, &expected_turn_id)
-                    .await?;
+                self.steer_locked(
+                    text,
+                    attachments,
+                    references,
+                    &expected_turn_id,
+                    Some(revision),
+                )
+                .await?;
                 SendOutcome::Steered
             }
         };
-        if !matches!(outcome, SendOutcome::Queued { .. }) {
+        if matches!(outcome, SendOutcome::Compacted) {
             // The turn was accepted. Never report a storage failure as a rejection.
             self.store
                 .clear_submitted_draft(&draft)
@@ -282,7 +359,13 @@ impl ThreadRuntime {
         }
         let message = references::compose(text, references)?;
         let turn_id = self
-            .start_turn_locked(&message, attachments, references, None)
+            .start_turn_locked(
+                &message,
+                attachments,
+                references,
+                None,
+                Source::draft(revision),
+            )
             .await
             .map_err(delivery_error)?;
         Ok(SendOutcome::TurnStarted {
@@ -307,7 +390,7 @@ impl ThreadRuntime {
             ));
         }
         let _guard = self.op.lock().await;
-        self.steer_locked(text, attachments, &[], expected_turn_id)
+        self.steer_locked(text, attachments, &[], expected_turn_id, None)
             .await
     }
 
@@ -317,6 +400,7 @@ impl ThreadRuntime {
         attachments: &[Attachment],
         references: &[ReferenceSnapshot],
         expected_turn_id: &str,
+        revision: Option<i64>,
     ) -> CoreResult<()> {
         let text = references::compose(text, references)?;
         self.require_conversation(&text, attachments, Some(expected_turn_id))
@@ -326,11 +410,14 @@ impl ThreadRuntime {
         self.require_images(&models, attachments, codes::TURN_IMAGES_UNSUPPORTED)
             .await?;
         self.location_snapshot().checked_cwd()?;
-        let client_user_message_id = (!references.is_empty()).then(uuid::Uuid::new_v4);
+        let client_user_message_id = uuid::Uuid::new_v4();
+        let mut input = presets::build_user_input(&text, attachments);
+        let cwd = self.location_snapshot().cwd;
+        crate::codex::inspection::append_skills(&mut input, &self.transport, &cwd, &text).await;
         let params = TurnSteerParams {
-            client_user_message_id,
+            client_user_message_id: Some(client_user_message_id),
             thread_id: self.thread_id.clone(),
-            input: presets::build_user_input(&text, attachments),
+            input,
             expected_turn_id: expected_turn_id.to_owned(),
         };
         let response: TurnSteerResponse = self
@@ -338,6 +425,7 @@ impl ThreadRuntime {
                 "turn/steer",
                 serde_json::to_value(params)?,
                 client_user_message_id,
+                Source::draft(revision),
                 references,
             )
             .await
@@ -353,13 +441,6 @@ impl ThreadRuntime {
                 state.history.gap = true;
             }
         }
-        self.record_send()
-    }
-
-    fn record_send(&self) -> CoreResult<()> {
-        self.store
-            .touch_session_sent(&self.thread_id)
-            .map_err(receipt_error)?;
         self.event_sink.sessions_changed(self.scope());
         Ok(())
     }
@@ -444,6 +525,22 @@ impl ThreadRuntime {
             revision,
         )?;
         self.event_sink.sessions_changed(self.scope());
+        if let Err(error) = self.defer_goal_locked().await {
+            if let Err(storage) = self
+                .store
+                .pause_queue(&self.thread_id, &QueuePause::Blocked)
+            {
+                log::warn!("Could not pause the queue: {storage}");
+            }
+            let mut state = self.state.lock().await;
+            self.emit_state_event(
+                &mut state,
+                ThreadEvent::Notice {
+                    message: error.to_string(),
+                    will_retry: false,
+                },
+            );
+        }
         // A refresh failure after commit must not invite duplicate delivery.
         if let Err(error) = self.refresh_queue_locked().await {
             self.mark_error(&error).await;
@@ -453,7 +550,7 @@ impl ThreadRuntime {
 
     // Codex retains the last turn's model and effort if they are omitted.
     // Only fill a delivery copy so the session continues to inherit future changes.
-    async fn apply_primary_defaults(
+    pub(super) async fn apply_primary_defaults(
         &self,
         defaults: CodexDefaults,
         options: &mut ThreadOptions,
@@ -536,6 +633,7 @@ impl ThreadRuntime {
                 codes::PROJECT_REOPEN_REQUIRED,
                 "The primary folder changed. Retry to reopen with its Codex permissions.",
             );
+            self.pause_queue(QueuePause::Blocked).await?;
             self.mark_error(&error).await;
             self.closing.store(true, Ordering::SeqCst);
             self.transport.close().await;
@@ -588,6 +686,7 @@ impl ThreadRuntime {
         attachments: &[Attachment],
         references: &[ReferenceSnapshot],
         plan_support: Option<PlanSupport>,
+        source: Source,
     ) -> Result<String, RequestFailure> {
         let _options = self.gate.options.lock().await;
         let prepared = self
@@ -599,19 +698,44 @@ impl ThreadRuntime {
             .map_err(RequestFailure::Rejected)?;
         // Queue drains call submit_turn_locked directly. Their send time was
         // committed with the queue entry, even if delivery takes much longer.
+        let (input, location) = self
+            .turn_input(&prepared.cwd, text, attachments)
+            .await
+            .map_err(RequestFailure::Rejected)?;
         let id = self
-            .submit_turn_locked(prepared, text, attachments, references)
+            .submit_turn_locked(prepared, input, location, references, source)
             .await?;
-        self.record_send().map_err(RequestFailure::Uncertain)?;
+        self.event_sink.sessions_changed(self.scope());
         Ok(id)
+    }
+
+    // Lookups may yield while a workspace folder goes offline or returns.
+    // Confirm and submit the same set of roots after completing those lookups.
+    async fn turn_input(
+        &self,
+        cwd: &str,
+        text: &str,
+        attachments: &[Attachment],
+    ) -> CoreResult<(Vec<protocol::UserInput>, SessionLocation)> {
+        let mut input = presets::build_user_input(text, attachments);
+        crate::codex::inspection::append_skills(&mut input, &self.transport, cwd, text).await;
+        let location = refresh_location(
+            &self.store,
+            &self.thread_id,
+            &self.location_snapshot(),
+            self.state.lock().await.runtime_roots_acknowledged,
+        )?;
+        validate_location(&location)?;
+        Ok((input, location))
     }
 
     async fn submit_turn_locked(
         &self,
         prepared: PreparedTurn,
-        text: &str,
-        attachments: &[Attachment],
+        input: Vec<protocol::UserInput>,
+        location: SessionLocation,
         references: &[ReferenceSnapshot],
+        source: Source,
     ) -> Result<String, RequestFailure> {
         let PreparedTurn {
             cwd,
@@ -620,30 +744,19 @@ impl ThreadRuntime {
             model,
             models,
         } = prepared;
-        let client_user_message_id = (!references.is_empty()).then(uuid::Uuid::new_v4);
-        let input = presets::build_user_input(text, attachments);
-        // Plan, model and queue checks can all yield to a settings save. Resolve
-        // both root lists together at delivery, after the last lock acquisition.
-        let (location, params) = {
+        let client_user_message_id = source.first.unwrap_or_else(uuid::Uuid::new_v4);
+        let params = {
             let mut state = self.state.lock().await;
-            let location = refresh_location(
-                &self.store,
-                &self.thread_id,
-                &self.location_snapshot(),
-                state.runtime_roots_acknowledged,
-            )
-            .map_err(RequestFailure::Rejected)?;
-            validate_location(&location).map_err(RequestFailure::Rejected)?;
             if location.cwd != cwd {
                 // The model and image checks were for another primary. A
-                // definite rejection releases a claimed queue batch for retry.
+                // definite rejection leaves the message in the queue.
                 return Err(RequestFailure::Rejected(CoreError::new(
                     codes::THREAD_NOT_READY,
                     "The primary folder changed while preparing the turn. Retry the message.",
                 )));
             }
             let params = TurnStartParams {
-                client_user_message_id,
+                client_user_message_id: Some(client_user_message_id),
                 thread_id: self.thread_id.clone(),
                 input,
                 model: options.model,
@@ -657,17 +770,19 @@ impl ThreadRuntime {
                 runtime_workspace_roots: Some(location.available_roots.clone()),
             };
             state.permissions_overridden |= params.approval.is_some();
-            (
-                location,
-                serde_json::to_value(params)
-                    .map_err(|error| RequestFailure::Rejected(error.into()))?,
-            )
+            serde_json::to_value(params).map_err(|error| RequestFailure::Rejected(error.into()))?
         };
         if self.closing.load(Ordering::SeqCst) {
             return Err(RequestFailure::Rejected(shutting_down_error()));
         }
         let response: TurnStartResponse = self
-            .submit("turn/start", params, client_user_message_id, references)
+            .submit(
+                "turn/start",
+                params,
+                client_user_message_id,
+                source,
+                references,
+            )
             .await?;
         // Acknowledged work is delivered even if the runtime is closing.
         if !self.closing.load(Ordering::SeqCst) {
@@ -703,7 +818,7 @@ impl ThreadRuntime {
     }
 
     // The notification may follow an acknowledgement or describe a Codex-initiated
-    // turn (e.g. compaction). Only our own acknowledged start can release a batch.
+    // turn. Goal turns may receive a queue, compactions may not.
     pub(super) async fn record_turn_start_locked(
         &self,
         turn: &protocol::Turn,
@@ -715,6 +830,12 @@ impl ThreadRuntime {
         }
         let id = (!turn.id.is_empty()).then(|| turn.id.clone());
         if let Some(plan_mode) = submitted_plan_mode {
+            // Only an acknowledged input releases the inherited Goal. A
+            // compaction can also produce turn/started without user input.
+            if state.goal_continuation_deferred {
+                self.emit_goal_changed(&mut state);
+            }
+            state.automatic_goal_turn = false;
             state.plan_mode_active = plan_mode;
             state.conversation_turn = id.clone();
             self.gate
@@ -723,6 +844,16 @@ impl ThreadRuntime {
                 .insert(turn.id.clone(), 1);
         } else if state.active_turn_id.is_some() && state.active_turn_id != id {
             return;
+        }
+        // An already-running Codex goal may finish naturally before the
+        // queue starts. Do not grant that right to unrelated compactions.
+        if submitted_plan_mode.is_none()
+            && state.goes_on_by_itself()
+            && state.conversation_turn.is_none()
+        {
+            state.automatic_goal_turn = true;
+            state.conversation_turn = id.clone();
+            state.turn_models = vec![state.thread_model.clone()];
         }
         // A matching notification may include more items after the acknowledgement.
         // It must not undo a pending approval that arrived in between.
@@ -737,124 +868,177 @@ impl ThreadRuntime {
         }
     }
 
-    pub(super) async fn drain_queue_locked(&self) {
-        if self.read_only || self.closing.load(Ordering::SeqCst) || self.state.lock().await.busy() {
-            return;
+    pub(super) async fn refresh_queue_locked(&self) -> CoreResult<()> {
+        let queue = self.store.list_queue(&self.thread_id)?;
+        let mut state = self.state.lock().await;
+        if !self.closing.load(Ordering::SeqCst) && state.queue != queue {
+            state.queue = queue.clone();
+            self.emit_state_event(&mut state, ThreadEvent::QueueChanged { items: queue });
         }
-        if self.check_active().is_err() {
-            return;
-        }
-        // Listing also retries cleanup of previously accepted messages.
-        let waiting = match self.store.list_queue(&self.thread_id) {
-            Ok(items) if items.iter().all(|item| item.delivery_uncertain) => return,
-            Ok(items) => items,
-            Err(error) => return self.mark_error(&error).await,
-        };
-        // Plan lookup can outlive this runtime. Do not leave a claim for a
-        // reopened thread to mistake for uncertain delivery during that wait.
-        let _options = self.gate.options.lock().await;
-        let prepared = match self.prepare_turn_locked(None).await {
-            Ok(prepared) => prepared,
-            Err(error) => return self.mark_error(&error).await,
-        };
-        // Images wait for a model that reads them. Everything else goes ahead.
-        let mut held: Vec<i64> = waiting
-            .iter()
-            .filter(|item| !item.delivery_uncertain && has_images(&item.attachments))
-            .map(|item| item.id)
-            .collect();
-        let mut failure = None;
-        if !held.is_empty() {
-            match self.models_read_images(&prepared.models).await {
-                Ok(true) => held.clear(),
-                Ok(false) => {}
-                Err(error) => failure = Some(error),
+        Ok(())
+    }
+
+    pub(super) async fn pause_queue(&self, reason: QueuePause) -> CoreResult<()> {
+        let _queue = self.queue.lock().await;
+        {
+            let mut state = self.state.lock().await;
+            if reason != QueuePause::Manual {
+                state.resume_goal = None;
+            }
+            if state.queue.is_empty() {
+                return Ok(());
             }
         }
-        let _queue = self.queue.lock().await;
-        if self.closing.load(Ordering::SeqCst) {
-            return;
+        self.store.pause_queue(&self.thread_id, &reason)?;
+        self.refresh_queue_locked().await
+    }
+
+    pub(super) async fn resume_queue(&self, confirmed: Option<QueueContext>) -> CoreResult<()> {
+        let _op = self.op.lock().await;
+        self.check_active()?;
+        {
+            let _queue = self.queue.lock().await;
+            let state = self.state.lock().await;
+            let Some(head) = state.queue.first() else {
+                return Ok(());
+            };
+            if head.delivery_uncertain {
+                return Err(super::independent::unknown_turn());
+            }
+            if head.pause.is_none() {
+                return Ok(());
+            }
+            drop(state);
+            self.defer_goal_locked().await?;
+            self.store
+                .resume_queue(&self.thread_id, confirmed.as_ref())?;
+            self.refresh_queue_locked().await?;
         }
-        self.state.lock().await.held_images.clone_from(&held);
-        let batch = match self.store.claim_queue(&self.thread_id, &held) {
-            Ok(Some(batch)) => batch,
-            Ok(None) => {
-                if let Err(error) = self.refresh_queue_locked().await {
+        self.drain_queue_locked().await;
+        Ok(())
+    }
+
+    pub(super) async fn finish_delivery_locked(&self, status: &str) {
+        self.state.lock().await.queued_turn = false;
+        match status {
+            "completed" => self.drain_queue_locked().await,
+            _ => {
+                let reason = if status == "interrupted" {
+                    QueuePause::Stopped
+                } else {
+                    QueuePause::Failed
+                };
+                if let Err(error) = self.pause_queue(reason).await {
                     self.mark_error(&error).await;
                 }
-                // With text going out, the end of its turn asks again.
-                if let Some(error) = failure {
-                    let message = format!("Queued images wait. Could not read the models: {error}");
-                    let mut state = self.state.lock().await;
-                    self.emit_state_event(
-                        &mut state,
-                        ThreadEvent::Notice {
-                            message,
-                            will_retry: false,
-                        },
-                    );
-                }
-                return;
             }
-            Err(error) => return self.mark_error(&error).await,
-        };
-        // Commit the claim before crossing the process seam. A timeout, lost reply
-        // or cancellation leaves a visible batch that cannot be auto-sent again.
-        let result = match self
-            .submit_turn_locked(
-                prepared,
-                &batch.input.text,
-                &batch.input.attachments,
-                &batch.input.references,
-            )
-            .await
-        {
-            Ok(_) => self.store.acknowledge_queue(batch),
-            Err(RequestFailure::Rejected(error)) => self.store.release_queue(batch).and(Err(error)),
-            Err(failure @ RequestFailure::Uncertain(_)) => Err(delivery_error(failure)),
-        };
-        // Settle claims even during shutdown, but only the current runtime
-        // may publish errors and queue changes.
-        if self.closing.load(Ordering::SeqCst) {
+        }
+    }
+
+    async fn drain_queue_locked(&self) {
+        let state = self.state.lock().await;
+        if self.read_only || self.closing.load(Ordering::SeqCst) || state.busy() {
             return;
         }
-        if let Err(error) = result {
+        if state.queue.is_empty() {
+            drop(state);
+            if let Err(error) = self.restore_goal_locked().await {
+                self.mark_error(&error).await;
+            }
+            return;
+        }
+        if state.queue[0].pause.is_some() {
+            return;
+        }
+        drop(state);
+        if let Err(error) = self.deliver_head_locked().await {
+            if self.closing.load(Ordering::SeqCst) {
+                return;
+            }
+            let reason = match error.code.as_str() {
+                codes::IMAGES_UNSUPPORTED => QueuePause::Images,
+                codes::DELIVERY_UNCERTAIN => QueuePause::Uncertain,
+                _ => QueuePause::Blocked,
+            };
+            if let Err(storage) = self.pause_queue(reason).await {
+                log::warn!("Could not pause the queue: {storage}");
+            }
             self.mark_error(&error).await;
-        }
-        if let Err(error) = self.refresh_queue_locked().await {
-            self.mark_error(&error).await;
-        }
-    }
-
-    pub(super) async fn release_held_images(&self) {
-        let _guard = self.op.lock().await;
-        self.release_held_images_locked().await;
-    }
-
-    /// Tries again after something changed that held images may have waited for. A queue
-    /// that was only restored from the store stays untouched.
-    pub(super) async fn release_held_images_locked(&self) {
-        // After an exit there is nothing to try, and the reason of the exit must stay.
-        if !self.transport.is_closed() && !self.state.lock().await.held_images.is_empty() {
-            self.drain_queue_locked().await;
+            let state = self.state.lock().await;
+            self.emit_notification(&state, NotificationKind::TurnFailed, error.to_string());
         }
     }
 
-    async fn refresh_queue_locked(&self) -> CoreResult<()> {
-        let mut queue = self.store.list_queue(&self.thread_id)?;
-        let mut state = self.state.lock().await;
-        if self.closing.load(Ordering::SeqCst) {
+    async fn deliver_head_locked(&self) -> CoreResult<()> {
+        self.check_active()?;
+        self.defer_goal_locked().await?;
+        let _options = self.gate.options.lock().await;
+        let prepared = self.prepare_turn_locked(None).await?;
+        // Allow deletion and pause throughout Plan preflight. Re-read the
+        // actual head before validating its images and taking the claim.
+        let _queue = self.queue.lock().await;
+        let Some(head) = self.store.list_queue(&self.thread_id)?.into_iter().next() else {
+            return self.restore_goal_locked().await;
+        };
+        if head.pause.is_some() || self.closing.load(Ordering::SeqCst) {
             return Ok(());
         }
-        state
-            .held_images
-            .retain(|id| queue.iter().any(|item| item.id == *id));
-        for item in &mut queue {
-            item.held_for_images = state.held_images.contains(&item.id);
+        if head.delivery_uncertain {
+            return Err(super::independent::unknown_turn());
         }
-        state.queue = queue.clone();
-        self.emit_state_event(&mut state, ThreadEvent::QueueChanged { items: queue });
-        Ok(())
+        self.require_images(
+            &prepared.models,
+            &head.attachments,
+            codes::IMAGES_UNSUPPORTED,
+        )
+        .await?;
+        let input = DraftInput {
+            text: head.text,
+            attachments: head.attachments,
+            references: head.references,
+            ..Default::default()
+        };
+        super::independent::validate_input(&input)?;
+        let body = references::compose(&input.text, &input.references)?;
+        let (parts, location) = self
+            .turn_input(&prepared.cwd, &body, &input.attachments)
+            .await?;
+        let context = QueueContext {
+            cwd: location.cwd.clone(),
+            roots: location.available_roots.clone(),
+            approval_preset: prepared.options.approval_preset,
+        };
+        if self
+            .store
+            .queue_context(head.id)?
+            .is_none_or(|old| context.needs_confirmation(&old))
+        {
+            self.store
+                .pause_queue(&self.thread_id, &QueuePause::Configuration { context })?;
+            return self.refresh_queue_locked().await;
+        }
+        let source = Source {
+            queue_id: Some(head.id),
+            ..Default::default()
+        };
+        self.submit_turn_locked(prepared, parts, location, &input.references, source)
+            .await
+            .map_err(delivery_error)?;
+        self.state.lock().await.queued_turn = true;
+        self.refresh_queue_locked().await
+    }
+}
+
+impl QueueContext {
+    fn needs_confirmation(&self, old: &Self) -> bool {
+        use ApprovalPreset::*;
+        self.cwd != old.cwd
+            || self.roots != old.roots
+            || (self.approval_preset != old.approval_preset
+                && !matches!(
+                    (old.approval_preset, self.approval_preset),
+                    (_, ReadOnly) | (FullAccess, WorkspaceWrite | AutoReview)
+                ))
     }
 }
 
@@ -879,25 +1063,146 @@ impl ThreadRuntime {
         }
         let prepared = self.prepare_turn_locked(plan).await?;
         let message = references::compose(input.text.trim(), &input.references)?;
-        self.store
-            .transition_start(id, FirstDelivery::Created, FirstDelivery::Uncertain)?;
-        match self
-            .submit_turn_locked(prepared, &message, &input.attachments, &input.references)
+        let source = Source {
+            revision: Some(draft.revision),
+            first: Some(id),
+            ..Default::default()
+        };
+        let (parts, location) = self
+            .turn_input(&prepared.cwd, &message, &input.attachments)
+            .await?;
+        self.submit_turn_locked(prepared, parts, location, &input.references, source)
             .await
-        {
-            Ok(_) => self
-                .store
-                .accept_first_turn(id, draft.revision)
-                .map_err(|_| unknown_turn()),
-            Err(RequestFailure::Rejected(error)) => {
-                self.store.transition_start(
-                    id,
-                    FirstDelivery::Uncertain,
-                    FirstDelivery::Created,
-                )?;
-                Err(error)
-            }
-            Err(failure) => Err(delivery_error(failure)),
+            .map_err(delivery_error)?;
+        Ok(())
+    }
+}
+
+impl super::RuntimeService {
+    pub async fn queue_pause(&self, thread_id: &str) -> CoreResult<()> {
+        let runtime = self.ensure_runtime(thread_id).await?;
+        runtime.check_active()?;
+        runtime.pause_queue(QueuePause::Manual).await
+    }
+
+    pub async fn queue_resume(
+        &self,
+        thread_id: &str,
+        confirmed: Option<QueueContext>,
+    ) -> CoreResult<()> {
+        self.ensure_runtime(thread_id)
+            .await?
+            .resume_queue(confirmed)
+            .await
+    }
+
+    pub(crate) async fn resolve_delivery(
+        &self,
+        client_id: &str,
+        action: ReceiptAction,
+    ) -> CoreResult<ReceiptOutcome> {
+        let store = &self.inner.store;
+        let receipt = store.receipt(client_id)?;
+        let id = &receipt.thread_id;
+        // An acknowledgement may still be in flight. Never compete with it
+        // for the same queue entry or draft, including while a view remounts.
+        let runtime = self.registered_runtime(id).await;
+        if let Some(rt) = &runtime {
+            let _op = rt.op.lock().await;
+            store.receipt(client_id)?;
         }
+        if action != ReceiptAction::Cancel {
+            // A saved snapshot from a fresh reader is authoritative. Live
+            // messages, text matches and an absent item cannot settle a receipt.
+            if self.inner.engine.read_history(id).await.is_ok_and(|history|
+                 history.items.iter().any(|item| matches!(&item.kind,
+                    TimelineItemKind::UserMessage {client_id: Some(found), ..} if found == client_id)))
+            {
+                let objective = receipt.revision.and_then(|revision| store.receipt_draft(revision).ok())
+                    .filter(|input| input.start_goal).map(|input| input.text);
+                store.finish_delivery(&receipt, DeliveryResolution::Delivered)?;
+                if receipt.queue_id.is_none()
+                    && let Ok(session) = store.visible_session(id)
+                {
+                    self.inner.event_sink.sessions_changed(session.scope());
+                }
+                if let Some(rt) = self.registered_runtime(id).await {
+                    let _queue = rt.queue.lock().await;
+                    rt.refresh_queue_locked().await?;
+                }
+                // Delivery is final even when setting the persistent goal fails.
+                if let Some(objective) = objective && self.set_goal(id, &objective).await.is_err() {
+                    return Ok(ReceiptOutcome::GoalFailed);
+                }
+                return Ok(ReceiptOutcome::Delivered);
+            }
+            if action == ReceiptAction::Check {
+                return Ok(ReceiptOutcome::Unknown);
+            }
+        }
+        if action == ReceiptAction::Cancel {
+            store.finish_delivery(&receipt, DeliveryResolution::Cancelled)?;
+            if let Some(rt) = self.registered_runtime(id).await {
+                let _queue = rt.queue.lock().await;
+                rt.refresh_queue_locked().await?;
+            }
+            return Ok(ReceiptOutcome::Cancelled);
+        }
+        let rt = self.ensure_runtime(id).await?;
+        let _op = rt.op.lock().await;
+        rt.check_active()?;
+        let state = rt.state.lock().await;
+        if state.busy() {
+            return Err(CoreError::new(
+                codes::THREAD_BUSY,
+                "Wait for the current turn to finish",
+            ));
+        }
+        if let Some(item) = receipt.queue_id {
+            if !state
+                .queue
+                .first()
+                .is_some_and(|head| head.id == item && head.delivery_uncertain)
+            {
+                return Err(CoreError::invalid_request(
+                    "Queued message no longer available",
+                ));
+            }
+            drop(state);
+            {
+                let _queue = rt.queue.lock().await;
+                store.finish_delivery(&receipt, DeliveryResolution::Released)?;
+                rt.refresh_queue_locked().await?;
+            }
+            drop(_op);
+            rt.resume_queue(None).await?;
+        } else {
+            drop(state);
+            let revision = receipt
+                .revision
+                .ok_or_else(|| CoreError::invalid_request("Message no longer available"))?;
+            let input = store.receipt_draft(revision)?;
+            super::independent::validate_input(&input)?;
+            let message = references::compose(input.text.trim(), &input.references)?;
+            let source = Source {
+                revision: Some(revision),
+                retry: Some(client_id.into()),
+                ..Default::default()
+            };
+            rt.start_turn_locked(
+                &message,
+                &input.attachments,
+                &input.references,
+                None,
+                source,
+            )
+            .await
+            .map_err(delivery_error)?;
+            drop(_op);
+            if input.start_goal && self.set_goal(id, &input.text).await.is_err() {
+                return Ok(ReceiptOutcome::GoalFailed);
+            }
+        }
+        Ok(ReceiptOutcome::Retried)
     }
 }

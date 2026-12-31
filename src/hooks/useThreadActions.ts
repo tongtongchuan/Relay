@@ -4,7 +4,7 @@ import { useQueryClient } from "@tanstack/react-query";
 
 import { flushTarget } from "./useComposerInput";
 import { useI18n } from "../i18n";
-import { independentTarget, sessionScope, sessionTarget } from "../lib/conversations";
+import { independentTarget, sessionScope, sessionTarget, targetKey } from "../lib/conversations";
 import { errorMessage } from "../lib/errors";
 import type {
   ConversationTarget,
@@ -25,7 +25,7 @@ import { cacheSession, queryKeys, useUpdateSettings } from "../lib/queries";
 import { revealThread } from "../lib/sidebar";
 import { destinationFor, type Direction, type Destination } from "../stores/navigation";
 import { useAppStore } from "../stores/appStore";
-import { idleBlocker, useThreadStore } from "../stores/threadStore";
+import { idleBlocker, isThreadBusy, useThreadStore } from "../stores/threadStore";
 import { applySnapshot } from "../stores/threadSync";
 
 // An editor can remount during Plan validation. Order edits by thread across
@@ -52,7 +52,12 @@ async function editOptions(ipc: RelayIpc, snapshot: ThreadSnapshot, patch: Parti
   const commit = async () => {
     const store = useThreadStore.getState();
     const current = store.threads[threadId]?.snapshot ?? snapshot;
-    const saved = await ipc.threadSetOptions(threadId, { ...current.options, ...patch });
+    const options = { ...current.options, ...patch };
+    if (isThreadBusy(current) && (options.model !== current.options.model ||
+      options.approvalPreset !== current.options.approvalPreset || options.planMode !== current.options.planMode)) {
+      throw { code: "thread.options_busy", message: "Thread is busy" };
+    }
+    const saved = await ipc.threadSetOptions(threadId, options);
     store.confirmOptions(threadId, saved);
   };
   const previous = writes.getState().get(threadId);
@@ -295,10 +300,9 @@ export function useThreadActions() {
       quiet?: boolean;
     } = {}) => {
       if (!cleanupOnly) await flushTarget(ipc, sessionTarget(threadId));
-      if (onlyIfIdle) {
-        const blocker = idleBlocker(useThreadStore.getState().threads[threadId]);
-        if (blocker) throw new Error(t(blocker));
-      }
+      const blocker = useAppStore.getState().submittingTargets.has(targetKey(sessionTarget(threadId)))
+        ? "sidebar.archiveStarting" : idleBlocker(useThreadStore.getState().threads[threadId]);
+      if (blocker) throw new Error(t(blocker));
       const retainedPath = cleanupOnly
         ? await ipc.threadCleanupMissing(threadId).then(() => null)
         : await ipc.threadDelete(threadId, onlyIfIdle ? { onlyIfIdle } : { trashPath });
