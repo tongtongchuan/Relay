@@ -358,6 +358,9 @@ def handle_turn_start(request_id, params):
 
     respond(request_id, {"turn": turn})
     notify("turn/started", {"threadId": thread["id"], "turn": turn})
+    if first_user_text(turn).startswith("$write-docs"):
+        notify("thread/tokenUsage/updated", {"threadId": thread["id"], "turnId": turn_id,
+               "tokenUsage": {"last": {"totalTokens": 240}, "modelContextWindow": 10000}})
 
     if SCENARIO == "history_stream" or (SCENARIO == "history_reopen" and turn_number == 2):
         ref = {"threadId": thread["id"], "turnId": turn_id}
@@ -646,6 +649,21 @@ def handle_thread_list(request_id, params):
 
 
 def handle_request(request_id, method, params):
+    if method == "skills/list":
+        respond(request_id, {"data": [{"skills": [
+            {"name": "write-docs", "enabled": True, "description": "Write docs", "path": "/skills/docs/SKILL.md"},
+            {"name": "disabled", "enabled": False, "description": "Unavailable", "path": "/skills/hide/SKILL.md"}
+        ]}]})
+        return
+    if method == "account/rateLimits/read":
+        respond(request_id, {"rateLimits": {"primary": {"usedPercent": 71, "resetsAt": 400, "windowDurationMins": 300}}})
+        return
+    if method == "mcpServerStatus/list":
+        if params.get("cursor") == "page-two":
+            respond(request_id, {"data": [{"name": "docs", "runtimeStatus": "connected", "tools": {"find": {}}}]})
+        else:
+            respond(request_id, {"data": [{"name": "app", "toolsError": "not signed in"}], "nextCursor": "page-two"})
+        return
     if method in ("thread/start", "turn/start"):
         key = method.split("/")[0]
         malformed = {

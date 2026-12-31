@@ -649,11 +649,26 @@ export function useComposerInput(
     editor.attach(value, files, write);
   }
 
-  async function submit(payload: Input, start: (input: Input, revision: number) => Promise<unknown>) {
+  // A delayed slash command must not consume the user's next edit. Consume
+  // just the command while retaining selected options, references and files.
+  function replaceCommand(text: string, options?: Partial<DraftOptions>) {
+    if (editor.snapshot().value !== value) return false;
+    edit({ text, selection: undefined, options });
+    const preserved = { ...value.options, ...options };
+    if (!text && Object.keys(preserved).length) edit({ options: preserved });
+    return true;
+  }
+
+  async function submit(payload: Input, start: (input: Input, revision: number) => Promise<unknown>, command = false) {
     loadInitialDraft();
     const independent = target.kind === "newIndependent";
+    let submittedValue = value;
+    if (command) {
+      if (!replaceCommand(payload.text, payload.options)) return false;
+      submittedValue = editor.snapshot().value!;
+    }
     const cleared = await editor.submit(
-      value, (input, revision) => start(independent ? input : payload, revision), write, independent ? payload : undefined,
+      submittedValue, (input, revision) => start(independent ? input : payload, revision), write, independent ? payload : undefined,
       async (submitted): Promise<Recovery> => {
         const revision = queryClient.getQueryData<Draft>(queryKeys.draft(target))?.revision;
         const saved = await ipc.draftsGet(target);
@@ -708,6 +723,7 @@ export function useComposerInput(
     },
     value,
     edit,
+    replaceCommand,
     busy: state.busy,
     attach,
     inputError: state.inputError ? errorMessage(state.inputError, t) : null,

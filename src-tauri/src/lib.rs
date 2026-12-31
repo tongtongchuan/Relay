@@ -85,6 +85,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             shell::commands::codex_defaults,
             shell::commands::models_list,
             shell::commands::collaboration_modes_list,
+            shell::commands::composer_inspect,
             shell::commands::files_search,
             shell::commands::settings_get,
             shell::commands::settings_update,

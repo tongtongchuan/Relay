@@ -293,7 +293,16 @@ fn map_item_kind(item: &ThreadItem) -> TimelineItemKind {
                             matches!(input, UserInput::Audio { .. }),
                         ));
                     }
-                    UserInput::Mention { name, .. } | UserInput::Skill { name, .. } => {
+                    UserInput::Skill { name, .. } => {
+                        let token = format!("${name}");
+                        if !text_parts
+                            .iter()
+                            .any(|s| s.split_whitespace().any(|word| word == token))
+                        {
+                            text_parts.push(token);
+                        }
+                    }
+                    UserInput::Mention { name, .. } => {
                         text_parts.push(format!(
                             "@{}",
                             display_name(name).unwrap_or_else(|| "file".into())

@@ -275,6 +275,7 @@ struct PendingEntry {
 }
 
 struct ThreadRuntime {
+    context_usage: SyncMutex<Option<crate::codex::inspection::ContextUsage>>,
     thread_id: String,
     archive_sync: Arc<ArchiveSync>,
     location: SyncRwLock<SessionLocation>,
@@ -1451,6 +1452,33 @@ impl RuntimeService {
             .cloned()
     }
 
+    pub(crate) async fn inspect(
+        &self,
+        target: &ConversationTarget,
+        query: crate::codex::inspection::Inspection,
+    ) -> CoreResult<crate::codex::inspection::InspectionResult> {
+        use crate::codex::inspection::inspect;
+        let location = self.inner.store.resolve_target(target)?;
+        let cwd = location
+            .as_ref()
+            .map(SessionLocation::checked_cwd)
+            .transpose()?;
+        if let ConversationTarget::Session { thread_id } = target
+            && let Some(runtime) = self.live_runtime(thread_id).await
+        {
+            let context = *runtime.context_usage.lock();
+            return inspect(&runtime.transport, query, Some(thread_id), cwd, context).await;
+        }
+        let transport = self
+            .inner
+            .engine
+            .spawn_initialized(cwd.map(PathBuf::from))
+            .await?;
+        let result = inspect(&transport, query, None, cwd, None).await;
+        transport.close().await;
+        result
+    }
+
     async fn live_runtime(&self, thread_id: &str) -> Option<Arc<ThreadRuntime>> {
         self.registered_runtime(thread_id)
             .await
@@ -1485,6 +1513,7 @@ impl ThreadRuntime {
         let inner = &service.inner;
         state.seq = gate.seq.fetch_add(1, Ordering::SeqCst) + 1;
         Self {
+            context_usage: SyncMutex::new(None),
             archive_sync: service.catalog.archive_sync(&thread_id),
             thread_id,
             location: SyncRwLock::new(location.clone()),
@@ -1790,6 +1819,11 @@ impl ThreadRuntime {
         if let Some(thread_id) = params.get("threadId").and_then(Value::as_str)
             && thread_id != self.thread_id
         {
+            return;
+        }
+        if method == "thread/tokenUsage/updated" {
+            *self.context_usage.lock() =
+                crate::codex::inspection::ContextUsage::from_notification(&params);
             return;
         }
         let mapped = match mapping::map_notification(method, &params) {

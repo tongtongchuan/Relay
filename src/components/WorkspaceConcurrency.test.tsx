@@ -1,3 +1,4 @@
+import { togglePlan } from "../test/commands";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 
@@ -98,9 +99,9 @@ it("keeps Read only when an older Plan mode check finishes after leaving and ret
   useThreadStore.getState().upsertSnapshot(snapshot);
   openFirst();
   renderWithProviders(<Workspace />, { ipc });
-  const plan = await screen.findByRole("button", { name: "Plan mode" });
-  await waitFor(() => expect(plan).toBeEnabled());
-  fireEvent.click(plan);
+  await findEditor();
+  await waitFor(() => expect(ipc.collaborationModesList).toHaveBeenCalled());
+  togglePlan();
   await waitFor(() => expect(ipc.threadSetOptions).toHaveBeenCalledOnce());
   select(2);
   await findEditor();
@@ -147,8 +148,8 @@ it.each([
   useThreadStore.getState().upsertSnapshot(makeSnapshot({ status: "running", activeTurnId: "turn-1" }));
   openFirst();
   renderWithProviders(<Workspace />, { ipc });
-  const plan = await screen.findByRole("button", { name: "Plan mode" });
-  expect(plan).toBeDisabled();
+  await findEditor();
+  togglePlan();
   expect(ipc.threadSetOptions).not.toHaveBeenCalled();
   const input = await findEditor();
   fireEvent.change(input, { target: { value: "/compact" } });
@@ -180,13 +181,12 @@ it.each([true, false])("waits for a replacement paste before resetting options (
   fireEvent.change(input, { target: { value: "" } });
   await act(async () => saving.release());
   fireEvent.blur(window);
-  const plan = screen.getByRole("button", { name: "Plan mode" });
   if (success) {
-    expect(plan).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByText("Plan mode")).toBeVisible();
     await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(projectTarget(1), { text: "", attachments: [image], options }));
     expect(ipc.draftsClear).not.toHaveBeenCalled();
   } else {
-    expect(plan).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByText("Plan mode")).toBeNull();
     await waitFor(() => expect(ipc.draftsClear).toHaveBeenCalledWith(projectTarget(1)));
   }
 });
@@ -278,9 +278,9 @@ it("explains an idle /compact blocked by a pending options change", async () => 
   useThreadStore.getState().upsertSnapshot(makeSnapshot({ status: "idle" }));
   openFirst();
   renderWithProviders(<Workspace />, { ipc });
-  const plan = await screen.findByRole("button", { name: "Plan mode" });
-  await waitFor(() => expect(plan).toBeEnabled());
-  fireEvent.click(plan);
+  await findEditor();
+  await waitFor(() => expect(ipc.collaborationModesList).toHaveBeenCalled());
+  togglePlan();
   await waitFor(() => expect(ipc.threadSetOptions).toHaveBeenCalledOnce());
   const input = await findEditor();
   fireEvent.change(input, { target: { value: "/compact" } });

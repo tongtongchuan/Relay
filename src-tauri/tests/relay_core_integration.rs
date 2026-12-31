@@ -200,6 +200,48 @@ async fn wait_for_status(
 }
 
 #[tokio::test]
+async fn composer_inspections_use_workspace_skills_and_live_usage_without_chat_messages() {
+    use relay_lib::codex::inspection::Inspection;
+    let (h, path) = harness("complete").await;
+    let project = add_project(&h.core, &path).await;
+    let target = ConversationTarget::project(project.id);
+    let skills =
+        serde_json::to_value(h.core.inspect(&target, Inspection::Skills).await.unwrap()).unwrap();
+    assert_eq!(
+        skills["skills"],
+        serde_json::json!([{"name":"write-docs","description":"Write docs"}])
+    );
+    assert!(h.request_messages("turn/start").is_empty());
+
+    let mut events = h.core.subscribe_events();
+    let thread = h
+        .core
+        .start_thread(&target, message("$write-docs $disabled"))
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &thread.thread_id, ThreadLifecycleStatus::Idle).await;
+    let first = h.last_turn_start();
+    let input = first["message"]["params"]["input"].as_array().unwrap();
+    assert_eq!(input.len(), 2);
+    assert_eq!(
+        input[1],
+        serde_json::json!({"type":"skill","name":"write-docs","path":"/skills/docs/SKILL.md"})
+    );
+
+    let target = ConversationTarget::session(&thread.thread_id);
+    let status =
+        serde_json::to_value(h.core.inspect(&target, Inspection::Status).await.unwrap()).unwrap();
+    assert_eq!(status["context"]["used"], 240);
+    assert_eq!(status["windows"][0]["usedPercent"], 71);
+    let mcp =
+        serde_json::to_value(h.core.inspect(&target, Inspection::Mcp).await.unwrap()).unwrap();
+    assert_eq!(mcp["servers"][0]["error"], "not signed in");
+    assert_eq!(mcp["servers"][1]["tools"][0], "find");
+    assert_eq!(h.request_messages("turn/start").len(), 1);
+    h.core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn project_defaults_are_read_without_creating_a_thread_or_returning_the_full_config() {
     let (h, path) = harness("complete").await;
     let project = add_project(&h.core, &path).await;

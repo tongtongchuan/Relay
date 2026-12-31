@@ -1,3 +1,4 @@
+import { togglePlan } from "../test/commands";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -223,7 +224,7 @@ describe("Composer", () => {
     fireEvent.click(screen.getByRole("menuitemradio", { name: "High" }));
     fireEvent.click(screen.getByRole("button", { name: /Approval/ }));
     fireEvent.click(screen.getByRole("menuitemradio", { name: "Workspace write" }));
-    fireEvent.click(screen.getByRole("button", { name: "Plan mode" }));
+    togglePlan();
     fireEvent.blur(window);
     expect(ipc.draftsSave).not.toHaveBeenCalled();
     expect(ipc.threadSetOptions).not.toHaveBeenCalled();
@@ -234,18 +235,18 @@ describe("Composer", () => {
       model: "gpt-5.2", thinking: "high", approvalPreset: "workspaceWrite", planMode: true,
     } }, expect.any(Number)));
     await waitFor(() => expect(input).toHaveValue(""));
-    expect(screen.getByRole("button", { name: "Plan mode" })).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByText("Plan mode")).toBeNull();
     expect(screen.getByRole("button", { name: "Approval, Codex default" })).toBeEnabled();
   });
 
   it("keeps empty-editor selections local and discards them on unmount", () => {
     const props = baseProps({ snapshot: null });
     const { ipc, unmount } = renderWithProviders(<Composer {...props} />);
-    fireEvent.click(screen.getByRole("button", { name: "Plan mode" }));
-    expect(screen.getByRole("button", { name: "Plan mode" })).toHaveAttribute("aria-pressed", "true");
+    togglePlan();
+    expect(screen.queryByText("Plan mode")).toBeVisible();
     unmount();
     renderWithProviders(<Composer {...props} />, { ipc });
-    expect(screen.getByRole("button", { name: "Plan mode" })).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByText("Plan mode")).toBeNull();
     expect(ipc.draftsSave).not.toHaveBeenCalled();
     expect(ipc.draftsClear).not.toHaveBeenCalled();
   });
@@ -266,7 +267,7 @@ describe("Composer", () => {
     fireEvent.click(screen.getByRole("button", { name: "Remove attachment" }));
     fireEvent.blur(window);
     await waitFor(() => expect(ipc.draftsClear).toHaveBeenCalledWith(projectTarget(1)));
-    expect(screen.getByRole("button", { name: "Plan mode" })).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByText("Plan mode")).toBeNull();
     expect(screen.getByRole("button", { name: "Approval, Workspace write" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Thinking level, Medium" })).toBeEnabled();
   });
@@ -305,8 +306,8 @@ describe("Composer", () => {
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
     fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
     expect(ipc.threadStart).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Plan mode" }));
-    expect(screen.getByRole("button", { name: "Plan mode" })).toBeDisabled();
+    togglePlan();
+    expect(screen.queryByText("Plan mode")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(ipc.threadStart).toHaveBeenCalledWith(projectTarget(1), { text: "saved", attachments: [], options: { ...options, planMode: false } }, expect.any(Number)));
   });
@@ -346,7 +347,7 @@ describe("Composer", () => {
     renderWithProviders(<Composer {...baseProps({ snapshot: null })} />, { ipc });
     const input = screen.getByRole("textbox", { name: "Message Codex…" });
     fireEvent.change(input, { target: { value: "keep me" } });
-    fireEvent.click(screen.getByRole("button", { name: "Plan mode" }));
+    togglePlan();
     fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(projectTarget(1), { text: "keep me", attachments: [], options: {
       model: null, thinking: null, approvalPreset: null, planMode: true,
@@ -360,7 +361,9 @@ describe("Composer", () => {
       const { ipc } = renderWithProviders(<Composer {...props} />);
       expect(screen.getByRole("button", { name: /Model,/ })).toBeDisabled();
       expect(screen.getByRole("button", { name: /Approval,/ })).toBeDisabled();
-      expect(screen.getByRole("button", { name: "Plan mode" })).toBeDisabled();
+      togglePlan();
+      expect(screen.getByRole("textbox")).toHaveValue("/plan");
+      expect(ipc.threadSetOptions).not.toHaveBeenCalled();
       fireEvent.click(screen.getByRole("button", { name: /Thinking level,/ }));
       fireEvent.click(screen.getByRole("menuitemradio", { name: "High" }));
       await waitFor(() => expect(ipc.threadSetOptions).toHaveBeenCalledWith("thread-1", {
@@ -382,7 +385,7 @@ describe("Composer", () => {
     fireEvent.click(screen.getByRole("button", { name: "Remove queued message" }));
     await waitFor(() => expect(ipc.threadQueueRemove).toHaveBeenCalledWith("thread-1", 7));
 
-    fireEvent.click(screen.getByRole("button", { name: "Plan mode" }));
+    togglePlan();
     await waitFor(() =>
       expect(ipc.threadSetOptions).toHaveBeenCalledWith("thread-1", {
         model: null,
@@ -527,12 +530,9 @@ describe("Composer", () => {
         })}
       />,
     );
-    const plan = screen.getByRole("button", { name: "Plan mode" });
-    expect(plan).toBeDisabled();
-    expect(plan).toHaveAttribute(
-      "title",
-      "Plan mode is not available in this Codex installation",
-    );
+    togglePlan();
+    expect(screen.getByRole("alert")).toHaveTextContent("Plan mode is not available in this Codex installation");
+    expect(screen.getByRole("textbox")).toHaveValue("/plan");
   });
 
   it("accepts a plan collaboration mode identified by its display name", () => {
@@ -545,7 +545,8 @@ describe("Composer", () => {
         })}
       />,
     );
-    expect(screen.getByRole("button", { name: "Plan mode" })).toBeEnabled();
+    togglePlan();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   describe("images and what the model reads", () => {

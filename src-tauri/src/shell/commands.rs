@@ -499,6 +499,15 @@ pub async fn collaboration_modes_list(
 }
 
 #[tauri::command]
+pub async fn composer_inspect(
+    state: State<'_, AppState>,
+    target: ConversationTarget,
+    query: crate::codex::inspection::Inspection,
+) -> CoreResult<crate::codex::inspection::InspectionResult> {
+    state.core.inspect(&target, query).await
+}
+
+#[tauri::command]
 pub async fn files_search(
     state: State<'_, AppState>,
     target: ConversationTarget,

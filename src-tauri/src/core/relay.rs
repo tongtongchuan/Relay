@@ -329,6 +329,14 @@ impl RelayCore {
         }
     }
 
+    pub async fn inspect(
+        &self,
+        target: &ConversationTarget,
+        query: crate::codex::inspection::Inspection,
+    ) -> CoreResult<crate::codex::inspection::InspectionResult> {
+        self.runtime.inspect(target, query).await
+    }
+
     pub async fn list_models(&self) -> CoreResult<Vec<ModelInfo>> {
         self.catalog.models_list().await
     }

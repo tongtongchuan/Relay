@@ -67,6 +67,7 @@ export const commands = {
 	codexDefaults: (target: ConversationTarget, options?: InvokeOptions) => __TAURI_INVOKE<CodexDefaults_Serialize>("codex_defaults", { target }, options),
 	modelsList: (options?: InvokeOptions) => __TAURI_INVOKE<ModelInfo[]>("models_list", undefined, options),
 	collaborationModesList: (options?: InvokeOptions) => __TAURI_INVOKE<CollaborationModeInfo_Serialize[]>("collaboration_modes_list", undefined, options),
+	composerInspect: (target: ConversationTarget, query: Inspection, options?: InvokeOptions) => __TAURI_INVOKE<InspectionResult_Serialize>("composer_inspect", { target, query }, options),
 	filesSearch: (target: ConversationTarget, query: string, options?: InvokeOptions) => __TAURI_INVOKE<FileSearchResult_Serialize[]>("files_search", { target, query }, options),
 	settingsGet: (options?: InvokeOptions) => __TAURI_INVOKE<AppSettings_Serialize>("settings_get", undefined, options),
 	settingsUpdate: (update: SettingsUpdate_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<AppSettings_Serialize>("settings_update", { update }, options),
@@ -315,6 +316,18 @@ export type CollaborationModeInfo_Serialize = {
 	reasoningEffort: string | null,
 };
 
+export type ContextUsage = ContextUsage_Serialize | ContextUsage_Deserialize;
+
+export type ContextUsage_Deserialize = {
+	used: number,
+	capacity?: number | null,
+};
+
+export type ContextUsage_Serialize = {
+	used: number,
+	capacity: number | null,
+};
+
 export type ConversationTarget = { kind: "newIndependent" } | { kind: "newProject"; projectId: number } | { kind: "session"; threadId: string };
 
 /**  Stable domain error returned across the RelayCore interface. */
@@ -514,6 +527,14 @@ export type ForkPoint = {
 	boundary: ForkBoundary,
 };
 
+export type Inspection = "skills" | "mcp" | "status";
+
+export type InspectionResult = InspectionResult_Serialize | InspectionResult_Deserialize;
+
+export type InspectionResult_Deserialize = { kind: "skills"; skills: SkillInfo_Deserialize[] } | { kind: "mcp"; servers: ServerInfo_Deserialize[] } | { kind: "status"; context?: ContextUsage_Deserialize | null; windows: QuotaWindow_Deserialize[]; error?: string | null };
+
+export type InspectionResult_Serialize = { kind: "skills"; skills: SkillInfo_Serialize[] } | { kind: "mcp"; servers: ServerInfo_Serialize[] } | { kind: "status"; context: ContextUsage_Serialize | null; windows: QuotaWindow_Serialize[]; error: string | null };
+
 export type ItemPosition = {
 	turnId: string,
 	itemId: string,
@@ -694,6 +715,20 @@ export type QueuedMessage_Serialize = {
 	deliveryUncertain: boolean,
 	/**  The model that would get this message cannot read its images. */
 	heldForImages: boolean,
+};
+
+export type QuotaWindow = QuotaWindow_Serialize | QuotaWindow_Deserialize;
+
+export type QuotaWindow_Deserialize = {
+	usedPercent: number,
+	windowDurationMins?: number | null,
+	resetsAt?: number | null,
+};
+
+export type QuotaWindow_Serialize = {
+	usedPercent: number,
+	windowDurationMins: number | null,
+	resetsAt: number | null,
 };
 
 export type ReadingState = ReadingState_Serialize | ReadingState_Deserialize;
@@ -878,6 +913,24 @@ export type SendOutcome_Deserialize = { type: "steered" } | { type: "turnStarted
 
 export type SendOutcome_Serialize = { type: "steered" } | { type: "turnStarted"; turnId: string | null } | { type: "queued"; item: QueuedMessage_Serialize } | { type: "compacted" };
 
+export type ServerInfo = ServerInfo_Serialize | ServerInfo_Deserialize;
+
+export type ServerInfo_Deserialize = {
+	name: string,
+	auth?: string | null,
+	status?: string | null,
+	tools: string[],
+	error?: string | null,
+};
+
+export type ServerInfo_Serialize = {
+	name: string,
+	auth: string | null,
+	status: string | null,
+	tools: string[],
+	error: string | null,
+};
+
 export type Session = Session_Serialize | Session_Deserialize;
 
 /**  A resolved snapshot. An independent draft has no location before allocation. */
@@ -1018,6 +1071,20 @@ export type SidebarLayout = {
 	independentCollapsed: boolean,
 	collapsedProjects: number[],
 	expandedProjects: number[],
+};
+
+export type SkillInfo = SkillInfo_Serialize | SkillInfo_Deserialize;
+
+export type SkillInfo_Deserialize = {
+	name: string,
+	description: string,
+	path: string,
+	enabled: boolean,
+};
+
+export type SkillInfo_Serialize = {
+	name: string,
+	description: string,
 };
 
 export type SubAgentState = SubAgentState_Serialize | SubAgentState_Deserialize;

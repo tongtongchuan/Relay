@@ -395,10 +395,13 @@ impl ThreadRuntime {
             .await?;
         self.location_snapshot().checked_cwd()?;
         let client_user_message_id = uuid::Uuid::new_v4();
+        let mut input = presets::build_user_input(&text, attachments);
+        let cwd = self.location_snapshot().cwd;
+        crate::codex::inspection::append_skills(&mut input, &self.transport, &cwd, &text).await;
         let params = TurnSteerParams {
             client_user_message_id: Some(client_user_message_id),
             thread_id: self.thread_id.clone(),
-            input: presets::build_user_input(&text, attachments),
+            input,
             expected_turn_id: expected_turn_id.to_owned(),
         };
         let response: TurnSteerResponse = self
@@ -709,7 +712,8 @@ impl ThreadRuntime {
             models,
         } = prepared;
         let client_user_message_id = source.first.unwrap_or_else(uuid::Uuid::new_v4);
-        let input = presets::build_user_input(text, attachments);
+        let mut input = presets::build_user_input(text, attachments);
+        crate::codex::inspection::append_skills(&mut input, &self.transport, &cwd, text).await;
         // Plan, model and queue checks can all yield to a settings save. Resolve
         // both root lists together at delivery, after the last lock acquisition.
         let (location, params) = {

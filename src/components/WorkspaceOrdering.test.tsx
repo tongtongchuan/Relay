@@ -1,3 +1,4 @@
+import { togglePlan } from "../test/commands";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 
@@ -53,13 +54,13 @@ it("keeps the saved approval preset when the next edit only changes plan mode", 
   openFirst();
   renderWithProviders(<WorkspaceWithEvents />, { ipc });
 
-  const plan = await screen.findByRole("button", { name: "Plan mode" });
-  await waitFor(() => expect(plan).toBeEnabled());
+  await findEditor();
+  await waitFor(() => expect(ipc.collaborationModesList).toHaveBeenCalled());
   fireEvent.click(screen.getByRole("button", { name: /Approval/ }));
   fireEvent.click(screen.getByRole("menuitemradio", { name: "Read only" }));
   await waitFor(() => expect(session.options.approvalPreset).toBe("readOnly"));
-  await waitFor(() => expect(plan).toBeEnabled());
-  fireEvent.click(plan);
+  await waitFor(() => expect(ipc.collaborationModesList).toHaveBeenCalled());
+  togglePlan();
   await waitFor(() => expect(session.options.planMode).toBe(true));
   expect(session.options.approvalPreset).toBe("readOnly");
 });
@@ -83,22 +84,21 @@ it("shows the latest draft on a quick return to a project during a save", async 
   await waitFor(() => expect(input).toHaveValue("before"));
   // Wait for capabilities before starting the debounced edit. The gate
   // below deliberately blocks the first write until we return.
-  const plan = () => screen.getByRole("button", { name: "Plan mode" });
-  await waitFor(() => expect(plan()).toBeEnabled());
+  await waitFor(() => expect(ipc.collaborationModesList).toHaveBeenCalled());
   fireEvent.change(input, { target: { value: "newer" } });
-  fireEvent.click(plan());
+  togglePlan();
   select(2);
   await waitFor(() => expect(ipc.draftsSave).toHaveBeenCalledWith(projectTarget(1), { text: "newer", attachments: [], options: expect.objectContaining({ planMode: true }) }));
-  await waitFor(() => expect(plan()).toBeEnabled());
-  expect(plan()).toHaveAttribute("aria-pressed", "false");
+  await findEditor();
+  expect(screen.queryByText("Plan mode")).toBeNull();
   select(1);
   const reloaded = await findEditor();
   await act(async () => finish());
   expect(saved.input.text).toBe("newer");
   await waitFor(() => expect(reloaded).toHaveValue("newer"));
-  expect(plan()).toHaveAttribute("aria-pressed", "true");
+  expect(screen.queryByText("Plan mode")).toBeVisible();
   fireEvent.change(reloaded, { target: { value: "  " } });
-  expect(plan()).toHaveAttribute("aria-pressed", "false");
+  expect(screen.queryByText("Plan mode")).toBeNull();
   fireEvent.blur(window);
   await waitFor(() => expect(ipc.draftsClear).toHaveBeenCalledWith(projectTarget(1)));
 });

@@ -10,7 +10,7 @@ import { useComposerInput } from "./useComposerInput";
 import { useOptionsPending, useThreadActions } from "./useThreadActions";
 
 type Delivery = "send" | "queue" | "steer";
-type Action = Delivery | "compact" | "stop" | "goal" | "options" | "restore";
+type Action = Delivery | "command" | "compact" | "stop" | "goal" | "options" | "restore";
 
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
@@ -70,8 +70,9 @@ export function useComposerInteraction(
     }
   }
 
-  async function submit(intent: Delivery = "send", options?: DraftOptions) {
-    const { text, attachments } = input.value;
+  async function submit(intent: Delivery = "send", options?: DraftOptions, command?: { text: string; goal?: boolean }) {
+    const { attachments } = input.value;
+    const text = command?.text ?? input.value.text;
     const trimmed = text.trim();
     if (archived || (!trimmed && !attachments.length && !input.value.references?.length)) return false;
 
@@ -91,7 +92,15 @@ export function useComposerInteraction(
     if (!snapshot) {
       const { navigationRevision } = useAppStore.getState();
       return input.submit({ ...input.value, text: target.kind === "newIndependent" ? text : trimmed, options },
-        (message, revision) => actions.startThread(target, message, revision, navigationRevision),
+        async (message, revision) => {
+          const started = await actions.startThread(target, message, revision, navigationRevision);
+          if (command?.goal) {
+            // The objective has already been delivered. Never retry the first turn
+            // just because setting persistent Goal failed.
+            try { await actions.setGoal(started.threadId, text); }
+            catch (error) { useAppStore.getState().showToast(t("command.goalFailed") + " " + errorMessage(error, t), "error"); }
+          }
+        }, !!command,
       );
     }
     if (optionsPending) {
@@ -103,9 +112,9 @@ export function useComposerInteraction(
       setInlineError(t("composer.deliveryUnavailable"));
       return false;
     }
-    return input.submit(input.value, (_, revision) => ipc.threadSubmitDraft(threadId, revision,
+    return input.submit(command ? { ...input.value, text } : input.value, (_, revision) => ipc.threadSubmitDraft(threadId, revision,
       intent === "send" ? { type: "send" } : { type: intent, expectedTurnId: activeTurnId! },
-    ));
+    ), !!command);
   }
 
   function dismissError() {
@@ -155,6 +164,10 @@ export function useComposerInteraction(
     discardHeld: (revision: number) => run("restore", () => input.discardHeld(revision)),
     value: input.value,
     edit: input.edit,
+    replaceCommand: input.replaceCommand,
+    fork: () => snapshot && run("command", () => actions.forkThread(snapshot.threadId)),
+    newThread: () => actions.newThread(snapshot?.projectId ?? (target.kind === "newProject" ? target.projectId : null)),
+    pauseGoal: (paused: boolean) => snapshot && run("goal", () => ipc.threadSetGoalPaused(snapshot.threadId, paused)),
     flush: input.flush,
     running,
     busyAction,

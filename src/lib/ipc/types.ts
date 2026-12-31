@@ -1,5 +1,6 @@
 // Use the Rust serialization direction for results and the input direction for requests.
 export type {
+  Inspection, InspectionResult_Serialize as InspectionResult,
   AppInfo,
   AppNotification_Serialize as AppNotification,
   AppSettings_Serialize as AppSettings,

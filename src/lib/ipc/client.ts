@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { commands, events } from "./bindings";
 
 import type {
+  Inspection, InspectionResult,
   AppInfo,
   AppSettings,
   Attachment,
@@ -105,6 +106,7 @@ export interface RelayIpc {
 
   modelsList(): Promise<ModelInfo[]>;
   collaborationModesList(): Promise<CollaborationModeInfo[]>;
+  composerInspect(target: ConversationTarget, query: Inspection): Promise<InspectionResult>;
   filesSearch(target: ConversationTarget, query: string): Promise<FileSearchResult[]>;
 
   settingsGet(): Promise<AppSettings>;
@@ -200,6 +202,7 @@ export const tauriIpc: RelayIpc = {
 
   modelsList: () => commands.modelsList(),
   collaborationModesList: () => commands.collaborationModesList(),
+  composerInspect: (target, query) => commands.composerInspect(target, query),
   filesSearch: (target, query) => commands.filesSearch(target, query),
 
   settingsGet: () => commands.settingsGet(),

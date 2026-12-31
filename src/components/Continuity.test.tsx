@@ -1,3 +1,4 @@
+import { togglePlan } from "../test/commands";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useCoreEvents } from "../hooks/useCoreEvents";
@@ -1124,10 +1125,8 @@ it("leaves the saved draft intact when queue recovery is clicked before it loads
 
 it("lets Relay quit after an option change on an already delivered first message", async () => {
   const { app, accepted } = await loseIndependentReply();
-  const plan = screen.getByRole("button", { name: "Plan mode" });
-  expect(plan).toBeEnabled();
-  fireEvent.click(plan);
-  expect(plan).toHaveAttribute("aria-pressed", "true");
+  togglePlan();
+  expect(screen.queryByText("Plan mode")).toBeVisible();
   await act(async () => app.quit());
   expect(accepted.size).toBe(1);
   expect(app.ipc.appConfirmQuit).toHaveBeenCalledWith(false);
@@ -1248,7 +1247,7 @@ it("keeps both messages retryable while storage is unavailable and never retries
 
 it("uses the same receipt for a retry after changing Plan mode", async () => {
   const { editor, app, accepted } = await loseIndependentReply();
-  fireEvent.click(screen.getByRole("button", { name: "Plan mode" }));
+  togglePlan();
   await act(async () => app.hide());
   fireEvent.keyDown(editor, { key: "Enter" });
   await waitFor(() => expect(app.ipc.threadStart).toHaveBeenCalledTimes(2));

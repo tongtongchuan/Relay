@@ -258,6 +258,9 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
     pendingRespond: vi.fn(async () => undefined),
     modelsList: vi.fn(async () => sampleModels),
     collaborationModesList: vi.fn(async () => sampleModes),
+    composerInspect: vi.fn<RelayIpc["composerInspect"]>(async (_, kind) =>
+      kind === "status" ? { kind, context: null, windows: [], error: null }
+        : kind === "mcp" ? { kind, servers: [] } : { kind, skills: [] }),
     filesSearch: vi.fn(async () => []),
     settingsGet: vi.fn(async () => sampleSettings),
     settingsUpdate: vi.fn(async (update: Partial<AppSettings>) => ({
