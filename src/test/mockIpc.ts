@@ -289,6 +289,8 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
     updaterInstall: vi.fn(async (_confirmRunning: boolean) => undefined),
     appSetActiveThread: vi.fn(async () => undefined),
     appHasQueue: vi.fn(async () => false),
+    appRestart: vi.fn(async () => true),
+    localMessages: vi.fn(async () => []),
     appConfirmQuit: vi.fn(async () => undefined),
     subscribe: vi.fn(async () => () => undefined),
     subscribeHiding: vi.fn(async () => () => undefined),

@@ -211,6 +211,18 @@ pub async fn search_index(state: State<'_, AppState>, action: SearchAction) -> C
 }
 
 #[tauri::command]
+pub async fn local_messages(
+    state: State<'_, AppState>,
+    thread_id: String,
+    offset: u32,
+) -> CoreResult<Vec<String>> {
+    let core = state.core.clone();
+    tokio::task::spawn_blocking(move || core.local_messages(&thread_id, offset))
+        .await
+        .map_err(|_| CoreError::internal("Local read interrupted"))?
+}
+
+#[tauri::command]
 pub async fn thread_find(
     state: State<'_, AppState>,
     thread_id: String,
@@ -805,6 +817,25 @@ pub async fn updater_install(
 #[tauri::command]
 pub fn app_has_queue(state: State<'_, AppState>) -> bool {
     state.core.has_queued_messages()
+}
+
+#[tauri::command]
+pub async fn app_restart(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    confirmed: bool,
+) -> CoreResult<bool> {
+    if !confirmed && state.core.needs_quit_confirmation().await {
+        return Ok(false);
+    }
+    if state.quitting.swap(true, Ordering::SeqCst) {
+        return Err(CoreError::invalid_request("Relay is already shutting down"));
+    }
+    if let Err(error) = state.core.shutdown().await {
+        state.quitting.store(false, Ordering::SeqCst);
+        return Err(error);
+    }
+    app.restart()
 }
 
 #[tauri::command]

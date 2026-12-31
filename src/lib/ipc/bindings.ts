@@ -30,6 +30,7 @@ export const commands = {
 	threadReadArchived: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<TimelineHistory_Serialize>("thread_read_archived", { threadId }, options),
 	searchConversations: (request: SearchRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<SearchPage_Serialize>("search_conversations", { request }, options),
 	searchIndex: (action: SearchAction, options?: InvokeOptions) => __TAURI_INVOKE<null>("search_index", { action }, options),
+	localMessages: (threadId: string, offset: number, options?: InvokeOptions) => __TAURI_INVOKE<string[]>("local_messages", { threadId, offset }, options),
 	threadFind: (threadId: string, query: string, offset: number, includeTools: boolean, options?: InvokeOptions) => __TAURI_INVOKE<FindPage_Serialize>("thread_find", { threadId, query, offset, includeTools }, options),
 	threadHistory: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<TimelineHistory_Serialize>("thread_history", { threadId }, options),
 	referenceMessages: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<ReferenceSnapshot_Serialize[]>("reference_messages", { threadId }, options),
@@ -79,6 +80,7 @@ export const commands = {
 	updaterCheck: (options?: InvokeOptions) => __TAURI_INVOKE<UpdateCheckResult_Serialize>("updater_check", undefined, options),
 	updaterInstall: (confirmRunning: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("updater_install", { confirmRunning }, options),
 	appHasQueue: (options?: InvokeOptions) => __TAURI_INVOKE<boolean>("app_has_queue", undefined, options),
+	appRestart: (confirmed: boolean, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("app_restart", { confirmed }, options),
 	appConfirmQuit: (confirmed: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("app_confirm_quit", { confirmed }, options),
 	appSetActiveThread: (threadId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<void>("app_set_active_thread", { threadId }, options),
 };

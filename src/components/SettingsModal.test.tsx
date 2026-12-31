@@ -78,7 +78,7 @@ describe("SettingsModal", () => {
     await waitFor(() => expect(input).toHaveValue("/work/my home"));
     expect(ipc.settingsUpdate).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    expect(await screen.findByRole("status")).toHaveTextContent("Quit Relay");
+    expect(await screen.findByRole("status")).toHaveTextContent("Restart now");
     expect(ipc.settingsUpdate).toHaveBeenCalledWith({ codexHome: "/work/my home" });
     expect(screen.getByText("/home/dev/.codex")).toBeVisible();
     expect(screen.getByText("/work/my home")).toBeVisible();
@@ -167,4 +167,21 @@ describe("SettingsModal", () => {
 
     await waitFor(() => expect(ipc.updaterInstall).toHaveBeenCalledWith(false));
   });
+});
+
+it("saves the new home before requesting a restart and keeps confirmation separate from quit", async () => {
+  useAppStore.getState().setSettings({ ...sampleSettings, language: "en" });
+  useAppStore.getState().setSettingsOpen(true);
+  const ipc = createMockIpc({
+    appRestart: vi.fn(async () => false),
+    settingsUpdate: vi.fn(async () => ({ ...sampleSettings, codexHome: "/new" })),
+  });
+  renderWithProviders(<SettingsModal initialTab="codex" />, { ipc });
+  fireEvent.change(screen.getByLabelText("CODEX_HOME"), { target: { value: "/new" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save and restart" }));
+  await waitFor(() => expect(useAppStore.getState().quitPromptAction).toBe("restart"));
+  expect(useAppStore.getState().quitPromptOpen).toBe(true);
+  expect(ipc.settingsUpdate).toHaveBeenCalledWith({ codexHome: "/new" });
+  expect(ipc.appRestart).toHaveBeenCalledWith(false);
+  expect(ipc.appConfirmQuit).not.toHaveBeenCalled();
 });

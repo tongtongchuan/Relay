@@ -121,6 +121,8 @@ export interface RelayIpc {
   updaterInstall(confirmRunning: boolean): Promise<void>;
   appSetActiveThread(threadId: string | null): Promise<void>;
   appHasQueue(): Promise<boolean>;
+  appRestart(confirmed: boolean): Promise<boolean>;
+  localMessages(threadId: string, offset: number): Promise<string[]>;
   appConfirmQuit(confirmed?: boolean): Promise<void>;
 
   subscribe(handler: (event: CoreEvent) => void): Promise<UnlistenFn>;
@@ -219,6 +221,8 @@ export const tauriIpc: RelayIpc = {
     voidCommand(commands.updaterInstall(confirmRunning)),
   appSetActiveThread: (threadId) => commands.appSetActiveThread(threadId),
   appHasQueue: () => commands.appHasQueue(),
+  appRestart: (confirmed) => commands.appRestart(confirmed),
+  localMessages: (id, offset) => commands.localMessages(id, offset),
   appConfirmQuit: (confirmed = true) => voidCommand(commands.appConfirmQuit(confirmed)),
 
   subscribe: (handler) =>

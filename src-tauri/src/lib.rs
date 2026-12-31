@@ -52,6 +52,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             shell::commands::thread_read_archived,
             shell::commands::search_conversations,
             shell::commands::search_index,
+            shell::commands::local_messages,
             shell::commands::thread_find,
             shell::commands::thread_history,
             shell::commands::reference_messages,
@@ -97,6 +98,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             shell::commands::updater_check,
             shell::commands::updater_install,
             shell::commands::app_has_queue,
+            shell::commands::app_restart,
             shell::commands::app_confirm_quit,
             shell::commands::app_set_active_thread,
         ])
