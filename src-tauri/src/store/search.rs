@@ -195,6 +195,25 @@ impl Store {
         self.search_read(|conn| search(conn, request, &needle))
     }
 
+    // Local display text only. Use the same visible-session and ready-index
+    // restrictions as search, even when a stale result is still on screen.
+    pub(crate) fn local_messages(&self, thread_id: &str, offset: u32) -> CoreResult<Vec<String>> {
+        self.search_read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT f.display FROM search_fragments f
+                 JOIN visible_sessions s USING(thread_id)
+                 JOIN search_threads t USING(thread_id)
+                 WHERE f.thread_id=?1 AND s.missing=0 AND t.state='ready'
+                 ORDER BY f.ordinal LIMIT ?2 OFFSET ?3",
+            )?;
+            Ok(statement
+                .query_map(params![thread_id, SEARCH_PAGE_SIZE as i64, offset], |row| {
+                    row.get(0)
+                })?
+                .collect::<Result<Vec<_>, _>>()?)
+        })
+    }
+
     pub(crate) fn indexed_hits(
         &self,
         id: &str,

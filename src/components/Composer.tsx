@@ -4,6 +4,8 @@ import {
   ChevronDown,
   CornerDownRight,
   ImagePlus,
+  Files,
+  Folder,
   ListPlus,
   ArrowUp,
   ChartNoAxesColumnIncreasing,
@@ -22,6 +24,9 @@ import { CommandPanel, type Panel } from "./CommandPanel";
 import { parseCommand } from "../lib/composerCommands";
 import { useComposerCompletion } from "../hooks/useComposerCompletion";
 import { useComposerInteraction } from "../hooks/useComposerInteraction";
+import { useFileDrop } from "../hooks/useFileDrop";
+import { isImageAttachment } from "../lib/localFiles";
+import { LocalImage } from "./LocalImage";
 import { useI18n } from "../i18n";
 import { cn } from "../lib/cn";
 import { approvalPresets, resolveComposerModel } from "../lib/composerOptions";
@@ -73,6 +78,7 @@ function EffortIcon({ level, count }: { level: number; count: number }) {
 
 export interface ComposerHandle {
   addReference: (row: ReferenceSnapshot) => void;
+  appendMessage: (message: DraftInput) => void;
 }
 
 export interface ComposerProps {
@@ -125,7 +131,7 @@ export function Composer({
   const options = snapshot?.options ?? input.value.options;
   const {
     running, busyAction, deliveryBusy, inlineError, dismissError, removingQueueId, removeQueueItem,
-    pickImage, pasteImages, removeAttachment, changeOptions, changeGoal, stopTurn,
+    addFiles, pasteImages, removeAttachment, changeOptions, changeGoal, stopTurn,
   } = input;
   const [panel, setPanel] = useState<Panel | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -228,18 +234,36 @@ export function Composer({
     setPicker(false);
     textareaRef.current?.focus({ preventScroll: true });
   }
-  useImperativeHandle(ref, () => ({ addReference: (row) => addReferences([row]) }));
+  useImperativeHandle(ref, () => ({
+    addReference: (row) => addReferences([row]),
+    appendMessage(message) {
+      if (referenceDisabled || fetchingDraft) {
+        input.showError(t("reference.draftBusy"));
+        return;
+      }
+      input.dismissError();
+      input.edit((value) => ({
+        text: [value.text, message.text].filter(Boolean).join("\n\n"),
+        attachments: [...value.attachments, ...message.attachments],
+        references: [...(value.references ?? []), ...(message.references ?? [])],
+        selection: undefined,
+      }));
+      textareaRef.current?.focus({ preventScroll: true });
+    },
+  }));
   // Codex would drop images for a text-only model without a word.
   const modelPending = !knownModels || (!options?.model && defaultsPending);
   const textOnly = !modelPending && supportsImages === false;
-  const holdsImages = attachments.length > 0 && (modelPending || textOnly);
+  const holdsImages = attachments.some(isImageAttachment) && (modelPending || textOnly);
   // A turn at work keeps its model. Only the backend knows whether that one reads images.
   const canAddImages = running || !textOnly;
+  const dropRef = useRef<HTMLDivElement>(null);
+  const dropping = useFileDrop(dropRef, !archived && (!busyAction || busyAction === "attach" || busyAction === "load"),
+    (paths) => addFiles({ kind: "drop", paths }, canAddImages));
   const queueNote = (item: QueuedMessage) => {
-    if (textOnly && item.attachments.length > 0 && !item.deliveryUncertain) return "composer.queueNeedsImages";
-    if (!item.heldForImages) return null;
-    if (!supportsImages) return "composer.queueNeedsImages";
-    return running ? null : "composer.queueNeedsImages";
+    if (item.deliveryUncertain || !item.attachments.some(isImageAttachment)) return null;
+    const paused = item.pause?.type === "images" && (!supportsImages || !running);
+    return textOnly || paused ? "composer.queueNeedsImages" : null;
   };
   const queueHint = (item: QueuedMessage) => {
     const note = queueNote(item);
@@ -445,16 +469,20 @@ export function Composer({
                 </Button>}
                 {row.input.attachments.map((file) => <div key={file.id} className="text-muted">{file.name}</div>)}
               </div>
-              <Button size="xs" variant="ghost"
-                disabled={!canRestore}
-                title={hasContent ? t("composer.restoreEmpty") : undefined}
-                onClick={() => void input.restoreHeld(row)}>
-                {t("composer.restoreHeld")}
-              </Button>
-              <Button size="xs" variant="ghost" disabled={controlsDisabled}
-                onClick={() => void input.discardHeld(row.revision)}>
-                {t("composer.discardHeld")}
-              </Button>
+              {row.heldReceiptId ? (
+                <span className="text-warning">{t("receipt.unknown")} · {row.heldReceiptId.slice(0, 8)}</span>
+              ) : <>
+                <Button size="xs" variant="ghost"
+                  disabled={!canRestore}
+                  title={hasContent ? t("composer.restoreEmpty") : undefined}
+                  onClick={() => void input.restoreHeld(row)}>
+                  {t("composer.restoreHeld")}
+                </Button>
+                <Button size="xs" variant="ghost" disabled={controlsDisabled}
+                  onClick={() => void input.discardHeld(row.revision)}>
+                  {t("composer.discardHeld")}
+                </Button>
+              </>}
             </div>
           ))}
         </div>
@@ -515,11 +543,16 @@ export function Composer({
       ) : null}
 
       <div
+        ref={dropRef}
         className={cn(
           "composer-box relative rounded-[18px] border border-line-strong bg-canvas px-4 pb-3",
           archived && "opacity-80",
+          dropping && "outline-2 outline-accent",
         )}
       >
+        {dropping && <div className="pointer-events-none absolute inset-0 z-10 grid place-items-center rounded-[18px] bg-canvas/95 p-4 text-sm text-accent-ink">
+          {t("file.hint")}
+        </div>}
         <ComposerSuggestions menu={completion} />
         {planMode && <span className="mt-2 inline-flex items-center gap-1 rounded-md bg-accent-soft px-2 py-1 text-xs text-accent-ink">
           <ListChecks className="size-3.5" aria-hidden />{t("composer.planMode")}</span>}
@@ -532,14 +565,18 @@ export function Composer({
           }} />}
 
         {attachments.length > 0 ? (
-          <div className="flex max-h-16 flex-wrap gap-1.5 overflow-y-auto pt-2.5">
+          <div className="flex max-h-32 flex-wrap gap-1.5 overflow-y-auto pt-2.5">
             {attachments.map((attachment) => (
               <span
                 key={attachment.id}
                 title={attachment.path}
                 className="inline-flex max-w-[220px] items-center gap-1.5 rounded-lg border border-line bg-panel-2/60 py-1 pl-2 pr-1 text-[11px] text-ink-soft"
               >
-                <ImagePlus className="h-3 w-3 shrink-0 text-accent" aria-hidden="true" />
+                {isImageAttachment(attachment)
+                  ? <LocalImage target={target} path={attachment.path} label={attachment.name ?? undefined} thumbnail />
+                  : attachment.mimeType === "inode/directory"
+                    ? <Folder className="size-4 shrink-0 text-accent" aria-hidden />
+                    : <Files className="size-4 shrink-0 text-accent" aria-hidden />}
                 <span className="truncate">{attachment.name || basename(attachment.path)}</span>
                 <button
                   type="button"
@@ -600,15 +637,24 @@ export function Composer({
 
         <div className="-mr-1 -ml-2 flex flex-wrap items-center justify-between gap-1">
           <div className="flex min-w-0 items-center gap-1 max-lg:gap-0">
+            <DropdownMenu label={t("file.add")} items={[
+              { id: "files", label: t("file.files"), icon: Files, onSelect: () => addFiles({ kind: "files" }, canAddImages) },
+              { id: "folders", label: t("file.folders"), icon: Folder, onSelect: () => addFiles({ kind: "folders" }, canAddImages) },
+            ]} trigger={
+              <Button variant="ghost" size="icon" disabled={archived || busyAction !== null}
+                title={t("file.hint")} aria-label={t("file.add")}>
+                <Paperclip className="size-[17px]" aria-hidden />
+              </Button>
+            } />
             <Button
               variant="ghost"
               size="icon"
               disabled={archived || busyAction !== null || !canAddImages}
               title={t(canAddImages ? "composer.addImage" : "composer.noImages")}
               aria-label={t("composer.addImage")}
-              onClick={() => void pickImage()}
+              onClick={() => addFiles({ kind: "images" }, canAddImages)}
             >
-              <Paperclip className="size-[17px]" aria-hidden="true" />
+              <ImagePlus className="size-[17px]" aria-hidden="true" />
             </Button>
             <Button size="icon" variant="ghost" title={t("reference.pick")} aria-label={t("reference.pick")}
               disabled={referenceDisabled} onClick={() => setPicker(true)}>

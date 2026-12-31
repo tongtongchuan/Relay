@@ -4,6 +4,7 @@ import type { PendingRequest, ThreadEvent, ThreadLifecycleStatus, TimelineItem }
 import { makeSnapshot } from "../test/mockIpc";
 import {
   createThreadReplica,
+  isThreadBusy,
   reduceThreadEvent,
   useThreadStore,
 } from "./threadStore";
@@ -16,6 +17,19 @@ const assistantItem: TimelineItem = {
 };
 
 describe("thread event reducer", () => {
+  it("keeps a fork editable until the inherited Goal starts advancing", () => {
+    const goal = {
+      threadId: "thread-1", objective: "Finish later", status: "active", tokenBudget: null,
+      tokensUsed: 0, timeUsedSeconds: 0, createdAt: 1, updatedAt: 1,
+    };
+    const fork = makeSnapshot({ goal, goalContinuationDeferred: true });
+    expect(isThreadBusy(fork)).toBe(false);
+    expect(isThreadBusy({ ...fork, status: "running" })).toBe(true);
+    const update = reduceThreadEvent(createThreadReplica(fork), fork.seq + 1, { type: "goalChanged", goal });
+    expect(isThreadBusy(update.replica.snapshot)).toBe(true);
+    expect(isThreadBusy(makeSnapshot({ goal }))).toBe(true);
+  });
+
   it("drops duplicate sequence numbers and keeps the replica unchanged", () => {
     const replica = createThreadReplica(makeSnapshot({ seq: 5 }));
     const result = reduceThreadEvent(replica, 5, {
@@ -94,7 +108,7 @@ describe("thread event reducer", () => {
       {
         type: "queueChanged",
         items: [
-          { id: 1, threadId: "thread-1", text: "later", attachments: [], createdAt: 20, orderIndex: 1, deliveryUncertain: false, heldForImages: false },
+          { id: 1, threadId: "thread-1", text: "later", attachments: [], createdAt: 20, orderIndex: 1, deliveryUncertain: false },
         ],
       },
       {

@@ -362,6 +362,30 @@ def handle_turn_start(request_id, params):
         notify("thread/tokenUsage/updated", {"threadId": thread["id"], "turnId": turn_id,
                "tokenUsage": {"last": {"totalTokens": 240}, "modelContextWindow": 10000}})
 
+    if SCENARIO == "timeline_outputs":
+        ref = {"threadId": thread["id"], "turnId": turn_id}
+        notify("turn/diff/updated", {**ref, "diff": "+intermediate"})
+        notify("turn/diff/updated", {**ref, "diff": "+latest"})
+        turn["durationMs"] = 154000
+        turn["items"].extend([
+            {"type": "agentMessage", "id": "progress", "phase": "commentary", "text": "Checking"},
+            {"type": "commandExecution", "id": "cmd", "command": "echo", "status": "completed",
+             "aggregatedOutput": "🔧E340"},
+            {"type": "mcpToolCall", "id": "mcp", "tool": "check", "server": "relay", "status": "completed",
+             "arguments": {"body": "forbidden-input"}, "result": {"content": [{"text": "E340"}]}},
+            {"type": "mcpToolCall", "id": "error", "tool": "check", "server": "relay", "status": "failed",
+             "error": {"message": "E340"}},
+            {"type": "dynamicToolCall", "id": "dyn", "tool": "check", "status": "completed",
+             "contentItems": [{"text": "E340"}]},
+            {"type": "functionCallOutput", "id": "out", "name": "check",
+             "output": [{"type": "input_text", "text": "E340"}, {"type": "encrypted_content", "text": "forbidden-output"}]},
+            {"type": "collabAgentToolCall", "id": "wait", "tool": "wait", "status": "completed",
+             "receiverThreadIds": ["z", "a", "z"], "agentsStates": {"a": {"status": "completed", "message": "OK"}}},
+            {"type": "agentMessage", "id": "final", "phase": "final_answer", "text": "Done"},
+        ])
+        complete_turn(thread, turn)
+        return
+
     if SCENARIO == "history_stream" or (SCENARIO == "history_reopen" and turn_number == 2):
         ref = {"threadId": thread["id"], "turnId": turn_id}
         notify("turn/plan/updated", {**ref, "plan": [{"step": "temporary", "status": "pending"}]})
@@ -476,7 +500,7 @@ def handle_turn_start(request_id, params):
             sys.exit(7)
         return
 
-    if SCENARIO == "question":
+    if SCENARIO in ("question", "optional_question"):
         send(
             {
                 "jsonrpc": "2.0",
@@ -486,7 +510,7 @@ def handle_turn_start(request_id, params):
                     "threadId": thread["id"],
                     "turnId": turn_id,
                     "itemId": f"question-{turn_id}",
-                    "isBlocking": True,
+                    "isBlocking": SCENARIO == "question",
                     "questions": [
                         {
                             "id": "target",
@@ -503,7 +527,25 @@ def handle_turn_start(request_id, params):
                 },
             }
         )
+        if SCENARIO == "optional_question":
+            thread["status"]["activeFlags"] = ["waitingOnUserInput"]
+            save_thread(thread)
+            notify("thread/status/changed", {"threadId": thread["id"], "status": thread["status"]})
+            notify("thread/name/updated", {"threadId": thread["id"], "threadName": "question sent"})
         return
+
+    if SCENARIO == "notification_turns":
+        text = first_user_text(turn)
+        if text in ("empty", "failed"):
+            complete_turn(thread, turn, status="failed" if text == "failed" else "completed")
+            notify("turn/completed", {"threadId": thread["id"], "turn": turn})
+            notify("thread/name/updated", {"threadId": thread["id"], "threadName": text})
+            return
+        if text == "finish goal":
+            thread["goal"]["status"] = "complete"
+            notify("thread/goal/updated", {
+                "threadId": thread["id"], "turnId": turn_id, "goal": thread["goal"],
+            })
 
     if SCENARIO == "file_patch":
         item_id = f"file-{turn_id}"
@@ -650,6 +692,9 @@ def handle_thread_list(request_id, params):
 
 def handle_request(request_id, method, params):
     if method == "skills/list":
+        # Simulate an unavailable workspace mount returning during preflight.
+        if SCENARIO == "slow_plan" and (STATE_DIR.parent / "unmounted").is_dir():
+            (STATE_DIR.parent / "unmounted").rename(STATE_DIR.parent / "extra")
         respond(request_id, {"data": [{"skills": [
             {"name": "write-docs", "enabled": True, "description": "Write docs", "path": "/skills/docs/SKILL.md"},
             {"name": "disabled", "enabled": False, "description": "Unavailable", "path": "/skills/hide/SKILL.md"}
@@ -702,14 +747,13 @@ def handle_request(request_id, method, params):
         deadline = time.monotonic() + 8
         while not (STATE_DIR / "release").exists() and time.monotonic() < deadline:
             time.sleep(0.01)
-    if SCENARIO == "paused_cwd" and pathlib.Path.cwd() == (STATE_DIR.parent / "project").resolve():
-        # Ignore short-lived catalog processes. Only pause the live runtime.
+    if SCENARIO == "paused_cwd" and (
+        pathlib.Path.cwd() == (STATE_DIR.parent / "project").resolve() or method == "thread/unarchive"
+    ):
+        # A pending restore runs in a catalog process before the live resume.
         pause = STATE_DIR / "pause"
         if pause.exists():
             target = pause.read_text()
-            if target == "thread/unarchive" and method == "thread/resume" and not (STATE_DIR / "release").exists():
-                respond_error(request_id, -32009, "thread is archived")
-                return
             if target == method:
                 (STATE_DIR / "paused").touch()
                 deadline = time.monotonic() + 8
@@ -798,6 +842,9 @@ def handle_request(request_id, method, params):
         if thread is None:
             respond_error(request_id, -32004, "thread not found")
             return
+        if SCENARIO == "archive_on_resume":
+            thread["archived"] = True
+            save_thread(thread)
         if thread.get("archived"):
             respond_error(request_id, -32009, "thread is archived")
             return
@@ -1071,6 +1118,19 @@ def handle_request(request_id, method, params):
         )
         return
 
+    if method == "thread/settings/update":
+        thread = load_thread(params.get("threadId"))
+        if thread is None:
+            respond_error(request_id, -32004, "thread not found")
+            return
+        if params.get("effort") == "unsupported":
+            respond_error(request_id, -32602, "unsupported reasoning effort")
+            return
+        thread["reasoningEffort"] = params["effort"]
+        save_thread(thread)
+        respond(request_id, {})
+        return
+
     if method == "thread/goal/get":
         thread = load_thread(params.get("threadId"))
         if thread is None:
@@ -1103,6 +1163,15 @@ def handle_request(request_id, method, params):
             "thread/goal/updated",
             {"threadId": thread["id"], "turnId": None, "goal": goal},
         )
+        if SCENARIO == "automatic_goal_pause":
+            if goal["status"] == "active":
+                turn = {"id": "auto", "items": [], "status": "inProgress", "startedAt": now_s()}
+                thread["turns"].append(turn)
+                thread["status"] = {"type": "active", "activeFlags": []}
+                save_thread(thread)
+                notify("turn/started", {"threadId": thread["id"], "turn": turn})
+            elif goal["status"] == "paused":
+                complete_turn(thread, thread["turns"][-1], assistant_text="intermediate")
         return
 
     if method == "thread/goal/clear":

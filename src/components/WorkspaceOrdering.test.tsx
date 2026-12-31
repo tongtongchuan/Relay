@@ -98,7 +98,7 @@ it("shows the latest draft on a quick return to a project during a save", async 
   await waitFor(() => expect(reloaded).toHaveValue("newer"));
   expect(screen.queryByText("Plan mode")).toBeVisible();
   fireEvent.change(reloaded, { target: { value: "  " } });
-  expect(screen.queryByText("Plan mode")).toBeNull();
+  expect(screen.getByText("Plan mode")).toBeVisible();
   fireEvent.blur(window);
   await waitFor(() => expect(ipc.draftsClear).toHaveBeenCalledWith(projectTarget(1)));
 });

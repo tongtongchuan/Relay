@@ -16,7 +16,7 @@ export function handleNotification(
 ) {
   // Approval and question badges belong to pendingRequests. The mounted
   // timeline acknowledges completions only after the reply is actually seen.
-  if (notification.kind !== "turnCompleted" && notification.kind !== "turnFailed") return;
+  if (notification.kind === "approval" || notification.kind === "userInput") return;
   markCompleted(notification.threadId, ipc, saved);
 }
 

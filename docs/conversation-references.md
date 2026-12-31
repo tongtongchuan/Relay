@@ -2,6 +2,10 @@
 
 Use **Quote** on a user message or reply, or select part of the rendered text and choose **Quote selection**. Copying a whole message keeps the original Markdown. Quoting uses the displayed words, with separate rows and cells for tables and checked or unchecked markers for tasks. The selection controls also work in the source picker. Explicitly selecting text inside an earlier reference keeps its position in that block. Whole-message quotes skip earlier references.
 
+Select a passage in a command output or tool result in the current conversation to quote it. The draft contains only the selected text and the local source location. Review the passage for sensitive information before sending it.
+
+Choose **Copy to draft** on a sent user message or a follow-up sent during a turn to append it to the existing draft. Relay keeps local attachment paths and restores references when the stored sources match the sent message. Unmatched reference blocks remain as literal text. The action leaves the original conversation unchanged.
+
 Use **Reference another conversation** next to the attachment button to search from the current draft. Enable **Include archived** to see archived sources. Check one or more messages, select an excerpt within a message, or use **Entire conversation**. The picker uses the read-only history reader and presents messages in conversation order. It includes user text, replies, Plans and attachment names. It skips tool details, hidden link destinations, file contents and previous reference blocks.
 
 **Add to draft** appends the selection to the current draft. Each card retains its own text, conversation title, owner, role and position. **Preview message** shows the outgoing question, excerpts and any file markers from the destination draft. **Go to source** visits the original message. Back restores the destination draft. When the source disappears, review the saved excerpt in the preview or remove the card. The picker never follows changes to an already selected message.

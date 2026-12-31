@@ -16,6 +16,7 @@ import { useAppStore } from "../stores/appStore";
 import { Button } from "./ui/Button";
 import { CopyButton } from "./ui/CopyButton";
 import { RelayMark } from "./ui/Logo";
+import { LocalWorkspace } from "./LocalWorkspace";
 import { Badge } from "./ui/Status";
 
 function statusKey(status: CodexProbeStatus): {
@@ -77,6 +78,7 @@ export function Onboarding({ probe }: { probe: CodexProbe }) {
   const updateSettings = useUpdateSettings();
 
   const [customPath, setCustomPath] = useState(settings?.codexPath ?? "");
+  const [offline, setOffline] = useState(false);
   const [checking, setChecking] = useState(false);
   const [savingPath, setSavingPath] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -121,6 +123,7 @@ export function Onboarding({ probe }: { probe: CodexProbe }) {
   return (
     <main className="flex h-full min-h-0 flex-col items-center overflow-auto bg-canvas p-6">
       <section className="relay-fade-in my-auto w-full max-w-2xl">
+        {offline && <LocalWorkspace onClose={() => setOffline(false)} />}
         <div className="px-7 pt-7">
           <div className="flex items-start gap-4">
             <RelayMark className="size-10 shrink-0" />
@@ -244,7 +247,8 @@ export function Onboarding({ probe }: { probe: CodexProbe }) {
 
           <div className="flex items-center justify-between gap-3 pt-5">
             <span className="text-[11px] text-muted">{t("app.tagline")}</span>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <Button variant="secondary" onClick={() => setOffline(true)}>{t("offline.open")}</Button>
               <Button
                 variant="secondary"
                 icon={Settings}

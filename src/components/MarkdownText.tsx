@@ -1,5 +1,5 @@
-import { isValidElement, memo, useId, useMemo, type ReactNode, type ComponentProps } from "react";
-import Markdown, { type Components } from "react-markdown";
+import { isValidElement, memo, useContext, useId, useMemo, type ReactNode, type ComponentProps } from "react";
+import Markdown, { defaultUrlTransform, type Components } from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 
@@ -7,6 +7,11 @@ import { highlightMatch } from "../lib/highlight";
 import { referenceBlocks } from "../lib/referenceBlocks";
 import { REFERENCE_LANGUAGE, type SearchHit } from "../lib/ipc";
 import { useI18n } from "../i18n";
+import { FileTarget, localLink } from "../lib/localFiles";
+import { useIpc } from "../lib/ipc/context";
+import { useAppStore } from "../stores/appStore";
+import { errorMessage } from "../lib/errors";
+import { LocalImage } from "./LocalImage";
 import { CopyButton } from "./ui/CopyButton";
 import "./MarkdownText.css";
 
@@ -50,6 +55,8 @@ interface MarkdownTextProps {
 export const MarkdownText = memo(function MarkdownText({ text, onOpenUrl, hit, userMessage }: MarkdownTextProps) {
   const { t } = useI18n();
   const prefix = useId() + "-";
+  const target = useContext(FileTarget);
+  const ipc = useIpc();
   const components = useMemo<Components>(() => ({
     pre: CodeBlock,
     // The GFM footnote heading and its aria-describedby references use a fixed ID.
@@ -61,19 +68,26 @@ export const MarkdownText = memo(function MarkdownText({ text, onOpenUrl, hit, u
     ),
     a: ({ node: _node, href, children, ...props }) => {
       const footnote = href?.startsWith("#" + prefix);
-      if (!href || (!footnote && !/^https?:\/\//i.test(href))) {
+      const file = href && target && localLink(href);
+      if (!href || (!file && !footnote && !/^https?:\/\//i.test(href))) {
         return <span title={href || undefined}>{children}</span>;
       }
+      // Never put a filesystem path into a navigable WebView URL.
+      const title = file ? file.path + (file.line ? ":" + file.line : "") : href;
       return (
         <a
           {...props}
-          href={href}
-          title={footnote ? undefined : href}
+          href={file ? "#" : href}
+          title={footnote ? undefined : title}
           aria-describedby={props["aria-describedby"] && prefix + props["aria-describedby"]}
           onAuxClick={(event) => event.preventDefault()}
           onClick={(event) => {
             event.preventDefault();
-            if (footnote) {
+            if ((event.target as Element).closest("button")) return;
+            if (file) {
+              void ipc.shellOpenFile(target, file.path, file.line)
+                .catch((error) => useAppStore.getState().showToast(errorMessage(error, t), "error"));
+            } else if (footnote) {
               document.getElementById(href.slice(1))?.scrollIntoView({ block: "nearest" });
             } else {
               onOpenUrl?.(href);
@@ -84,13 +98,17 @@ export const MarkdownText = memo(function MarkdownText({ text, onOpenUrl, hit, u
         </a>
       );
     },
-    // Never fetch resources referenced by a message just because it was opened.
-    img: ({ alt, title }) => <span title={title}>{alt || t("timeline.image")}</span>,
-  }), [onOpenUrl, prefix, t]);
+    img: ({ src, alt, title }) => {
+      const file = typeof src === "string" && localLink(src);
+      return target && file ? <LocalImage target={target} path={file.path} label={alt} />
+        : <span title={title}>{alt || t("timeline.image")}</span>;
+    },
+  }), [ipc, onOpenUrl, prefix, t, target]);
 
   return (
     <div className="markdown-body">
       <Markdown
+        urlTransform={(url) => defaultUrlTransform(url) || (target && localLink(url) ? url : "")}
         rehypePlugins={hit ? [highlightMatch(hit)] : []}
         remarkPlugins={[[remarkGfm, { singleTilde: false }],
           ...(userMessage && text.includes(REFERENCE_LANGUAGE) ? [referenceBlocks(text)] : []),

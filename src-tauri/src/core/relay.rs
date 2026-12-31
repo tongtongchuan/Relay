@@ -7,13 +7,13 @@ use crate::codex::ProcessCodexEngine;
 use crate::core::catalog::CatalogService;
 use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::{CoreEvent, CoreEventSink, ThreadEvent};
-use crate::core::history::HistorySnapshot;
+use crate::core::history::{HistorySnapshot, TimelineHistory};
 use crate::core::model::{
     AppSettings, Attachment, CodexDefaults, CodexProbe, CollaborationModeInfo, ConversationTarget,
     DeliveryIntent, Draft, DraftInput, FileSearchResult, ForkPoint, ModelInfo, PendingResponse,
     Project, ProjectAddResult, ProjectSettingsUpdate, QueuedMessage, ReadingState, SendOutcome,
     Session, SessionLocation, SessionScope, SessionSummary, SettingsUpdate, SidebarChange,
-    SubmissionId, ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem,
+    SubmissionId, ThreadGoal, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot,
 };
 use crate::core::model::{DeliveryReceipt, QueueContext, ReceiptAction, ReceiptOutcome};
 use crate::core::runtime::RuntimeService;
@@ -519,11 +519,11 @@ impl RelayCore {
         Ok(history)
     }
 
-    pub async fn read_archived_thread(&self, thread_id: &str) -> CoreResult<Vec<TimelineItem>> {
+    pub async fn read_archived_thread(&self, thread_id: &str) -> CoreResult<TimelineHistory> {
         if !self.history_archive_state(thread_id)? {
             return Err(CoreError::invalid_request("Thread is not archived"));
         }
-        Ok(self.read_visible_history(thread_id, true).await?.items)
+        Ok(self.read_visible_history(thread_id, true).await?.into())
     }
 
     pub async fn open_thread(&self, thread_id: &str) -> CoreResult<ThreadSnapshot> {

@@ -11,6 +11,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { independentTarget, primaryPath, projectTarget, sessionTarget } from "../lib/conversations";
 import type { useThreadActions } from "../hooks/useThreadActions";
 import { useI18n } from "../i18n";
+import { agentDetails } from "../lib/subagents";
 import { codexNotice } from "../lib/codexNotice";
 import { errorMessage } from "../lib/errors";
 import type {
@@ -336,6 +337,7 @@ export function ThreadPane({
         <Timeline
           key={snapshot.threadId}
           visit={{ threadId: snapshot.threadId, saved: session?.session.readingState ?? null }}
+          onCopyToDraft={snapshot.readOnly ? undefined : (message) => composer.current?.appendMessage(message)}
           onReference={snapshot.readOnly ? undefined : (row) => composer.current?.addReference({
             ...row, threadId: snapshot.threadId, title: snapshot.title || session?.title || "",
             titleIsExplicit: !!snapshot.title?.trim(),
@@ -617,10 +619,10 @@ function ArchivedThreadPane({
           <p className="text-sm text-muted">{errorMessage(history.error, t)}</p>
           <Button icon={RefreshCw} onClick={() => void history.refetch()}>{t("common.retry")}</Button>
         </div>
-      ) : history.data.length ? (
+      ) : history.data.items.length ? (
         <Timeline
           visit={{ threadId: session.session.threadId, saved: session.session.readingState, archived: true }}
-          snapshot={{ items: history.data, pendingRequests: [], activeTurnId: null, goal: null }}
+          snapshot={{ ...history.data, pendingRequests: [], activeTurnId: null, goal: null }}
           onOpenUrl={onOpenUrl}
         />
       ) : (
@@ -695,14 +697,24 @@ function SubagentView({
   onOpenSubagent: (childThreadId: string) => void;
   onOpenUrl: (url: string) => void;
 }) {
+  const { t } = useI18n();
+  const { snapshot } = replica;
+  const parent = useThreadStore((state) => snapshot.parentThreadId
+    ? state.threads[snapshot.parentThreadId]?.snapshot : undefined);
+  const details = parent && agentDetails(parent.items).get(snapshot.threadId);
   return (
     <div className="flex h-full min-h-0 flex-col bg-canvas">
       <ThreadHeader
-        snapshot={replica.snapshot}
+        snapshot={snapshot.title ? snapshot : { ...snapshot, title: details?.name ?? snapshot.threadId }}
         sidebarVisible={sidebarVisible}
         onShowSidebar={onShowSidebar}
         onBackToParent={onBack}
       />
+      {details && <div className="thread-column max-h-36 space-y-1 overflow-auto break-words border-b border-line pb-3 text-xs text-ink-soft">
+        {details.status && <div className="font-medium">{details.name || snapshot.title || snapshot.threadId} · {details.status}</div>}
+        {details.task && <p className="whitespace-pre-wrap">{t("timeline.subagentPrompt")} · {details.task}</p>}
+        {details.summary && <p className="whitespace-pre-wrap">{details.summary}</p>}
+      </div>}
       <Timeline
         key={replica.snapshot.threadId}
         snapshot={replica.snapshot}
