@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
+  Bell,
   Check,
   Download,
   Info,
@@ -16,7 +17,7 @@ import { errorMessage, normalizeError } from "../lib/errors";
 import { useIpc } from "../lib/ipc/context";
 import type { Theme, Language, SourceEditor, UpdateCheckResult } from "../lib/ipc";
 import { approvalPresets } from "../lib/composerOptions";
-import { queryKeys, useUpdateSettings } from "../lib/queries";
+import { queryKeys, useProjectsQuery, useUpdateSettings } from "../lib/queries";
 import { useAppStore } from "../stores/appStore";
 import { isActiveTurnStatus, useThreadStore } from "../stores/threadStore";
 import { CodexHomeSettings } from "./CodexHomeSettings";
@@ -25,7 +26,7 @@ import { RelayMark } from "./ui/Logo";
 import { Modal } from "./ui/Modal";
 import { Badge, Spinner } from "./ui/Status";
 
-type SettingsTab = "general" | "codex" | "approvals" | "about";
+type SettingsTab = "general" | "codex" | "approvals" | "notifications" | "about";
 
 const THEME_OPTIONS: Array<{ value: Theme; key: string }> = [
   { value: "system", key: "settings.theme.system" },
@@ -60,6 +61,7 @@ export function SettingsModal({ initialTab = "general" }: { initialTab?: Setting
   );
 
   const [tab, setTab] = useState<SettingsTab>(initialTab);
+  const projects = useProjectsQuery(open && tab === "notifications");
   const [customPath, setCustomPath] = useState(settings?.codexPath ?? "");
   const [pathBusy, setPathBusy] = useState(false);
   const [probeBusy, setProbeBusy] = useState(false);
@@ -171,6 +173,7 @@ export function SettingsModal({ initialTab = "general" }: { initialTab?: Setting
     { id: "general", label: t("settings.tab.general"), icon: SlidersHorizontal },
     { id: "codex", label: t("settings.tab.codex"), icon: Terminal },
     { id: "approvals", label: t("settings.tab.approvals"), icon: ShieldCheck },
+    { id: "notifications", label: t("settings.tab.notifications"), icon: Bell },
     { id: "about", label: t("settings.tab.about"), icon: Info },
   ];
   const displayedUpdate = updateResult ?? availableUpdate;
@@ -423,6 +426,66 @@ export function SettingsModal({ initialTab = "general" }: { initialTab?: Setting
               <p className="py-2 text-[11px] leading-relaxed text-muted">
                 {t("settings.approvals.hint")}
               </p>
+            </div>
+          ) : null}
+
+          {tab === "notifications" ? (
+            <div className="space-y-5">
+              <section>
+                <h3 className="text-sm font-semibold">{t("settings.notifications.heading")}</h3>
+                <p className="mb-2 mt-1 text-xs leading-relaxed text-muted">
+                  {t("settings.notifications.hint")}
+                </p>
+                <fieldset disabled={updateSettings.isPending} className="space-y-1">
+                  {(["approval", "userInput", "turnCompleted", "queueCompleted", "goalCompleted", "turnFailed", "hideContent"] as const)
+                    .map((key) => (
+                      <label key={key} className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-[13px] hover:bg-panel-2">
+                        <input
+                          type="checkbox"
+                          className="size-4 accent-accent"
+                          checked={settings.notifications[key]}
+                          onChange={(event) => void update({
+                            notifications: { ...settings.notifications, [key]: event.currentTarget.checked },
+                          })}
+                        />
+                        {t(`settings.notifications.${key}`)}
+                      </label>
+                    ))}
+                </fieldset>
+              </section>
+              <section>
+                <h4 className="mb-2 text-sm font-semibold">{t("settings.notifications.mute")}</h4>
+                {projects.isPending ? <Spinner /> : projects.isError ? (
+                  <p role="alert" className="text-xs text-danger">{errorMessage(projects.error, t)}</p>
+                ) : projects.data.length === 0 ? (
+                  <p className="text-xs text-muted">{t("settings.notifications.noProjects")}</p>
+                ) : (
+                  <fieldset disabled={updateSettings.isPending} className="max-h-44 space-y-1 overflow-y-auto">
+                    {projects.data.map((project) => {
+                      const muted = settings.mutedProjectIds;
+                      const path = project.folders.find((folder) => folder.id === project.primaryFolderId)?.path;
+                      return (
+                        <label key={project.id} className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-[13px] hover:bg-panel-2">
+                          <input
+                            type="checkbox"
+                            className="size-4 shrink-0 accent-accent"
+                            checked={muted.includes(project.id)}
+                            onChange={(event) => void update({
+                              mutedProjectIds: event.currentTarget.checked
+                                ? [...muted, project.id]
+                                : muted.filter((id) => id !== project.id),
+                            })}
+                          />
+                          <span className="min-w-0">
+                            <span className="block truncate">{project.displayName}</span>
+                            <span className="block truncate text-xs text-muted" title={path}>{path}</span>
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </fieldset>
+                )}
+              </section>
             </div>
           ) : null}
 

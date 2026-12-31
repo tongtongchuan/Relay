@@ -17,6 +17,7 @@ function kindLabel(kind: string, t: (key: string) => string): string {
   if (normalized === "update" || normalized === "modify" || normalized === "modified") {
     return t("timeline.kind.update");
   }
+  if (normalized === "move") return t("timeline.kind.move");
   return kind || t("timeline.status.unknown");
 }
 
@@ -37,6 +38,7 @@ export function FileDiffView({ file, defaultOpen = true }: { file: FileDiff | Fi
   const records = Array.isArray(file) ? file : [file];
   const first = records[0];
   if (!first) return null;
+  const movePath = records.length === 1 ? first.movePath : undefined;
 
   return (
     <div>
@@ -46,8 +48,10 @@ export function FileDiffView({ file, defaultOpen = true }: { file: FileDiff | Fi
         onClick={() => setOpen(!open)}
         className="flex w-full items-center gap-2.5 py-2 text-left text-ink-soft hover:text-ink"
       >
-        <span title={first.path} className="min-w-0 flex-1 truncate font-mono text-[12.5px]">
-          {first.path}
+        <span title={movePath ? undefined : first.path}
+          className={cn("min-w-0 flex-1 font-mono text-[12.5px]", movePath ? "whitespace-pre-wrap wrap-anywhere" : "truncate")}>
+          <bdi>{first.path}</bdi>
+          {movePath && <> → <bdi>{movePath}</bdi></>}
         </span>
         {records.length === 1 && <span className="text-xs text-muted">{kindLabel(first.kind, t)}</span>}
         <DiffStats files={file} />
@@ -57,6 +61,7 @@ export function FileDiffView({ file, defaultOpen = true }: { file: FileDiff | Fi
         <div key={index}>
           {records.length > 1 && <div className="py-1 text-xs text-muted">
             {t("timeline.changeNumber", { index: index + 1 })} · {kindLabel(record.kind, t)}
+            {record.movePath && <span className="font-mono whitespace-pre-wrap wrap-anywhere"> → <bdi>{record.movePath}</bdi></span>}
           </div>}
           <PatchBody diff={record.diff} />
         </div>

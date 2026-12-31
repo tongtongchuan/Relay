@@ -205,6 +205,34 @@ describe("Timeline", () => {
     await waitFor(() => expect(onRespond).toHaveBeenCalledExactlyOnceWith("different", { kind: "approval", decision: "allow" }));
   });
 
+  it("shows both paths for a pure rename before approval and keeps the missing diff warning", () => {
+    const snapshot = snapshotWith({
+      items: [{
+        id: "rename", turnId: "t1", createdAt: 1,
+        kind: {
+          type: "fileChange", status: "inProgress",
+          files: [{ path: "src/old.rs", movePath: "lib/new.rs", kind: "move", diff: "" }],
+        },
+      }],
+      pendingRequests: [{
+        requestId: "approve-rename", createdAt: 2,
+        kind: {
+          type: "fileChangeApproval", turnId: "t1", itemId: "rename", reason: null, grantRoot: null,
+          decisions: [{ id: "allow", kind: "accept", description: null }],
+        },
+      }],
+    });
+    renderWithProviders(<Timeline snapshot={snapshot} onRespond={vi.fn()} />);
+    const approval = within(screen.getByRole("region", { name: "File change approval" }));
+    const name = /src\/old\.rs → lib\/new\.rs/;
+    const summary = approval.getByRole("button", { name, expanded: false });
+    expect(approval.getByText(/changes have no diff/)).toBeVisible();
+    fireEvent.click(summary);
+    expect(approval.getByText("No diff content")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: /File changes/ }));
+    expect(within(screen.getByTestId("file-change-rename")).getByRole("button", { name })).toBeVisible();
+  });
+
   it("shows amendment details and responds with the selected choice ID", async () => {
     const onRespond = vi.fn(async () => undefined);
     const pending: PendingRequest = {

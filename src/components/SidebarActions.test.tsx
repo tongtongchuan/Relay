@@ -130,7 +130,7 @@ it("names the conversation and warns about a local queue, then locks deletion if
   const ipc = createMockIpc({
     threadUnsent: async (threadId) => [[], [{
       threadId, id: 1, orderIndex: 0, createdAt: 12, text: "private queued message", attachments: [],
-      deliveryUncertain: false, heldForImages: false,
+      deliveryUncertain: false,
     }]],
   });
   renderWithProviders(<WorkspaceWithEvents />, { ipc });

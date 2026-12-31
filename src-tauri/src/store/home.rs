@@ -14,12 +14,13 @@ use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::model::{CodexHome, CodexHomeSource};
 
 const PREFERENCES: &str = "relay-preferences.sqlite3";
-const GLOBAL_KEYS: [&str; 5] = [
+const GLOBAL_KEYS: [&str; 6] = [
     "codex_home",
     "codex_path",
     "theme",
     "language",
     "source_editor",
+    "notifications",
 ];
 
 fn catalog_path(home: &Path) -> PathBuf {
@@ -441,6 +442,12 @@ mod tests {
         let saved = store
             .update_settings(&SettingsUpdate {
                 codex_home: Some(path(&b)),
+                notifications: Some(crate::core::model::NotificationSettings {
+                    hide_content: true,
+                    approval: false,
+                    ..Default::default()
+                }),
+                muted_project_ids: Some(vec![1]),
                 theme: Some(Theme::Dark),
                 language: Some(Language::ZhCn),
                 codex_path: Some("my-cli".into()),
@@ -462,6 +469,10 @@ mod tests {
         let other = store.get_settings().unwrap();
         assert_eq!(other.active_codex_home.as_ref().unwrap().path, path(&b));
         assert_eq!(other.active_codex_home, other.next_codex_home);
+        assert!(other.notifications.hide_content);
+        assert!(!other.notifications.approval);
+        assert!(other.notifications.turn_completed);
+        assert!(other.muted_project_ids.is_empty());
         assert_eq!(other.theme, Theme::Dark);
         assert_eq!(other.language, Language::ZhCn);
         assert_eq!(other.codex_path.as_deref(), Some("my-cli"));
@@ -489,6 +500,7 @@ mod tests {
         assert_eq!(store.list_projects().unwrap().len(), 1);
         assert_eq!(store.get_draft(&target).unwrap(), Some(draft));
         assert_eq!(store.get_settings().unwrap().last_project_id, Some(1));
+        assert_eq!(store.get_settings().unwrap().muted_project_ids, vec![1]);
         assert_eq!(fs::read_to_string(old).unwrap(), "untouched");
     }
 

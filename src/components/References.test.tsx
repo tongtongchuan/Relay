@@ -208,7 +208,7 @@ it("discards a late picker result on destination switch", async () => {
 it("previews and recovers an uncertain queue entry without resending it", async () => {
   const snapshot = makeSnapshot({ queue: [{
     id: 9, threadId: "thread-1", createdAt: 1, orderIndex: 1, text: "ask again?",
-    attachments: [], references: [rows[2]], deliveryUncertain: true, heldForImages: false,
+    attachments: [], references: [rows[2]], deliveryUncertain: true,
   }] });
   const { ipc } = renderWithProviders(<Composer target={sessionTarget("thread-1")} snapshot={snapshot}
     draft={null} models={sampleModels} />);

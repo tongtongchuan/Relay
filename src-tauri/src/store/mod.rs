@@ -12,6 +12,8 @@ mod sidebar;
 mod staging;
 mod trash;
 
+pub(crate) use receipts::DeliveryResolution;
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -417,16 +419,6 @@ impl Store {
         )? == 1)
     }
 
-    // A local restore may have superseded the event during index verification.
-    pub(crate) fn mark_archive_mismatch(&self, thread_id: &str, archived: bool) -> CoreResult<()> {
-        self.conn.lock().execute(
-            "UPDATE sessions SET codex_archive_pending=1
-             WHERE thread_id=?1 AND (archived_at IS NOT NULL)=?2",
-            params![thread_id, archived],
-        )?;
-        Ok(())
-    }
-
     pub fn set_archive_pending(&self, thread_id: &str, pending: bool) -> CoreResult<()> {
         let conn = self.conn.lock();
         let changed = conn.execute(
@@ -575,6 +567,12 @@ impl Store {
             last_independent_draft: values.contains_key("last_independent_draft"),
             ..Default::default()
         };
+        if let Some(value) = values.get("notifications") {
+            settings.notifications = serde_json::from_str(value)?;
+        }
+        if let Some(value) = values.get("muted_project_ids") {
+            settings.muted_project_ids = serde_json::from_str(value)?;
+        }
         if let Some(value) = values.get("theme") {
             settings.theme = theme_from_str(value);
         }
@@ -618,6 +616,16 @@ impl Store {
                 delete_setting(&tx, key)
             }
         };
+        if let Some(notifications) = &update.notifications {
+            preference(
+                "notifications",
+                Some(&serde_json::to_string(notifications)?),
+            )?;
+        }
+        // Project IDs are local to the selected Codex home.
+        if let Some(ids) = &update.muted_project_ids {
+            set_setting(&tx, "muted_project_ids", &serde_json::to_string(ids)?)?;
+        }
         if let Some(theme) = update.theme {
             preference("theme", Some(theme_to_str(theme)))?;
         }

@@ -31,6 +31,11 @@ export function makeProject(id: number, displayName: string, path = "/home/dev/d
 export const sampleProject = makeProject(1, "Demo Project");
 
 export const sampleSettings: AppSettings = {
+  notifications: {
+    approval: true, userInput: true, turnCompleted: true, queueCompleted: true,
+    goalCompleted: true, turnFailed: true, hideContent: false,
+  },
+  mutedProjectIds: [],
   independentRoot: null,
   lastIndependentDraft: false,
   theme: "light",
@@ -233,7 +238,7 @@ export function createMockIpc(overrides: Partial<RelayIpc> = {}): RelayIpc {
       if (intent.type === "steer") return { type: "steered" };
       if (intent.type === "queue") return { type: "queued", item: {
         id: revision, threadId, text: "Queued message", attachments: [], createdAt: Date.now(),
-        orderIndex: 0, deliveryUncertain: false, heldForImages: false,
+        orderIndex: 0, deliveryUncertain: false,
       } };
       return { type: "turnStarted", turnId: "turn-1" };
     }),

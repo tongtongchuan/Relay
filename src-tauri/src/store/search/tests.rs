@@ -67,6 +67,7 @@ fn sample(id: &str, text: &str) -> HistorySnapshot {
         FileChange {
             files: vec![crate::core::model::FileDiff {
                 path: "excluded".into(),
+                move_path: None,
                 kind: "update".into(),
                 diff: "会议纪要".into(),
             }],

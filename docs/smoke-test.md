@@ -26,7 +26,7 @@ Run this checklist on macOS, Windows, and Linux before promoting a release.
 
 ## Independent conversations
 
-- Start with no projects. Type a first message, attach an image, choose Plan and read-only access, then quit from the tray immediately. Restart and verify the draft and settings. Check that the working directory has not been created yet and that @ offers no files.
+- Start with no projects. Type a first message, attach an image, enable Plan with `/plan` and choose read-only access, then quit from the tray immediately. Restart and verify the draft and settings. Check that the working directory has not been created yet and that @ offers no files.
 - Double-click Send. Check for one dated subfolder inside the system Documents folder under Relay, one thread and one first turn. Repeat the title in a second conversation and verify a distinct folder. Check file search against a file present only in the other conversation.
 - Try setting the independent root to a conversation’s folder, a subfolder and an alias of either. Verify that Relay rejects each change. Check that locating a different conversation inside or above the first folder also fails. Repeat across two Codex homes. Verify both homes can use the same parent for separate conversation folders.
 - Change the independent root in General. Rename a thread, reopen it, then open its folder from both the title bar and sidebar menu. Check the old path and verify a new thread uses the new root.
@@ -85,7 +85,7 @@ An internal server error or project removal during the request can hide a succes
 
 ### Protocol coverage
 
-P04 uses the existing Codex app-server calls. The local 0.179.0 schemas require `threadId` and `input` for `turn/start`, plus `expectedTurnId` for `turn/steer`. Draft revisions, selections, navigation and reading positions stay in Relay. Scripted app-server tests cover delayed acknowledgements, stale turns, queue ordering, exit cleanup and uncertain delivery. SQLite tests verify that opening a version 1 database adds draft recovery in place, that accepted revisions disappear, and that queue insertion rolls back if draft removal fails. The frontend tests model viewport geometry. Native layout, IMEs, tray events and mouse buttons still require the desktop checks above.
+P04 uses the existing Codex app-server calls. The local 0.179.0 schemas require `threadId` and `input` for `turn/start`, plus `expectedTurnId` for `turn/steer`. Draft revisions, selections, navigation and reading positions stay in Relay. Scripted app-server tests cover delayed acknowledgements, stale turns, queue ordering, exit cleanup and uncertain delivery. SQLite tests verify that held drafts and the search index survive a restart, that accepted revisions disappear, and that queue insertion rolls back if draft removal fails. The frontend tests model viewport geometry. Native layout, IMEs, tray events and mouse buttons still require the desktop checks above.
 
 ## Projects and threads
 
@@ -136,10 +136,21 @@ Use three disposable sibling folders A, B and C and a scripted app-server that l
 - Check each optional field independently. Export during streaming and check for one cutoff time and one copy of the partial reply. Verify queued work and drafts are absent.
 - Cancel the native picker, decline replacement, and try a read-only destination. Check for an intact original after each attempt. Then confirm replacement and open the UTF-8 file.
 
+## Composer commands and recovery
+
+- Open `/`, `@` and `$` suggestions. Check arrow navigation, Tab, Enter and Escape. Press Enter while results are loading and verify no message is sent. Send an unknown slash command and compare the original text.
+- Try `/plan <task>`, then use `/model`, `/permissions` and `/plan` while it runs. Each blocked command should keep the input. Change reasoning effort and verify it on the next queued turn.
+- Use `/goal <objective>` in a new draft. Check pause, edit, resume and clear during execution. No action should interrupt the current turn. Open `/status`, `/mcp` and `/skills`, then close with Escape and inspect history.
+- Use `/new` with an existing project draft and check that its contents survive. Use `/fork` on a conversation with a paused queue and check that only history and settings carry over.
+- Point Relay at an unavailable CLI. Open the read-only workspace, find an indexed message and copy a draft. Restore the CLI. Save a different Codex home and restart with a pending queue. Cancel once, then confirm. Check the new home and verify the queue stays empty after switching back.
+
 ## Approvals, questions, archive, and layout
 
 - Trigger command, file, permissions, user-input, and MCP elicitation requests. Confirm choices come from Codex and responses unblock the turn.
-- With another thread selected or the app backgrounded, confirm OS notifications and sidebar unread/badge states appear.
+- With another thread selected or the app backgrounded, check one notification after a single task, a full queue or a completed Goal. Interrupt a turn and expect silence. Fail a turn without a reply and check that no previous answer appears. Return to a focused conversation and verify it stays quiet.
+- In **Settings → Notifications**, leave only approvals enabled, mute one project and hide content. Check that another project's approval shows only its status and opens the right conversation. Check that muted requests remain actionable in Relay. Restart and verify the preferences persist.
+- Compare blocking and optional questions. Only blocking questions should trigger an alert or count as waiting. Check that a web search shows progress before it completes or fails.
+- With Relay closed, archive and restore two registered conversations from another client. Restart and check that Relay follows both changes. Verify that other clients’ unregistered conversations stay out of the list.
 - Pin a project conversation and an independent conversation. Verify the project entry and its pin share selection, unread, draft, interrupt and pending state. The independent conversation appears once. Check Ctrl/Cmd + 1–9 and the waiting counter count each thread once. Open a notification with the owning group collapsed.
 - Drag pins and projects into a new order. Repeat with the Move up and Move down actions and the grip arrow keys. Cancel a drag with Escape. Resize the rail by pointer and keyboard, expand a project with more than five conversations, collapse other groups, hide the rail and restart. Check each saved setting and the fixed actions above and below the shared scroll area.
 - Alternate replies, approvals, renames, reading and draft edits in two conversations. Order changes only on an accepted first message, send, Steer or durable enqueue. A later queue drain leaves the same order. Select an older conversation and collapse Show more. The selected entry remains visible.

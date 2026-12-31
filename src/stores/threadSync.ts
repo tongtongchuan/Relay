@@ -46,7 +46,14 @@ export function createThreadSync(
 
   function apply({ threadId, seq, event }: ThreadUpdate) {
     if (event.type === "snapshot") return applySnapshot(ipc, client, event.snapshot, seq);
+    const previous = useThreadStore.getState().threads[threadId]?.snapshot;
     const outcome = useThreadStore.getState().applyEvent(threadId, seq, event);
+    // A queue or automatic goal can produce several replies before a single
+    // desktop notification. Anchor unread on the first completed turn.
+    if (outcome === "applied" && event.type === "statusChanged" && event.status === "idle" &&
+        previous && !previous.readOnly && isActiveTurnStatus(previous.status)) {
+      markCompleted(threadId, ipc, savedReading(client, threadId));
+    }
     // External archive changes also publish sessionsChanged for the owner,
     // including when no live replica exists. Only advance the sequence here.
     if (outcome === "applied" && event.type === "titleChanged") {
