@@ -32,7 +32,7 @@ impl RuntimeState {
         self.reconcile_context(store, &session.thread_id);
         // Forks can include all the parent's turns. Their usage was observed
         // for a different thread, even if Codex replays it on the fork.
-        if session.forked_from.is_none() || session.last_sent_at.is_some() {
+        if !session.is_fork_without_input() {
             self.context.replay_turn = self.history.turns.last().map(|turn| turn.id.clone());
         }
     }
@@ -59,6 +59,11 @@ impl RuntimeState {
             if Some(&turn.id) == compacted {
                 break;
             }
+        }
+        // A paginated read may omit the measured turn. Absence from this
+        // page alone says nothing about whether that turn was reverted.
+        if compacted.is_none() && !self.history.complete {
+            return;
         }
         self.context = ContextState::default();
         if let Err(error) = store.set_context_usage(thread_id, None) {
@@ -88,7 +93,13 @@ impl ThreadRuntime {
             return;
         };
         let mut state = self.state.lock().await;
-        let source = if state.active_turn_id.as_deref() == Some(turn_id) {
+        let source = if state.active_turn_id.as_deref() == Some(turn_id)
+            || (state.active_turn_id.is_none()
+                && state
+                    .synced_completion
+                    .as_ref()
+                    .is_some_and(|sync| sync.id == turn_id))
+        {
             ContextSource::Live
         } else if state.active_turn_id.is_none()
             && state.context.replay_turn.as_deref() == Some(turn_id)

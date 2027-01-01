@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
-use crate::core::model::{PendingRequestKind, PendingResponse};
+use crate::core::model::PendingRequestKind;
 
 // Only closed vocabularies can cross into storage. Even approval choice
 // names are supplied by the server and can contain arbitrary data.
@@ -51,36 +51,4 @@ pub enum RequestOutcome {
     Cancelled,
     Answered,
     Resolved,
-}
-
-impl RequestOutcome {
-    pub(crate) fn submitted(kind: &PendingRequestKind, response: &PendingResponse) -> Self {
-        let decision = match response {
-            PendingResponse::Approval { decision } => match kind {
-                PendingRequestKind::CommandApproval { decisions, .. } => decisions
-                    .iter()
-                    .find(|choice| choice.id == *decision)
-                    .map(|choice| choice.kind.as_str())
-                    .unwrap_or_default(),
-                _ => decision.as_str(),
-            },
-            PendingResponse::Permissions { decision, scope } => {
-                if decision == "accept" && scope.as_deref() == Some("session") {
-                    return Self::AcceptedForSession;
-                }
-                decision.as_str()
-            }
-            PendingResponse::Elicitation { action, .. } => action.as_str(),
-            PendingResponse::UserInput { .. } => return Self::Answered,
-        };
-        match decision {
-            "accept" => Self::Accepted,
-            "acceptForSession" => Self::AcceptedForSession,
-            "acceptWithExecpolicyAmendment" => Self::AcceptedWithRule,
-            "applyNetworkPolicyAmendment" => Self::NetworkRule,
-            "decline" => Self::Declined,
-            "cancel" => Self::Cancelled,
-            _ => Self::Resolved,
-        }
-    }
 }

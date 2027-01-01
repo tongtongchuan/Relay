@@ -41,7 +41,7 @@ use crate::core::events::{
     AppNotification, CoreEvent, CoreEventSink, NotificationKind, ThreadEvent,
 };
 use crate::core::history::{
-    RequestOutcome, ResolvedRequest, retain_live_details, temporary_plan_id,
+    RequestCategory, RequestOutcome, ResolvedRequest, retain_live_details, temporary_plan_id,
 };
 use crate::core::model::{
     ApprovalPreset, Attachment, CodexDefaults, ConversationTarget, DeliveryIntent, Draft,
@@ -255,11 +255,12 @@ struct RuntimeState {
     goal: Option<ThreadGoal>,
     // Independent of Goal metadata. Even a failed goal/get on resume must
     // leave the fork waiting when the inherited Goal is observed later.
-    fork_awaits_input: bool,
+    fork_goal: goal::ForkGoal,
     title: Option<String>,
     history: history::HistoryState,
     items: Vec<TimelineItem>,
     pending: Vec<PendingRequest>,
+    synced_completion: Option<SyncedCompletion>,
     queue: Vec<QueuedMessage>,
     status: ThreadLifecycleStatus,
     active_turn_id: Option<String>,
@@ -296,6 +297,13 @@ impl RuntimeState {
         }
         status
     }
+}
+
+// A thread/read reply can get ahead of notifications waiting for the
+// operation lock. Keep identifiers only until turn/completed catches up.
+struct SyncedCompletion {
+    id: String,
+    requests: HashMap<String, RequestCategory>,
 }
 
 struct PendingEntry {
@@ -646,7 +654,9 @@ impl RuntimeService {
             .restore_resolutions(thread_id, &mut runtime_state.history.turns);
         runtime_state.restore_context(&self.inner.store, &latest);
         runtime_state.codex_approval_preset = mapping::thread_approval_hint(&resume.permissions);
-        runtime_state.fork_awaits_input = fork_awaits_input;
+        if fork_awaits_input {
+            runtime_state.fork_goal = goal::ForkGoal::Waiting;
+        }
         runtime_state.runtime_roots_acknowledged = !resume.runtime_workspace_roots.is_empty();
         runtime_state.resumed_defaults = resumed_defaults;
 
@@ -1836,6 +1846,7 @@ impl ThreadRuntime {
         }
         if method == "thread/reverted" && params["threadId"].as_str() == Some(&self.thread_id) {
             let mut state = self.state.lock().await;
+            state.synced_completion = None;
             self.update_context(&mut state, None);
             return;
         }
@@ -2169,6 +2180,13 @@ impl ThreadRuntime {
         let error_message = turn.error.as_ref().map(|error| error.message.clone());
         let release_queue = {
             let mut state = self.state.lock().await;
+            if state
+                .synced_completion
+                .as_ref()
+                .is_some_and(|sync| sync.id == turn.id)
+            {
+                state.synced_completion = None;
+            }
             // A delayed completion must not clear the new turn or its approvals.
             if state
                 .active_turn_id
@@ -2366,15 +2384,20 @@ impl ThreadRuntime {
         let mut state = self.state.lock().await;
         // A local response may be followed by serverRequest/resolved. Only
         // the first event that consumes a pending request records a result.
-        let Some(entry) = self.pending_raw.lock().remove(request_id) else {
+        let entry = self.pending_raw.lock().remove(request_id);
+        let was_pending = entry.is_some();
+        let (turn_id, category) = if let Some(entry) = entry {
+            state.pending.retain(|p| p.request_id != request_id);
+            (entry.turn_id, (&entry.pending.kind).into())
+        } else if let Some(sync) = &mut state.synced_completion
+            && let Some(category) = sync.requests.remove(request_id)
+        {
+            (Some(sync.id.clone()), category)
+        } else {
             return;
         };
-        state.pending.retain(|p| p.request_id != request_id);
-        if let Some(id) = entry.turn_id {
-            let resolution = ResolvedRequest {
-                category: (&entry.pending.kind).into(),
-                outcome,
-            };
+        if let Some(id) = turn_id {
+            let resolution = ResolvedRequest { category, outcome };
             if !self.read_only
                 && self
                     .store
@@ -2389,12 +2412,14 @@ impl ThreadRuntime {
                 self.emit_state_event(&mut state, ThreadEvent::TurnUpdated { turn });
             }
         }
-        let pending_requests = state.pending.clone();
-        self.emit_state_event(
-            &mut state,
-            ThreadEvent::PendingRequestsChanged { pending_requests },
-        );
-        self.recompute_pending_status(&mut state);
+        if was_pending {
+            let pending_requests = state.pending.clone();
+            self.emit_state_event(
+                &mut state,
+                ThreadEvent::PendingRequestsChanged { pending_requests },
+            );
+            self.recompute_pending_status(&mut state);
+        }
     }
 
     async fn clear_pending_for_close(&self) {
@@ -2686,19 +2711,27 @@ impl ThreadRuntime {
         } else {
             lifecycle.status
         };
+        let turn_ended = had_active_turn && lifecycle.active_turn_id.is_none();
+        if turn_ended {
+            let pending = std::mem::take(&mut *self.pending_raw.lock());
+            state.synced_completion = state.active_turn_id.take().map(|id| {
+                let requests = pending
+                    .into_iter()
+                    .filter(|(_, entry)| entry.turn_id.as_ref() == Some(&id))
+                    .map(|(key, entry)| (key, (&entry.pending.kind).into()))
+                    .collect();
+                SyncedCompletion { id, requests }
+            });
+            state.pending.clear();
+        }
         state.active_turn_id = lifecycle.active_turn_id.clone();
         state.last_interrupted = lifecycle.last_interrupted;
         state.last_error = lifecycle.last_error;
-        let turn_ended = had_active_turn && state.active_turn_id.is_none();
         let finished = read
             .thread
             .turns()
             .last()
             .filter(|turn| turn_ended && state.finish_conversation(turn, &self.gate));
-        if turn_ended {
-            self.pending_raw.lock().clear();
-            state.pending.clear();
-        }
         let seq = self.gate.seq.fetch_add(1, Ordering::SeqCst) + 1;
         state.seq = seq;
         let snapshot = self.build_snapshot(&state);
@@ -2729,8 +2762,7 @@ impl ThreadRuntime {
                     "This request is no longer pending",
                 ));
             };
-            let outcome = RequestOutcome::submitted(&entry.pending.kind, &response);
-            let payload =
+            let (payload, outcome) =
                 mapping::build_server_response(&entry.pending, &entry.raw_params, response)?;
             (entry.rpc_id.clone(), payload, outcome)
         };
@@ -2925,11 +2957,12 @@ fn state_from_thread(
         codex_approval_preset: None,
         permissions_overridden,
         goal,
-        fork_awaits_input: false,
+        fork_goal: goal::ForkGoal::Released,
         title: thread.name.clone(),
         history: history::HistoryState::from_thread(thread),
         items: mapping::map_history(thread),
         pending: Vec::new(),
+        synced_completion: None,
         queue,
         status: lifecycle.status,
         active_turn_id: None,

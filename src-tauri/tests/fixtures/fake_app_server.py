@@ -376,6 +376,14 @@ def handle_turn_start(request_id, params):
             notify("thread/tokenUsage/updated", {"threadId": thread["id"], "turnId": turn_id,
                    "tokenUsage": {"total": {"totalTokens": 900}}})
 
+    if SCENARIO == "finish_during_refresh":
+        for rpc in (910, 911):
+            send({"jsonrpc": "2.0", "id": rpc, "method": "item/tool/requestUserInput",
+                  "params": {"threadId": thread["id"], "turnId": turn_id,
+                             "itemId": f"item-{rpc}", "isBlocking": False,
+                             "questions": [{"id": "q", "question": "Which format?"}]}})
+        return
+
     if SCENARIO == "resolved_history" and turn_number == 1:
         ref = {"threadId": thread["id"], "turnId": turn_id}
         notify("turn/diff/updated", {**ref, "diff": "+private-patch"})
@@ -911,6 +919,14 @@ def handle_request(request_id, method, params):
         return
 
     if method == "thread/read":
+        if SCENARIO == "finish_during_refresh" and get_active():
+            # These notifications queue behind the refresh operation. The
+            # reply already includes the completed turn, but no usage or answers.
+            ref = get_active()
+            report_usage(ref["threadId"], ref["turnId"], 73, 150)
+            notify("serverRequest/resolved", {"threadId": ref["threadId"], "requestId": 910})
+            finish_active(assistant_text="Done")
+            notify("thread/name/updated", {"threadId": ref["threadId"], "threadName": "refreshed"})
         if (STATE_DIR / "burst").exists() and (STATE_DIR / "fail-recovery").exists():
             (STATE_DIR / "fail-recovery").unlink()
             respond_error(request_id, -32000, "transient history read failure")

@@ -280,6 +280,10 @@ pub struct Session {
 }
 
 impl Session {
+    pub(crate) fn is_fork_without_input(&self) -> bool {
+        self.forked_from.is_some() && self.last_sent_at.is_none()
+    }
+
     pub fn new(
         thread_id: String,
         location: &SessionLocation,

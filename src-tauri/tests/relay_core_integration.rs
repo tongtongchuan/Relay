@@ -312,6 +312,44 @@ mod context_usage {
     }
 
     #[tokio::test]
+    async fn refresh_cannot_overtake_final_usage_or_server_resolutions() {
+        let (h, path) = harness("finish_during_refresh").await;
+        let project = add_project(&h.core, &path).await;
+        let mut events = h.core.subscribe_events();
+        let id = h
+            .core
+            .start_thread(&ConversationTarget::project(project.id), message("first"))
+            .await
+            .unwrap()
+            .thread_id;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Ok(event) = events.recv().await {
+                if let CoreEvent::Thread {event, ..} = event
+                    && matches!(event.as_ref(), ThreadEvent::PendingRequestsChanged { pending_requests } if pending_requests.len() == 2) {
+                    break;
+                }
+            }
+            let refreshed = h.core.resync_thread(&id).await.unwrap();
+            assert!(refreshed.pending_requests.is_empty());
+            while let Ok(event) = events.recv().await {
+                if let CoreEvent::Thread {event, ..} = event
+                    && matches!(event.as_ref(), ThreadEvent::TitleChanged { title } if title == "refreshed") {
+                    break;
+                }
+            }
+        }).await.unwrap();
+        let snap = h.core.open_thread(&id).await.unwrap();
+        assert_eq!(
+            json!([snap.context_usage, snap.turns[0].resolved]),
+            json!([
+                {"used":73, "capacity":10000, "source":"live"},
+                [{"category":"userInput","outcome":"resolved"}]
+            ])
+        );
+        h.core.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn cache_write_failure_does_not_lose_live_usage_or_block_delivery() {
         let (h, _, id) = closed_thread("complete").await;
         h.core.open_thread(&id).await.unwrap();
@@ -6622,6 +6660,18 @@ mod forks {
         assert_eq!(markers(), 0);
         assert_eq!(h.requests_for_thread("thread/goal/set", &id).len(), 1);
         assert!(h.requests_for_thread("turn/start", &id).is_empty());
+        db.execute_batch("DROP TRIGGER reject_marker").unwrap();
+        h.core.set_goal(&id, "A later edit").await.unwrap();
+        assert_eq!(markers(), 1);
+        h.restart("complete").await;
+        assert!(
+            !h.core
+                .open_thread(&id)
+                .await
+                .unwrap()
+                .goal_continuation_deferred
+        );
+        assert_eq!(h.requests_for_thread("thread/goal/set", &id).len(), 2);
         h.core.shutdown().await.unwrap();
     }
 
@@ -7845,7 +7895,10 @@ async fn resolved_history_survives_resync_restart_paging_and_archive_without_rep
     let mut events = h.core.subscribe_events();
     let id = h
         .core
-        .start_thread(&ConversationTarget::project(project.id), message("first"))
+        .start_thread(
+            &ConversationTarget::project(project.id),
+            message("$write-docs"),
+        )
         .await
         .unwrap()
         .thread_id;
@@ -7952,6 +8005,7 @@ async fn resolved_history_survives_resync_restart_paging_and_archive_without_rep
     let partial = restarted.resync_thread(&id).await.unwrap();
     assert_eq!(partial.turns.len(), 1);
     assert!(partial.turns[0].resolved.is_empty());
+    assert_eq!(partial.context_usage.map(|u| u.used), Some(240));
     let paged = restarted.read_history(&id).await.unwrap();
     assert_eq!(&paged.turns[0].resolved, expected);
     std::fs::remove_file(missing).unwrap();

@@ -1,6 +1,15 @@
 use super::*;
 use crate::codex::protocol::ThreadGoalSetParams;
 
+#[derive(PartialEq, Eq)]
+pub(super) enum ForkGoal {
+    Waiting,
+    // Codex accepted the change. A later explicit edit can save the marker
+    // if the workspace was temporarily unavailable.
+    ActivatedInMemory,
+    Released,
+}
+
 pub(super) struct DeferredGoal {
     created_at: i64,
     objective: String,
@@ -9,7 +18,7 @@ pub(super) struct DeferredGoal {
 
 impl RuntimeState {
     pub(super) fn goal_continuation_deferred(&self) -> bool {
-        self.fork_awaits_input && self.goal_is_active()
+        self.fork_goal == ForkGoal::Waiting && self.goal_is_active()
     }
 }
 
@@ -68,7 +77,9 @@ impl ThreadRuntime {
     }
 
     pub(super) fn acknowledge_fork_input(&self, state: &mut RuntimeState) {
-        if std::mem::take(&mut state.fork_awaits_input) && state.goal_is_active() {
+        let deferred = state.goal_continuation_deferred();
+        state.fork_goal = ForkGoal::Released;
+        if deferred {
             self.emit_goal_changed(state);
         }
     }
@@ -106,14 +117,17 @@ impl ThreadRuntime {
             ));
         }
         let mut state = self.state.lock().await;
-        if state.fork_awaits_input
+        if state.fork_goal != ForkGoal::Released
             && params.origin.as_deref() == Some("user")
             && (params.objective.is_some() || goal.status == "active")
         {
-            state.fork_awaits_input = false;
-            if let Err(error) = self.store.record_fork_goal_activation(&self.thread_id) {
-                log::warn!("Could not save fork Goal activation: {error}");
-            }
+            state.fork_goal = match self.store.record_fork_goal_activation(&self.thread_id) {
+                Ok(()) => ForkGoal::Released,
+                Err(error) => {
+                    log::warn!("Could not save fork Goal activation: {error}");
+                    ForkGoal::ActivatedInMemory
+                }
+            };
         }
         state.goal = Some(goal.clone());
         self.emit_goal_changed(&mut state);

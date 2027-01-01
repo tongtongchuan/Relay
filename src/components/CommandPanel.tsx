@@ -88,7 +88,8 @@ export function CommandPanel({ panel, target, goal, children, onSelect, onClose 
 function ContextDetails({ usage }: { usage: ContextUsage }) {
   const { t, locale } = useI18n();
   const { used, capacity, source } = usage;
-  const percent = capacity != null && capacity > 0
+  const hasCapacity = capacity != null && capacity > 0;
+  const percent = hasCapacity
     ? (used / capacity).toLocaleString(locale, { style: "percent", maximumSignificantDigits: 3 })
     : null;
   return (
@@ -96,7 +97,7 @@ function ContextDetails({ usage }: { usage: ContextUsage }) {
       <p>{t("command.context")} · {t(source === "live" ? "command.contextLive" : "command.contextHistory")}</p>
       <p className="tabular-nums">
         {used.toLocaleString(locale)}
-        {capacity != null && capacity > 0 && " / " + capacity.toLocaleString(locale)}
+        {hasCapacity && " / " + capacity.toLocaleString(locale)}
         {" " + t("command.tokens") + " · " + (percent ?? t("command.contextCapacityMissing"))}
       </p>
     </section>
