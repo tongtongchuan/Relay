@@ -149,6 +149,7 @@ export function makeSnapshot(overrides: Partial<ThreadSnapshot> = {}): ThreadSna
     folderRevision: null,
     projectCwd: null,
     codexApprovalPreset: null,
+    contextUsage: null,
     goal: null,
     items: [],
     turns: [],

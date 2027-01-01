@@ -51,6 +51,11 @@ impl Store {
                 Ok(())
             });
         if result.is_err() {
+            // A partial list would look complete on retry. Only these
+            // initially empty lists were touched by the failed read.
+            for list in missing.values_mut() {
+                list.clear();
+            }
             log::warn!("Could not restore request history");
         }
     }
@@ -117,6 +122,20 @@ mod tests {
             assert!(turns[1].resolved.is_empty());
             turns[0].resolved.clone()
         };
+        assert_eq!(history("a"), [accepted, accepted, declined]);
+        store.conn.lock().execute(
+            "INSERT INTO resolved_requests(thread_id,turn_id,resolution_json) VALUES ('a',x'FF','{}')",
+            [],
+        ).unwrap();
+        assert!(history("a").is_empty());
+        store
+            .conn
+            .lock()
+            .execute(
+                "DELETE FROM resolved_requests WHERE thread_id='a' AND turn_id=x'FF'",
+                [],
+            )
+            .unwrap();
         assert_eq!(history("a"), [accepted, accepted, declined]);
         store.delete_session("a").unwrap();
         assert!(history("a").is_empty());
