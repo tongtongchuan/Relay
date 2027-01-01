@@ -860,7 +860,12 @@ impl ThreadRuntime {
             state.last_error = None;
             self.set_status(&mut state, ThreadLifecycleStatus::Running, id, None);
         }
-        state.synced_completion = None;
+        // The next queued turn can be acknowledged before the event loop
+        // reaches the previous turn's last notifications. Only the ordered
+        // turn/started notification tells us that those events have passed.
+        if submitted_plan_mode.is_none() {
+            state.synced_completion = None;
+        }
         self.begin_context_turn(&mut state, &turn.id);
         state.history.record(turn);
         for item in mapping::map_turn_items(turn) {

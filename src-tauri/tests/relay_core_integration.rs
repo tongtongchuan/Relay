@@ -313,6 +313,12 @@ mod context_usage {
 
     #[tokio::test]
     async fn refresh_cannot_overtake_final_usage_or_server_resolutions() {
+        for queued in [false, true] {
+            finish_during_refresh(queued).await;
+        }
+    }
+
+    async fn finish_during_refresh(queued: bool) {
         let (h, path) = harness("finish_during_refresh").await;
         let project = add_project(&h.core, &path).await;
         let mut events = h.core.subscribe_events();
@@ -329,6 +335,9 @@ mod context_usage {
                     break;
                 }
             }
+            if queued {
+                h.core.queue_message(&id, "next", &[], "turn-1").await.unwrap();
+            }
             let refreshed = h.core.resync_thread(&id).await.unwrap();
             assert!(refreshed.pending_requests.is_empty());
             while let Ok(event) = events.recv().await {
@@ -342,10 +351,14 @@ mod context_usage {
         assert_eq!(
             json!([snap.context_usage, snap.turns[0].resolved]),
             json!([
-                {"used":73, "capacity":10000, "source":"live"},
+                {"used":73, "capacity":10000, "source":if queued { "historical" } else { "live" }},
                 [{"category":"userInput","outcome":"resolved"}]
             ])
         );
+        if queued {
+            assert_eq!(snap.active_turn_id.as_deref(), Some("turn-2"));
+            assert!(snap.turns[1].resolved.is_empty());
+        }
         h.core.shutdown().await.unwrap();
     }
 

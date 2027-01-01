@@ -93,14 +93,18 @@ impl ThreadRuntime {
             return;
         };
         let mut state = self.state.lock().await;
-        let source = if state.active_turn_id.as_deref() == Some(turn_id)
-            || (state.active_turn_id.is_none()
-                && state
-                    .synced_completion
-                    .as_ref()
-                    .is_some_and(|sync| sync.id == turn_id))
-        {
+        let source = if state.active_turn_id.as_deref() == Some(turn_id) {
             ContextSource::Live
+        } else if state
+            .synced_completion
+            .as_ref()
+            .is_some_and(|sync| sync.id == turn_id)
+        {
+            if state.active_turn_id.is_some() {
+                ContextSource::Historical
+            } else {
+                ContextSource::Live
+            }
         } else if state.active_turn_id.is_none()
             && state.context.replay_turn.as_deref() == Some(turn_id)
         {
