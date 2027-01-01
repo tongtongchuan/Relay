@@ -6374,6 +6374,14 @@ mod forks {
         wait_for_status(&mut events, id, ThreadLifecycleStatus::Idle).await;
         let started = h.core.open_thread(id).await.unwrap();
         assert!(!started.goal_continuation_deferred);
+        h.restart("complete").await;
+        assert!(
+            !h.core
+                .open_thread(id)
+                .await
+                .unwrap()
+                .goal_continuation_deferred
+        );
         let error = h
             .core
             .set_thread_options(id, fork.options)
@@ -6384,13 +6392,168 @@ mod forks {
         let editable = h.core.fork_thread(&source).await.unwrap();
         let id = &editable.thread_id;
         h.core.set_goal(id, "Updated goal").await.unwrap();
+        h.restart("complete").await;
         let updated = h.core.open_thread(id).await.unwrap();
         assert!(!updated.goal_continuation_deferred);
+        assert_eq!(updated.goal.unwrap().objective, "Updated goal");
+        assert!(
+            !h.core
+                .resync_thread(id)
+                .await
+                .unwrap()
+                .goal_continuation_deferred
+        );
+        assert!(h.core.visible_session(id).unwrap().last_sent_at.is_none());
+        assert!(h.requests_for_thread("turn/start", id).is_empty());
+        assert_eq!(h.requests_for_thread("thread/goal/set", id).len(), 1);
         let edit = h.core.set_thread_options(id, started.options).await;
         assert_eq!(edit.unwrap_err().code, codes::OPTIONS_BUSY);
 
         let unused = h.core.fork_thread(&source).await.unwrap();
+        assert!(unused.goal_continuation_deferred);
         h.core.delete_thread(&unused.thread_id).await.unwrap();
+        h.core.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fork_goal_resume_and_set_after_clear_survive_restart_without_sending() {
+        let (mut h, source) = project_thread("complete").await;
+        h.core.set_goal(&source, "Original").await.unwrap();
+        let paused = h.core.fork_thread(&source).await.unwrap().thread_id;
+        let cleared = h.core.fork_thread(&source).await.unwrap().thread_id;
+        h.core.set_goal_paused(&paused, true).await.unwrap();
+        h.core.clear_goal(&cleared).await.unwrap();
+        h.restart("complete").await;
+        let snapshot = h.core.open_thread(&paused).await.unwrap();
+        assert_eq!(snapshot.goal.unwrap().status, "paused");
+        assert!(!snapshot.goal_continuation_deferred);
+        assert!(h.core.open_thread(&cleared).await.unwrap().goal.is_none());
+        h.core.set_goal_paused(&paused, false).await.unwrap();
+        h.core.set_goal(&cleared, "Fresh").await.unwrap();
+        h.restart("complete").await;
+        for (id, expected) in [(&paused, "Original"), (&cleared, "Fresh")] {
+            let snapshot = h.core.open_thread(id).await.unwrap();
+            let goal = snapshot.goal.unwrap();
+            assert_eq!(goal.objective, expected);
+            assert_eq!(goal.status, "active");
+            assert!(!snapshot.goal_continuation_deferred);
+            assert!(h.core.visible_session(id).unwrap().last_sent_at.is_none());
+            assert!(h.requests_for_thread("turn/start", id).is_empty());
+        }
+        h.core.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_changes_and_metadata_refresh_leave_an_inherited_goal_waiting() {
+        let (mut h, source) = project_thread("complete").await;
+        h.core.set_goal(&source, "Inherited").await.unwrap();
+        let id = h.core.fork_thread(&source).await.unwrap().thread_id;
+        h.restart("refresh_goal_metadata").await;
+        std::fs::write(h._dir.path().join("state/reject-goal"), "").unwrap();
+        let before = h.core.open_thread(&id).await.unwrap().goal.unwrap();
+        assert!(h.core.set_goal(&id, "Rejected").await.is_err());
+        assert!(h.core.set_goal_paused(&id, true).await.is_err());
+        assert!(h.core.set_goal_paused(&id, false).await.is_err());
+        assert!(h.core.clear_goal(&id).await.is_err());
+        let snapshot = h.core.open_thread(&id).await.unwrap();
+        assert_eq!(snapshot.goal.as_ref(), Some(&before));
+        assert!(snapshot.goal_continuation_deferred);
+        let synced = h.core.resync_thread(&id).await.unwrap();
+        assert_ne!(synced.goal.unwrap().updated_at, before.updated_at);
+        assert!(synced.goal_continuation_deferred);
+        h.restart("turn_start_error").await;
+        assert!(h.core.send_message(&id, "Rejected", &[]).await.is_err());
+        h.restart("complete").await;
+        let reopened = h.core.open_thread(&id).await.unwrap();
+        assert_eq!(reopened.goal.unwrap().objective, "Inherited");
+        assert!(reopened.goal_continuation_deferred);
+        assert!(h.core.visible_session(&id).unwrap().last_sent_at.is_none());
+        assert_eq!(h.requests_for_thread("turn/start", &id).len(), 1);
+        h.core.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fork_goal_markers_are_removed_with_the_fork_and_cache_failure_does_not_retry() {
+        let (mut h, source) = project_thread("complete").await;
+        h.core.set_goal(&source, "Original").await.unwrap();
+        let id = h.core.fork_thread(&source).await.unwrap().thread_id;
+        let db = rusqlite::Connection::open(h._dir.path().join("relay.sqlite")).unwrap();
+        let markers = || {
+            db.query_row("SELECT count(*) FROM fork_goal_activations", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(markers(), 0);
+        h.core.set_goal(&id, "Edited").await.unwrap();
+        assert_eq!(markers(), 1);
+        h.core.set_goal_paused(&id, true).await.unwrap();
+        h.restart("complete").await;
+        h.core.delete_thread(&id).await.unwrap();
+        assert_eq!(markers(), 0);
+
+        db.execute_batch(
+            "CREATE TRIGGER reject_marker BEFORE INSERT ON fork_goal_activations
+             BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+        )
+        .unwrap();
+        let id = h.core.fork_thread(&source).await.unwrap().thread_id;
+        h.core.set_goal(&id, "Still accepted").await.unwrap();
+        let synced = h.core.resync_thread(&id).await.unwrap();
+        assert!(!synced.goal_continuation_deferred);
+        assert_eq!(synced.goal.unwrap().objective, "Still accepted");
+        assert_eq!(markers(), 0);
+        assert_eq!(h.requests_for_thread("thread/goal/set", &id).len(), 1);
+        assert!(h.requests_for_thread("turn/start", &id).is_empty());
+        h.core.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn checking_a_lost_first_input_releases_the_fork_goal_without_redelivery() {
+        let (mut h, source) = project_thread("complete").await;
+        h.core.set_goal(&source, "Inherited").await.unwrap();
+        let id = h.core.fork_thread(&source).await.unwrap().thread_id;
+        // The first turn is inherited. Lose the acknowledgement of turn two.
+        h.restart("lost_queue_reply").await;
+        let error = h.core.send_message(&id, "Start", &[]).await.unwrap_err();
+        assert_eq!(error.code, codes::DELIVERY_UNCERTAIN);
+        h.restart("complete").await;
+        assert!(
+            h.core
+                .open_thread(&id)
+                .await
+                .unwrap()
+                .goal_continuation_deferred
+        );
+        let receipt = h
+            .core
+            .delivery_receipts(&ConversationTarget::session(&id))
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(
+            h.core
+                .resolve_delivery(&receipt.client_id, ReceiptAction::Check)
+                .await
+                .unwrap(),
+            ReceiptOutcome::Delivered
+        );
+        assert!(
+            !h.core
+                .open_thread(&id)
+                .await
+                .unwrap()
+                .goal_continuation_deferred
+        );
+        h.restart("complete").await;
+        assert!(
+            !h.core
+                .open_thread(&id)
+                .await
+                .unwrap()
+                .goal_continuation_deferred
+        );
+        assert_eq!(h.requests_for_thread("turn/start", &id).len(), 1);
         h.core.shutdown().await.unwrap();
     }
 

@@ -1153,11 +1153,18 @@ def handle_request(request_id, method, params):
         respond(request_id, {})
         return
 
+    if method in ("thread/goal/set", "thread/goal/clear") and (STATE_DIR / "reject-goal").exists():
+        respond_error(request_id, -32602, "simulated goal change failure")
+        return
+
     if method == "thread/goal/get":
         thread = load_thread(params.get("threadId"))
         if thread is None:
             respond_error(request_id, -32004, "thread not found")
             return
+        if SCENARIO == "refresh_goal_metadata" and thread.get("goal"):
+            thread["goal"]["updatedAt"] += 1
+            save_thread(thread)
         respond(request_id, {"goal": thread.get("goal")})
         return
 

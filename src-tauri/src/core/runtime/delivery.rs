@@ -134,7 +134,7 @@ impl RuntimeState {
     /// the message names. After a stop and in Plan mode it waits for the user.
     pub(super) fn goes_on_by_itself(&self) -> bool {
         self.goal_is_active()
-            && !self.goal_continuation_deferred
+            && !self.fork_awaits_input
             && !self.last_interrupted
             && !self.plan_mode_active
     }
@@ -832,9 +832,7 @@ impl ThreadRuntime {
         if let Some(plan_mode) = submitted_plan_mode {
             // Only an acknowledged input releases the inherited Goal. A
             // compaction can also produce turn/started without user input.
-            if state.goal_continuation_deferred {
-                self.emit_goal_changed(&mut state);
-            }
+            self.acknowledge_fork_input(&mut state);
             state.automatic_goal_turn = false;
             state.plan_mode_active = plan_mode;
             state.conversation_turn = id.clone();
@@ -1120,15 +1118,22 @@ impl super::RuntimeService {
             {
                 let objective = receipt.revision.and_then(|revision| store.receipt_draft(revision).ok())
                     .filter(|input| input.start_goal).map(|input| input.text);
-                store.finish_delivery(&receipt, DeliveryResolution::Delivered)?;
-                if receipt.queue_id.is_none()
-                    && let Ok(session) = store.visible_session(id)
                 {
-                    self.inner.event_sink.sessions_changed(session.scope());
-                }
-                if let Some(rt) = self.registered_runtime(id).await {
-                    let _queue = rt.queue.lock().await;
-                    rt.refresh_queue_locked().await?;
+                    // A concurrent open must see the confirmed input either
+                    // in the saved session or in its newly published runtime.
+                    let gate = self.open_gate_for(id);
+                    let _publication = gate.publication.lock().await;
+                    store.finish_delivery(&receipt, DeliveryResolution::Delivered)?;
+                    if receipt.queue_id.is_none()
+                        && let Ok(session) = store.visible_session(id)
+                    {
+                        self.inner.event_sink.sessions_changed(session.scope());
+                    }
+                    if let Some(rt) = self.registered_runtime(id).await {
+                        rt.acknowledge_fork_input(&mut *rt.state.lock().await);
+                        let _queue = rt.queue.lock().await;
+                        rt.refresh_queue_locked().await?;
+                    }
                 }
                 // Delivery is final even when setting the persistent goal fails.
                 if let Some(objective) = objective && self.set_goal(id, &objective).await.is_err() {

@@ -7,6 +7,12 @@ pub(super) struct DeferredGoal {
     user_requested: bool,
 }
 
+impl RuntimeState {
+    pub(super) fn goal_continuation_deferred(&self) -> bool {
+        self.fork_awaits_input && self.goal_is_active()
+    }
+}
+
 impl DeferredGoal {
     fn new(goal: &ThreadGoal, user_requested: bool) -> Self {
         Self {
@@ -52,9 +58,19 @@ impl ThreadRuntime {
     }
 
     pub(super) fn emit_goal_changed(&self, state: &mut RuntimeState) {
-        state.goal_continuation_deferred = false;
-        let goal = state.goal.clone();
-        self.emit_state_event(state, ThreadEvent::GoalChanged { goal });
+        self.emit_state_event(
+            state,
+            ThreadEvent::GoalChanged {
+                goal: state.goal.clone(),
+                goal_continuation_deferred: state.goal_continuation_deferred(),
+            },
+        );
+    }
+
+    pub(super) fn acknowledge_fork_input(&self, state: &mut RuntimeState) {
+        if std::mem::take(&mut state.fork_awaits_input) && state.goal_is_active() {
+            self.emit_goal_changed(state);
+        }
     }
 
     async fn write_goal_locked(&self, params: ThreadGoalSetParams) -> CoreResult<ThreadGoal> {
@@ -69,12 +85,36 @@ impl ThreadRuntime {
             .transport
             .request(
                 "thread/goal/set",
-                serde_json::to_value(params)?,
+                serde_json::to_value(&params)?,
                 Some(GOAL_TIMEOUT),
             )
             .await?;
         let goal = mapping::map_goal(response.goal);
+        if goal.thread_id != self.thread_id
+            || params
+                .status
+                .as_ref()
+                .is_some_and(|status| *status != goal.status)
+            || params
+                .objective
+                .as_ref()
+                .is_some_and(|text| *text != goal.objective)
+        {
+            return Err(CoreError::new(
+                codes::THREAD_NOT_READY,
+                "Codex did not apply the requested goal change",
+            ));
+        }
         let mut state = self.state.lock().await;
+        if state.fork_awaits_input
+            && params.origin.as_deref() == Some("user")
+            && (params.objective.is_some() || goal.status == "active")
+        {
+            state.fork_awaits_input = false;
+            if let Err(error) = self.store.record_fork_goal_activation(&self.thread_id) {
+                log::warn!("Could not save fork Goal activation: {error}");
+            }
+        }
         state.goal = Some(goal.clone());
         self.emit_goal_changed(&mut state);
         Ok(goal)
@@ -82,22 +122,14 @@ impl ThreadRuntime {
 
     async fn change_status_locked(&self, paused: bool, user: bool) -> CoreResult<ThreadGoal> {
         let status = if paused { "paused" } else { "active" };
-        let goal = self
-            .write_goal_locked(ThreadGoalSetParams {
-                thread_id: self.thread_id.clone(),
-                origin: Some(if user { "user" } else { "automatic" }.into()),
-                objective: None,
-                status: Some(status.into()),
-                token_budget: None,
-            })
-            .await?;
-        if goal.status != status {
-            return Err(CoreError::new(
-                codes::THREAD_NOT_READY,
-                "Codex did not apply the requested goal status",
-            ));
-        }
-        Ok(goal)
+        self.write_goal_locked(ThreadGoalSetParams {
+            thread_id: self.thread_id.clone(),
+            origin: Some(if user { "user" } else { "automatic" }.into()),
+            objective: None,
+            status: Some(status.into()),
+            token_budget: None,
+        })
+        .await
     }
 
     pub(super) async fn set_goal(&self, objective: &str) -> CoreResult<ThreadGoal> {
@@ -143,9 +175,9 @@ impl ThreadRuntime {
             state.resume_goal = Some(DeferredGoal::new(goal, true));
             return Ok(());
         }
-        state.resume_goal = None;
         drop(state);
         self.change_status_locked(paused, true).await?;
+        self.state.lock().await.resume_goal = None;
         Ok(())
     }
 

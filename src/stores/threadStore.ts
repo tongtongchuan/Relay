@@ -102,7 +102,7 @@ function applyToSnapshot(snapshot: ThreadSnapshot, event: ThreadEvent, seq: numb
     case "pendingRequestsChanged":
       return { ...snapshot, pendingRequests: event.pendingRequests, seq };
     case "goalChanged":
-      return { ...snapshot, goal: event.goal, goalContinuationDeferred: false, seq };
+      return { ...snapshot, goal: event.goal, goalContinuationDeferred: event.goalContinuationDeferred ?? false, seq };
     case "queueChanged":
       return { ...snapshot, queue: event.items, seq };
     case "projectLocationChanged":

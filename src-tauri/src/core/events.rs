@@ -160,6 +160,8 @@ pub enum ThreadEvent {
     },
     GoalChanged {
         goal: Option<ThreadGoal>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        goal_continuation_deferred: bool,
     },
     QueueChanged {
         items: Vec<QueuedMessage>,

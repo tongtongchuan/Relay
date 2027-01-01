@@ -25,7 +25,11 @@ describe("thread event reducer", () => {
     const fork = makeSnapshot({ goal, goalContinuationDeferred: true });
     expect(isThreadBusy(fork)).toBe(false);
     expect(isThreadBusy({ ...fork, status: "running" })).toBe(true);
-    const update = reduceThreadEvent(createThreadReplica(fork), fork.seq + 1, { type: "goalChanged", goal });
+    const refresh = reduceThreadEvent(createThreadReplica(fork), fork.seq + 1, {
+      type: "goalChanged", goal: { ...goal, updatedAt: 2 }, goalContinuationDeferred: true,
+    });
+    expect(isThreadBusy(refresh.replica.snapshot)).toBe(false);
+    const update = reduceThreadEvent(refresh.replica, fork.seq + 2, { type: "goalChanged", goal });
     expect(isThreadBusy(update.replica.snapshot)).toBe(true);
     expect(isThreadBusy(makeSnapshot({ goal }))).toBe(true);
   });
