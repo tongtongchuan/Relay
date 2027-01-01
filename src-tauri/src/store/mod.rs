@@ -1,3 +1,4 @@
+mod context_usage;
 mod directories;
 mod drafts;
 mod forks;
@@ -5,6 +6,7 @@ pub(crate) mod home;
 mod independent;
 mod queue;
 mod receipts;
+mod resolved;
 mod schema;
 mod search;
 mod sidebar;

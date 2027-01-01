@@ -267,6 +267,15 @@ def finish_active(status="completed", assistant_text=None, error=None):
     clear_active()
 
 
+def report_usage(thread_id, turn_id, last, total, capacity=10000):
+    notify("thread/tokenUsage/updated", {
+        "threadId": thread_id,
+        "turnId": turn_id,
+        "tokenUsage": {"last": {"totalTokens": last}, "total": {"totalTokens": total},
+                       "modelContextWindow": capacity},
+    })
+
+
 def handle_turn_start(request_id, params):
     if SCENARIO == "reject_without_rollout":
         respond_error(request_id, -32602, "first turn rejected")
@@ -359,8 +368,41 @@ def handle_turn_start(request_id, params):
     respond(request_id, {"turn": turn})
     notify("turn/started", {"threadId": thread["id"], "turn": turn})
     if first_user_text(turn).startswith("$write-docs"):
-        notify("thread/tokenUsage/updated", {"threadId": thread["id"], "turnId": turn_id,
-               "tokenUsage": {"last": {"totalTokens": 240}, "modelContextWindow": 10000}})
+        report_usage(thread["id"], turn_id, 240, 1240)
+        if SCENARIO == "usage_replay":
+            report_usage("another-thread", turn_id, 600, 2100)
+            report_usage(None, turn_id, 700, 2100)
+            report_usage(thread["id"], "turn-1", 800, 2100)
+            notify("thread/tokenUsage/updated", {"threadId": thread["id"], "turnId": turn_id,
+                   "tokenUsage": {"total": {"totalTokens": 900}}})
+
+    if SCENARIO == "finish_during_refresh":
+        for rpc in (910, 911):
+            send({"jsonrpc": "2.0", "id": rpc, "method": "item/tool/requestUserInput",
+                  "params": {"threadId": thread["id"], "turnId": turn_id,
+                             "itemId": f"item-{rpc}", "isBlocking": False,
+                             "questions": [{"id": "q", "question": "Which format?"}]}})
+        return
+
+    if SCENARIO == "resolved_history" and turn_number == 1:
+        ref = {"threadId": thread["id"], "turnId": turn_id}
+        notify("turn/diff/updated", {**ref, "diff": "+private-patch"})
+        def ask(rpc, method, **details):
+            send({"jsonrpc": "2.0", "id": rpc, "method": method,
+                  "params": {**ref, "itemId": f"item-{rpc}", **details}})
+
+        ask(910, "item/fileChange/requestApproval", grantRoot="/private-root")
+        notify("serverRequest/resolved", {"threadId": thread["id"], "requestId": 910})
+        for rpc in (911, 912):
+            ask(rpc, "item/commandExecution/requestApproval", command="echo private-command")
+        ask(913, "item/permissions/requestApproval", permissions={"private-scope": True})
+        ask(914, "mcpServer/elicitation/request", mode="form", serverName="private-server",
+            turnId=None, requestedSchema={"token": "private-schema"})
+        ask(915, "mcpServer/elicitation/request", mode="url", serverName="private-server",
+            url="https://example.org/private-url")
+        ask(916, "item/tool/requestUserInput", isBlocking=True,
+            questions=[{"id": "q", "question": "private-question", "isSecret": True}])
+        return
 
     if SCENARIO == "timeline_outputs":
         ref = {"threadId": thread["id"], "turnId": turn_id}
@@ -786,7 +828,7 @@ def handle_request(request_id, method, params):
         requested_roots = params.get("runtimeWorkspaceRoots")
         roots = list(requested_roots) if requested_roots is not None else [cwd]
         thread = new_thread(cwd, params.get("model"), roots)
-        if SCENARIO in ("history_stream", "history_reopen", "history_steer_paginated"):
+        if SCENARIO in ("history_stream", "history_reopen", "history_steer_paginated", "resolved_history"):
             thread["historyMode"] = "paginated"
             save_thread(thread)
         # Windows locks a process's cwd. Let offline-folder tests move it
@@ -870,9 +912,21 @@ def handle_request(request_id, method, params):
                 "collaborationMode": None,
             },
         )
+        if SCENARIO == "usage_replay" and thread.get("turns"):
+            # Codex 0.179 sends this before the first thread/read response.
+            # Also exercise a fork that echoes the parent's most recent turn.
+            report_usage(thread["id"], thread["turns"][-1]["id"], 46, 92, 9500)
         return
 
     if method == "thread/read":
+        if SCENARIO == "finish_during_refresh" and get_active():
+            # These notifications queue behind the refresh operation. The
+            # reply already includes the completed turn, but no usage or answers.
+            ref = get_active()
+            report_usage(ref["threadId"], ref["turnId"], 73, 150)
+            notify("serverRequest/resolved", {"threadId": ref["threadId"], "requestId": 910})
+            finish_active(assistant_text="Done")
+            notify("thread/name/updated", {"threadId": ref["threadId"], "threadName": "refreshed"})
         if (STATE_DIR / "burst").exists() and (STATE_DIR / "fail-recovery").exists():
             (STATE_DIR / "fail-recovery").unlink()
             respond_error(request_id, -32000, "transient history read failure")
@@ -904,6 +958,8 @@ def handle_request(request_id, method, params):
         if thread is None:
             respond_error(request_id, -32004, "thread not found")
             return
+        if SCENARIO == "resolved_history" and (STATE_DIR / "latest-only").exists():
+            thread["turns"] = thread["turns"][-1:]
         respond(
             request_id,
             {"thread": public_thread(thread, include_turns=bool(params.get("includeTurns")))},
@@ -1131,11 +1187,18 @@ def handle_request(request_id, method, params):
         respond(request_id, {})
         return
 
+    if method in ("thread/goal/set", "thread/goal/clear") and (STATE_DIR / "reject-goal").exists():
+        respond_error(request_id, -32602, "simulated goal change failure")
+        return
+
     if method == "thread/goal/get":
         thread = load_thread(params.get("threadId"))
         if thread is None:
             respond_error(request_id, -32004, "thread not found")
             return
+        if SCENARIO == "refresh_goal_metadata" and thread.get("goal"):
+            thread["goal"]["updatedAt"] += 1
+            save_thread(thread)
         respond(request_id, {"goal": thread.get("goal")})
         return
 
@@ -1206,6 +1269,13 @@ def handle_request(request_id, method, params):
         thread.setdefault("turns", []).append(turn)
         save_thread(thread)
         respond(request_id, {})
+        if SCENARIO == "usage_compact":
+            started = {**turn, "status": "inProgress", "items": [], "completedAt": None}
+            notify("turn/started", {"threadId": thread["id"], "turn": started})
+            notify("item/started", {"threadId": thread["id"], "turnId": turn_id,
+                                    "startedAtMs": now_ms(), "item": item})
+            for used, total in [(46, 92), (46, 138), (6205, 138)]:
+                report_usage(thread["id"], turn_id, used, total, 9500)
         if SCENARIO == "paused_compact_start":
             # The start response may arrive before the first turn notification.
             deadline = time.monotonic() + 5
@@ -1365,6 +1435,11 @@ def handle_request(request_id, method, params):
 
 def handle_client_response(message):
     request_id = message.get("id")
+    if SCENARIO == "resolved_history":
+        notify("serverRequest/resolved", {"threadId": get_active()["threadId"], "requestId": request_id})
+        if request_id == 916:
+            finish_active(assistant_text="Done")
+        return
     if request_id == 900 and SCENARIO in ("approval", "approval_choices", "approval_burst"):
         current = get_active()
         if not current:

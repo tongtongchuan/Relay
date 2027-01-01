@@ -241,6 +241,174 @@ async fn composer_inspections_use_workspace_skills_and_live_usage_without_chat_m
     h.core.shutdown().await.unwrap();
 }
 
+mod context_usage {
+    use super::*;
+    use relay_lib::codex::inspection::Inspection;
+    use serde_json::{Value, json};
+
+    async fn status(h: &Harness, id: &str) -> Value {
+        let result = h
+            .core
+            .inspect(&ConversationTarget::session(id), Inspection::Status)
+            .await
+            .unwrap();
+        let status = serde_json::to_value(result).unwrap();
+        assert_eq!(
+            status["windows"][0],
+            json!({
+                "usedPercent": 71, "windowDurationMins": 300, "resetsAt": 400
+            })
+        );
+        status["context"].clone()
+    }
+
+    #[tokio::test]
+    async fn resume_replays_existing_usage_and_live_updates_replace_it() {
+        // No Relay cache exists for this previously saved conversation.
+        let (mut h, _, id) = closed_thread("complete").await;
+        h.restart("usage_replay").await;
+        h.core.open_thread(&id).await.unwrap();
+        assert_eq!(
+            status(&h, &id).await,
+            json!({
+                "used":46, "capacity":9500, "source":"historical"
+            })
+        );
+        let fork = h.core.fork_thread(&id).await.unwrap();
+        assert_eq!(status(&h, &fork.thread_id).await, Value::Null);
+        assert_eq!(h.request_messages("turn/start").len(), 1);
+
+        let mut events = h.core.subscribe_events();
+        h.core.send_message(&id, "$write-docs", &[]).await.unwrap();
+        wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+        let live = json!({"used":240, "capacity":10000, "source":"live"});
+        assert_eq!(status(&h, &id).await, live);
+        let synced = h.core.resync_thread(&id).await.unwrap();
+        assert_eq!(serde_json::to_value(synced.context_usage).unwrap(), live);
+
+        // A server with no resume notification still has the last locally
+        // verified reading. Opening /status never starts another turn.
+        h.restart("complete").await;
+        let history = json!({"used":240, "capacity":10000, "source":"historical"});
+        assert_eq!(status(&h, &id).await, history);
+        h.core.open_thread(&id).await.unwrap();
+        assert_eq!(status(&h, &id).await, history);
+        assert_eq!(h.request_messages("turn/start").len(), 2);
+
+        let mut events = h.core.subscribe_events();
+        h.core
+            .send_message(&id, "no measurement", &[])
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+        let synced = h.core.resync_thread(&id).await.unwrap();
+        assert_eq!(serde_json::to_value(synced.context_usage).unwrap(), history);
+        h.core.compact_thread(&id).await.unwrap();
+        wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+        assert_eq!(status(&h, &id).await, Value::Null);
+        h.restart("complete").await;
+        assert_eq!(status(&h, &id).await, Value::Null);
+        h.core.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_cannot_overtake_final_usage_or_server_resolutions() {
+        for queued in [false, true] {
+            finish_during_refresh(queued).await;
+        }
+    }
+
+    async fn finish_during_refresh(queued: bool) {
+        let (h, path) = harness("finish_during_refresh").await;
+        let project = add_project(&h.core, &path).await;
+        let mut events = h.core.subscribe_events();
+        let id = h
+            .core
+            .start_thread(&ConversationTarget::project(project.id), message("first"))
+            .await
+            .unwrap()
+            .thread_id;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Ok(event) = events.recv().await {
+                if let CoreEvent::Thread {event, ..} = event
+                    && matches!(event.as_ref(), ThreadEvent::PendingRequestsChanged { pending_requests } if pending_requests.len() == 2) {
+                    break;
+                }
+            }
+            if queued {
+                h.core.queue_message(&id, "next", &[], "turn-1").await.unwrap();
+            }
+            let refreshed = h.core.resync_thread(&id).await.unwrap();
+            assert!(refreshed.pending_requests.is_empty());
+            while let Ok(event) = events.recv().await {
+                if let CoreEvent::Thread {event, ..} = event
+                    && matches!(event.as_ref(), ThreadEvent::TitleChanged { title } if title == "refreshed") {
+                    break;
+                }
+            }
+        }).await.unwrap();
+        let snap = h.core.open_thread(&id).await.unwrap();
+        assert_eq!(
+            json!([snap.context_usage, snap.turns[0].resolved]),
+            json!([
+                {"used":73, "capacity":10000, "source":if queued { "historical" } else { "live" }},
+                [{"category":"userInput","outcome":"resolved"}]
+            ])
+        );
+        if queued {
+            assert_eq!(snap.active_turn_id.as_deref(), Some("turn-2"));
+            assert!(snap.turns[1].resolved.is_empty());
+        }
+        h.core.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cache_write_failure_does_not_lose_live_usage_or_block_delivery() {
+        let (h, _, id) = closed_thread("complete").await;
+        h.core.open_thread(&id).await.unwrap();
+        let conn = rusqlite::Connection::open(h._dir.path().join("relay.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_usage BEFORE INSERT ON context_usage
+             BEGIN SELECT RAISE(FAIL, 'unavailable'); END;",
+        )
+        .unwrap();
+        let mut events = h.core.subscribe_events();
+        h.core.send_message(&id, "$write-docs", &[]).await.unwrap();
+        wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+        assert_eq!(
+            status(&h, &id).await,
+            json!({
+                "used":240, "capacity":10000, "source":"live"
+            })
+        );
+        h.core.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn compact_keeps_the_new_reading_reported_before_item_completion() {
+        let (mut h, _, id) = closed_thread("usage_compact").await;
+        h.core.open_thread(&id).await.unwrap();
+        let mut events = h.core.subscribe_events();
+        h.core.compact_thread(&id).await.unwrap();
+        wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+        assert_eq!(
+            status(&h, &id).await,
+            json!({
+                "used":6205, "capacity":9500, "source":"live"
+            })
+        );
+        h.restart("complete").await;
+        h.core.open_thread(&id).await.unwrap();
+        assert_eq!(
+            status(&h, &id).await,
+            json!({
+                "used":6205, "capacity":9500, "source":"historical"
+            })
+        );
+        h.core.shutdown().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn project_defaults_are_read_without_creating_a_thread_or_returning_the_full_config() {
     let (h, path) = harness("complete").await;
@@ -6374,6 +6542,14 @@ mod forks {
         wait_for_status(&mut events, id, ThreadLifecycleStatus::Idle).await;
         let started = h.core.open_thread(id).await.unwrap();
         assert!(!started.goal_continuation_deferred);
+        h.restart("complete").await;
+        assert!(
+            !h.core
+                .open_thread(id)
+                .await
+                .unwrap()
+                .goal_continuation_deferred
+        );
         let error = h
             .core
             .set_thread_options(id, fork.options)
@@ -6384,13 +6560,180 @@ mod forks {
         let editable = h.core.fork_thread(&source).await.unwrap();
         let id = &editable.thread_id;
         h.core.set_goal(id, "Updated goal").await.unwrap();
+        h.restart("complete").await;
         let updated = h.core.open_thread(id).await.unwrap();
         assert!(!updated.goal_continuation_deferred);
+        assert_eq!(updated.goal.unwrap().objective, "Updated goal");
+        assert!(
+            !h.core
+                .resync_thread(id)
+                .await
+                .unwrap()
+                .goal_continuation_deferred
+        );
+        assert!(h.core.visible_session(id).unwrap().last_sent_at.is_none());
+        assert!(h.requests_for_thread("turn/start", id).is_empty());
+        assert_eq!(h.requests_for_thread("thread/goal/set", id).len(), 1);
         let edit = h.core.set_thread_options(id, started.options).await;
         assert_eq!(edit.unwrap_err().code, codes::OPTIONS_BUSY);
 
         let unused = h.core.fork_thread(&source).await.unwrap();
+        assert!(unused.goal_continuation_deferred);
         h.core.delete_thread(&unused.thread_id).await.unwrap();
+        h.core.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fork_goal_resume_and_set_after_clear_survive_restart_without_sending() {
+        let (mut h, source) = project_thread("complete").await;
+        h.core.set_goal(&source, "Original").await.unwrap();
+        let paused = h.core.fork_thread(&source).await.unwrap().thread_id;
+        let cleared = h.core.fork_thread(&source).await.unwrap().thread_id;
+        h.core.set_goal_paused(&paused, true).await.unwrap();
+        h.core.clear_goal(&cleared).await.unwrap();
+        h.restart("complete").await;
+        let snapshot = h.core.open_thread(&paused).await.unwrap();
+        assert_eq!(snapshot.goal.unwrap().status, "paused");
+        assert!(!snapshot.goal_continuation_deferred);
+        assert!(h.core.open_thread(&cleared).await.unwrap().goal.is_none());
+        h.core.set_goal_paused(&paused, false).await.unwrap();
+        h.core.set_goal(&cleared, "Fresh").await.unwrap();
+        h.restart("complete").await;
+        for (id, expected) in [(&paused, "Original"), (&cleared, "Fresh")] {
+            let snapshot = h.core.open_thread(id).await.unwrap();
+            let goal = snapshot.goal.unwrap();
+            assert_eq!(goal.objective, expected);
+            assert_eq!(goal.status, "active");
+            assert!(!snapshot.goal_continuation_deferred);
+            assert!(h.core.visible_session(id).unwrap().last_sent_at.is_none());
+            assert!(h.requests_for_thread("turn/start", id).is_empty());
+        }
+        h.core.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_changes_and_metadata_refresh_leave_an_inherited_goal_waiting() {
+        let (mut h, source) = project_thread("complete").await;
+        h.core.set_goal(&source, "Inherited").await.unwrap();
+        let id = h.core.fork_thread(&source).await.unwrap().thread_id;
+        h.restart("refresh_goal_metadata").await;
+        std::fs::write(h._dir.path().join("state/reject-goal"), "").unwrap();
+        let before = h.core.open_thread(&id).await.unwrap().goal.unwrap();
+        assert!(h.core.set_goal(&id, "Rejected").await.is_err());
+        assert!(h.core.set_goal_paused(&id, true).await.is_err());
+        assert!(h.core.set_goal_paused(&id, false).await.is_err());
+        assert!(h.core.clear_goal(&id).await.is_err());
+        let snapshot = h.core.open_thread(&id).await.unwrap();
+        assert_eq!(snapshot.goal.as_ref(), Some(&before));
+        assert!(snapshot.goal_continuation_deferred);
+        let synced = h.core.resync_thread(&id).await.unwrap();
+        assert_ne!(synced.goal.unwrap().updated_at, before.updated_at);
+        assert!(synced.goal_continuation_deferred);
+        h.restart("turn_start_error").await;
+        assert!(h.core.send_message(&id, "Rejected", &[]).await.is_err());
+        h.restart("complete").await;
+        let reopened = h.core.open_thread(&id).await.unwrap();
+        assert_eq!(reopened.goal.unwrap().objective, "Inherited");
+        assert!(reopened.goal_continuation_deferred);
+        assert!(h.core.visible_session(&id).unwrap().last_sent_at.is_none());
+        assert_eq!(h.requests_for_thread("turn/start", &id).len(), 1);
+        h.core.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fork_goal_markers_are_removed_with_the_fork_and_cache_failure_does_not_retry() {
+        let (mut h, source) = project_thread("complete").await;
+        h.core.set_goal(&source, "Original").await.unwrap();
+        let id = h.core.fork_thread(&source).await.unwrap().thread_id;
+        let db = rusqlite::Connection::open(h._dir.path().join("relay.sqlite")).unwrap();
+        let markers = || {
+            db.query_row("SELECT count(*) FROM fork_goal_activations", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(markers(), 0);
+        h.core.set_goal(&id, "Edited").await.unwrap();
+        assert_eq!(markers(), 1);
+        h.core.set_goal_paused(&id, true).await.unwrap();
+        h.restart("complete").await;
+        h.core.delete_thread(&id).await.unwrap();
+        assert_eq!(markers(), 0);
+
+        db.execute_batch(
+            "CREATE TRIGGER reject_marker BEFORE INSERT ON fork_goal_activations
+             BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+        )
+        .unwrap();
+        let id = h.core.fork_thread(&source).await.unwrap().thread_id;
+        h.core.set_goal(&id, "Still accepted").await.unwrap();
+        let synced = h.core.resync_thread(&id).await.unwrap();
+        assert!(!synced.goal_continuation_deferred);
+        assert_eq!(synced.goal.unwrap().objective, "Still accepted");
+        assert_eq!(markers(), 0);
+        assert_eq!(h.requests_for_thread("thread/goal/set", &id).len(), 1);
+        assert!(h.requests_for_thread("turn/start", &id).is_empty());
+        db.execute_batch("DROP TRIGGER reject_marker").unwrap();
+        h.core.set_goal(&id, "A later edit").await.unwrap();
+        assert_eq!(markers(), 1);
+        h.restart("complete").await;
+        assert!(
+            !h.core
+                .open_thread(&id)
+                .await
+                .unwrap()
+                .goal_continuation_deferred
+        );
+        assert_eq!(h.requests_for_thread("thread/goal/set", &id).len(), 2);
+        h.core.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn checking_a_lost_first_input_releases_the_fork_goal_without_redelivery() {
+        let (mut h, source) = project_thread("complete").await;
+        h.core.set_goal(&source, "Inherited").await.unwrap();
+        let id = h.core.fork_thread(&source).await.unwrap().thread_id;
+        // The first turn is inherited. Lose the acknowledgement of turn two.
+        h.restart("lost_queue_reply").await;
+        let error = h.core.send_message(&id, "Start", &[]).await.unwrap_err();
+        assert_eq!(error.code, codes::DELIVERY_UNCERTAIN);
+        h.restart("complete").await;
+        assert!(
+            h.core
+                .open_thread(&id)
+                .await
+                .unwrap()
+                .goal_continuation_deferred
+        );
+        let receipt = h
+            .core
+            .delivery_receipts(&ConversationTarget::session(&id))
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(
+            h.core
+                .resolve_delivery(&receipt.client_id, ReceiptAction::Check)
+                .await
+                .unwrap(),
+            ReceiptOutcome::Delivered
+        );
+        assert!(
+            !h.core
+                .open_thread(&id)
+                .await
+                .unwrap()
+                .goal_continuation_deferred
+        );
+        h.restart("complete").await;
+        assert!(
+            !h.core
+                .open_thread(&id)
+                .await
+                .unwrap()
+                .goal_continuation_deferred
+        );
+        assert_eq!(h.requests_for_thread("turn/start", &id).len(), 1);
         h.core.shutdown().await.unwrap();
     }
 
@@ -7553,4 +7896,196 @@ async fn a_lost_first_goal_is_set_only_when_confirmed_or_explicitly_retried() {
         }
         h.core.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn resolved_history_survives_resync_restart_paging_and_archive_without_replaying() {
+    use relay_lib::core::model::{PendingResponse, QuestionAnswer};
+    use serde_json::json;
+
+    let (h, path) = harness("resolved_history").await;
+    let project = add_project(&h.core, &path).await;
+    let mut events = h.core.subscribe_events();
+    let id = h
+        .core
+        .start_thread(
+            &ConversationTarget::project(project.id),
+            message("$write-docs"),
+        )
+        .await
+        .unwrap()
+        .thread_id;
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::WaitingInput).await;
+    let approve = |decision: &str| PendingResponse::Approval {
+        decision: decision.into(),
+    };
+    assert!(
+        h.core
+            .respond_pending(&id, "911", approve("invalid"))
+            .await
+            .is_err()
+    );
+    for (request, response) in [
+        ("911", approve("accept")),
+        ("912", approve("decline")),
+        (
+            "913",
+            PendingResponse::Permissions {
+                decision: "acceptForSession".into(),
+                scope: None,
+            },
+        ),
+        (
+            "914",
+            PendingResponse::Elicitation {
+                action: "accept".into(),
+                content_json: Some(r#"{"secret":"private-form"}"#.into()),
+                meta_json: Some(r#"{"user":"private-meta"}"#.into()),
+            },
+        ),
+        (
+            "915",
+            PendingResponse::Elicitation {
+                action: "cancel".into(),
+                content_json: None,
+                meta_json: None,
+            },
+        ),
+        (
+            "916",
+            PendingResponse::UserInput {
+                answers: vec![QuestionAnswer {
+                    question_id: "q".into(),
+                    answers: vec!["private-answer".into()],
+                }],
+            },
+        ),
+    ] {
+        h.core
+            .respond_pending(&id, request, response)
+            .await
+            .unwrap();
+    }
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+    let live = h.core.resync_thread(&id).await.unwrap();
+    assert_eq!(live.turns[0].diff.as_deref(), Some("+private-patch"));
+    let expected = &live.turns[0].resolved;
+    assert_eq!(
+        serde_json::to_value(expected).unwrap(),
+        json!([
+            {"category":"fileChange","outcome":"resolved"},
+            {"category":"command","outcome":"accepted"},
+            {"category":"command","outcome":"declined"},
+            {"category":"permissions","outcome":"acceptedForSession"},
+            {"category":"mcpForm","outcome":"accepted"},
+            {"category":"mcpUrl","outcome":"cancelled"},
+            {"category":"userInput","outcome":"answered"}
+        ])
+    );
+    h.core.send_message(&id, "second", &[]).await.unwrap();
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+    let paged = h.core.read_history(&id).await.unwrap();
+    assert_eq!(paged.turns[0].diff.as_deref(), Some("+private-patch"));
+    assert_eq!(&paged.turns[0].resolved, expected);
+    h.core.shutdown().await.unwrap();
+
+    let db = rusqlite::Connection::open(h._dir.path().join("relay.sqlite")).unwrap();
+    let recorded: String = db
+        .query_row(
+            "SELECT group_concat(resolution_json) FROM resolved_requests WHERE thread_id=?1",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!recorded.contains("private-"));
+
+    let restarted = open_core(&h._dir, "resolved_history");
+    let reopened = restarted.open_thread(&id).await.unwrap();
+    assert!(reopened.pending_requests.is_empty());
+    assert!(reopened.turns[0].diff.is_none());
+    assert_eq!(&reopened.turns[0].resolved, expected);
+    assert!(reopened.turns[1].resolved.is_empty());
+    assert_eq!(
+        restarted
+            .respond_pending(&id, "911", approve("accept"))
+            .await
+            .unwrap_err()
+            .code,
+        codes::APPROVAL_NOT_PENDING
+    );
+    let missing = h._dir.path().join("state/latest-only");
+    std::fs::write(&missing, "").unwrap();
+    let partial = restarted.resync_thread(&id).await.unwrap();
+    assert_eq!(partial.turns.len(), 1);
+    assert!(partial.turns[0].resolved.is_empty());
+    assert_eq!(partial.context_usage.map(|u| u.used), Some(240));
+    let paged = restarted.read_history(&id).await.unwrap();
+    assert_eq!(&paged.turns[0].resolved, expected);
+    std::fs::remove_file(missing).unwrap();
+    assert_eq!(
+        &restarted.resync_thread(&id).await.unwrap().turns[0].resolved,
+        expected
+    );
+    restarted.archive_thread(&id).await.unwrap();
+    let archived = restarted.read_archived_thread(&id).await.unwrap();
+    assert_eq!(&archived.turns[0].resolved, expected);
+    assert!(archived.turns[1].resolved.is_empty());
+    assert_eq!(h.request_messages("turn/start").len(), 2);
+    restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn resolved_history_write_failure_keeps_the_live_decision_without_retrying() {
+    use relay_lib::core::history::RequestOutcome;
+    use relay_lib::core::model::{PendingRequestKind, PendingResponse};
+    let (h, path) = harness("approval_choices").await;
+    let project = add_project(&h.core, &path).await;
+    let mut events = h.core.subscribe_events();
+    let id = h
+        .core
+        .start_thread(&ConversationTarget::project(project.id), message("first"))
+        .await
+        .unwrap()
+        .thread_id;
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::WaitingApproval).await;
+    let pending = h
+        .core
+        .open_thread(&id)
+        .await
+        .unwrap()
+        .pending_requests
+        .remove(0);
+    let PendingRequestKind::CommandApproval { decisions, .. } = pending.kind else {
+        panic!("expected command approval")
+    };
+    let db = rusqlite::Connection::open(h._dir.path().join("relay.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_write BEFORE INSERT ON resolved_requests
+         BEGIN SELECT RAISE(ABORT, 'unavailable'); END;",
+    )
+    .unwrap();
+    h.core
+        .respond_pending(
+            &id,
+            &pending.request_id,
+            PendingResponse::Approval {
+                decision: decisions[1].id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+    let live = h.core.resync_thread(&id).await.unwrap();
+    assert_eq!(
+        live.turns[0].resolved[0].outcome,
+        RequestOutcome::AcceptedWithRule
+    );
+    assert!(live.pending_requests.is_empty());
+    h.core.shutdown().await.unwrap();
+    db.execute_batch("DROP TRIGGER fail_write").unwrap();
+    let reopened = h.core.open_thread(&id).await.unwrap();
+    assert!(reopened.turns[0].resolved.is_empty());
+    assert!(reopened.pending_requests.is_empty());
+    assert_eq!(h.request_messages("turn/start").len(), 1);
+    h.core.shutdown().await.unwrap();
 }

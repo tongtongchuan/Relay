@@ -1,7 +1,9 @@
 //! An owned, ordered cut of the Relay timeline. Never includes drafts, queue,
 //! permissions, pending requests or an app-server handle.
 pub(crate) mod fragments;
+mod resolved;
 pub use fragments::{Fragment, FragmentKind, Role, TextSpan};
+pub use resolved::{RequestCategory, RequestOutcome, ResolvedRequest};
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -38,17 +40,33 @@ pub struct TurnBoundary {
     /// An empty diff means no net changes, distinct from missing history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<String>,
-    /// Keep only the request categories. Answers, URLs and forms are private.
+    /// Safe, read-only summaries of requests Relay saw resolved.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resolved: Vec<ResolvedRequest>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
-#[serde(rename_all = "camelCase")]
-pub enum ResolvedRequest {
-    Approval,
-    UserInput,
-    Elicitation,
+impl TurnBoundary {
+    pub(crate) fn has_details(&self) -> bool {
+        self.diff.is_some() || !self.resolved.is_empty()
+    }
+}
+
+// Neither thread/read nor a paged prefix includes aggregate diffs. Keep
+// live resolutions too, including any that could not be written locally.
+pub(crate) fn retain_live_details(turns: &mut [TurnBoundary], old: Vec<TurnBoundary>) {
+    let mut previous: HashMap<_, _> = old
+        .into_iter()
+        .filter(TurnBoundary::has_details)
+        .map(|t| (t.id, (t.diff, t.resolved)))
+        .collect();
+    for turn in turns {
+        if let Some((diff, resolved)) = previous.remove(&turn.id) {
+            turn.diff = diff;
+            if !resolved.is_empty() {
+                turn.resolved = resolved;
+            }
+        }
+    }
 }
 
 impl From<&protocol::Turn> for TurnBoundary {
@@ -208,6 +226,7 @@ impl HistorySnapshot {
             }
         }
         self.turns.truncate(index);
+        retain_live_details(&mut self.turns, live.turns);
         let prefix: HashSet<_> = self.turns.iter().map(|t| t.id.as_str()).collect();
         self.items
             .retain(|i| i.turn_id.as_deref().is_some_and(|id| prefix.contains(id)));

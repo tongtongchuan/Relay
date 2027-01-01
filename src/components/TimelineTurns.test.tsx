@@ -34,7 +34,10 @@ beforeEach(() => {
 });
 
 it("folds only completed work and leaves steering, plan, answer and lazy turn diff outside", () => {
-  const snapshot = makeSnapshot({ items, turns: [{ ...turn, diff: "+aggregate", resolved: ["approval", "userInput"] }] });
+  const snapshot = makeSnapshot({ items, turns: [{ ...turn, diff: "+aggregate", resolved: [
+    { category: "command", outcome: "acceptedForSession" },
+    { category: "userInput", outcome: "answered" },
+  ] }] });
   const { rerender } = renderWithProviders(<Timeline snapshot={{ ...snapshot, activeTurnId: turn.id }} />);
   expect(screen.getByTestId("command-cmd")).toBeVisible();
   rerender(<Timeline snapshot={snapshot} />);
@@ -45,7 +48,7 @@ it("folds only completed work and leaves steering, plan, answer and lazy turn di
   expect(worked).toHaveAttribute("aria-expanded", "false");
   expect(worked.title).toMatch(/2024\/12\/30 14:29:26.*\n.*2024\/12\/30 14:32:00/);
   expect(screen.queryByText("Progress")).toBeNull();
-  expect(screen.queryByText("Approval request resolved")).toBeNull();
+  expect(screen.queryByText("Command approval · Approved for this session")).toBeNull();
   expect(screen.queryByText("+aggregate")).toBeNull();
   const diff = screen.getByRole("button", { name: "Diff" });
   expect(screen.getByText("All done").compareDocumentPosition(diff) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
@@ -54,9 +57,28 @@ it("folds only completed work and leaves steering, plan, answer and lazy turn di
   expect(screen.queryByText("+fallback")).toBeNull();
   fireEvent.click(worked);
   expect(screen.getByText("Progress")).toBeVisible();
-  expect(screen.getByText("Approval request resolved")).toBeVisible();
-  expect(screen.getByText("Question resolved")).toBeVisible();
+  expect(screen.getByText("Command approval · Approved for this session")).toBeVisible();
+  expect(screen.getByText("Question · Answered")).toBeVisible();
   expect(screen.getByText("+aggregate")).toBeVisible();
+});
+
+it("shows repeated requests in resolution order without recreating pending cards", () => {
+  const snapshot = makeSnapshot({ items: [items[0], items[6]], turns: [{ ...turn, resolved: [
+    { category: "userInput", outcome: "answered" },
+    { category: "userInput", outcome: "answered" },
+    { category: "mcpForm", outcome: "declined" },
+    { category: "mcpUrl", outcome: "resolved" },
+  ] }] });
+  renderWithProviders(<Timeline snapshot={snapshot} />);
+  expect(screen.queryByRole("list", { name: "Resolved requests" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: /Worked/ }));
+  const list = within(screen.getByRole("list", { name: "Resolved requests" }));
+  expect(list.getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+    "Question · Answered", "Question · Answered", "MCP form · Declined", "MCP link request · Resolved",
+  ]);
+  expect(list.queryByRole("button")).toBeNull();
+  expect(list.queryByRole("link")).toBeNull();
+  expect(list.queryByRole("textbox")).toBeNull();
 });
 
 it("groups historical records by path without collapsing repeated edits into a synthetic patch", () => {
@@ -85,10 +107,14 @@ it("keeps an expanded Diff open when a trailing tool is revealed or folded", () 
 });
 
 it.each(["failed", "interrupted"])("keeps %s work visible and uses only applied files for historical diffs", (status) => {
-  const snapshot = makeSnapshot({ items, turns: [{ ...turn, status }] });
+  useAppStore.getState().setSettings({ ...sampleSettings, language: "zhCn" });
+  const snapshot = makeSnapshot({ items, turns: [{ ...turn, status, resolved: [
+    { category: "fileChange", outcome: "cancelled" },
+  ] }] });
   const { rerender } = renderWithProviders(<Timeline snapshot={snapshot} />);
   expect(screen.getByTestId("command-cmd")).toBeVisible();
   expect(screen.queryByText(/Worked/)).toBeNull();
+  expect(screen.getByText("文件变更审批 · 已取消")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Diff" }));
   expect(screen.getByText("+fallback")).toBeVisible();
   rerender(<Timeline snapshot={{ ...snapshot, turns: [{ ...turn, diff: "" }] }} />);
@@ -148,11 +174,14 @@ it("opens only the matched work and output, quotes the selection and preserves a
 it("expands a jumped-to progress update from paged history without opening the adjacent turn", async () => {
   useAppStore.setState({ destination: { kind: "session", threadId: visit.threadId, projectId: 1,
     jump: { turnId: "t", itemId: "comment" } } });
-  const ipc = createMockIpc({ threadHistory: async () => ({ items, turns: [turn] }) });
+  const ipc = createMockIpc({ threadHistory: async () => ({ items, turns: [
+    { ...turn, resolved: [{ category: "permissions" as const, outcome: "declined" as const }] },
+  ] }) });
   const snapshot = makeSnapshot({ items: [{ ...command, turnId: "z", id: "z" }], turns: [{ ...turn, id: "z" }] });
   renderWithProviders(<Timeline visit={visit} snapshot={snapshot} />, { ipc });
   await waitFor(() => expect(screen.getByTestId("timeline-item-comment")).toHaveAttribute("data-highlighted", "true"));
   expect(screen.queryByTestId("command-z")).toBeNull();
+  expect(screen.getByText("Permission request · Declined")).toBeVisible();
 });
 
 it("opens each subagent by its own ID, with available task, name, status and full summary", () => {

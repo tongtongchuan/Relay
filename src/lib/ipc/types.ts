@@ -18,6 +18,7 @@ export type {
   CollaborationModeInfo_Serialize as CollaborationModeInfo,
   CoreError_Serialize as CoreError,
   CoreEvent_Serialize as CoreEvent,
+  ContextUsage_Serialize as ContextUsage,
   ConversationTarget,
   SessionScope,
   SidebarChange,

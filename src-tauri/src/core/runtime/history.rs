@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use super::{RuntimeService, RuntimeState};
 use crate::codex::protocol::{HistoryMode, ItemsView, Thread, Turn};
 use crate::core::errors::CoreResult;
-use crate::core::history::{HistorySnapshot, TurnBoundary, incomplete};
+use crate::core::history::{HistorySnapshot, TurnBoundary, incomplete, retain_live_details};
 use crate::core::model::{TimelineItem, TimelineItemKind};
 
 fn has_item_bodies(turn: &Turn) -> bool {
@@ -17,7 +17,7 @@ fn has_item_bodies(turn: &Turn) -> bool {
 pub(super) struct HistoryState {
     pub(super) envelope_starts: HashMap<String, i64>,
     pub(super) turns: Vec<TurnBoundary>,
-    complete: bool,
+    pub(super) complete: bool,
     pub(super) gap: bool,
 }
 
@@ -56,22 +56,6 @@ impl HistoryState {
                 .turns()
                 .last()
                 .is_some_and(|t| t.status == "inProgress"),
-        }
-    }
-
-    // thread/read has no turn/diff/updated events or answered request
-    // details. Keep the known data for turns that survived a resync.
-    pub(super) fn retain_live_details(&mut self, old: &mut Self) {
-        let mut previous: HashMap<_, _> = old
-            .turns
-            .iter_mut()
-            .map(|turn| (turn.id.clone(), turn))
-            .collect();
-        for turn in &mut self.turns {
-            if let Some(prior) = previous.remove(&turn.id) {
-                turn.diff = prior.diff.take();
-                turn.resolved = std::mem::take(&mut prior.resolved);
-            }
         }
     }
 
@@ -193,6 +177,7 @@ impl RuntimeService {
         };
         // Freeze the input requirements under the same lock as the replica.
         // A steer acknowledged during paging belongs to a later snapshot.
+        let mut idle_details = Vec::new();
         let (live, expected) = if let Some(runtime) = runtime {
             let state = runtime.state.lock().await;
             let expected = runtime.gate.acknowledged_inputs.lock().clone();
@@ -205,6 +190,14 @@ impl RuntimeService {
                 return state.capture(id);
             }
             if !state.busy() {
+                idle_details.extend(
+                    state
+                        .history
+                        .turns
+                        .iter()
+                        .filter(|t| t.has_details())
+                        .cloned(),
+                );
                 (None, expected)
             } else {
                 let active = state
@@ -239,10 +232,14 @@ impl RuntimeService {
             (None, expected)
         };
 
-        let saved = self.inner.engine.read_history(id).await?;
+        let mut saved = self.inner.engine.read_history(id).await?;
+        self.inner.store.restore_resolutions(id, &mut saved.turns);
         let snapshot = match live {
             Some((cut, active)) => saved.with_live_turn(cut, &active)?,
-            None => saved,
+            None => {
+                retain_live_details(&mut saved.turns, idle_details);
+                saved
+            }
         };
         check_saved_inputs(&snapshot, &expected)?;
         Ok(snapshot)

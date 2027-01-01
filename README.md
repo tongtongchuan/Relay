@@ -21,11 +21,13 @@ If a selected home or database is unavailable, Relay asks you to choose another 
 Type `/` to see commands, `@` to find a path or `$` to select an available skill. Use the arrow keys and Enter or Tab to choose, or Escape to dismiss. Unrecognized slash commands are sent as text.
 
 - `/plan` toggles Plan mode. `/plan <task>` enables it and starts a turn. While a task is running, you can change the reasoning effort for the next turn. Model, permissions and Plan mode stay locked.
-- `/goal <objective>` starts or updates a goal. Use `/goal` to view it and `/goal pause`, `/goal resume`, `/goal edit` or `/goal clear` to manage it. Pausing lets the current turn finish.
-- `/model` and `/permissions` use the same settings as the composer. `/status`, `/skills` and `/mcp` open temporary panels. Usage can be unavailable until Codex reports it.
+- `/goal <objective>` starts or updates a goal. Use `/goal` to view it and `/goal pause`, `/goal resume`, `/goal edit` or `/goal clear` to manage it. Pausing lets the current turn finish. A fork keeps its inherited goal idle until you send a message or explicitly activate the goal. Relay remembers that choice across restarts.
+- `/model` and `/permissions` use the same settings as the composer. `/status`, `/skills` and `/mcp` open temporary panels. In `/status`, **Last recorded** shows the most recent context usage available for the reopened conversation. **Live** updates as Codex reports new readings. The percentage uses the context limit supplied by Codex. Account quotas appear separately.
 - `/new` selects the draft in the current scope. `/fork` copies the conversation history and settings. `/compact` compacts an idle conversation.
 
 During a turn, press Ctrl/Cmd+Enter to steer. Queued messages run one per turn, before automatic goal continuation. Interruptions and failures pause delivery. Review any changed access or working folder before resuming. Closing to the tray keeps the queue. Quitting or restarting discards it, including after a crash. If delivery was uncertain, Relay keeps a receipt for checking the conversation. Check it before sending again to avoid duplicates.
+
+Expand **Worked** to see how requests were handled, including repeated approvals and questions. Relay saves each request's category and outcome with the thread and turn IDs. These records omit commands, answers, form contents and URLs. Older turns can only show the records Relay collected.
 
 ## When Codex is unavailable
 

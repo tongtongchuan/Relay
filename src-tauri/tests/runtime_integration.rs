@@ -1056,7 +1056,15 @@ async fn images_follow_the_model_that_codex_keeps() {
 
 #[tokio::test]
 async fn goal_waits_for_queue_success_and_respects_pause_resume_edit_clear_and_completion() {
-    for action in ["automatic", "pause", "resume", "edit", "clear", "complete"] {
+    for action in [
+        "automatic",
+        "pause",
+        "rejected_pause",
+        "resume",
+        "edit",
+        "clear",
+        "complete",
+    ] {
         let h = harness("steer_complete").await;
         let rt = &h.runtime;
         let id = start_with_model(&h, "gpt-5").await;
@@ -1069,6 +1077,12 @@ async fn goal_waits_for_queue_success_and_respects_pause_resume_edit_clear_and_c
         );
         match action {
             "pause" => rt.set_goal_paused(&id, true).await.unwrap(),
+            "rejected_pause" => {
+                let reject = h.state_dir.join("reject-goal");
+                std::fs::write(&reject, "").unwrap();
+                assert!(rt.set_goal_paused(&id, true).await.is_err());
+                std::fs::remove_file(reject).unwrap();
+            }
             "resume" => {
                 rt.set_goal_paused(&id, true).await.unwrap();
                 rt.set_goal_paused(&id, false).await.unwrap();

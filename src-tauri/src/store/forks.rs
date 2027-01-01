@@ -26,6 +26,33 @@ impl ForkProtection {
 }
 
 impl Store {
+    // Inherited turns don't count as input. A real send already leaves a
+    // record, so only forks edited before their first input need a marker.
+    pub(crate) fn fork_awaits_input(&self, session: &Session) -> bool {
+        if !session.is_fork_without_input() {
+            return false;
+        }
+        self.conn
+            .lock()
+            .query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM fork_goal_activations WHERE thread_id=?1)",
+                [&session.thread_id],
+                |row| row.get(0),
+            )
+            .unwrap_or_else(|error| {
+                log::warn!("Could not check fork Goal activation: {error}");
+                true
+            })
+    }
+
+    pub(crate) fn record_fork_goal_activation(&self, thread_id: &str) -> CoreResult<()> {
+        self.conn.lock().execute(
+            "INSERT INTO fork_goal_activations(thread_id) VALUES (?1) ON CONFLICT DO NOTHING",
+            [thread_id],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn protect_fork(&self, source: &Session) -> CoreResult<ForkProtection> {
         let Some(id) = source.directory_id else {
             return Ok(ForkProtection(None));

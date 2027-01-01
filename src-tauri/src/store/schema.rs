@@ -2,7 +2,8 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use crate::core::errors::{CoreError, CoreResult};
 
-const VERSION: i64 = 5;
+const VERSION: i64 = 6;
+const RESTORE: &str = include_str!("restore.sql");
 // Only links and attempt times survive exit. Queue IDs are monotonic after the
 // queue is discarded. They cannot accidentally identify a subsequent item.
 const DELIVERY: &str = "
@@ -57,8 +58,7 @@ pub(super) fn initialize(conn: &mut Connection, in_memory: bool) -> CoreResult<(
     Ok(())
 }
 
-// Use the workspace schema from main for both creation and structural
-// checks. The delivery tables are the only addition to that catalog.
+// Share the base schema between creation and structural validation.
 fn workspace_schema(conn: &Connection, schema: &str) -> CoreResult<()> {
     conn.execute_batch(schema)?;
     conn.execute_batch(HELD_DRAFTS)?;
@@ -76,16 +76,20 @@ fn initialize_schema(conn: &mut Connection, schema: &str) -> CoreResult<()> {
         (0, 0) if !tx.prepare("SELECT 1 FROM sqlite_schema")?.exists([])? => {
             workspace_schema(&tx, schema)?;
             tx.execute_batch(DELIVERY)?;
+            tx.execute_batch(RESTORE)?;
             tx.pragma_update(None, "application_id", APPLICATION_ID)?;
             tx.pragma_update(None, "user_version", VERSION)?;
         }
-        (APPLICATION_ID, 4 | VERSION) => {
+        (APPLICATION_ID, 4..=VERSION) => {
             // SQLite's integrity checks do not detect a missing column, index
             // or constraint. Let SQLite parse the DDL, without touching user data.
             let reference = Connection::open_in_memory()?;
             workspace_schema(&reference, INITIAL_SCHEMA)?;
-            if version == VERSION {
+            if version >= 5 {
                 reference.execute_batch(DELIVERY)?;
+            }
+            if version == VERSION {
+                reference.execute_batch(RESTORE)?;
             }
             if definitions(&tx)? != definitions(&reference)? {
                 return Err(CoreError::internal("Unexpected Relay database structure"));
@@ -97,6 +101,9 @@ fn initialize_schema(conn: &mut Connection, schema: &str) -> CoreResult<()> {
             }
             if version == 4 {
                 tx.execute_batch(DELIVERY)?;
+            }
+            if version < VERSION {
+                tx.execute_batch(RESTORE)?;
                 tx.pragma_update(None, "user_version", VERSION)?;
             }
         }
@@ -181,6 +188,40 @@ mod tests {
                 .unwrap()
         );
         assert!(conn.prepare("SELECT * FROM search_threads").is_ok());
+    }
+
+    #[test]
+    fn adding_recovery_tables_keeps_drafts_and_pending_receipts() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        workspace_schema(&conn, INITIAL_SCHEMA).unwrap();
+        conn.execute_batch(DELIVERY).unwrap();
+        conn.pragma_update(None, "application_id", APPLICATION_ID)
+            .unwrap();
+        conn.pragma_update(None, "user_version", 5).unwrap();
+        conn.execute_batch(
+            "INSERT INTO directories(id,path,source) VALUES (1,'test','user');
+             INSERT INTO sessions(thread_id,directory_id,created_at) VALUES ('a',1,1);
+             INSERT INTO drafts(thread_id,input_json,updated_at) VALUES ('a','{}',2);
+             INSERT INTO delivery_receipts(client_id,thread_id,attempted_at,revision)
+                 SELECT 'send', thread_id, 3, revision FROM drafts;",
+        )
+        .unwrap();
+
+        initialize(&mut conn, true).unwrap();
+        initialize(&mut conn, true).unwrap();
+        assert_eq!(
+            conn.pragma_query_one::<i64>(None, "user_version").unwrap(),
+            VERSION
+        );
+        assert!(
+            conn.prepare(
+                "SELECT 1 FROM delivery_receipts JOIN drafts USING(thread_id, revision)
+                 WHERE client_id='send' AND thread_id='a' AND input_json='{}'",
+            )
+            .unwrap()
+            .exists([])
+            .unwrap()
+        );
     }
 
     #[test]

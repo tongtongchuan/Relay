@@ -3,6 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use crate::core::errors::{CoreError, CoreResult, codes};
+use crate::core::history::RequestOutcome;
 use crate::core::model::{
     ApprovalChoice, ApprovalPreset, Attachment, CodexDefaults, CollaborationModeInfo, FileDiff,
     FileSearchResult, ModelInfo, PendingRequest, PendingRequestKind, PendingResponse,
@@ -869,11 +870,25 @@ pub fn map_server_request(
     })
 }
 
+fn decision_outcome(decision: &str) -> RequestOutcome {
+    match decision {
+        "accept" => RequestOutcome::Accepted,
+        "acceptForSession" => RequestOutcome::AcceptedForSession,
+        "acceptWithExecpolicyAmendment" => RequestOutcome::AcceptedWithRule,
+        "applyNetworkPolicyAmendment" => RequestOutcome::NetworkRule,
+        "decline" => RequestOutcome::Declined,
+        "cancel" => RequestOutcome::Cancelled,
+        _ => RequestOutcome::Resolved,
+    }
+}
+
+// Derive the safe history outcome from the same validated choice as the
+// wire payload. The runtime records it only after a successful response.
 pub fn build_server_response(
     pending: &PendingRequest,
     raw_params: &Value,
     response: PendingResponse,
-) -> CoreResult<Value> {
+) -> CoreResult<(Value, RequestOutcome)> {
     match (&pending.kind, response) {
         (
             PendingRequestKind::CommandApproval { decisions, .. },
@@ -885,6 +900,7 @@ pub fn build_server_response(
                 .ok_or_else(|| CoreError::invalid_request("Unknown approval choice"))?;
             // Preserve the exact value at the offered position, including fields
             // Relay does not interpret. Only absent lists use the protocol defaults.
+            let outcome = decision_outcome(&decisions[index].kind);
             if let Some(values) = raw_params
                 .get("availableDecisions")
                 .and_then(Value::as_array)
@@ -892,9 +908,9 @@ pub fn build_server_response(
                 let value = values
                     .get(index)
                     .ok_or_else(|| CoreError::invalid_request("Missing approval choice"))?;
-                Ok(json!({ "decision": value }))
+                Ok((json!({ "decision": value }), outcome))
             } else {
-                Ok(json!({ "decision": decision }))
+                Ok((json!({ "decision": decision }), outcome))
             }
         }
         (PendingRequestKind::FileChangeApproval { .. }, PendingResponse::Approval { decision }) => {
@@ -904,7 +920,7 @@ pub fn build_server_response(
                     format!("Unsupported approval decision: {decision}"),
                 ));
             }
-            Ok(json!({ "decision": decision }))
+            Ok((json!({ "decision": decision }), decision_outcome(&decision)))
         }
         (
             PendingRequestKind::PermissionsApproval { .. },
@@ -929,10 +945,18 @@ pub fn build_server_response(
             } else {
                 scope.as_deref().unwrap_or("turn")
             };
-            Ok(json!({
-                "permissions": granted,
-                "scope": grant_scope
-            }))
+            let outcome = if decision != "decline" && grant_scope == "session" {
+                RequestOutcome::AcceptedForSession
+            } else {
+                decision_outcome(&decision)
+            };
+            Ok((
+                json!({
+                    "permissions": granted,
+                    "scope": grant_scope
+                }),
+                outcome,
+            ))
         }
         (
             PendingRequestKind::UserInput { questions, .. },
@@ -951,7 +975,7 @@ pub fn build_server_response(
                 }
                 answer_map.insert(answer.question_id, json!({ "answers": answer.answers }));
             }
-            Ok(json!({ "answers": answer_map }))
+            Ok((json!({ "answers": answer_map }), RequestOutcome::Answered))
         }
         (
             PendingRequestKind::McpElicitation { .. },
@@ -974,11 +998,14 @@ pub fn build_server_response(
                 Some(value) if !value.trim().is_empty() => serde_json::from_str::<Value>(&value)?,
                 _ => Value::Null,
             };
-            Ok(json!({
-                "action": action,
-                "content": content,
-                "_meta": meta
-            }))
+            Ok((
+                json!({
+                    "action": action,
+                    "content": content,
+                    "_meta": meta
+                }),
+                decision_outcome(&action),
+            ))
         }
         _ => Err(CoreError::invalid_request(
             "Response kind does not match the pending request",
@@ -1261,7 +1288,7 @@ mod tests {
         let IncomingServerRequest::Supported { pending, .. } = incoming else {
             panic!("expected supported");
         };
-        let response = build_server_response(
+        let (response, outcome) = build_server_response(
             &pending,
             &params,
             PendingResponse::Approval {
@@ -1269,6 +1296,7 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!(outcome, RequestOutcome::Accepted);
         assert_eq!(response, json!({"decision": "accept"}));
     }
 
@@ -1292,7 +1320,7 @@ mod tests {
             panic!("expected supported");
         };
         assert!(matches!(pending.kind, PendingRequestKind::UserInput { .. }));
-        let response = build_server_response(
+        let (response, outcome) = build_server_response(
             &pending,
             &params,
             PendingResponse::UserInput {
@@ -1303,6 +1331,7 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!(outcome, RequestOutcome::Answered);
         assert_eq!(response["answers"]["q1"]["answers"][0], "dev");
     }
 
@@ -1338,7 +1367,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["accept", "acceptWithExecpolicyAmendment", "decline"]
         );
-        let response = build_server_response(
+        let (response, outcome) = build_server_response(
             &pending,
             &params,
             PendingResponse::Approval {
@@ -1346,6 +1375,7 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!(outcome, RequestOutcome::AcceptedWithRule);
         assert_eq!(
             response["decision"]["acceptWithExecpolicyAmendment"]["execpolicy_amendment"][1],
             "test"
@@ -1380,7 +1410,7 @@ mod tests {
         let IncomingServerRequest::Supported { pending, .. } = incoming else {
             panic!("expected supported");
         };
-        let granted = build_server_response(
+        let (granted, outcome) = build_server_response(
             &pending,
             &params,
             PendingResponse::Permissions {
@@ -1389,10 +1419,11 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!(outcome, RequestOutcome::AcceptedForSession);
         assert_eq!(granted["scope"], "session");
         assert_eq!(granted["permissions"]["network"]["hosts"][0], "example.com");
 
-        let denied = build_server_response(
+        let (denied, outcome) = build_server_response(
             &pending,
             &params,
             PendingResponse::Permissions {
@@ -1401,6 +1432,7 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!(outcome, RequestOutcome::Declined);
         assert_eq!(denied["permissions"], json!({}));
 
         let elicitation = map_server_request(
@@ -1419,7 +1451,7 @@ mod tests {
         let IncomingServerRequest::Supported { pending, .. } = elicitation else {
             panic!("expected supported");
         };
-        let answer = build_server_response(
+        let (answer, outcome) = build_server_response(
             &pending,
             &json!({}),
             PendingResponse::Elicitation {
@@ -1429,6 +1461,7 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!(outcome, RequestOutcome::Accepted);
         assert_eq!(answer["action"], "accept");
     }
 
