@@ -1,9 +1,10 @@
 import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useI18n } from "../i18n";
-import type { ConversationTarget, Inspection } from "../lib/ipc";
+import type { ContextUsage, ConversationTarget, Inspection } from "../lib/ipc";
 import { useIpc } from "../lib/ipc/context";
 import { errorMessage } from "../lib/errors";
+import { useThreadStore } from "../stores/threadStore";
 import { Modal } from "./ui/Modal";
 
 export type Panel = Inspection | "goal" | "model" | "permissions";
@@ -26,6 +27,11 @@ export function CommandPanel({ panel, target, goal, children, onSelect, onClose 
     gcTime: 0, retry: false, refetchOnWindowFocus: false,
   });
   const data = result.data;
+  // The open thread keeps receiving usage while the quota request runs.
+  // A null update (e.g. compaction) must also replace an older result.
+  const usage = useThreadStore((state) => panel === "status" && target.kind === "session"
+    ? state.threads[target.threadId]?.snapshot.contextUsage : undefined);
+  const context = usage === undefined && data?.kind === "status" ? data.context : usage;
   const rows = data?.kind === "skills" ? data.skills.filter((skill) =>
     (skill.name + " " + skill.description).toLowerCase().includes(search.toLowerCase())) : [];
   return (
@@ -62,10 +68,10 @@ export function CommandPanel({ panel, target, goal, children, onSelect, onClose 
             </section>)}
         </>}
         {panel === "status" && target.kind === "session" && <p className="font-mono text-xs">{target.threadId}</p>}
+        {panel === "status" && context !== undefined && (context
+          ? <ContextDetails usage={context} />
+          : <p className="text-muted">{t(target.kind === "session" ? "command.contextMissing" : "command.contextDraft")}</p>)}
         {data?.kind === "status" && <>
-          <p>{t("command.context")} {data.context
-            ? [data.context.used, data.context.capacity].filter((n) => n != null).map((n) => n.toLocaleString()).join(" / ")
-            : "—"}</p>
           {data.windows.map((window, index) =>
             <p key={index}>{t("command.remaining")} {Math.max(0, 100 - window.usedPercent)}%
               {window.windowDurationMins != null && " · " + t("command.period", { minutes: window.windowDurationMins })}
@@ -76,5 +82,23 @@ export function CommandPanel({ panel, target, goal, children, onSelect, onClose 
         </>}
       </div>
     </Modal>
+  );
+}
+
+function ContextDetails({ usage }: { usage: ContextUsage }) {
+  const { t, locale } = useI18n();
+  const { used, capacity, source } = usage;
+  const percent = capacity != null && capacity > 0
+    ? (used / capacity).toLocaleString(locale, { style: "percent", maximumSignificantDigits: 3 })
+    : null;
+  return (
+    <section aria-live="polite">
+      <p>{t("command.context")} · {t(source === "live" ? "command.contextLive" : "command.contextHistory")}</p>
+      <p className="tabular-nums">
+        {used.toLocaleString(locale)}
+        {capacity != null && capacity > 0 && " / " + capacity.toLocaleString(locale)}
+        {" " + t("command.tokens") + " · " + (percent ?? t("command.contextCapacityMissing"))}
+      </p>
+    </section>
   );
 }

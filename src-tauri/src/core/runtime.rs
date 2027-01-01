@@ -1,3 +1,4 @@
+mod context;
 mod delivery;
 mod fork;
 mod goal;
@@ -238,6 +239,7 @@ enum ResumeDefaults {
 }
 
 struct RuntimeState {
+    context: context::ContextState,
     options: ThreadOptions,
     /// A single-root start/resume can succeed on servers that omit the echo.
     runtime_roots_acknowledged: bool,
@@ -304,7 +306,6 @@ struct PendingEntry {
 }
 
 struct ThreadRuntime {
-    context_usage: SyncMutex<Option<crate::codex::inspection::ContextUsage>>,
     thread_id: String,
     archive_sync: Arc<ArchiveSync>,
     location: SyncRwLock<SessionLocation>,
@@ -633,7 +634,7 @@ impl RuntimeService {
         let fork_awaits_input = self.inner.store.fork_awaits_input(&latest);
         let mut runtime_state = state_from_thread(
             &thread,
-            latest.options,
+            latest.options.clone(),
             thread_model,
             thread_reasoning_effort,
             goal,
@@ -643,6 +644,7 @@ impl RuntimeService {
         self.inner
             .store
             .restore_resolutions(thread_id, &mut runtime_state.history.turns);
+        runtime_state.restore_context(&self.inner.store, &latest);
         runtime_state.codex_approval_preset = mapping::thread_approval_hint(&resume.permissions);
         runtime_state.fork_awaits_input = fork_awaits_input;
         runtime_state.runtime_roots_acknowledged = !resume.runtime_workspace_roots.is_empty();
@@ -1489,7 +1491,7 @@ impl RuntimeService {
         if let ConversationTarget::Session { thread_id } = target
             && let Some(runtime) = self.live_runtime(thread_id).await
         {
-            let context = *runtime.context_usage.lock();
+            let context = async { runtime.state.lock().await.context.usage() };
             return inspect(&runtime.transport, query, Some(thread_id), cwd, context).await;
         }
         let transport = self
@@ -1497,7 +1499,15 @@ impl RuntimeService {
             .engine
             .spawn_initialized(cwd.map(PathBuf::from))
             .await?;
-        let result = inspect(&transport, query, None, cwd, None).await;
+        let context = async {
+            match target {
+                ConversationTarget::Session { thread_id } => {
+                    context::cached(&self.inner.store, thread_id).map(|reading| reading.usage)
+                }
+                _ => None,
+            }
+        };
+        let result = inspect(&transport, query, None, cwd, context).await;
         transport.close().await;
         result
     }
@@ -1536,7 +1546,6 @@ impl ThreadRuntime {
         let inner = &service.inner;
         state.seq = gate.seq.fetch_add(1, Ordering::SeqCst) + 1;
         Self {
-            context_usage: SyncMutex::new(None),
             archive_sync: service.catalog.archive_sync(&thread_id),
             thread_id,
             location: SyncRwLock::new(location.clone()),
@@ -1590,6 +1599,7 @@ impl ThreadRuntime {
             effective_model,
             effective_reasoning_effort,
             codex_approval_preset: state.codex_approval_preset,
+            context_usage: state.context.usage(),
             goal: state.goal.clone(),
             goal_continuation_deferred: state.goal_continuation_deferred(),
             items: state.items.clone(),
@@ -1669,14 +1679,18 @@ impl ThreadRuntime {
             );
         }
         if matches!(item.kind, TimelineItemKind::ContextCompaction)
-            && let Some(position) = state.items.iter().position(|existing| {
-                existing.id != item.id
-                    && existing.turn_id == item.turn_id
-                    && matches!(existing.kind, TimelineItemKind::ContextCompaction)
-            })
+            && !state.items.iter().any(|existing| existing.id == item.id)
         {
-            let old = state.items.remove(position);
-            self.emit_state_event(state, ThreadEvent::TimelineItemRemove { item_id: old.id });
+            // Codex reports the new usage between item/started and item/completed.
+            // Only the first appearance of the compaction invalidates the old value.
+            self.update_context(state, None);
+            if let Some(position) = state.items.iter().position(|existing| {
+                existing.turn_id == item.turn_id
+                    && matches!(existing.kind, TimelineItemKind::ContextCompaction)
+            }) {
+                let old = state.items.remove(position);
+                self.emit_state_event(state, ThreadEvent::TimelineItemRemove { item_id: old.id });
+            }
         }
 
         if let Some(existing) = state
@@ -1817,8 +1831,12 @@ impl ThreadRuntime {
             return;
         }
         if method == "thread/tokenUsage/updated" {
-            *self.context_usage.lock() =
-                crate::codex::inspection::ContextUsage::from_notification(&params);
+            self.observe_context(&params).await;
+            return;
+        }
+        if method == "thread/reverted" && params["threadId"].as_str() == Some(&self.thread_id) {
+            let mut state = self.state.lock().await;
+            self.update_context(&mut state, None);
             return;
         }
         let mapped = match mapping::map_notification(method, &params) {
@@ -2648,6 +2666,7 @@ impl ThreadRuntime {
                 .restore_resolutions(&self.thread_id, &mut history.turns);
         }
         state.history = history;
+        state.reconcile_context(&self.store, &self.thread_id);
         if read.thread.name.is_some() {
             state.title = read.thread.name.clone();
         }
@@ -2897,6 +2916,7 @@ fn state_from_thread(
     let permissions_overridden = options.approval_preset != ApprovalPreset::CodexDefault;
     let lifecycle = terminal_lifecycle(thread.turns().last());
     RuntimeState {
+        context: context::ContextState::default(),
         options,
         runtime_roots_acknowledged: false,
         resumed_defaults: ResumeDefaults::Unchanged,

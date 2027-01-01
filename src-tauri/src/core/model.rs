@@ -1109,6 +1109,26 @@ pub enum ThreadLifecycleStatus {
     Interrupted,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum ContextSource {
+    Live,
+    Historical,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ContextUsage {
+    pub used: i64,
+    pub capacity: Option<i64>,
+    pub source: ContextSource,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TurnUsage {
+    pub turn_id: String,
+    pub usage: ContextUsage,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadSnapshot {
@@ -1129,6 +1149,7 @@ pub struct ThreadSnapshot {
     /// Permissions reported by Codex when starting or resuming the thread.
     /// A presentation hint only, never an override for a subsequent turn.
     pub codex_approval_preset: Option<ApprovalPreset>,
+    pub context_usage: Option<ContextUsage>,
     pub goal: Option<ThreadGoal>,
     /// A fork can inherit an active Goal while Codex waits for the first input.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

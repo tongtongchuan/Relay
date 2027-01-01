@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { projectTarget, sessionTarget } from "../lib/conversations";
 import type { RelayIpc, ThreadSnapshot } from "../lib/ipc";
@@ -46,17 +46,59 @@ it("offers skills by name and inserts them without sending", async () => {
 });
 
 it("shows account and context details locally, then sends an unknown command verbatim", async () => {
-  const inspect = vi.fn<RelayIpc["composerInspect"]>(async () => ({ kind: "status", context: { used: 30, capacity: 100 },
+  const inspect = vi.fn<RelayIpc["composerInspect"]>(async () => ({ kind: "status", context: { used: 30, capacity: 100, source: "historical" },
     windows: [{ resetsAt: 10, usedPercent: 20, windowDurationMins: 300 }], error: null }));
   const { ipc, send } = setup(undefined, { composerInspect: inspect });
   send("/status");
-  expect(await screen.findByText(/30 \/ 100/)).toBeVisible();
+  expect(await screen.findByText("30 / 100 tokens · 30%")).toBeVisible();
+  expect(screen.getByText("Context used · Last recorded")).toBeVisible();
+  expect(screen.getByText(/Resets/)).toBeVisible();
   expect(screen.getByText(/80%/)).toBeVisible();
   expect(ipc.threadSubmitDraft).not.toHaveBeenCalled();
   fireEvent.keyDown(document, { key: "Escape" });
   send("/my-tool go");
   await waitFor(() => expect(ipc.threadSubmitDraft).toHaveBeenCalledOnce());
   expect(ipc.draftsSave).toHaveBeenCalledWith(sessionTarget("thread-1"), expect.objectContaining({text: "/my-tool go"}));
+});
+
+it("updates an open /status from the same thread without reloading quota", async () => {
+  const snapshot = makeSnapshot({ contextUsage: { used: 30, capacity: 100, source: "historical" } });
+  const store = useThreadStore.getState();
+  store.upsertSnapshot(snapshot);
+  const { ipc, send } = setup(snapshot);
+  send("/status");
+  expect(await screen.findByText("30 / 100 tokens · 30%")).toBeVisible();
+  act(() => {
+    store.applyEvent(snapshot.threadId, 2, {
+      type: "contextUsageChanged", usage: { used: 240, capacity: 10000, source: "live" },
+    });
+    store.upsertSnapshot(makeSnapshot({ threadId: "other", contextUsage: null }));
+  });
+  expect(screen.getByText("Context used · Live")).toBeVisible();
+  expect(screen.getByText("240 / 10,000 tokens · 2.4%")).toBeVisible();
+  act(() => { store.applyEvent(snapshot.threadId, 3, { type: "contextUsageChanged", usage: null }); });
+  expect(screen.getByText(/No context usage/)).toBeVisible();
+  expect(screen.queryByText(/240/)).toBeNull();
+  expect(ipc.composerInspect).toHaveBeenCalledOnce();
+  expect(ipc.threadSubmitDraft).not.toHaveBeenCalled();
+});
+
+it("keeps the last measurement when capacity and account limits are unavailable", async () => {
+  useAppStore.getState().setSettings({ ...sampleSettings, language: "zhCn" });
+  const { send } = setup(undefined, { composerInspect: async () => ({
+    kind: "status", context: { used: 17, capacity: null, source: "historical" }, windows: [], error: "offline",
+  }) });
+  send("/status");
+  expect(await screen.findByText("17 个 token · 上下文上限未知")).toBeVisible();
+  expect(screen.getByText("已用上下文 · 最近记录")).toBeVisible();
+  expect(screen.queryByText(/%/)).toBeNull();
+  expect(screen.getByText("offline")).toBeVisible();
+});
+
+it("explains why a new draft has no context usage", async () => {
+  const { send } = setup(null);
+  send("/status");
+  expect(await screen.findByText(/after a conversation starts/)).toBeVisible();
 });
 
 it("strips the inline plan command before delivering to an existing thread", async () => {

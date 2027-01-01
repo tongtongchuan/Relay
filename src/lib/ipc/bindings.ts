@@ -340,16 +340,20 @@ export type CollaborationModeInfo_Serialize = {
 	reasoningEffort: string | null,
 };
 
+export type ContextSource = "live" | "historical";
+
 export type ContextUsage = ContextUsage_Serialize | ContextUsage_Deserialize;
 
 export type ContextUsage_Deserialize = {
 	used: number,
 	capacity?: number | null,
+	source: ContextSource,
 };
 
 export type ContextUsage_Serialize = {
 	used: number,
 	capacity: number | null,
+	source: ContextSource,
 };
 
 export type ConversationTarget = { kind: "newIndependent" } | { kind: "newProject"; projectId: number } | { kind: "session"; threadId: string };
@@ -1191,9 +1195,9 @@ export type Theme = "system" | "light" | "dark";
 
 export type ThreadEvent = ThreadEvent_Serialize | ThreadEvent_Deserialize;
 
-export type ThreadEvent_Deserialize = { type: "snapshot"; snapshot: ThreadSnapshot_Deserialize } | { type: "turnUpdated"; turn: TurnBoundary_Deserialize } | { type: "timelineItemUpsert"; item: TimelineItem_Deserialize } | { type: "timelineItemDelta"; itemId: string; delta: string } | { type: "timelineItemRemove"; itemId: string } | { type: "statusChanged"; status: ThreadLifecycleStatus; activeTurnId?: string | null; error?: string | null } | { type: "pendingRequestsChanged"; pendingRequests: PendingRequest_Deserialize[] } | { type: "goalChanged"; goal?: ThreadGoal_Deserialize | null; goalContinuationDeferred?: boolean } | { type: "queueChanged"; items: QueuedMessage_Deserialize[] } | { type: "projectLocationChanged"; cwd: string; folderRevision: number } | { type: "optionsChanged"; options: ThreadOptions_Deserialize; effectiveModel?: string | null; effectiveReasoningEffort?: string | null } | { type: "titleChanged"; title: string } | { type: "archivedChanged"; archived: boolean } | { type: "notice"; message: string; willRetry: boolean };
+export type ThreadEvent_Deserialize = { type: "snapshot"; snapshot: ThreadSnapshot_Deserialize } | { type: "turnUpdated"; turn: TurnBoundary_Deserialize } | { type: "timelineItemUpsert"; item: TimelineItem_Deserialize } | { type: "timelineItemDelta"; itemId: string; delta: string } | { type: "timelineItemRemove"; itemId: string } | { type: "statusChanged"; status: ThreadLifecycleStatus; activeTurnId?: string | null; error?: string | null } | { type: "pendingRequestsChanged"; pendingRequests: PendingRequest_Deserialize[] } | { type: "contextUsageChanged"; usage?: ContextUsage_Deserialize | null } | { type: "goalChanged"; goal?: ThreadGoal_Deserialize | null; goalContinuationDeferred?: boolean } | { type: "queueChanged"; items: QueuedMessage_Deserialize[] } | { type: "projectLocationChanged"; cwd: string; folderRevision: number } | { type: "optionsChanged"; options: ThreadOptions_Deserialize; effectiveModel?: string | null; effectiveReasoningEffort?: string | null } | { type: "titleChanged"; title: string } | { type: "archivedChanged"; archived: boolean } | { type: "notice"; message: string; willRetry: boolean };
 
-export type ThreadEvent_Serialize = { type: "snapshot"; snapshot: ThreadSnapshot_Serialize } | { type: "turnUpdated"; turn: TurnBoundary_Serialize } | { type: "timelineItemUpsert"; item: TimelineItem_Serialize } | { type: "timelineItemDelta"; itemId: string; delta: string } | { type: "timelineItemRemove"; itemId: string } | { type: "statusChanged"; status: ThreadLifecycleStatus; activeTurnId: string | null; error: string | null } | { type: "pendingRequestsChanged"; pendingRequests: PendingRequest_Serialize[] } | { type: "goalChanged"; goal: ThreadGoal_Serialize | null; goalContinuationDeferred?: boolean } | { type: "queueChanged"; items: QueuedMessage_Serialize[] } | { type: "projectLocationChanged"; cwd: string; folderRevision: number } | { type: "optionsChanged"; options: ThreadOptions_Serialize; effectiveModel: string | null; effectiveReasoningEffort: string | null } | { type: "titleChanged"; title: string } | { type: "archivedChanged"; archived: boolean } | { type: "notice"; message: string; willRetry: boolean };
+export type ThreadEvent_Serialize = { type: "snapshot"; snapshot: ThreadSnapshot_Serialize } | { type: "turnUpdated"; turn: TurnBoundary_Serialize } | { type: "timelineItemUpsert"; item: TimelineItem_Serialize } | { type: "timelineItemDelta"; itemId: string; delta: string } | { type: "timelineItemRemove"; itemId: string } | { type: "statusChanged"; status: ThreadLifecycleStatus; activeTurnId: string | null; error: string | null } | { type: "pendingRequestsChanged"; pendingRequests: PendingRequest_Serialize[] } | { type: "contextUsageChanged"; usage: ContextUsage_Serialize | null } | { type: "goalChanged"; goal: ThreadGoal_Serialize | null; goalContinuationDeferred?: boolean } | { type: "queueChanged"; items: QueuedMessage_Serialize[] } | { type: "projectLocationChanged"; cwd: string; folderRevision: number } | { type: "optionsChanged"; options: ThreadOptions_Serialize; effectiveModel: string | null; effectiveReasoningEffort: string | null } | { type: "titleChanged"; title: string } | { type: "archivedChanged"; archived: boolean } | { type: "notice"; message: string; willRetry: boolean };
 
 export type ThreadGoal = ThreadGoal_Serialize | ThreadGoal_Deserialize;
 
@@ -1274,6 +1278,7 @@ export type ThreadSnapshot_Deserialize = {
 	 *  A presentation hint only, never an override for a subsequent turn.
 	 */
 	codexApprovalPreset?: ApprovalPreset | null,
+	contextUsage?: ContextUsage_Deserialize | null,
 	goal?: ThreadGoal_Deserialize | null,
 	/**  A fork can inherit an active Goal while Codex waits for the first input. */
 	goalContinuationDeferred?: boolean,
@@ -1307,6 +1312,7 @@ export type ThreadSnapshot_Serialize = {
 	 *  A presentation hint only, never an override for a subsequent turn.
 	 */
 	codexApprovalPreset: ApprovalPreset | null,
+	contextUsage: ContextUsage_Serialize | null,
 	goal: ThreadGoal_Serialize | null,
 	/**  A fork can inherit an active Goal while Codex waits for the first input. */
 	goalContinuationDeferred?: boolean,
