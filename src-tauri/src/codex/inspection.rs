@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use super::{protocol::UserInput, transport::Transport};
 use crate::core::errors::{CoreError, CoreResult};
+use crate::core::model::{ContextSource, ContextUsage};
 
 const TIMEOUT: Option<Duration> = Some(Duration::from_secs(30));
 
@@ -33,20 +34,16 @@ pub enum InspectionResult {
     },
 }
 
-#[derive(Clone, Copy, Serialize, Type)]
-pub struct ContextUsage {
-    pub used: i64,
-    pub capacity: Option<i64>,
-}
-
-impl ContextUsage {
-    pub fn from_notification(params: &Value) -> Option<Self> {
-        let usage = params.get("tokenUsage")?;
-        Some(Self {
-            used: usage.pointer("/last/totalTokens")?.as_i64()?,
-            capacity: usage["modelContextWindow"].as_i64(),
-        })
-    }
+// The cumulative total includes earlier requests. Only the last request
+// measures how much of the model's context window was in use.
+pub(crate) fn context_usage(params: &Value, source: ContextSource) -> Option<ContextUsage> {
+    let usage = params.get("tokenUsage")?;
+    let used = usage.pointer("/last/totalTokens")?.as_i64()?;
+    (used >= 0).then_some(ContextUsage {
+        used,
+        capacity: usage["modelContextWindow"].as_i64().filter(|&n| n > 0),
+        source,
+    })
 }
 
 #[derive(Deserialize, Serialize, Type)]
@@ -195,7 +192,7 @@ pub async fn inspect(
     query: Inspection,
     thread_id: Option<&str>,
     cwd: Option<&str>,
-    context: Option<ContextUsage>,
+    context: impl Future<Output = Option<ContextUsage>>,
 ) -> CoreResult<InspectionResult> {
     Ok(match query {
         Inspection::Skills => InspectionResult::Skills {
@@ -221,8 +218,9 @@ pub async fn inspect(
                 }
                 Err(e) => error = Some(e.to_string()),
             }
+            // Usage can change while the account request is in flight.
             InspectionResult::Status {
-                context,
+                context: context.await,
                 windows,
                 error,
             }
@@ -237,9 +235,21 @@ mod tests {
     #[test]
     fn context_uses_last_request_not_cumulative_usage() {
         let value = json!({"tokenUsage":{"last":{"totalTokens":900},"total":{"totalTokens":8000},"modelContextWindow":1200}});
-        let usage = ContextUsage::from_notification(&value).unwrap();
+        let usage = context_usage(&value, ContextSource::Live).unwrap();
         assert_eq!((usage.used, usage.capacity), (900, Some(1200)));
-        assert!(ContextUsage::from_notification(&json!({})).is_none());
+        for invalid in [
+            json!({}),
+            json!({"tokenUsage":{"total":{"totalTokens":900}}}),
+            json!({"tokenUsage":{"last":{"totalTokens":-1}}}),
+        ] {
+            assert!(context_usage(&invalid, ContextSource::Live).is_none());
+        }
+        for capacity in [json!(null), json!(0), json!(-1)] {
+            let value =
+                json!({"tokenUsage":{"last":{"totalTokens":13},"modelContextWindow":capacity}});
+            let usage = context_usage(&value, ContextSource::Historical).unwrap();
+            assert_eq!((usage.used, usage.capacity), (13, None));
+        }
     }
 
     #[test]

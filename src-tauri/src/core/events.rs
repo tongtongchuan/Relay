@@ -3,8 +3,8 @@ use specta::Type;
 use tauri_specta::Event;
 
 use super::model::{
-    CodexProbe, PendingRequest, PendingRequestKind, QueuedMessage, SessionScope, ThreadGoal,
-    ThreadLifecycleStatus, ThreadOptions, ThreadSnapshot, TimelineItem,
+    CodexProbe, ContextUsage, PendingRequest, PendingRequestKind, QueuedMessage, SessionScope,
+    ThreadGoal, ThreadLifecycleStatus, ThreadOptions, ThreadSnapshot, TimelineItem,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -157,6 +157,9 @@ pub enum ThreadEvent {
     },
     PendingRequestsChanged {
         pending_requests: Vec<PendingRequest>,
+    },
+    ContextUsageChanged {
+        usage: Option<ContextUsage>,
     },
     GoalChanged {
         goal: Option<ThreadGoal>,

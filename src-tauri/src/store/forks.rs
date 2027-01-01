@@ -29,7 +29,7 @@ impl Store {
     // Inherited turns don't count as input. A real send already leaves a
     // record, so only forks edited before their first input need a marker.
     pub(crate) fn fork_awaits_input(&self, session: &Session) -> bool {
-        if session.forked_from.is_none() || session.last_sent_at.is_some() {
+        if !session.is_fork_without_input() {
             return false;
         }
         self.conn

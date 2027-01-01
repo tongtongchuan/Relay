@@ -17,7 +17,7 @@ fn has_item_bodies(turn: &Turn) -> bool {
 pub(super) struct HistoryState {
     pub(super) envelope_starts: HashMap<String, i64>,
     pub(super) turns: Vec<TurnBoundary>,
-    complete: bool,
+    pub(super) complete: bool,
     pub(super) gap: bool,
 }
 

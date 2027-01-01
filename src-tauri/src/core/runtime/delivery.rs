@@ -134,7 +134,7 @@ impl RuntimeState {
     /// the message names. After a stop and in Plan mode it waits for the user.
     pub(super) fn goes_on_by_itself(&self) -> bool {
         self.goal_is_active()
-            && !self.fork_awaits_input
+            && self.fork_goal != super::goal::ForkGoal::Waiting
             && !self.last_interrupted
             && !self.plan_mode_active
     }
@@ -860,6 +860,13 @@ impl ThreadRuntime {
             state.last_error = None;
             self.set_status(&mut state, ThreadLifecycleStatus::Running, id, None);
         }
+        // The next queued turn can be acknowledged before the event loop
+        // reaches the previous turn's last notifications. Only the ordered
+        // turn/started notification tells us that those events have passed.
+        if submitted_plan_mode.is_none() {
+            state.synced_completion = None;
+        }
+        self.begin_context_turn(&mut state, &turn.id);
         state.history.record(turn);
         for item in mapping::map_turn_items(turn) {
             self.upsert_item(&mut state, item);

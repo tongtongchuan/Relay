@@ -241,6 +241,174 @@ async fn composer_inspections_use_workspace_skills_and_live_usage_without_chat_m
     h.core.shutdown().await.unwrap();
 }
 
+mod context_usage {
+    use super::*;
+    use relay_lib::codex::inspection::Inspection;
+    use serde_json::{Value, json};
+
+    async fn status(h: &Harness, id: &str) -> Value {
+        let result = h
+            .core
+            .inspect(&ConversationTarget::session(id), Inspection::Status)
+            .await
+            .unwrap();
+        let status = serde_json::to_value(result).unwrap();
+        assert_eq!(
+            status["windows"][0],
+            json!({
+                "usedPercent": 71, "windowDurationMins": 300, "resetsAt": 400
+            })
+        );
+        status["context"].clone()
+    }
+
+    #[tokio::test]
+    async fn resume_replays_existing_usage_and_live_updates_replace_it() {
+        // No Relay cache exists for this previously saved conversation.
+        let (mut h, _, id) = closed_thread("complete").await;
+        h.restart("usage_replay").await;
+        h.core.open_thread(&id).await.unwrap();
+        assert_eq!(
+            status(&h, &id).await,
+            json!({
+                "used":46, "capacity":9500, "source":"historical"
+            })
+        );
+        let fork = h.core.fork_thread(&id).await.unwrap();
+        assert_eq!(status(&h, &fork.thread_id).await, Value::Null);
+        assert_eq!(h.request_messages("turn/start").len(), 1);
+
+        let mut events = h.core.subscribe_events();
+        h.core.send_message(&id, "$write-docs", &[]).await.unwrap();
+        wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+        let live = json!({"used":240, "capacity":10000, "source":"live"});
+        assert_eq!(status(&h, &id).await, live);
+        let synced = h.core.resync_thread(&id).await.unwrap();
+        assert_eq!(serde_json::to_value(synced.context_usage).unwrap(), live);
+
+        // A server with no resume notification still has the last locally
+        // verified reading. Opening /status never starts another turn.
+        h.restart("complete").await;
+        let history = json!({"used":240, "capacity":10000, "source":"historical"});
+        assert_eq!(status(&h, &id).await, history);
+        h.core.open_thread(&id).await.unwrap();
+        assert_eq!(status(&h, &id).await, history);
+        assert_eq!(h.request_messages("turn/start").len(), 2);
+
+        let mut events = h.core.subscribe_events();
+        h.core
+            .send_message(&id, "no measurement", &[])
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+        let synced = h.core.resync_thread(&id).await.unwrap();
+        assert_eq!(serde_json::to_value(synced.context_usage).unwrap(), history);
+        h.core.compact_thread(&id).await.unwrap();
+        wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+        assert_eq!(status(&h, &id).await, Value::Null);
+        h.restart("complete").await;
+        assert_eq!(status(&h, &id).await, Value::Null);
+        h.core.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_cannot_overtake_final_usage_or_server_resolutions() {
+        for queued in [false, true] {
+            finish_during_refresh(queued).await;
+        }
+    }
+
+    async fn finish_during_refresh(queued: bool) {
+        let (h, path) = harness("finish_during_refresh").await;
+        let project = add_project(&h.core, &path).await;
+        let mut events = h.core.subscribe_events();
+        let id = h
+            .core
+            .start_thread(&ConversationTarget::project(project.id), message("first"))
+            .await
+            .unwrap()
+            .thread_id;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Ok(event) = events.recv().await {
+                if let CoreEvent::Thread {event, ..} = event
+                    && matches!(event.as_ref(), ThreadEvent::PendingRequestsChanged { pending_requests } if pending_requests.len() == 2) {
+                    break;
+                }
+            }
+            if queued {
+                h.core.queue_message(&id, "next", &[], "turn-1").await.unwrap();
+            }
+            let refreshed = h.core.resync_thread(&id).await.unwrap();
+            assert!(refreshed.pending_requests.is_empty());
+            while let Ok(event) = events.recv().await {
+                if let CoreEvent::Thread {event, ..} = event
+                    && matches!(event.as_ref(), ThreadEvent::TitleChanged { title } if title == "refreshed") {
+                    break;
+                }
+            }
+        }).await.unwrap();
+        let snap = h.core.open_thread(&id).await.unwrap();
+        assert_eq!(
+            json!([snap.context_usage, snap.turns[0].resolved]),
+            json!([
+                {"used":73, "capacity":10000, "source":if queued { "historical" } else { "live" }},
+                [{"category":"userInput","outcome":"resolved"}]
+            ])
+        );
+        if queued {
+            assert_eq!(snap.active_turn_id.as_deref(), Some("turn-2"));
+            assert!(snap.turns[1].resolved.is_empty());
+        }
+        h.core.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cache_write_failure_does_not_lose_live_usage_or_block_delivery() {
+        let (h, _, id) = closed_thread("complete").await;
+        h.core.open_thread(&id).await.unwrap();
+        let conn = rusqlite::Connection::open(h._dir.path().join("relay.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_usage BEFORE INSERT ON context_usage
+             BEGIN SELECT RAISE(FAIL, 'unavailable'); END;",
+        )
+        .unwrap();
+        let mut events = h.core.subscribe_events();
+        h.core.send_message(&id, "$write-docs", &[]).await.unwrap();
+        wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+        assert_eq!(
+            status(&h, &id).await,
+            json!({
+                "used":240, "capacity":10000, "source":"live"
+            })
+        );
+        h.core.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn compact_keeps_the_new_reading_reported_before_item_completion() {
+        let (mut h, _, id) = closed_thread("usage_compact").await;
+        h.core.open_thread(&id).await.unwrap();
+        let mut events = h.core.subscribe_events();
+        h.core.compact_thread(&id).await.unwrap();
+        wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+        assert_eq!(
+            status(&h, &id).await,
+            json!({
+                "used":6205, "capacity":9500, "source":"live"
+            })
+        );
+        h.restart("complete").await;
+        h.core.open_thread(&id).await.unwrap();
+        assert_eq!(
+            status(&h, &id).await,
+            json!({
+                "used":6205, "capacity":9500, "source":"historical"
+            })
+        );
+        h.core.shutdown().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn project_defaults_are_read_without_creating_a_thread_or_returning_the_full_config() {
     let (h, path) = harness("complete").await;
@@ -6505,6 +6673,18 @@ mod forks {
         assert_eq!(markers(), 0);
         assert_eq!(h.requests_for_thread("thread/goal/set", &id).len(), 1);
         assert!(h.requests_for_thread("turn/start", &id).is_empty());
+        db.execute_batch("DROP TRIGGER reject_marker").unwrap();
+        h.core.set_goal(&id, "A later edit").await.unwrap();
+        assert_eq!(markers(), 1);
+        h.restart("complete").await;
+        assert!(
+            !h.core
+                .open_thread(&id)
+                .await
+                .unwrap()
+                .goal_continuation_deferred
+        );
+        assert_eq!(h.requests_for_thread("thread/goal/set", &id).len(), 2);
         h.core.shutdown().await.unwrap();
     }
 
@@ -7728,7 +7908,10 @@ async fn resolved_history_survives_resync_restart_paging_and_archive_without_rep
     let mut events = h.core.subscribe_events();
     let id = h
         .core
-        .start_thread(&ConversationTarget::project(project.id), message("first"))
+        .start_thread(
+            &ConversationTarget::project(project.id),
+            message("$write-docs"),
+        )
         .await
         .unwrap()
         .thread_id;
@@ -7835,6 +8018,7 @@ async fn resolved_history_survives_resync_restart_paging_and_archive_without_rep
     let partial = restarted.resync_thread(&id).await.unwrap();
     assert_eq!(partial.turns.len(), 1);
     assert!(partial.turns[0].resolved.is_empty());
+    assert_eq!(partial.context_usage.map(|u| u.used), Some(240));
     let paged = restarted.read_history(&id).await.unwrap();
     assert_eq!(&paged.turns[0].resolved, expected);
     std::fs::remove_file(missing).unwrap();

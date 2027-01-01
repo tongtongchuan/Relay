@@ -143,6 +143,7 @@ Use three disposable sibling folders A, B and C and a scripted app-server that l
 - Open `/`, `@` and `$` suggestions. Check arrow navigation, Tab, Enter and Escape. Press Enter while results are loading and verify no message is sent. Send an unknown slash command and compare the original text.
 - Try `/plan <task>`, then use `/model`, `/permissions` and `/plan` while it runs. Each blocked command should keep the input. Change reasoning effort and verify it on the next queued turn.
 - Use `/goal <objective>` in a new draft. Check pause, edit, resume and clear during execution. No action should interrupt the current turn. Open `/status`, `/mcp` and `/skills`, then close with Escape and inspect history.
+- Keep `/status` open while a turn runs. Check the latest context reading and percentage against Codex's last token count and context limit. Compare account quota and reset times separately. Restart, reopen the conversation and check **Last recorded** before sending. Repeat after `/compact`. A new draft or a conversation without a reading should explain why usage is unavailable.
 - Use `/new` with an existing project draft and check that its contents survive. Use `/fork` on a conversation with a paused queue and check that only history and settings carry over.
 - Point Relay at an unavailable CLI. Open the read-only workspace, find an indexed message and copy a draft. Restore the CLI. Save a different Codex home and restart with a pending queue. Cancel once, then confirm. Check the new home and verify the queue stays empty after switching back.
 

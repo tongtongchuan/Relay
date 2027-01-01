@@ -267,6 +267,15 @@ def finish_active(status="completed", assistant_text=None, error=None):
     clear_active()
 
 
+def report_usage(thread_id, turn_id, last, total, capacity=10000):
+    notify("thread/tokenUsage/updated", {
+        "threadId": thread_id,
+        "turnId": turn_id,
+        "tokenUsage": {"last": {"totalTokens": last}, "total": {"totalTokens": total},
+                       "modelContextWindow": capacity},
+    })
+
+
 def handle_turn_start(request_id, params):
     if SCENARIO == "reject_without_rollout":
         respond_error(request_id, -32602, "first turn rejected")
@@ -359,8 +368,21 @@ def handle_turn_start(request_id, params):
     respond(request_id, {"turn": turn})
     notify("turn/started", {"threadId": thread["id"], "turn": turn})
     if first_user_text(turn).startswith("$write-docs"):
-        notify("thread/tokenUsage/updated", {"threadId": thread["id"], "turnId": turn_id,
-               "tokenUsage": {"last": {"totalTokens": 240}, "modelContextWindow": 10000}})
+        report_usage(thread["id"], turn_id, 240, 1240)
+        if SCENARIO == "usage_replay":
+            report_usage("another-thread", turn_id, 600, 2100)
+            report_usage(None, turn_id, 700, 2100)
+            report_usage(thread["id"], "turn-1", 800, 2100)
+            notify("thread/tokenUsage/updated", {"threadId": thread["id"], "turnId": turn_id,
+                   "tokenUsage": {"total": {"totalTokens": 900}}})
+
+    if SCENARIO == "finish_during_refresh":
+        for rpc in (910, 911):
+            send({"jsonrpc": "2.0", "id": rpc, "method": "item/tool/requestUserInput",
+                  "params": {"threadId": thread["id"], "turnId": turn_id,
+                             "itemId": f"item-{rpc}", "isBlocking": False,
+                             "questions": [{"id": "q", "question": "Which format?"}]}})
+        return
 
     if SCENARIO == "resolved_history" and turn_number == 1:
         ref = {"threadId": thread["id"], "turnId": turn_id}
@@ -890,9 +912,21 @@ def handle_request(request_id, method, params):
                 "collaborationMode": None,
             },
         )
+        if SCENARIO == "usage_replay" and thread.get("turns"):
+            # Codex 0.179 sends this before the first thread/read response.
+            # Also exercise a fork that echoes the parent's most recent turn.
+            report_usage(thread["id"], thread["turns"][-1]["id"], 46, 92, 9500)
         return
 
     if method == "thread/read":
+        if SCENARIO == "finish_during_refresh" and get_active():
+            # These notifications queue behind the refresh operation. The
+            # reply already includes the completed turn, but no usage or answers.
+            ref = get_active()
+            report_usage(ref["threadId"], ref["turnId"], 73, 150)
+            notify("serverRequest/resolved", {"threadId": ref["threadId"], "requestId": 910})
+            finish_active(assistant_text="Done")
+            notify("thread/name/updated", {"threadId": ref["threadId"], "threadName": "refreshed"})
         if (STATE_DIR / "burst").exists() and (STATE_DIR / "fail-recovery").exists():
             (STATE_DIR / "fail-recovery").unlink()
             respond_error(request_id, -32000, "transient history read failure")
@@ -1235,6 +1269,13 @@ def handle_request(request_id, method, params):
         thread.setdefault("turns", []).append(turn)
         save_thread(thread)
         respond(request_id, {})
+        if SCENARIO == "usage_compact":
+            started = {**turn, "status": "inProgress", "items": [], "completedAt": None}
+            notify("turn/started", {"threadId": thread["id"], "turn": started})
+            notify("item/started", {"threadId": thread["id"], "turnId": turn_id,
+                                    "startedAtMs": now_ms(), "item": item})
+            for used, total in [(46, 92), (46, 138), (6205, 138)]:
+                report_usage(thread["id"], turn_id, used, total, 9500)
         if SCENARIO == "paused_compact_start":
             # The start response may arrive before the first turn notification.
             deadline = time.monotonic() + 5
