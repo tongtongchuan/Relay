@@ -27,6 +27,8 @@ Type `/` to see commands, `@` to find a path or `$` to select an available skill
 
 During a turn, press Ctrl/Cmd+Enter to steer. Queued messages run one per turn, before automatic goal continuation. Interruptions and failures pause delivery. Review any changed access or working folder before resuming. Closing to the tray keeps the queue. Quitting or restarting discards it, including after a crash. If delivery was uncertain, Relay keeps a receipt for checking the conversation. Check it before sending again to avoid duplicates.
 
+Expand **Worked** to see how requests were handled, including repeated approvals and questions. Relay saves each request's category and outcome with the thread and turn IDs. These records omit commands, answers, form contents and URLs. Older turns can only show the records Relay collected.
+
 ## When Codex is unavailable
 
 Open **Read-only workspace** from the setup screen to copy drafts and search locally indexed text, including archived conversations. Indexed text can be incomplete. Reconnect Codex to load the full history or send messages.

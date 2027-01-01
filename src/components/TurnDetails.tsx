@@ -49,8 +49,16 @@ export function TurnWork({ turn, open, canFold, toggle }: {
       <span>Worked {elapsed}</span>
       {end && <time className="ml-1.5">{end.short}</time>}
     </button>}
-    {open && turn.resolved?.map((category, index) =>
-      <div key={index} className="py-1.5 text-xs text-muted">{t("timeline.resolved." + category)}</div>)}
+    {open && turn.resolved?.length ? (
+      <ol aria-label={t("timeline.resolved.title")}
+        className={cn("space-y-1 py-1.5 text-xs text-muted", turn.resolved.length > 1 && "list-decimal pl-5")}>
+        {turn.resolved.map(({ category, outcome }, index) => (
+          <li key={index}>
+            {t("timeline.resolved." + category)} · {t("timeline.outcome." + outcome)}
+          </li>
+        ))}
+      </ol>
+    ) : null}
   </>;
 }
 

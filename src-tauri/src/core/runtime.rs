@@ -39,13 +39,15 @@ use crate::core::errors::{CoreError, CoreResult, codes};
 use crate::core::events::{
     AppNotification, CoreEvent, CoreEventSink, NotificationKind, ThreadEvent,
 };
-use crate::core::history::{ResolvedRequest, temporary_plan_id};
+use crate::core::history::{
+    RequestOutcome, ResolvedRequest, retain_live_details, temporary_plan_id,
+};
 use crate::core::model::{
     ApprovalPreset, Attachment, CodexDefaults, ConversationTarget, DeliveryIntent, Draft,
-    DraftInput, ModelInfo, PendingRequest, PendingRequestKind, PendingResponse, Project,
-    ProjectSettingsUpdate, QueuedMessage, SendOutcome, Session, SessionLocation, SessionScope,
-    ThreadGoal, ThreadLifecycleStatus, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot,
-    TimelineItem, TimelineItemKind,
+    DraftInput, ModelInfo, PendingRequest, PendingResponse, Project, ProjectSettingsUpdate,
+    QueuedMessage, SendOutcome, Session, SessionLocation, SessionScope, ThreadGoal,
+    ThreadLifecycleStatus, ThreadOptions, ThreadOptionsUpdate, ThreadSnapshot, TimelineItem,
+    TimelineItemKind,
 };
 use crate::core::references;
 use crate::store::Store;
@@ -294,6 +296,7 @@ impl RuntimeState {
 
 struct PendingEntry {
     rpc_id: RpcId,
+    turn_id: Option<String>,
     pending: PendingRequest,
     raw_params: Value,
 }
@@ -634,6 +637,9 @@ impl RuntimeService {
             queue,
             plan_mode_active,
         );
+        self.inner
+            .store
+            .restore_resolutions(thread_id, &mut runtime_state.history.turns);
         runtime_state.codex_approval_preset = mapping::thread_approval_hint(&resume.permissions);
         // deferGoalContinuation survives resume. The inherited history can
         // contain many turns, so only count messages sent in this fork.
@@ -2091,7 +2097,8 @@ impl ThreadRuntime {
                 }
             }
             MappedThreadEvent::PendingResolved(request_id) => {
-                self.remove_pending_locked(&request_id).await;
+                self.remove_pending_locked(&request_id, RequestOutcome::Resolved)
+                    .await;
             }
             MappedThreadEvent::Compacted { turn_id } => {
                 let mut state = self.state.lock().await;
@@ -2243,16 +2250,28 @@ impl ThreadRuntime {
         };
 
         let request_id = pending.request_id.clone();
+        let mut state = self.state.lock().await;
+        // MCP can omit turnId. Bind that fallback at arrival, never to a
+        // different turn that happens to be active when the response arrives.
+        let turn_id = if raw_params["threadId"].as_str() == Some(&self.thread_id) {
+            raw_params["turnId"]
+                .as_str()
+                .or(state.active_turn_id.as_deref())
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+        } else {
+            None
+        };
         self.pending_raw.lock().insert(
             request_id.clone(),
             PendingEntry {
                 rpc_id: id,
+                turn_id,
                 pending: pending.clone(),
                 raw_params,
             },
         );
 
-        let mut state = self.state.lock().await;
         if !state
             .pending
             .iter()
@@ -2326,50 +2345,39 @@ impl ThreadRuntime {
         }
     }
 
-    async fn remove_pending_locked(&self, request_id: &str) {
-        self.pending_raw.lock().remove(request_id);
+    async fn remove_pending_locked(&self, request_id: &str, outcome: RequestOutcome) {
         let mut state = self.state.lock().await;
-        self.resolve_request(&mut state, request_id);
-    }
-
-    fn resolve_request(&self, state: &mut RuntimeState, request_id: &str) {
-        if let Some(index) = state
-            .pending
-            .iter()
-            .position(|p| p.request_id == request_id)
-        {
-            let request = state.pending.remove(index);
-            let (id, category) = match request.kind {
-                PendingRequestKind::UserInput { turn_id, .. } => {
-                    (Some(turn_id), ResolvedRequest::UserInput)
-                }
-                PendingRequestKind::McpElicitation { .. } => {
-                    (state.active_turn_id.clone(), ResolvedRequest::Elicitation)
-                }
-                PendingRequestKind::CommandApproval { turn_id, .. }
-                | PendingRequestKind::FileChangeApproval { turn_id, .. }
-                | PendingRequestKind::PermissionsApproval { turn_id, .. } => {
-                    (Some(turn_id), ResolvedRequest::Approval)
-                }
+        // A local response may be followed by serverRequest/resolved. Only
+        // the first event that consumes a pending request records a result.
+        let Some(entry) = self.pending_raw.lock().remove(request_id) else {
+            return;
+        };
+        state.pending.retain(|p| p.request_id != request_id);
+        if let Some(id) = entry.turn_id {
+            let resolution = ResolvedRequest {
+                category: (&entry.pending.kind).into(),
+                outcome,
             };
-            if let Some(turn) = state
-                .history
-                .turns
-                .iter_mut()
-                .rev()
-                .find(|t| Some(&t.id) == id.as_ref())
+            if !self.read_only
+                && self
+                    .store
+                    .record_resolution(&self.thread_id, &id, resolution)
+                    .is_err()
             {
-                turn.resolved.push(category);
-                let turn = turn.clone();
-                self.emit_state_event(state, ThreadEvent::TurnUpdated { turn });
+                log::warn!("Could not save request history");
             }
-            let pending_requests = state.pending.clone();
-            self.emit_state_event(
-                state,
-                ThreadEvent::PendingRequestsChanged { pending_requests },
-            );
-            self.recompute_pending_status(state);
+            if let Some(turn) = state.history.turns.iter_mut().rev().find(|t| t.id == id) {
+                turn.resolved.push(resolution);
+                let turn = turn.clone();
+                self.emit_state_event(&mut state, ThreadEvent::TurnUpdated { turn });
+            }
         }
+        let pending_requests = state.pending.clone();
+        self.emit_state_event(
+            &mut state,
+            ThreadEvent::PendingRequestsChanged { pending_requests },
+        );
+        self.recompute_pending_status(&mut state);
     }
 
     async fn clear_pending_for_close(&self) {
@@ -2629,7 +2637,11 @@ impl ThreadRuntime {
         state.items = mapping::map_history(&read.thread);
         let mut history = history::HistoryState::from_thread(&read.thread);
         history.gap |= state.history.gap && state.busy();
-        history.retain_live_details(&mut state.history);
+        retain_live_details(&mut history.turns, std::mem::take(&mut state.history.turns));
+        if !self.read_only {
+            self.store
+                .restore_resolutions(&self.thread_id, &mut history.turns);
+        }
         state.history = history;
         if read.thread.name.is_some() {
             state.title = read.thread.name.clone();
@@ -2688,7 +2700,7 @@ impl ThreadRuntime {
             ));
         }
         let _guard = self.op.lock().await;
-        let entry = {
+        let (rpc_id, payload, outcome) = {
             let pending = self.pending_raw.lock();
             let Some(entry) = pending.get(request_id) else {
                 return Err(CoreError::new(
@@ -2696,18 +2708,13 @@ impl ThreadRuntime {
                     "This request is no longer pending",
                 ));
             };
-            (
-                entry.rpc_id.clone(),
-                entry.pending.clone(),
-                entry.raw_params.clone(),
-            )
+            let outcome = RequestOutcome::submitted(&entry.pending.kind, &response);
+            let payload =
+                mapping::build_server_response(&entry.pending, &entry.raw_params, response)?;
+            (entry.rpc_id.clone(), payload, outcome)
         };
-        let payload = mapping::build_server_response(&entry.1, &entry.2, response)?;
-        self.transport.respond(&entry.0, payload).await?;
-        self.pending_raw.lock().remove(request_id);
-
-        let mut state = self.state.lock().await;
-        self.resolve_request(&mut state, request_id);
+        self.transport.respond(&rpc_id, payload).await?;
+        self.remove_pending_locked(request_id, outcome).await;
         Ok(())
     }
 

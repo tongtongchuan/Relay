@@ -7554,3 +7554,191 @@ async fn a_lost_first_goal_is_set_only_when_confirmed_or_explicitly_retried() {
         h.core.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn resolved_history_survives_resync_restart_paging_and_archive_without_replaying() {
+    use relay_lib::core::model::{PendingResponse, QuestionAnswer};
+    use serde_json::json;
+
+    let (h, path) = harness("resolved_history").await;
+    let project = add_project(&h.core, &path).await;
+    let mut events = h.core.subscribe_events();
+    let id = h
+        .core
+        .start_thread(&ConversationTarget::project(project.id), message("first"))
+        .await
+        .unwrap()
+        .thread_id;
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::WaitingInput).await;
+    let approve = |decision: &str| PendingResponse::Approval {
+        decision: decision.into(),
+    };
+    assert!(
+        h.core
+            .respond_pending(&id, "911", approve("invalid"))
+            .await
+            .is_err()
+    );
+    for (request, response) in [
+        ("911", approve("accept")),
+        ("912", approve("decline")),
+        (
+            "913",
+            PendingResponse::Permissions {
+                decision: "acceptForSession".into(),
+                scope: None,
+            },
+        ),
+        (
+            "914",
+            PendingResponse::Elicitation {
+                action: "accept".into(),
+                content_json: Some(r#"{"secret":"private-form"}"#.into()),
+                meta_json: Some(r#"{"user":"private-meta"}"#.into()),
+            },
+        ),
+        (
+            "915",
+            PendingResponse::Elicitation {
+                action: "cancel".into(),
+                content_json: None,
+                meta_json: None,
+            },
+        ),
+        (
+            "916",
+            PendingResponse::UserInput {
+                answers: vec![QuestionAnswer {
+                    question_id: "q".into(),
+                    answers: vec!["private-answer".into()],
+                }],
+            },
+        ),
+    ] {
+        h.core
+            .respond_pending(&id, request, response)
+            .await
+            .unwrap();
+    }
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+    let live = h.core.resync_thread(&id).await.unwrap();
+    assert_eq!(live.turns[0].diff.as_deref(), Some("+private-patch"));
+    let expected = &live.turns[0].resolved;
+    assert_eq!(
+        serde_json::to_value(expected).unwrap(),
+        json!([
+            {"category":"fileChange","outcome":"resolved"},
+            {"category":"command","outcome":"accepted"},
+            {"category":"command","outcome":"declined"},
+            {"category":"permissions","outcome":"acceptedForSession"},
+            {"category":"mcpForm","outcome":"accepted"},
+            {"category":"mcpUrl","outcome":"cancelled"},
+            {"category":"userInput","outcome":"answered"}
+        ])
+    );
+    h.core.send_message(&id, "second", &[]).await.unwrap();
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+    let paged = h.core.read_history(&id).await.unwrap();
+    assert_eq!(paged.turns[0].diff.as_deref(), Some("+private-patch"));
+    assert_eq!(&paged.turns[0].resolved, expected);
+    h.core.shutdown().await.unwrap();
+
+    let db = rusqlite::Connection::open(h._dir.path().join("relay.sqlite")).unwrap();
+    let recorded: String = db
+        .query_row(
+            "SELECT group_concat(resolution_json) FROM resolved_requests WHERE thread_id=?1",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!recorded.contains("private-"));
+
+    let restarted = open_core(&h._dir, "resolved_history");
+    let reopened = restarted.open_thread(&id).await.unwrap();
+    assert!(reopened.pending_requests.is_empty());
+    assert!(reopened.turns[0].diff.is_none());
+    assert_eq!(&reopened.turns[0].resolved, expected);
+    assert!(reopened.turns[1].resolved.is_empty());
+    assert_eq!(
+        restarted
+            .respond_pending(&id, "911", approve("accept"))
+            .await
+            .unwrap_err()
+            .code,
+        codes::APPROVAL_NOT_PENDING
+    );
+    let missing = h._dir.path().join("state/latest-only");
+    std::fs::write(&missing, "").unwrap();
+    let partial = restarted.resync_thread(&id).await.unwrap();
+    assert_eq!(partial.turns.len(), 1);
+    assert!(partial.turns[0].resolved.is_empty());
+    let paged = restarted.read_history(&id).await.unwrap();
+    assert_eq!(&paged.turns[0].resolved, expected);
+    std::fs::remove_file(missing).unwrap();
+    assert_eq!(
+        &restarted.resync_thread(&id).await.unwrap().turns[0].resolved,
+        expected
+    );
+    restarted.archive_thread(&id).await.unwrap();
+    let archived = restarted.read_archived_thread(&id).await.unwrap();
+    assert_eq!(&archived.turns[0].resolved, expected);
+    assert!(archived.turns[1].resolved.is_empty());
+    assert_eq!(h.request_messages("turn/start").len(), 2);
+    restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn resolved_history_write_failure_keeps_the_live_decision_without_retrying() {
+    use relay_lib::core::history::RequestOutcome;
+    use relay_lib::core::model::{PendingRequestKind, PendingResponse};
+    let (h, path) = harness("approval_choices").await;
+    let project = add_project(&h.core, &path).await;
+    let mut events = h.core.subscribe_events();
+    let id = h
+        .core
+        .start_thread(&ConversationTarget::project(project.id), message("first"))
+        .await
+        .unwrap()
+        .thread_id;
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::WaitingApproval).await;
+    let pending = h
+        .core
+        .open_thread(&id)
+        .await
+        .unwrap()
+        .pending_requests
+        .remove(0);
+    let PendingRequestKind::CommandApproval { decisions, .. } = pending.kind else {
+        panic!("expected command approval")
+    };
+    let db = rusqlite::Connection::open(h._dir.path().join("relay.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_write BEFORE INSERT ON resolved_requests
+         BEGIN SELECT RAISE(ABORT, 'unavailable'); END;",
+    )
+    .unwrap();
+    h.core
+        .respond_pending(
+            &id,
+            &pending.request_id,
+            PendingResponse::Approval {
+                decision: decisions[1].id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &id, ThreadLifecycleStatus::Idle).await;
+    let live = h.core.resync_thread(&id).await.unwrap();
+    assert_eq!(
+        live.turns[0].resolved[0].outcome,
+        RequestOutcome::AcceptedWithRule
+    );
+    assert!(live.pending_requests.is_empty());
+    h.core.shutdown().await.unwrap();
+    db.execute_batch("DROP TRIGGER fail_write").unwrap();
+    let reopened = h.core.open_thread(&id).await.unwrap();
+    assert!(reopened.turns[0].resolved.is_empty());
+    assert!(reopened.pending_requests.is_empty());
+    assert_eq!(h.request_messages("turn/start").len(), 1);
+    h.core.shutdown().await.unwrap();
+}

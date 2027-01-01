@@ -877,7 +877,14 @@ export type ReferenceSnapshot_Serialize = {
 	text: string,
 };
 
-export type ResolvedRequest = "approval" | "userInput" | "elicitation";
+export type RequestCategory = "command" | "fileChange" | "permissions" | "userInput" | "mcpForm" | "mcpUrl" | "elicitation";
+
+export type RequestOutcome = "accepted" | "acceptedForSession" | "acceptedWithRule" | "networkRule" | "declined" | "cancelled" | "answered" | "resolved";
+
+export type ResolvedRequest = {
+	category: RequestCategory,
+	outcome: RequestOutcome,
+};
 
 export type SearchAction = "rebuild" | "pause" | "resume" | "retry";
 
@@ -1364,7 +1371,7 @@ export type TurnBoundary_Deserialize = {
 	 *  An empty diff means no net changes, distinct from missing history.
 	 */
 	diff?: string | null,
-	/**  Keep only the request categories. Answers, URLs and forms are private. */
+	/**  Safe, read-only summaries of requests Relay saw resolved. */
 	resolved?: ResolvedRequest[],
 };
 
@@ -1379,7 +1386,7 @@ export type TurnBoundary_Serialize = {
 	 *  An empty diff means no net changes, distinct from missing history.
 	 */
 	diff?: string,
-	/**  Keep only the request categories. Answers, URLs and forms are private. */
+	/**  Safe, read-only summaries of requests Relay saw resolved. */
 	resolved?: ResolvedRequest[],
 };
 

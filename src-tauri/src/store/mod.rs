@@ -5,6 +5,7 @@ pub(crate) mod home;
 mod independent;
 mod queue;
 mod receipts;
+mod resolved;
 mod schema;
 mod search;
 mod sidebar;

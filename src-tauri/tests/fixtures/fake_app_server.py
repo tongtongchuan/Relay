@@ -362,6 +362,26 @@ def handle_turn_start(request_id, params):
         notify("thread/tokenUsage/updated", {"threadId": thread["id"], "turnId": turn_id,
                "tokenUsage": {"last": {"totalTokens": 240}, "modelContextWindow": 10000}})
 
+    if SCENARIO == "resolved_history" and turn_number == 1:
+        ref = {"threadId": thread["id"], "turnId": turn_id}
+        notify("turn/diff/updated", {**ref, "diff": "+private-patch"})
+        def ask(rpc, method, **details):
+            send({"jsonrpc": "2.0", "id": rpc, "method": method,
+                  "params": {**ref, "itemId": f"item-{rpc}", **details}})
+
+        ask(910, "item/fileChange/requestApproval", grantRoot="/private-root")
+        notify("serverRequest/resolved", {"threadId": thread["id"], "requestId": 910})
+        for rpc in (911, 912):
+            ask(rpc, "item/commandExecution/requestApproval", command="echo private-command")
+        ask(913, "item/permissions/requestApproval", permissions={"private-scope": True})
+        ask(914, "mcpServer/elicitation/request", mode="form", serverName="private-server",
+            turnId=None, requestedSchema={"token": "private-schema"})
+        ask(915, "mcpServer/elicitation/request", mode="url", serverName="private-server",
+            url="https://example.org/private-url")
+        ask(916, "item/tool/requestUserInput", isBlocking=True,
+            questions=[{"id": "q", "question": "private-question", "isSecret": True}])
+        return
+
     if SCENARIO == "timeline_outputs":
         ref = {"threadId": thread["id"], "turnId": turn_id}
         notify("turn/diff/updated", {**ref, "diff": "+intermediate"})
@@ -786,7 +806,7 @@ def handle_request(request_id, method, params):
         requested_roots = params.get("runtimeWorkspaceRoots")
         roots = list(requested_roots) if requested_roots is not None else [cwd]
         thread = new_thread(cwd, params.get("model"), roots)
-        if SCENARIO in ("history_stream", "history_reopen", "history_steer_paginated"):
+        if SCENARIO in ("history_stream", "history_reopen", "history_steer_paginated", "resolved_history"):
             thread["historyMode"] = "paginated"
             save_thread(thread)
         # Windows locks a process's cwd. Let offline-folder tests move it
@@ -904,6 +924,8 @@ def handle_request(request_id, method, params):
         if thread is None:
             respond_error(request_id, -32004, "thread not found")
             return
+        if SCENARIO == "resolved_history" and (STATE_DIR / "latest-only").exists():
+            thread["turns"] = thread["turns"][-1:]
         respond(
             request_id,
             {"thread": public_thread(thread, include_turns=bool(params.get("includeTurns")))},
@@ -1365,6 +1387,11 @@ def handle_request(request_id, method, params):
 
 def handle_client_response(message):
     request_id = message.get("id")
+    if SCENARIO == "resolved_history":
+        notify("serverRequest/resolved", {"threadId": get_active()["threadId"], "requestId": request_id})
+        if request_id == 916:
+            finish_active(assistant_text="Done")
+        return
     if request_id == 900 and SCENARIO in ("approval", "approval_choices", "approval_burst"):
         current = get_active()
         if not current:
